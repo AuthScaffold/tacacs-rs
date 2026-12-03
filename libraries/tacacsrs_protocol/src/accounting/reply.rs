@@ -1,9 +1,9 @@
 use std::io::Cursor;
 use byteorder::{BigEndian, ReadBytesExt};
 use num_enum::TryFromPrimitive;
-use crate::{
-    constants::TACACS_ACCOUNTING_REPLY_MIN_LENGTH, wire_io::read_string, body::TacacsBodyTrait,
-};
+use crate::constants::TACACS_ACCOUNTING_REPLY_MIN_LENGTH;
+use crate::wire_io::{read_string, require_exact_body_length};
+use crate::body::TacacsBodyTrait;
 use crate::packet::{Packet, PacketTrait};
 use anyhow::Context;
 use crate::enumerations::TacacsAccountingStatus;
@@ -75,6 +75,16 @@ impl AccountingReply {
         };
 
         Ok(TACACS_ACCOUNTING_REPLY_MIN_LENGTH + server_msg_len + data_len)
+    }
+
+    /// Decodes a complete accounting reply body.
+    ///
+    /// # Errors
+    /// Returns an error if the body contains an invalid field or its length
+    /// differs from the length declared by its fields.
+    pub fn from_bytes_exact(bytes: &[u8]) -> anyhow::Result<Self> {
+        require_exact_body_length(bytes.len(), Self::size_from_bytes(bytes)?)?;
+        Self::from_bytes(bytes)
     }
 
     /// # Errors

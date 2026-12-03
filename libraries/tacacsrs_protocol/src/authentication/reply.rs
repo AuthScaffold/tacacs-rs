@@ -5,7 +5,7 @@ use byteorder::{BigEndian, ReadBytesExt};
 use num_enum::TryFromPrimitive;
 
 use crate::enumerations::{TacacsAuthenticationReplyFlags, TacacsAuthenticationStatus};
-use crate::wire_io::{read_bytes, read_string};
+use crate::wire_io::{read_bytes, read_string, require_exact_body_length};
 use crate::packet::{Packet, PacketTrait};
 use crate::body::TacacsBodyTrait;
 
@@ -70,6 +70,16 @@ impl AuthenticationReply {
         let data_len = usize::from(u16::from_be_bytes([data[4], data[5]]));
 
         Ok(AUTHENTICATION_REPLY_MIN_LENGTH + msg_len + data_len)
+    }
+
+    /// Decodes a complete authentication reply body.
+    ///
+    /// # Errors
+    /// Returns an error if the body contains an invalid field or its length
+    /// differs from the length declared by its fields.
+    pub fn from_bytes_exact(data: &[u8]) -> anyhow::Result<Self> {
+        require_exact_body_length(data.len(), Self::size_from_bytes(data)?)?;
+        Self::from_bytes(data)
     }
 
     /// # Errors

@@ -23,21 +23,30 @@ pub(super) fn reply_action(packet: &Packet) -> ReplyAction {
     }
 }
 
-pub(super) fn is_error_reply(packet: &Packet) -> bool {
+/// Checks the complete body when the status indicates `ERROR`.
+pub(super) fn is_error_reply(packet: &Packet) -> anyhow::Result<bool> {
     match packet.header().tacacs_type {
-        TacacsType::TacPlusAccounting => {
-            AccountingReply::status_from_packet(packet)
-                == Some(TacacsAccountingStatus::TacPlusAcctStatusError as u8)
+        TacacsType::TacPlusAccounting
+            if AccountingReply::status_from_packet(packet)
+                == Some(TacacsAccountingStatus::TacPlusAcctStatusError as u8) =>
+        {
+            AccountingReply::from_bytes_exact(packet.body())?;
         }
-        TacacsType::TacPlusAuthorisation => {
-            AuthorizationReply::status_from_packet(packet)
-                == Some(TacacsAuthorizationStatus::TacPlusError as u8)
+        TacacsType::TacPlusAuthorisation
+            if AuthorizationReply::status_from_packet(packet)
+                == Some(TacacsAuthorizationStatus::TacPlusError as u8) =>
+        {
+            AuthorizationReply::from_bytes_exact(packet.body())?;
         }
-        TacacsType::TacPlusAuthentication => {
-            AuthenticationReply::status_from_packet(packet)
-                == Some(TacacsAuthenticationStatus::TacPlusAuthenStatusError as u8)
+        TacacsType::TacPlusAuthentication
+            if AuthenticationReply::status_from_packet(packet)
+                == Some(TacacsAuthenticationStatus::TacPlusAuthenStatusError as u8) =>
+        {
+            AuthenticationReply::from_bytes_exact(packet.body())?;
         }
+        _ => return Ok(false),
     }
+    Ok(true)
 }
 
 fn accounting_reply_action(packet: &Packet) -> ReplyAction {
@@ -102,7 +111,7 @@ mod tests {
     use tacacsrs_protocol::packet::Packet;
     use tacacsrs_protocol::body::TacacsBodyTrait;
 
-    use super::{ReplyAction, reply_action};
+    use super::{ReplyAction, is_error_reply, reply_action};
 
     fn test_packet(tacacs_type: TacacsType, session_id: u32, body: Vec<u8>) -> Packet {
         Packet::new(
@@ -150,6 +159,44 @@ mod tests {
         }
         .to_bytes()
         .unwrap()
+    }
+
+    #[test]
+    fn error_reply_requires_a_complete_body() {
+        for (packet_type, mut body) in [
+            (
+                TacacsType::TacPlusAccounting,
+                accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusError),
+            ),
+            (
+                TacacsType::TacPlusAuthorisation,
+                authorization_reply_body(TacacsAuthorizationStatus::TacPlusError),
+            ),
+            (
+                TacacsType::TacPlusAuthentication,
+                authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusError),
+            ),
+        ] {
+            assert!(is_error_reply(&test_packet(packet_type, 1, body.clone())).unwrap());
+            let truncated = body[..body.len() - 1].to_vec();
+            assert!(is_error_reply(&test_packet(packet_type, 1, truncated)).is_err());
+            body.push(0);
+            assert!(is_error_reply(&test_packet(packet_type, 1, body)).is_err());
+        }
+    }
+
+    #[test]
+    fn error_reply_requires_valid_fields_even_when_the_length_matches() {
+        let body = AuthenticationReply {
+            status: TacacsAuthenticationStatus::TacPlusAuthenStatusError,
+            flags: TacacsAuthenticationReplyFlags::from_bits_retain(0x80),
+            server_msg: String::new(),
+            data: Vec::new(),
+        }
+        .to_bytes()
+        .unwrap();
+        let packet = test_packet(TacacsType::TacPlusAuthentication, 1, body);
+        assert!(is_error_reply(&packet).is_err());
     }
 
     #[test]

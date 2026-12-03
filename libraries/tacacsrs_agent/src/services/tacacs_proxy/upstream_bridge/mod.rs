@@ -787,6 +787,52 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn local_conversation_rejection_preserves_upstream_route_and_connection() {
+        use tacacsrs_networking::InvalidConversationRequest;
+
+        use crate::EnabledServices;
+        use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
+        use crate::upstream::NetworkUpstreamConnector;
+
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let manager = Arc::new(UpstreamManager::new(
+            vec![native_server(&primary), native_server(&backup)],
+            NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
+            Duration::from_secs(30),
+            RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+        ));
+        let provider = UpstreamConversationProvider::new(OperationRouter::new(
+            manager,
+            PolicyService::TacacsProxy,
+        ));
+        let operation = OperationKind::Authentication;
+        let original = provider.capture_request(operation).bind().await.unwrap();
+
+        for abort in [false, true] {
+            let routing = provider.capture_request(operation);
+            let mut conversation = provider.open_conversation(&routing).await.unwrap();
+            let request = test_packet_with_sequence(
+                TacacsType::TacPlusAuthentication,
+                conversation.session_id().unwrap(),
+                1,
+                TacacsFlags::empty(),
+                Vec::new(),
+            );
+            conversation.complete().await;
+            let error = if abort {
+                conversation.send_abort(request).await.unwrap_err()
+            } else {
+                conversation.round_trip(request).await.unwrap_err()
+            };
+            assert!(error.is::<InvalidConversationRequest>());
+            let next = provider.capture_request(operation).bind().await.unwrap();
+            assert_eq!(next.index, original.index);
+            assert!(Arc::ptr_eq(&next.connection, &original.connection));
+        }
+    }
+
     #[test]
     fn downstream_obfuscation_uses_no_key_for_unobfuscated_clients() {
         assert_eq!(downstream_obfuscation_key(&PreparedProxyPolicy::unobfuscated()).unwrap(), None);
@@ -1744,16 +1790,27 @@ mod tests {
 
     #[tokio::test]
     async fn ordered_proxy_does_not_replay_uncertain_requests() {
-        for packet_type in [
-            TacacsType::TacPlusAuthentication,
-            TacacsType::TacPlusAuthorisation,
-            TacacsType::TacPlusAccounting,
+        let first_upstream_id = 0x3333_4444;
+        let mut incomplete_reply =
+            accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusError);
+        incomplete_reply.pop();
+        for (packet_type, replies) in [
+            (TacacsType::TacPlusAuthentication, vec![]),
+            (TacacsType::TacPlusAuthorisation, vec![]),
+            (TacacsType::TacPlusAccounting, vec![]),
+            (
+                TacacsType::TacPlusAccounting,
+                vec![test_packet(
+                    TacacsType::TacPlusAccounting,
+                    first_upstream_id,
+                    incomplete_reply,
+                )],
+            ),
         ] {
             let downstream_id = 0x1111_2222;
-            let first_upstream_id = 0x3333_4444;
             let second_upstream_id = 0x5555_6666;
             let provider = Arc::new(FakeConversationProvider::ordered(vec![
-                FakeProxySession::new(first_upstream_id, Vec::new()),
+                FakeProxySession::new(first_upstream_id, replies),
                 FakeProxySession::new(second_upstream_id, Vec::new()),
             ]));
             let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
@@ -1777,7 +1834,7 @@ mod tests {
             .await;
 
             let reply = read_packet(&mut client_stream).await;
-            assert!(reply_action::is_error_reply(&reply));
+            assert!(reply_action::is_error_reply(&reply).unwrap());
             tokio::time::timeout(Duration::from_secs(2), proxy_task)
                 .await
                 .unwrap()
