@@ -1,7 +1,7 @@
 [package]
 name = "tacacsrs-composition"
 description = "Dill composition ledger, selectable components, and validated bootstrap graphs for TACACS+ agent hosts."
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

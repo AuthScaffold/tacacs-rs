@@ -567,11 +567,11 @@ mod tests {
             ("REVOCATION_ENFORCEMENT", "hard-fail"),
             (
                 "REVOCATION_ALLOWED_DISTRIBUTION_POINTS",
-                "http://**.pki.core.windows.net/**/*.crl  http://crl.microsoft.com/**/*.crl",
+                "http://**.pki.example.com/**/*.crl  http://crl.example.net/**/*.crl",
             ),
             (
                 "REVOCATION_PREFETCH_DISTRIBUTION_POINTS",
-                "http://crl.microsoft.com/eastus2/crls/ca/22/current.crl",
+                "http://crl.example.net/crls/ca/22/current.crl",
             ),
             ("REVOCATION_FETCH_TIMEOUT_SECONDS", "3"),
             ("REVOCATION_ALLOW_PRIVATE_ADDRESSES", "false"),

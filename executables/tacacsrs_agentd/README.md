@@ -2,7 +2,7 @@
 
 `tacacsrs-agentd` is the central TACACS+ service daemon. It maintains upstream TACACS+ connections and exposes a local IPC endpoint for clients such as `tacon`.
 
-For full deployment and failover guidance, see [../../docs/tacacsrs-agentd.md](../../docs/tacacsrs-agentd.md).
+For full deployment and failover guidance, see the [agent daemon chapter](../../docs/agent.md).
 
 ## KubeSONiC containers
 
@@ -100,7 +100,7 @@ Outside KubeSONiC mode, use `--statistics-file FILE` for private, atomically rep
 
 The report identifies the runtime generation and each counter epoch. It never includes credentials or command data. Unchanged endpoints retain counters across reloads. Replacements start a new counter lifetime. The last report remains after shutdown.
 
-Before you use the last report as current data, verify process health. See [operational statistics](../../docs/tacacsrs-agentd.md#operational-statistics) for counter semantics and failure behavior.
+Before you use the last report as current data, verify process health. See [operational statistics](../../docs/agent.md#operational-statistics) for counter semantics and failure behavior.
 
 ## Optional Profiling
 
@@ -132,7 +132,7 @@ KubeSONiC uses `TACACSD_TLS_CLIENT_CERTIFICATE` and `TACACSD_TLS_CLIENT_KEY` ins
 
 The global `tacacsrs:certificate-revocation` YANG container enables CRL checks for certificate TLS servers. The daemon has no command-line flags for revocation. In KubeSONiC mode, the `TACACSD_REVOCATION_` environment variables set the same container. Enforcement is `disabled` by default.
 
-The daemon checks revocation only when it establishes a new connection. It never closes an established connection because a CRL expires, a refresh fails, or a refreshed CRL lists the server. See [certificate revocation](../../docs/tacacsrs-agentd.md#certificate-revocation) for the enforcement modes and statistics, and the [YANG guide](../../docs/yang-config-guide.md#certificate-revocation) for the leaves.
+The daemon checks revocation only when it establishes a new connection. It never closes an established connection because a CRL expires, a refresh fails, or a refreshed CRL lists the server. See [certificate revocation](../../docs/agent.md#certificate-revocation) for the enforcement modes and statistics, and the [configuration chapter](../../docs/configuration.md#certificate-revocation) for the leaves.
 
 ## TLS 1.3 PSK
 

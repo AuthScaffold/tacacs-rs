@@ -26,11 +26,11 @@ A certificate that a CRL lists is always rejected, also when the CRL is stale. T
 The verifier reads the CRL distribution points (CDPs) of each certificate. It fetches a CDP only when the CDP is an `http://` URL that matches a pattern in `allowed_distribution_points`. In the host, a leftmost `*` matches exactly one label and a leftmost `**` matches one or more labels. In the path, a `**` segment matches zero or more segments, and `*` matches characters inside one segment. Example patterns:
 
 ```text
-http://**.pki.core.windows.net/**/*.crl
-http://crl.microsoft.com/**/*.crl
+http://**.pki.example.com/**/*.crl
+http://crl.example.net/**/*.crl
 ```
 
-A host such as `crl.microsoft.com.example.net` does not match `http://crl.microsoft.com/**/*.crl`. The verifier tries the URIs of a CDP in certificate order and uses the first mirror that returns a CRL. A mirror that failed is skipped during its back-off time. The back-off starts at 30 seconds and doubles up to 10 minutes.
+A host such as `crl.example.net.example.org` does not match `http://crl.example.net/**/*.crl`. The verifier tries the URIs of a CDP in certificate order and uses the first mirror that returns a CRL. A mirror that failed is skipped during its back-off time. The back-off starts at 30 seconds and doubles up to 10 minutes.
 
 The verifier ignores `ldap://` and other non-HTTP CDPs. A certificate whose first CDP is an LDAP URL can still use a later HTTP URL.
 

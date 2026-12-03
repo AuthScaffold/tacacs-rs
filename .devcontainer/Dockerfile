@@ -36,10 +36,11 @@ RUN rustup toolchain install 1.91.0 --profile minimal --component clippy --compo
 
 RUN python3 -m venv /opt/tacacs-python \
     && /opt/tacacs-python/bin/python -m pip install --no-cache-dir \
-        pyang==2.7.1 pytest==8.4.2 PyYAML==6.0.3 tomlkit==0.15.2
+        pyang==2.7.1 pytest==8.4.2 PyYAML==6.0.3 tomlkit==0.15.2 \
+        myst-parser==5.2.0 sphinx==9.1.1 sphinx-rtd-theme==3.1.0 sphinxcontrib-mermaid==2.1.1
 
 RUN cargo +stable install --locked --root /opt/tacacs-tools \
-        cargo-audit cargo-fuzz cargo-llvm-cov cargo-machete mdbook
+        cargo-audit cargo-fuzz cargo-llvm-cov cargo-machete
 
 COPY --from=bufbuild/buf:1.47.2 /usr/local/bin/buf /usr/local/bin/buf
 

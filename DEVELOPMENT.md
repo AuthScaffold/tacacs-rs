@@ -63,9 +63,6 @@ The development container is the supported environment for complete workspace de
 Source, Git metadata, build artifacts, and remote editor state use persistent Linux-native volumes.
 The original host checkout is a read-only seed for the first import, not the active source directory.
 
-Before rebuilding, read the [container migration guide](docs/dev-container.md).
-It explains how to preserve unpushed commits and untracked files.
-
 On Windows, start a Podman 5 or later machine before opening the repository.
 A Hyper-V or WSL2 machine is supported. Docker is an alternative runtime.
 
@@ -181,7 +178,7 @@ python3 -m pytest -v tests/e2e
 
 The Linux `session-wrapper` has more smoke tests and integration tests. These tests cover seccomp notifications, child processes, and descendant processes.
 
-For the test procedure, read [Session Wrapper Testing](docs/session-wrapper-testing.md).
+For the test procedure, read [session wrapper testing](docs/session-wrapper.md#testing).
 
 ### Parser fuzz smoke tests
 
@@ -408,7 +405,7 @@ The Windows selection includes `tacon` and all ten portable libraries (`tacacsrs
 
 PRs validate source without publishing release assets.
 CI reports are diagnostic outputs, not installation packages.
-For validation before a PR exists, use the [manual CI rehearsal](docs/release-rehearsal.md#manual-signed-rehearsal).
+For validation before a PR exists, use the [manual CI rehearsal](docs/upgrade.md#manual-signed-rehearsal).
 
 ### Main Branch CI
 
@@ -436,7 +433,7 @@ Main branch CI is the release workflow. After a push to `main`, GitHub Actions:
 7. Creates the `TACACS-RS YYYY.MMDD.BUILD` GitHub Release with every workspace crate version and no uploaded assets.
 
 Recovery reads an existing generated release for the same source before fresh version computation.
-See [Source Release Validation](docs/release-rehearsal.md) for the complete contract.
+See [source release validation](docs/upgrade.md#source-release-validation) for the complete contract.
 
 ## Releasing
 

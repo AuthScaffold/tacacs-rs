@@ -1,6 +1,6 @@
 ---
 description: "Use when testing on Windows while changing the session-wrapper project. Prefer WSL for Linux-specific validation and map Windows paths to /mnt/<drive>/<path>."
-applyTo: "executables/session_wrapper/**,docs/session-wrapper-testing.md"
+applyTo: "executables/session_wrapper/**,docs/session-wrapper.md"
 ---
 # Session Wrapper WSL Testing
 

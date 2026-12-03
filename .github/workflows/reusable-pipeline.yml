@@ -118,12 +118,31 @@ jobs:
         shell: bash
         run: env -u CARGO_TARGET_DIR cargo +1.91.0 test --manifest-path .github/tools/api-classifier/Cargo.toml --locked
       - name: Install dependency auditor
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-audit
       - name: Audit API classifier dependencies
         shell: bash
         run: cargo audit --file .github/tools/api-classifier/Cargo.lock
+
+  docs:
+    name: Documentation Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.validation-ref || github.sha }}
+      - name: Hydrate validation versions
+        uses: ./.github/steps/inject-versions
+        with:
+          versions: ${{ inputs.versions }}
+          require-hydrated: ${{ inputs.require-hydrated }}
+      - name: Install documentation tools
+        shell: bash
+        run: python3 -m pip install -r docs/requirements.txt
+      - name: Build documentation with warnings as errors
+        shell: bash
+        run: python3 -m sphinx -W --keep-going -b html docs "${RUNNER_TEMP}/docs-html"
 
   msrv:
     name: Minimum Rust 1.91
@@ -288,7 +307,7 @@ jobs:
       - name: Filter extended validation paths on pull requests
         id: extended-changes
         if: runner.os == 'Linux' && github.event_name == 'pull_request' && (inputs.include-miri || inputs.include-fuzz)
-        uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           filters: |
             miri:
@@ -359,7 +378,7 @@ jobs:
     name: CI Success
     runs-on: ubuntu-latest
     if: always()
-    needs: [armhf, automation-tests, msrv, validation]
+    needs: [armhf, automation-tests, docs, msrv, validation]
     steps:
       - name: Require executed ARMhf coverage
         if: needs.armhf.result != 'success'
