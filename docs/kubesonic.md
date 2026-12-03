@@ -129,8 +129,8 @@ The daemon always selects `RevocationComponent`, as described in [certificate re
 
 ```bash
 TACACSD_REVOCATION_ENFORCEMENT=soft-fail
-TACACSD_REVOCATION_ALLOWED_DISTRIBUTION_POINTS="http://**.pki.core.windows.net/** http://crl.microsoft.com/**"
-TACACSD_REVOCATION_PREFETCH_DISTRIBUTION_POINTS=http://primary-cdn.pki.core.windows.net/eastus2/crls/ccmeeastus2pki/ccmeeastus2ica01/22/current.crl
+TACACSD_REVOCATION_ALLOWED_DISTRIBUTION_POINTS="http://**.pki.example.com/** http://crl.example.net/**"
+TACACSD_REVOCATION_PREFETCH_DISTRIBUTION_POINTS=http://primary-cdn.pki.example.com/crls/issuing-ca/22/current.crl
 TACACSD_REVOCATION_CACHE_DIRECTORY=/var/cache/tacacsrs/crl
 ```
 

@@ -283,7 +283,7 @@ An allowed pattern has the form `http://HOST[:PORT]/PATH`. Patterns must use `ht
 
 A prefetched CRL is used only for a certificate whose distribution points reference the same URL. Loopback, link-local, unspecified, and multicast addresses are always rejected, also when `allow-private-addresses` is `true`. When `cache-directory` is set, the agent stores validated CRLs and loads them at startup. The agent validates each loaded CRL again before use. Thus `soft-fail` works after a restart while the CRL server is unreachable.
 
-Some issuers, for example Azure, publish CRLs below host names that you cannot know in advance. Use a host wildcard for such an issuer, and prefetch a URL that you know:
+Some issuers publish CRLs below host names that you cannot know in advance. Use a host wildcard for such an issuer, and prefetch a URL that you know:
 
 ```json
 {
@@ -292,11 +292,11 @@ Some issuers, for example Azure, publish CRLs below host names that you cannot k
       "enforcement": "soft-fail",
       "soft-fail-grace-seconds": 86400,
       "allowed-distribution-point": [
-        "http://**.pki.core.windows.net/**",
-        "http://crl.microsoft.com/**"
+        "http://**.pki.example.com/**",
+        "http://crl.example.net/**"
       ],
       "prefetch-distribution-point": [
-        "http://primary-cdn.pki.core.windows.net/eastus2/crls/ccmeeastus2pki/ccmeeastus2ica01/22/current.crl"
+        "http://primary-cdn.pki.example.com/crls/issuing-ca/22/current.crl"
       ],
       "cache-directory": "/var/cache/tacacsrs/crl"
     }

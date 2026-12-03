@@ -334,23 +334,20 @@ mod tests {
     }
 
     #[test]
-    fn azure_patterns_match_every_published_mirror() {
-        let pki =
-            DistributionPointPattern::parse("http://**.pki.core.windows.net/**/*.crl").unwrap();
-        let microsoft =
-            DistributionPointPattern::parse("http://crl.microsoft.com/**/*.crl").unwrap();
+    fn host_wildcards_match_every_published_mirror() {
+        let pki = DistributionPointPattern::parse("http://**.pki.example.com/**/*.crl").unwrap();
+        let fallback_host =
+            DistributionPointPattern::parse("http://crl.example.net/**/*.crl").unwrap();
         for mirror in [
-            "http://primary-cdn.pki.core.windows.net/eastus2/crls/ccmeeastus2pki/ccmeeastus2ica01/22/current.crl",
-            "http://secondary-cdn.pki.core.windows.net/eastus2/crls/ccmeeastus2pki/ccmeeastus2ica01/22/current.crl",
-            "http://ccmeeastus2pki.eastus2.pki.core.windows.net/certificateAuthorities/ccmeeastus2ica01/22/current.crl",
+            "http://primary-cdn.pki.example.com/crls/issuing-ca/22/current.crl",
+            "http://secondary-cdn.pki.example.com/crls/issuing-ca/22/current.crl",
+            "http://issuing.region1.pki.example.com/certificateAuthorities/issuing-ca/22/current.crl",
         ] {
             assert!(pki.matches(&url(mirror)), "{mirror}");
-            assert!(!microsoft.matches(&url(mirror)), "{mirror}");
+            assert!(!fallback_host.matches(&url(mirror)), "{mirror}");
         }
-        let fallback = url(
-            "http://crl.microsoft.com/eastus2/crls/ccmeeastus2pki/ccmeeastus2ica01/22/current.crl",
-        );
-        assert!(microsoft.matches(&fallback));
+        let fallback = url("http://crl.example.net/crls/issuing-ca/22/current.crl");
+        assert!(fallback_host.matches(&fallback));
         assert!(!pki.matches(&fallback));
     }
 

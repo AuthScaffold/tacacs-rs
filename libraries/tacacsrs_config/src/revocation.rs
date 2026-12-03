@@ -96,8 +96,8 @@ mod tests {
             r#","tacacsrs:certificate-revocation":{{
                 "enforcement":"soft-fail",
                 "soft-fail-grace-seconds":60,
-                "allowed-distribution-point":["http://**.pki.core.windows.net/**/*.crl"],
-                "prefetch-distribution-point":["http://primary-cdn.pki.core.windows.net/eastus2/crls/x/current.crl"],
+                "allowed-distribution-point":["http://**.pki.example.com/**/*.crl"],
+                "prefetch-distribution-point":["http://primary-cdn.pki.example.com/crls/x/current.crl"],
                 "allow-private-addresses":false,
                 "fetch-timeout-seconds":2,
                 "max-crl-bytes":1024,
