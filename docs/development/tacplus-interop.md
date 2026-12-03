@@ -14,7 +14,7 @@ The server does not run continuously. Each scenario uses a temporary configurati
 
 The [Compose fixture](../../lde/containers/compose.yml) uses Marc Huber's `tac_plus-ng` through an upstream image recipe. You can build that server inside the development container without Docker, privileged ports, or a system installation. The native test runner uses temporary copies of the [same configuration](../../lde/containers/config/tac_plus.cfg). Only use its public test credentials on isolated test listeners.
 
-The verified server revision is `70bf938b542d63bca00d50be0874a38a290319e0` from `MarcJHuber/event-driven-servers`. Its version output reports `278d8c738cfb2ed8ba505fd1b60575fcc3fadca5` from the upstream version marker. The newer `be56730a003d3d2aed372f49ef0c0a8f478e1520` did not compile with OpenSSL 3.0 because of an upstream certificate-parser typo. The evidence uses the unmodified pinned revision, not a patched server.
+The tests use `tac_plus-ng` revision `70bf938b542d63bca00d50be0874a38a290319e0` from `MarcJHuber/event-driven-servers`. The commands below build that revision.
 
 Prerequisites are Git, GCC/Make, Perl, pkg-config, OpenSSL 3.0 development headers, PCRE2, libcrypt, and zlib. Debian package names are `build-essential`, `perl`, `pkg-config`, `libssl-dev`, `libpcre2-dev`, `libcrypt-dev`, and `zlib1g-dev`. The current development container already provides the required build dependencies.
 
@@ -61,11 +61,11 @@ Certificate verification stays enabled on the client, including the configured I
 
 The server's `no-dhe` setting requires a preference option absent from OpenSSL 3.0. The test instead uses `auto` with a disjoint group list, which permits a real no-DHE exchange. The client independently enforces the selected PSK mode before sending TACACS+ data. The SHA-384 variant selects only its matching cipher because this server associates the PSK session with its configured cipher choice.
 
-The original fixture enabled PSK on the listener but omitted realm-level `tls psk = yes`. That omission caused certificate fallback, which the client rejected. The checked-in fixture now enables PSK at both levels.
+The fixture enables PSK on the listener and with realm-level `tls psk = yes`. Without the realm setting, the server falls back to certificate authentication, and the client rejects the connection.
 
 ## Existing server or Compose
 
-For a running peer with the corrected default fixture, run:
+For a running peer that uses the default fixture, run:
 
 ```bash
 TACPLUS_TCP_ADDR=127.0.0.1:4949 \
@@ -76,12 +76,10 @@ cargo test -p tacacsrs-config --test tacplus_interop --locked -- \
   --skip missing_client_certificate_is_rejected --skip plain_tcp_operations --test-threads=1
 ```
 
-All addresses must be socket addresses. Use an address reachable from the development container, not the container's loopback for a host-side server. The current Compose build tracks moving upstream branches. A future upstream failure can break it independently of this repository. The pinned native build above provides the recorded reproducible alternative.
+All addresses must be socket addresses. Use an address reachable from the development container, not the container's loopback for a host-side server. The current Compose build tracks moving upstream branches. A future upstream failure can break it independently of this repository. The pinned native build above is reproducible.
 
-## Docker access options
+## Docker access
 
-Native execution is sufficient for these checks. Docker-in-Docker is not required. If container-engine access is needed for other workflows, use Docker-outside-of-Docker: install the CLI and connect it to the host engine. The standard Dev Containers feature is `ghcr.io/devcontainers/features/docker-outside-of-docker:1`. On Docker hosts, it can provide the CLI, socket mount, and non-root socket permissions after a container rebuild. Verify the host engine and feature requirements before changing the launch configuration.
+The native runner needs no Docker access. If another workflow needs a container engine inside the development container, use the Docker-outside-of-Docker feature `ghcr.io/devcontainers/features/docker-outside-of-docker:1` instead of Docker-in-Docker. Access to the host engine socket is effectively host administrator access, so enable it only for trusted workspaces. Do not make the socket world-writable or expose an unauthenticated TCP daemon.
 
-Host-engine socket access is effectively host-administrator access. Enable it only for trusted workspaces. Do not solve socket permissions with a world-writable Docker socket or expose an unauthenticated TCP daemon. Podman requires its own compatible socket configuration; do not assume a Docker socket path exists.
-
-This workspace uses a named source volume, not a host bind mount. Compose bind paths are interpreted by the engine host, so `./config` inside the development container is not automatically a valid host path. Either run Compose from an updated host checkout or mount the existing source volume into the peer and adjust its configuration paths. Do not assume the read-only seed checkout contains current native-volume edits. No Docker socket, feature, or container privilege was added during this validation.
+Compose interprets bind paths on the engine host, and the development container keeps its source in a named volume. A relative path such as `./config` inside the container is therefore not a valid host path. Run Compose from a host checkout, or mount the source volume into the peer and adjust the configuration paths.

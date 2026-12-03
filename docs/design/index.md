@@ -6,6 +6,4 @@ This appendix records evaluations of alternative designs and dependencies, toget
 :maxdepth: 1
 
 cargo-dist-packaging-evaluation
-systemd-notification-evaluation
-tokio-util-framing-evaluation
 ```

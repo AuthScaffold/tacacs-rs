@@ -71,7 +71,7 @@ The workspace `default-members` list in `Cargo.toml` defines the supported core.
 | Windows MSVC | `tacon` direct mode and its dependency crates |
 | Linux GNU x86-64 | Experimental `session-wrapper` |
 
-macOS is not supported. For complete workspace development on Windows, use the [development container](development/dev-container.md). The minimum supported Rust version is 1.91.
+macOS is not supported. For complete workspace development on Windows, use the development container that the [Development Guide](../DEVELOPMENT.md) describes. The minimum supported Rust version is 1.91.
 
 ## Getting the source
 

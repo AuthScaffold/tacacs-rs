@@ -63,9 +63,6 @@ The development container is the supported environment for complete workspace de
 Source, Git metadata, build artifacts, and remote editor state use persistent Linux-native volumes.
 The original host checkout is a read-only seed for the first import, not the active source directory.
 
-Before rebuilding, read the [container migration guide](docs/development/dev-container.md).
-It explains how to preserve unpushed commits and untracked files.
-
 On Windows, start a Podman 5 or later machine before opening the repository.
 A Hyper-V or WSL2 machine is supported. Docker is an alternative runtime.
 
