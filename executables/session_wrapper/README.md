@@ -129,7 +129,7 @@ cargo clippy -p session-wrapper --all-targets -- -D warnings
 cargo test -p session-wrapper
 ```
 
-See [Session Wrapper Smoke and Integration Testing](../../docs/session-wrapper-testing.md) for detailed smoke tests and expected results. For SSH integration (`ForceCommand`, login-shell pattern, SSH environment-variable mapping), configuration examples, security considerations, and troubleshooting, see the [Session Wrapper Deployment Guide](../../docs/session-wrapper.md).
+See [session wrapper testing](../../docs/session-wrapper.md#testing) for detailed smoke tests and expected results. For SSH integration (`ForceCommand`, login-shell pattern, SSH environment-variable mapping), configuration examples, security considerations, and troubleshooting, see the [session wrapper chapter](../../docs/session-wrapper.md).
 
 ## Future work
 

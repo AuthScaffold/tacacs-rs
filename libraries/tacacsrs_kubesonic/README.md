@@ -102,12 +102,12 @@ The optional `TACACSD_REVOCATION_` variables map to the global `tacacsrs:certifi
 | `TACACSD_REVOCATION_MAX_CRL_BYTES` | `16777216` | Maximum size of one fetched CRL. |
 | `TACACSD_REVOCATION_CACHE_DIRECTORY` | Absent | Absolute directory for the persistent CRL cache. |
 
-Canonical validation applies to these values. An enabled enforcement requires at least one allowed pattern. Each prefetch URL must match an allowed pattern. An empty list, a relative cache directory, an unknown enforcement value, or an unknown `TACACSD_REVOCATION_` name stops startup. See [certificate revocation](../../docs/yang-config-guide.md#certificate-revocation) for the pattern syntax and the enforcement modes.
+Canonical validation applies to these values. An enabled enforcement requires at least one allowed pattern. Each prefetch URL must match an allowed pattern. An empty list, a relative cache directory, an unknown enforcement value, or an unknown `TACACSD_REVOCATION_` name stops startup. See [certificate revocation](../../docs/configuration.md#certificate-revocation) for the pattern syntax and the enforcement modes.
 
 ```bash
 TACACSD_REVOCATION_ENFORCEMENT=soft-fail
-TACACSD_REVOCATION_ALLOWED_DISTRIBUTION_POINTS="http://**.pki.core.windows.net/** http://crl.microsoft.com/**"
-TACACSD_REVOCATION_PREFETCH_DISTRIBUTION_POINTS=http://primary-cdn.pki.core.windows.net/eastus2/crls/ccmeeastus2pki/ccmeeastus2ica01/22/current.crl
+TACACSD_REVOCATION_ALLOWED_DISTRIBUTION_POINTS="http://**.pki.example.com/** http://crl.example.net/**"
+TACACSD_REVOCATION_PREFETCH_DISTRIBUTION_POINTS=http://primary-cdn.pki.example.com/crls/issuing-ca/22/current.crl
 TACACSD_REVOCATION_CACHE_DIRECTORY=/var/cache/tacacsrs/crl
 ```
 

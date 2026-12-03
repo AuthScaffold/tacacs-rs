@@ -1,38 +1,85 @@
-# TACACS-rs Documentation
+# TACACS-rs documentation
 
-TACACS-rs is a Rust workspace for TACACS+ authentication, authorization, accounting, local agent IPC, SONiC integration, and compatibility surfaces for existing TACACS+ clients.
+TACACS-rs is a Rust implementation of the client side of TACACS+, the authentication, authorization, and accounting (AAA) protocol for network devices. It sends operator logins, command authorization requests, and accounting records to existing TACACS+ servers over plain TCP or TLS 1.3. A local agent daemon keeps the upstream connections and handles failover for every client on the host, and a raw TACACS+ proxy moves legacy clients such as `pam_tacplus` and `audisp-tacplus` to TLS without changes to the clients.
 
-This site collects the project guides into a browsable static documentation set. The guides are organized by job: core tools first, then configuration and migration material, then platform-specific deployment guides.
+## At a glance
 
-## Start here
+The project consists of a command-line client, a local agent daemon, a set of Rust libraries, and integrations for SONiC switches.
 
-| Need | Guide |
-| ---- | ----- |
-| Send TACACS+ requests from the CLI | [tacon CLI](tacon.md) |
-| Run the central local agent | [tacacsrs-agentd Daemon](tacacsrs-agentd.md) |
-| Author RFC 7951 TACACS+ configuration | [YANG Configuration](yang-config-guide.md) |
-| Move existing plain TACACS+ clients behind the local proxy | [Plain TACACS+ to TACACS+ over TLS](tacacs-plus-tls-transition.md) |
-| Build or deploy on SONiC | [SONiC integration guides](#sonic-integration) |
-| Deploy command authorization for SSH sessions | [Session Wrapper Deployment Guide](session-wrapper.md) |
+- **Protocol**: TACACS+ authentication, authorization, and accounting packets and exchanges as RFC 8907 specifies, with TLS 1.3 transport as RFC 9887 specifies.
+- **Transport security**: server-authenticated TLS, mutual TLS, TLS 1.3 pre-shared keys with ephemeral key exchange (PSK-DHE), PSK-only interoperability, and CRL-based certificate revocation.
+- **Configuration**: one YANG model, `ietf-system-tacacs-plus` from RFC 9950, encoded as JSON (RFC 7951). The same model drives the CLI, the daemon, and the SONiC and KubeSONiC mappings.
+- **Resilience**: ordered failover across servers, connection reuse, preferred-server recovery, health probes, and hot reload from configuration sources that publish changes.
+- **Integration**: a gRPC client API on a Unix socket, a loopback TACACS+ proxy, SONiC ConfigDB support, a KubeSONiC profile, and a SONiC Bash command authorization plugin.
 
-## Guide boundaries
+The [Standards](standards.md) chapter lists every standard and its implementation status.
 
-- [tacon CLI](tacon.md) covers client invocation, connection modes, batch files, and exit behavior.
-- [tacacsrs-agentd Daemon](tacacsrs-agentd.md) covers daemon runtime behavior: local IPC, proxy mode, upstream encryption, connection reuse, and failover.
-- [YANG Configuration](yang-config-guide.md) covers the RFC 7951 configuration model, parsing APIs, credential bundles, and generated-type workflow.
-- [Plain TACACS+ to TACACS+ over TLS](tacacs-plus-tls-transition.md) covers operational migration for existing clients such as `pam_tacplus` and `audisp-tacplus`. It links back to the daemon guide for proxy reference details.
+## How it fits together
 
-## SONiC integration
+Local clients send requests to the agent, and the agent sends them to the TACACS+ servers. The [Overview](overview.md) chapter explains each path in the diagram.
 
-- [Building for SONiC](sonic-build-guide.md) covers Linux GNU artifacts and container image builds.
-- [SONiC ConfigDB Integration](sonic-configdb-integration.md) covers CONFIG_DB schema mapping, Redis notifications, hot reload behavior, and local smoke tests.
-- [Running tacacsrs-agentd as a SONiC Docker container](sonic-agentd-container.md) covers the container run command, host networking rationale, Redis socket mount, and exposure checks.
+```mermaid
+flowchart LR
+    tacon["tacon"] --> agent["tacacsrs-agentd"]
+    plugin["SONiC Bash plugin"] --> agent
+    legacy["pam_tacplus<br/>audisp-tacplus"] -- "plain TACACS+<br/>loopback" --> agent
+    config["YANG JSON / ConfigDB"] --> agent
+    agent -- "TLS 1.3 with failover" --> servers[("TACACS+ servers")]
+```
 
-## Session wrapper
+## A first request
 
-- [Session Wrapper Deployment Guide](session-wrapper.md) covers SSH `ForceCommand`, login-shell integration, CLI options, security considerations, and troubleshooting.
-- [Session Wrapper Testing](session-wrapper-testing.md) covers Linux smoke tests and integration checks for process mediation and descendant supervision.
+After you [install](install.md) `tacon`, this command sends an accounting record directly to a server. The [Quick start](quickstart.md) chapter continues with the agent daemon and TLS.
 
-## Source repository
+```bash
+tacon -s tacacs-server:49 --shared-secret "$TACACS_SHARED_SECRET" \
+  accounting --user admin --port tty0 --rem-addr 10.0.0.1 \
+  "show running-config"
+```
 
-The source code, release assets, issue tracker, and discussion area are available in the [AuthScaffold/tacacs-rs GitHub repository](https://github.com/AuthScaffold/tacacs-rs).
+## Choose your path
+
+| If you want to | Read |
+|----------------|------|
+| Understand the components and supported platforms | [Overview](overview.md) |
+| Build TACACS-rs from source | [Installation](install.md) |
+| Send a first request and run the agent | [Quick start](quickstart.md) |
+| Write a server configuration with TLS credentials | [Configuration](configuration.md) |
+| Deploy and operate the agent daemon | [Agent daemon](agent.md) |
+| Move `pam_tacplus` or `audisp-tacplus` to TLS | [Legacy TACACS+ clients](legacy-clients.md) |
+| Run on a SONiC switch or in KubeSONiC | [SONiC](sonic.md) and [KubeSONiC](kubesonic.md) |
+| Diagnose a failed request or startup | [Errors and debug](errors.md) |
+| Use or change the Rust crates | [Rust crate guide](crates.md) and [Development](development/index.md) |
+
+For questions and support, use [GitHub Discussions](https://github.com/AuthScaffold/tacacs-rs/discussions).
+
+```{toctree}
+:caption: Contents
+:numbered: 3
+:maxdepth: 2
+
+overview
+install
+quickstart
+standards
+configuration
+agent
+tacon
+yang
+sonic
+kubesonic
+legacy-clients
+session-wrapper
+upgrade
+crates
+errors
+misc
+```
+
+```{toctree}
+:caption: Appendices
+:maxdepth: 1
+
+development/index
+design/index
+```

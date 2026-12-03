@@ -2,7 +2,7 @@
 # They contain compiled files, executables, and documentation.
 debug/
 target/
-book/
+docs/_build/
 
 # rustfmt generates these backup files.
 **/*.rs.bk

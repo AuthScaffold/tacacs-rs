@@ -54,7 +54,7 @@ pub struct AccountingOperation {
 /// request and the TACACS+ accounting reply status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountingOperationResponse {
-    /// Upstream TACACS+ server that handled the request, for example, `"tacacs.corp:49"`.
+    /// Upstream TACACS+ server that handled the request, for example, `"tacacs.example.com:49"`.
     pub server: String,
     /// TACACS+ accounting reply status.
     ///

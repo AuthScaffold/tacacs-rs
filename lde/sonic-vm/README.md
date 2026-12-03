@@ -313,7 +313,7 @@ After the guest is ready, use the other helpers in this folder for the edit-buil
 
 ### Build Linux artifacts through WSL
 
-The SONiC guest needs Linux ELF binaries and shared libraries, not Windows `.exe` or `.dll` files. The publishing helpers run Cargo in WSL from the Windows checkout, then copy the resulting artifact into `/data`. Prepare the Rust toolchain and native build dependencies in the WSL distribution used by `wsl`; see the [SONiC build guide](../../docs/sonic-build-guide.md) for target and build requirements.
+The SONiC guest needs Linux ELF binaries and shared libraries, not Windows `.exe` or `.dll` files. The publishing helpers run Cargo in WSL from the Windows checkout, then copy the resulting artifact into `/data`. Prepare the Rust toolchain and native build dependencies in the WSL distribution used by `wsl`; see the [SONiC build guide](../../docs/sonic.md#building-for-sonic) for target and build requirements.
 
 Publish the ConfigDB watcher example:
 
@@ -392,7 +392,7 @@ Use the chosen manager settings again for lifecycle and TACACS+ actions. Changin
 
 ## Observe SONiC configuration changes
 
-The `configdb_watch` example observes TACACS+ configuration in SONiC's Redis `CONFIG_DB`, which is database `4`. It demonstrates configuration loading and change notifications; it does not authenticate a user or prove that a TACACS+ server is reachable. See the [SONiC ConfigDB integration guide](../../docs/sonic-configdb-integration.md) for the mapping and watcher behavior.
+The `configdb_watch` example observes TACACS+ configuration in SONiC's Redis `CONFIG_DB`, which is database `4`. It demonstrates configuration loading and change notifications; it does not authenticate a user or prove that a TACACS+ server is reachable. See the [SONiC ConfigDB integration guide](../../docs/sonic.md#configdb-integration) for the mapping and watcher behavior.
 
 After publishing the example, inspect the configured key names and run a bounded initial load:
 
@@ -436,7 +436,7 @@ Starting the VM and copying artifacts are not enough to enable authorization. Be
 - Matching plugin and daemon settings for their local Unix socket. The default endpoint is `/run/tacacs/tacacs.sock`, and the test account needs permission to use it.
 - A reachable test TACACS+ server with an agreed policy for the test user. Choose an allowed external command and a harmless denied external command before testing.
 
-Use the [SONiC build and installation guide](../../docs/sonic-build-guide.md) and [agent runtime guide](../../docs/tacacsrs-agentd.md) to prepare missing components. If the daemon uses SONiC-backed configuration, the server actions in this guide update its native configuration source. A daemon started with separate CLI or file configuration does not automatically use those server entries.
+Use the [SONiC build and installation guide](../../docs/sonic.md#building-for-sonic) and [agent runtime guide](../../docs/agent.md) to prepare missing components. If the daemon uses SONiC-backed configuration, the server actions in this guide update its native configuration source. A daemon started with separate CLI or file configuration does not automatically use those server entries.
 
 **Warning:** Keep a separate admin session open before changing authorization settings. The helper changes guest accounts and `/etc/tacplus_nss.conf`, enables debug output, and adds the test account to the `sudo` and `docker` groups if those groups exist. Use the account only in the dedicated development VM, and record the configuration you need to restore.
 

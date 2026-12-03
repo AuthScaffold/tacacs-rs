@@ -150,7 +150,7 @@ def test_every_validation_checkout_uses_the_exact_sha():
 
 def test_platform_checks_share_one_hydrated_validation_job():
     jobs = workflow("reusable-pipeline.yml")["jobs"]
-    assert set(jobs) == {"armhf", "automation-tests", "msrv", "validation", "ci-success"}
+    assert set(jobs) == {"armhf", "automation-tests", "docs", "msrv", "validation", "ci-success"}
     validation = jobs["validation"]
     assert "needs" not in validation
     configs = validation["strategy"]["matrix"]["config"]

@@ -101,7 +101,7 @@ defines the canonical `vrf` key that `config tacacs add --use-mgmt-vrf` writes.
 For named management egress and automatic source selection, set `egress_intf` to the Linux device name.
 Omit `src_ip` and `src_intf` for kernel source selection.
 Per-server values override global values. `binding_policy` accepts `best-effort` (default) or `strict`.
-See [local TCP binding](../../docs/yang-config-guide.md#local-tcp-binding) for fallback scope and Linux requirements.
+See [local TCP binding](../../docs/configuration.md#local-tcp-binding) for fallback scope and Linux requirements.
 
 ## Credential provider
 
