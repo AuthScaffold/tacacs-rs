@@ -125,6 +125,25 @@ jobs:
         shell: bash
         run: cargo audit --file .github/tools/api-classifier/Cargo.lock
 
+  docs:
+    name: Documentation Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.validation-ref || github.sha }}
+      - name: Hydrate validation versions
+        uses: ./.github/steps/inject-versions
+        with:
+          versions: ${{ inputs.versions }}
+          require-hydrated: ${{ inputs.require-hydrated }}
+      - name: Install documentation tools
+        shell: bash
+        run: python3 -m pip install -r docs/requirements.txt
+      - name: Build documentation with warnings as errors
+        shell: bash
+        run: python3 -m sphinx -W --keep-going -b html docs "${RUNNER_TEMP}/docs-html"
+
   msrv:
     name: Minimum Rust 1.91
     runs-on: ubuntu-latest
@@ -359,7 +378,7 @@ jobs:
     name: CI Success
     runs-on: ubuntu-latest
     if: always()
-    needs: [armhf, automation-tests, msrv, validation]
+    needs: [armhf, automation-tests, docs, msrv, validation]
     steps:
       - name: Require executed ARMhf coverage
         if: needs.armhf.result != 'success'

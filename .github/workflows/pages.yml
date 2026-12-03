@@ -4,15 +4,15 @@ on:
   push:
     branches: ["main"]
     paths:
-      - "book.toml"
       - "docs/**"
       - ".github/workflows/pages.yml"
+  schedule:
+    # Weekly external link check. Broken external links do not block pull requests.
+    - cron: "17 4 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
-  id-token: write
-  pages: write
 
 concurrency:
   group: pages
@@ -20,29 +20,31 @@ concurrency:
 
 jobs:
   build:
-    name: Build mdBook
+    name: Build Sphinx documentation
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
-      - name: Install mdBook
-        run: |
-          rustup toolchain install stable --profile minimal
-          cargo +stable install mdbook --version 0.4.52 --locked
+      - name: Install documentation tools
+        run: python3 -m pip install -r docs/requirements.txt
 
       - name: Build documentation
-        run: mdbook build
+        run: python3 -m sphinx -W --keep-going -b html docs docs/_build/html
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: book
+          path: docs/_build/html
 
   deploy:
     name: Deploy GitHub Pages
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      pages: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -50,3 +52,17 @@ jobs:
       - name: Deploy Pages artifact
         id: deployment
         uses: actions/deploy-pages@v4
+
+  linkcheck:
+    name: Check external links
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Install documentation tools
+        run: python3 -m pip install -r docs/requirements.txt
+
+      - name: Check links
+        run: python3 -m sphinx -b linkcheck docs docs/_build/linkcheck

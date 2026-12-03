@@ -170,7 +170,7 @@ Native callers pass `CertificateTrust::Platform` or `CertificateTrust::Certifica
 The explicit variant separates authority DER from exact peer DER. Its collections cannot both be empty.
 OpenSSL still enforces peer identity, validity, purpose, and path checks. The trust-role callback never changes failed native verification into success.
 Direct trust accepts a CA-signed leaf without requiring its issuer. A renewed certificate with the same key needs a new exact entry or CA trust.
-These changes do not add client certificate-chain provisioning. For CRL checks, see the [YANG guide](../../docs/yang-config-guide.md#certificate-revocation).
+These changes do not add client certificate-chain provisioning. For CRL checks, see the [configuration chapter](../../docs/configuration.md#certificate-revocation).
 
 Each certificate field contains exactly one DER certificate. Native preparation rejects concatenated certificates and trailing bytes, including with verification disabled.
 CLI PEM input likewise requires exactly one certificate. DER input is normalized without modification, then checked during native preparation.
@@ -198,7 +198,7 @@ Each changed endpoint must also finish native context construction before the ge
 Linux runtime connections support `source-ip`, `source-interface`, and `vrf-instance`.
 `source-interface` derives a source address. It does not force egress.
 The project `tacacsrs:egress-interface` leaf forces egress through a named Linux device.
-See [local TCP binding](../../docs/yang-config-guide.md#local-tcp-binding) for semantics, fallback, and deployment requirements.
+See [local TCP binding](../../docs/configuration.md#local-tcp-binding) for semantics, fallback, and deployment requirements.
 It also rejects PSK derivation fields and `one-symmetric-key-format`, which the native PSK path does not implement.
 Schema-valid source values remain available for reports and round trips. Validation relaxations do not enable these unsupported transport capabilities.
 

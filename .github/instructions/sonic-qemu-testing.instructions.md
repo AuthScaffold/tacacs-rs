@@ -1,6 +1,6 @@
 ---
 description: "Use when: testing tacacs-rs binaries on SONiC VS running under QEMU, using configdb_watch, tacacsrs-sonic, SONiC ConfigDB, Redis DB 4, lde/sonic-vm helpers, SSH/SCP on port 2222, or WSL Linux builds from Windows."
-applyTo: "libraries/tacacsrs_sonic/**,executables/tacacsrs_agentd/**,docs/sonic-*.md,lde/run-sonic-configdb-smoke.ps1,lde/sonic-vm/**"
+applyTo: "libraries/tacacsrs_sonic/**,executables/tacacsrs_agentd/**,docs/sonic.md,docs/kubesonic.md,lde/run-sonic-configdb-smoke.ps1,lde/sonic-vm/**"
 ---
 # SONiC QEMU Testing
 

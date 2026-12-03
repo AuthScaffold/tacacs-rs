@@ -208,7 +208,7 @@ The `.github/steps/inject-versions` action hydrates the manifests and
 - CI requires a GitHub-verified signature and validates the exact hydrated SHA before publication.
   The Git Database REST API preserves the two-parent release history.
   Releases contain source only. CI does not publish binaries or product containers.
-  See `docs/release-rehearsal.md` for candidate verification and retry rules.
+  See `docs/upgrade.md` for candidate verification and retry rules.
 
 ## Feature Flags and Platforms
 
@@ -410,7 +410,7 @@ supports the preferred shape.
 
 ## Specialized Areas
 
-- For `executables/session_wrapper/**` or `docs/session-wrapper-testing.md`, use
+- For `executables/session_wrapper/**` or `docs/session-wrapper.md`, use
   `.github/instructions/session-wrapper-wsl-testing.instructions.md`.
 - For `libraries/tacacsrs_sonic/**`, `executables/tacacsrs_agentd/**`, SONiC
   docs, or QEMU smoke work, use

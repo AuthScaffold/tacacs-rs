@@ -122,7 +122,7 @@ async fn operations_with_policy(
 }
 
 #[tokio::test]
-#[ignore = "requires the independent tac_plus-ng server; see docs/tacplus-interop.md"]
+#[ignore = "requires the independent tac_plus-ng server; see docs/development/tacplus-interop.md"]
 async fn tcp_operations() -> Result<()> {
     operations(
         server("TACPLUS_TCP_ADDR", 4949)?
@@ -133,7 +133,7 @@ async fn tcp_operations() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires an un-obfuscated TCP compatibility peer; see docs/tacplus-interop.md"]
+#[ignore = "requires an un-obfuscated TCP compatibility peer; see docs/development/tacplus-interop.md"]
 async fn plain_tcp_operations() -> Result<()> {
     let policy = ValidationOptions::new()
         .with_relaxation(ValidationRelaxation::AllowPlainTcpWithoutSharedSecret);
@@ -141,7 +141,7 @@ async fn plain_tcp_operations() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires the independent tac_plus-ng server; see docs/tacplus-interop.md"]
+#[ignore = "requires the independent tac_plus-ng server; see docs/development/tacplus-interop.md"]
 async fn certificate_tls_operations() -> Result<()> {
     let mut server = server("TACPLUS_TLS_ADDR", 4449)?
         .with_tls_server_authentication()
@@ -151,7 +151,7 @@ async fn certificate_tls_operations() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires the independent tac_plus-ng server; see docs/tacplus-interop.md"]
+#[ignore = "requires the independent tac_plus-ng server; see docs/development/tacplus-interop.md"]
 async fn client_certificate_tls_operations() -> Result<()> {
     let (key, format) = load_client_private_key(&certificates().join("client.key"))?;
     let cert = load_client_certificate(&certificates().join("client.crt"))?;
@@ -168,7 +168,7 @@ async fn client_certificate_tls_operations() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires a peer that enforces client certificates; see docs/tacplus-interop.md"]
+#[ignore = "requires a peer that enforces client certificates; see docs/development/tacplus-interop.md"]
 async fn missing_client_certificate_is_rejected() -> Result<()> {
     let mut server = server("TACPLUS_TLS_ADDR", 4449)?
         .with_tls_server_authentication()
@@ -179,7 +179,7 @@ async fn missing_client_certificate_is_rejected() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires the independent tac_plus-ng server; see docs/tacplus-interop.md"]
+#[ignore = "requires the independent tac_plus-ng server; see docs/development/tacplus-interop.md"]
 async fn psk_dhe_operations() -> Result<()> {
     operations(
         server("TACPLUS_PSK_ADDR", 4450)?
@@ -190,7 +190,7 @@ async fn psk_dhe_operations() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires a no-DHE peer configuration; see docs/tacplus-interop.md"]
+#[ignore = "requires a no-DHE peer configuration; see docs/development/tacplus-interop.md"]
 async fn psk_only_operations() -> Result<()> {
     operations(
         server("TACPLUS_PSK_ADDR", 4450)?
@@ -201,7 +201,7 @@ async fn psk_only_operations() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires a SHA-384 PSK peer configuration; see docs/tacplus-interop.md"]
+#[ignore = "requires a SHA-384 PSK peer configuration; see docs/development/tacplus-interop.md"]
 async fn psk_sha384_operations() -> Result<()> {
     let mut server = server("TACPLUS_PSK_ADDR", 4450)?
         .with_tls13_epsk("psk-demo", FIXTURE_PSK.to_vec())

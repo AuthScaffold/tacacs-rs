@@ -1,12 +1,12 @@
-# tacon — TACACS+ Client CLI
+# tacon CLI
 
 `tacon` is a command-line TACACS+ client for sending authentication, authorization, and accounting (AAA) requests to TACACS+ servers.
 
-## Connection Modes
+## Connection modes
 
 `tacon` supports two connection modes, selected by which endpoint flag you provide:
 
-### Direct Mode (`--server-addr`)
+### Direct mode (`--server-addr`)
 
 Connects directly to a TACACS+ server. You manage encryption, TLS, and connection configuration.
 
@@ -18,9 +18,9 @@ tacon -s tacacs-server:49 -k shared_secret \
 
 **Best for:** testing, one-off requests, development, scripts.
 
-### Service Mode (`--service-endpoint`)
+### Service mode (`--service-endpoint`)
 
-Connects to the central [tacacsrs-agentd](tacacsrs-agentd.md) service. The service maintains upstream connections and manages automatic failover.
+Connects to the central [tacacsrs-agentd](agent.md) service. The service maintains upstream connections and manages automatic failover.
 
 ```bash
 tacon --service-endpoint /run/tacacs/tacacs.sock \
@@ -30,9 +30,9 @@ tacon --service-endpoint /run/tacacs/tacacs.sock \
 
 **Best for:** production deployments where multiple clients share TACACS+ connections with automatic failover.
 
-## Global Options
+## Global options
 
-### Transport Target (one required)
+### Transport target (one required)
 
 | Flag | Description |
 | --- | --- |
@@ -58,19 +58,15 @@ tacon --service-endpoint /run/tacacs/tacacs.sock \
 
 Strict validation rejects combining `--use-tls` with `-k`/`--shared-secret` because RFC 9887 TLS replaces TACACS+ body obfuscation; pass `--validation-relaxation allow-tls-with-shared-secret` only when migrating against a server that still requires both.
 
-### Connection Behavior (direct mode only)
+### Connection behavior (direct mode only)
 
 | Flag | Description |
 | --- | --- |
 | `--dedicated` | Use a one-shot connection per request (no session multiplexing) |
 
-For direct and batch execution, the selected YANG server's `timeout` bounds TCP connection establishment.
-This timeout does not bound TLS handshakes or complete request execution.
+For direct and batch execution, the selected YANG server's `timeout` bounds TCP connection establishment. This timeout does not bound TLS handshakes or complete request execution.
 
-An omitted server port now selects 49 for legacy TCP or 300 with `--use-tls`, including PSK mode.
-The earlier CLI default was 49 for both modes. Explicit ports remain unchanged, and malformed explicit ports fail.
-Certificate TLS now requires a matching DNS or IP SAN. Disabling SNI does not disable peer identity verification.
-See [certificate peer identity](yang-config-guide.md#certificate-peer-identity) for YANG identity selection and migration details.
+An omitted server port now selects 49 for legacy TCP or 300 with `--use-tls`, including PSK mode. The earlier CLI default was 49 for both modes. Explicit ports remain unchanged, and malformed explicit ports fail. Certificate TLS now requires a matching DNS or IP SAN. Disabling SNI does not disable peer identity verification. See [certificate peer identity](configuration.md#certificate-peer-identity) for YANG identity selection and migration details.
 
 ### Debugging
 
@@ -100,8 +96,7 @@ tacon -s server:49 \
 
 ### `authentication`
 
-Authenticate a username/password pair using the fixed RFC 8907 PAP exchange.
-The password is never accepted as a command-line argument.
+Authenticate a username/password pair using the fixed RFC 8907 PAP exchange. The password is never accepted as a command-line argument.
 
 ```bash
 # Hidden terminal prompt
@@ -114,9 +109,7 @@ printf '%s\n' "$PAP_PASSWORD" | tacon -s server:49 authentication \
   --password-stdin
 ```
 
-PAP follows the configured direct or agent upstream connection. Classic TACACS+
-obfuscation is not encryption. If you need password confidentiality, use
-TACACS+ over TLS 1.3.
+PAP follows the configured direct or agent upstream connection. Classic TACACS+ obfuscation is not encryption. If you need password confidentiality, use TACACS+ over TLS 1.3.
 
 ### `authorization`
 
@@ -134,9 +127,7 @@ tacon -s server:49 authorization \
   --authentication-context pap command show users brief
 ```
 
-Authentication contexts are `ascii`, `pap`, and `unauthenticated`. Session
-authorization is the TACACS+ mechanism for retrieving shell profile attributes.
-It does not require ASCII authentication.
+Authentication contexts are `ascii`, `pap`, and `unauthenticated`. Session authorization is the TACACS+ mechanism for retrieving shell profile attributes. It does not require ASCII authentication.
 
 ### `batch`
 
@@ -146,11 +137,11 @@ Run multiple requests from a JSON file.
 tacon -s server:49 -k secret batch requests.json
 ```
 
-## Batch File Format
+## Batch file format
 
 Batch files are JSON documents containing metadata and a list of requests.
 
-### Minimal Example
+### Minimal example
 
 ```json
 {
@@ -166,7 +157,7 @@ Batch files are JSON documents containing metadata and a list of requests.
 }
 ```
 
-### Full Example
+### Full example
 
 ```json
 {
@@ -199,7 +190,7 @@ Batch files are JSON documents containing metadata and a list of requests.
 }
 ```
 
-### Metadata Fields
+### Metadata fields
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -209,13 +200,9 @@ Batch files are JSON documents containing metadata and a list of requests.
 | `load_test.repetitions` | number | — | Number of times to repeat all requests |
 | `load_test.max_parallel` | number | `10` | Maximum concurrent requests |
 
-Batch authorization is shell-only. Omitting `cmd` performs session-profile
-authorization. Providing `cmd` and `cmd_args` performs command authorization.
-PAP authentication is intentionally unavailable in batch files because the
-format has no credential-source abstraction, and plaintext JSON passwords
-are rejected.
+Batch authorization is shell-only. Omitting `cmd` performs session-profile authorization. Providing `cmd` and `cmd_args` performs command authorization. PAP authentication is intentionally unavailable in batch files because the format has no credential-source abstraction, and plaintext JSON passwords are rejected.
 
-### Run Modes
+### Run modes
 
 | `parallel` | `load_test` | Behavior |
 | --- | --- | --- |
@@ -223,7 +210,7 @@ are rejected.
 | `true` | absent | Run all requests concurrently |
 | any | present | All requests repeat N times with bounded parallelism |
 
-### Batch with Different Connection Modes
+### Batch with different connection modes
 
 ```bash
 # Direct — multiplexed sessions on one connection
@@ -236,7 +223,7 @@ tacon -s server:49 -k secret --dedicated batch requests.json
 tacon --service-endpoint /run/tacacs/tacacs.sock batch requests.json
 ```
 
-## Transport Options
+## Transport options
 
 ### Legacy TACACS+ (obfuscation only)
 
@@ -256,7 +243,7 @@ tacon --config ./tacacs.json \
 
 The configuration file must use RFC 7951 JSON encoding with the root key `ietf-system-tacacs-plus:tacacs-plus`.
 
-### TLS 1.3 with Certificates
+### TLS 1.3 with certificates
 
 ```bash
 tacon -s tacacs-server:449 --use-tls \
@@ -265,7 +252,7 @@ tacon -s tacacs-server:449 --use-tls \
   "show version"
 ```
 
-### TLS 1.3 with Pre-Shared Keys
+### TLS 1.3 with pre-shared keys
 
 ```bash
 tacon -s tacacs-server:449 --use-tls \
@@ -274,7 +261,7 @@ tacon -s tacacs-server:449 --use-tls \
   "show version"
 ```
 
-## Exit Codes
+## Exit codes
 
 | Code | Meaning |
 | --- | --- |
