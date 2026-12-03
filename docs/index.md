@@ -82,4 +82,5 @@ misc
 
 development/index
 design/index
+spec/index
 ```

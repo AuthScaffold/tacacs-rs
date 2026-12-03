@@ -20,6 +20,7 @@ from conftest import (
     reserve_loopback_port,
     wait_until,
 )
+from rfc8907_server import ACCT_FLAG_START, AcctRequestBody
 
 
 class KubeSonicHarness:
@@ -31,12 +32,14 @@ class KubeSonicHarness:
         socket_dir: Path,
         binaries: Path,
         manager: ProcessManager,
+        *,
+        pki: CertificateBundle | None = None,
     ) -> None:
         self.root = root
         self.binaries = binaries
         self.manager = manager
         self.redis = RedisInstance(socket_dir, manager)
-        self.pki = CertificateBundle(root)
+        self.pki = pki if pki is not None else CertificateBundle(root)
         self.api_socket = socket_dir / "api.sock"
         self.statistics = root / "statistics.json"
         self.proxy_port: int | None = None
@@ -328,7 +331,9 @@ def test_kubesonic_tls_server_name_verifies_dns_identity_and_sends_sni(
             assert result.returncode == 0, result.stderr
             assert not peer_errors, peer_errors
             assert len(received_bodies) == 1
-            assert b"alice" in received_bodies[0]
+            record = AcctRequestBody.from_bytes(received_bodies[0])
+            assert record.user == "alice"
+            assert record.flags == ACCT_FLAG_START
         else:
             assert result.returncode != 0, result.stdout
             assert not received_bodies
