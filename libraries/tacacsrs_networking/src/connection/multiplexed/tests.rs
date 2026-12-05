@@ -465,6 +465,89 @@ async fn fixed_channel_marks_wrong_type_sequence_and_minor_version_as_protocol()
 }
 
 #[tokio::test]
+async fn later_cleartext_response_closes_keyed_connection_and_wakes_pending_sessions() {
+    let key = b"shared-secret";
+    let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(
+        Some(tacacsrs_secrets::SecretBytes::new(key.to_vec())),
+        None,
+    ));
+    let (client, mut peer) = tokio::io::duplex(512);
+    let (reader, writer) = tokio::io::split(client);
+    connection.run_with_halves(reader, writer);
+    let packet_reader = PacketReader::new(Some(tacacsrs_secrets::SecretBytes::new(key.to_vec())));
+
+    let initial = connection
+        .create_fixed_session(ExpectedResponseHeader::fixed(
+            TacacsType::TacPlusAuthorisation,
+            TacacsMinorVersion::TacacsPlusMinorVerDefault,
+        ))
+        .unwrap();
+    let initial_id = initial.session_id();
+    let initial_task = tokio::spawn(async move { initial.round_trip(request(initial_id)).await });
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), packet_reader.read_packet(&mut peer))
+            .await
+            .unwrap(),
+        PacketReadResult::Success(_)
+    ));
+    peer.write_all(&reply(initial_id).to_obfuscated(key).to_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), initial_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let first = connection
+        .create_fixed_session(ExpectedResponseHeader::fixed(
+            TacacsType::TacPlusAuthorisation,
+            TacacsMinorVersion::TacacsPlusMinorVerDefault,
+        ))
+        .unwrap();
+    let second = connection
+        .create_fixed_session(ExpectedResponseHeader::fixed(
+            TacacsType::TacPlusAuthorisation,
+            TacacsMinorVersion::TacacsPlusMinorVerDefault,
+        ))
+        .unwrap();
+    let first_id = first.session_id();
+    let second_id = second.session_id();
+    let first_task = tokio::spawn(async move { first.round_trip(request(first_id)).await });
+    let second_task = tokio::spawn(async move { second.round_trip(request(second_id)).await });
+    for _ in 0..2 {
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), packet_reader.read_packet(&mut peer))
+                .await
+                .unwrap(),
+            PacketReadResult::Success(_)
+        ));
+    }
+    let mut cleartext_header = reply(first_id).header().clone();
+    cleartext_header.length = 8;
+    peer.write_all(&cleartext_header.to_bytes()).await.unwrap();
+
+    let (first_result, second_result) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(first_task, second_task)
+    })
+    .await
+    .expect("cleartext rejection must wake both sessions without waiting for the body");
+    let affected = first_result.unwrap().unwrap_err();
+    let collateral = second_result.unwrap().unwrap_err();
+    assert!(affected.is::<ProtocolFailure>(), "unexpected error: {affected:#}");
+    assert!(!collateral.is::<ProtocolFailure>(), "unexpected collateral error: {collateral:#}");
+    wait_for_driver(&connection).await;
+    assert!(!connection.can_create_sessions());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), peer.read(&mut [0; 1]))
+            .await
+            .expect("the rejected shared connection must close")
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn fixed_channel_propagates_unrouteable_header_protocol_failure() {
     let error = fixed_channel_error(|_| [0xff; 12].to_vec()).await;
     assert!(error.is::<ProtocolFailure>(), "unexpected error: {error:#}");

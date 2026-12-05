@@ -53,6 +53,8 @@ The downstream client hop has its own TACACS+ obfuscation policy and does not fo
 - If neither source provides a downstream secret, make sure that the legacy client can send TACACS+ packets with the unencrypted flag.
 - Upstream servers can use different classic shared secrets or TLS credentials. Failover does not change the local client secret.
 
+With a downstream shared secret configured, the proxy requires obfuscated bodies and a cleared `TAC_PLUS_UNENCRYPTED_FLAG` on every client packet. A client that sets this flag has its connection closed without forwarding the rejected request or receiving an error reply. Configure both sides without a downstream secret if you intentionally use unobfuscated packets.
+
 TLS protects the upstream connection, but it does not replace the downstream TACACS+ packet format expected by `pam_tacplus` or `audisp-tacplus`.
 
 ## Start the local proxy

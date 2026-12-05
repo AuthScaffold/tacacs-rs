@@ -110,6 +110,9 @@ where
             } => Err(protocol_failure(anyhow::anyhow!(
                 "response body length {body_length} exceeds maximum {max_length}"
             ))),
+            PacketReadResult::UnencryptedPacket { .. } => Err(protocol_failure(anyhow::anyhow!(
+                "rejected unencrypted TACACS+ response: a shared secret requires body obfuscation"
+            ))),
             PacketReadResult::PacketCreateError { error, .. } => {
                 Err(error).context("failed to create packet from response")
             }

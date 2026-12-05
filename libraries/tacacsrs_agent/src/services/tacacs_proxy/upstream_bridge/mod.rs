@@ -471,7 +471,7 @@ mod tests {
     use tacacsrs_protocol::packet::{Packet, PacketTrait};
     use tacacsrs_protocol::body::TacacsBodyTrait;
     use tacacsrs_networking::{PacketReadResult, PacketReader};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Mutex;
 
     use super::*;
@@ -1889,7 +1889,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_connection_preserves_unobfuscated_downstream_reply() {
+    async fn proxy_connection_rejects_cleartext_with_configured_key_without_forwarding() {
         let downstream_session_id = 0x1111_2222;
         let upstream_session_id = 0x3333_4444;
         let secret = "proxy-secret";
@@ -1898,30 +1898,153 @@ mod tests {
             downstream_session_id,
             b"request-body".to_vec(),
         );
-        let reply_body = accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusSuccess);
-        let upstream_reply =
-            test_packet(TacacsType::TacPlusAccounting, upstream_session_id, reply_body.clone());
-        let mut fake_session = FakeProxySession::new(upstream_session_id, vec![upstream_reply]);
+        let mut fake_session = FakeProxySession::new(upstream_session_id, Vec::new());
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
 
         write_packet(&mut client_stream, &request).await;
 
-        proxy_connection_with_conversation(
-            proxy_stream,
+        let result = tokio::time::timeout(
             Duration::from_secs(1),
-            Some(SecretBytes::new(secret.as_bytes().to_vec())),
-            &mut fake_session,
+            proxy_connection_with_conversation(
+                proxy_stream,
+                Duration::from_secs(30),
+                Some(SecretBytes::new(secret.as_bytes().to_vec())),
+                &mut fake_session,
+            ),
         )
         .await
-        .expect("the proxy connection must complete");
+        .expect("cleartext rejection must finish promptly");
 
-        let downstream_reply = read_packet(&mut client_stream).await;
-        assert!(downstream_reply
+        assert!(matches!(
+            result,
+            Err(ProxyConnectionError::Downstream(error))
+                if error.to_string().contains("requires body obfuscation")
+        ));
+        assert!(fake_session.received_packets.lock().await.is_empty());
+        assert!(fake_session.is_complete());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), client_stream.read(&mut [0; 1]))
+                .await
+                .expect("the rejected client must close without a reply")
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn multiplexed_proxy_rejects_cleartext_header_before_opening_upstream() {
+        for flags in [
+            TacacsFlags::empty(),
+            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+        ] {
+            let provider = Arc::new(FakeConversationProvider::new(Vec::new()));
+            let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
+            let request = test_packet_with_sequence(
+                TacacsType::TacPlusAccounting,
+                0x1111_2222,
+                1,
+                flags,
+                b"request-body".to_vec(),
+            );
+            client_stream
+                .write_all(&request.header().to_bytes())
+                .await
+                .unwrap();
+
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                proxy_multiplexed_connection(
+                    proxy_stream,
+                    Duration::from_secs(30),
+                    Some(SecretBytes::new(b"proxy-secret".to_vec())),
+                    Arc::clone(&provider),
+                ),
+            )
+            .await
+            .expect("cleartext header rejection must not wait for body bytes");
+            assert!(matches!(
+                result,
+                Err(ProxyConnectionError::Downstream(error))
+                    if error.to_string().contains("requires body obfuscation")
+            ));
+            assert_eq!(provider.opened(), 0);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), client_stream.read(&mut [0; 1]))
+                    .await
+                    .expect("the rejected client must close without a reply")
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_cleartext_continuation_after_obfuscated_authentication_prompt() {
+        let secret = b"proxy-secret";
+        let downstream_id = 0x1111_2222;
+        let upstream_id = 0x3333_4444;
+        let start = test_packet_with_sequence(
+            TacacsType::TacPlusAuthentication,
+            downstream_id,
+            1,
+            TacacsFlags::empty(),
+            b"start".to_vec(),
+        )
+        .to_obfuscated(secret);
+        let continuation = test_packet_with_sequence(
+            TacacsType::TacPlusAuthentication,
+            downstream_id,
+            3,
+            TacacsFlags::empty(),
+            b"continue".to_vec(),
+        );
+        let prompt_body =
+            authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass);
+        let prompt =
+            test_packet(TacacsType::TacPlusAuthentication, upstream_id, prompt_body.clone());
+        let mut fake_session = FakeProxySession::new(upstream_id, vec![prompt]);
+        let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
+        write_packet(&mut client_stream, &start).await;
+        client_stream
+            .write_all(&continuation.header().to_bytes())
+            .await
+            .unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            proxy_connection_with_conversation(
+                proxy_stream,
+                Duration::from_secs(30),
+                Some(SecretBytes::new(secret.to_vec())),
+                &mut fake_session,
+            ),
+        )
+        .await
+        .expect("cleartext continuation rejection must not wait for its body");
+        assert!(matches!(
+            result,
+            Err(ProxyConnectionError::Downstream(error))
+                if error.to_string().contains("requires body obfuscation")
+        ));
+        let received = fake_session.received_packets.lock().await;
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].body(), b"start");
+        assert_eq!(received[0].header().seq_no, 1);
+        assert!(fake_session.is_complete());
+
+        let reply = read_packet(&mut client_stream).await;
+        assert!(!reply
             .header()
             .flags
             .contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG));
-        assert_eq!(downstream_reply.header().session_id, downstream_session_id);
-        assert_eq!(downstream_reply.body(), &reply_body);
+        assert_eq!(reply.to_deobfuscated(secret).body(), &prompt_body);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), client_stream.read(&mut [0; 1]))
+                .await
+                .expect("no reply may follow the rejected continuation")
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]
