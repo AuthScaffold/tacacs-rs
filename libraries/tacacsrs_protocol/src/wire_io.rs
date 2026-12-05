@@ -1,7 +1,15 @@
-//! Cursor helpers for reading length-prefixed TACACS+ wire fields.
+//! Helpers for reading length-prefixed TACACS+ wire fields and checking lengths.
 
 use std::io::{Cursor, Read};
 use anyhow::Context;
+
+pub(crate) fn require_exact_body_length(actual: usize, expected: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        actual == expected,
+        "reply body length does not match its fields: expected {expected}, actual {actual}"
+    );
+    Ok(())
+}
 
 pub(crate) fn read_bytes(cursor: &mut Cursor<&[u8]>, len: usize) -> Result<Vec<u8>, anyhow::Error> {
     // The packet data length bounds the cursor position. The length fits in usize.

@@ -5,7 +5,7 @@ use byteorder::{BigEndian, ReadBytesExt};
 use num_enum::TryFromPrimitive;
 
 use crate::enumerations::TacacsAuthorizationStatus;
-use crate::wire_io::read_string;
+use crate::wire_io::{read_string, require_exact_body_length};
 use crate::packet::{Packet, PacketTrait};
 use crate::body::TacacsBodyTrait;
 
@@ -79,6 +79,16 @@ impl AuthorizationReply {
             .sum::<usize>();
 
         Ok(AUTHORIZATION_REPLY_MIN_LENGTH + arg_cnt + msg_len + data_len + arg_lengths)
+    }
+
+    /// Decodes a complete authorization reply body.
+    ///
+    /// # Errors
+    /// Returns an error if the body contains an invalid field or its length
+    /// differs from the length declared by its fields.
+    pub fn from_bytes_exact(data: &[u8]) -> anyhow::Result<Self> {
+        require_exact_body_length(data.len(), Self::size_from_bytes(data)?)?;
+        Self::from_bytes(data)
     }
 
     /// # Errors

@@ -228,7 +228,7 @@ pub enum Command {
     #[command(name = "dump-yang-config")]
     DumpYangConfig,
 
-    /// Send an accounting record
+    /// Send a command accounting START record
     Accounting {
         #[command(flatten)]
         args: RequestArgs,

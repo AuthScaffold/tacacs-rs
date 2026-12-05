@@ -1,6 +1,6 @@
 //! Accounting operation inputs, responses, and reply status.
 
-/// Client-supplied inputs for a TACACS+ accounting operation.
+/// Client-supplied inputs for one TACACS+ shell command accounting START record.
 ///
 /// These fields stay at the RPC level and do not represent the
 /// TACACS+ packet header. The service owns header flags, session identifiers,

@@ -19,6 +19,8 @@ The following table summarizes the differences:
 
 The `--kubesonic` flag is exclusive. If you combine it with another flag, such as `--worker-threads`, `--host-integration`, `--runtime-policy`, or `-v`, the command line is rejected. All other controls come from the environment.
 
+The KubeSONiC raw proxy expects unobfuscated TACACS+ on the local TCP hop. The profile does not read a downstream shared secret from the environment or from a ConfigDB `passkey`. Before you deploy, confirm that PAM, auditd, and the native SONiC Bash client use the TACACS+ unencrypted flag. Restrict access to the listener to the intended host or container network. Upstream mutual TLS protects traffic after it leaves the agent.
+
 ## Architecture
 
 The profile combines three inputs into one agent runtime. Environment variables are startup inputs that the daemon reads once. ConfigDB server rows and mounted credential files are live inputs that the daemon observes while it runs. The diagram shows how these inputs reach the agent and how local clients and upstream servers connect to it.
@@ -178,7 +180,11 @@ Each canonical runtime policy leaf maps to a `TACACSD_POLICY_` variable. To form
 | `TACACSD_POLICY_CANDIDATE_PREPARATION_MAX_RESOLUTION_REQUESTS` | `256` |
 | `TACACSD_POLICY_CANDIDATE_PREPARATION_MAX_RETAINED_MATERIAL_BYTES` | `67108864` |
 
-The failover strategies accept `deferred-failover` or `ordered-safe-retry`. Connect preflight accepts `disabled` or `accounting-watchdog`. The `TACACSD_POLICY_AUTHENTICATION_`, `TACACSD_POLICY_AUTHORIZATION_`, and `TACACSD_POLICY_ACCOUNTING_` families each accept four suffixes:
+The failover strategies accept `deferred-failover` or `ordered-safe-retry`. With lazy upstream connections, a failed TLS handshake while opening a proxy session can use the only attempt under deferred failover. A later request can select the next server. Ordered safe retry can try another server for the same first packet after that pre-transmission failure, within the request budget. Both strategies require mutual TLS for every KubeSONiC upstream.
+
+For a raw proxy deployment that needs same-request failover across its ordered upstreams, set `TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY=ordered-safe-retry` in the daemon's environment. This setting applies to the raw proxy. It does not change the Client API strategy or allow replay after uncertain delivery, such as a connection closing before the proxy receives an accounting reply.
+
+Connect preflight accepts `disabled` or `accounting-watchdog`. The `TACACSD_POLICY_AUTHENTICATION_`, `TACACSD_POLICY_AUTHORIZATION_`, and `TACACSD_POLICY_ACCOUNTING_` families each accept four suffixes:
 
 | Suffix | Authentication default | Authorization default | Accounting default |
 | --- | --- | --- | --- |

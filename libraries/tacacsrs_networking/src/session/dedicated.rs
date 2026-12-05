@@ -345,6 +345,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cleartext_response_with_configured_key_closes_dedicated_connection() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::{PacketReader, PacketReadResult};
+
+        let key = b"shared-secret";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (transport, peer) = tokio::join!(
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let mut peer = peer.unwrap().0;
+        let session = DedicatedSession::new(BoxedTransport::new(transport.unwrap()), Some(key));
+        let session_id = session.session_id();
+        session
+            .send_packet(test_packet(
+                session_id,
+                1,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                b"request",
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            PacketReader::new(None).read_packet(&mut peer).await,
+            PacketReadResult::Success(_)
+        ));
+        let cleartext =
+            test_packet(session_id, 2, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG, b"reply");
+        peer.write_all(&cleartext.header().to_bytes())
+            .await
+            .unwrap();
+
+        let error = tokio::time::timeout(Duration::from_secs(1), session.receive_packet())
+            .await
+            .expect("cleartext rejection must not wait for the response body")
+            .unwrap_err();
+        assert!(error.is::<ProtocolFailure>(), "unexpected error: {error:#}");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), peer.read(&mut [0; 1]))
+                .await
+                .expect("the rejected connection must close")
+                .unwrap(),
+            0
+        );
+        assert!(session.receive_packet().await.is_err());
+        session.complete().await;
+    }
+
+    #[tokio::test]
     async fn dedicated_session_respects_disabled_single_connection_config() {
         let mock = MockTransport::new();
         let coordinator = mock.coordinator();

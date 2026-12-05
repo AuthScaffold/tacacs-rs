@@ -187,6 +187,9 @@ impl MockTransport {
                     PacketReadResult::BodyReadError { session_id, error } => panic!(
                         "mock transport write processor failed to read the body for session {session_id}: {error}"
                     ),
+                    PacketReadResult::UnencryptedPacket { session_id } => panic!(
+                        "mock transport write processor unexpectedly required obfuscation for session {session_id}"
+                    ),
                     PacketReadResult::PacketCreateError { session_id, error } => panic!(
                         "mock transport write processor failed to create the packet for session {session_id}: {error}"
                     ),

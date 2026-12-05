@@ -10,12 +10,13 @@
 
 use std::time::Duration;
 
+use anyhow::Context;
 use async_trait::async_trait;
 use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
 use tacacsrs_protocol::enumerations::{TacacsAuthenticationContinueFlags, TacacsType};
 use tacacsrs_protocol::header::Header;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
-use tacacsrs_networking::RequestDeadline;
+use tacacsrs_networking::{InvalidConversationRequest, RequestDeadline};
 use tacacsrs_networking::retry::{
     Attempt, AttemptDisposition, FailoverAttempt, FailoverOutcome, run_with_failover,
 };
@@ -97,22 +98,23 @@ where
                 .expect("the proxy request is available for each attempt")
         };
         let upstream_packet = rewrite_session_id(upstream_packet, upstream_session_id);
-        let reply = match conversation.round_trip(upstream_packet).await {
-            Ok(reply) => reply,
+        let (reply, rejected) = match proxy_round_trip(&mut conversation, upstream_packet).await {
+            Ok(result) => result,
             Err(error) => {
                 conversation.complete().await;
+                if error.is::<InvalidConversationRequest>() {
+                    return Attempt::Aborted(error);
+                }
                 return Attempt::Failed {
-                    error: error.context("Failed to complete a TACACS+ server round trip"),
+                    error,
                     disposition: AttemptDisposition::OutcomeUnknown,
                 };
             }
         };
 
-        if is_error_reply(&reply) {
-            conversation.note_server_failure().await;
+        if rejected {
             Attempt::Rejected((conversation, reply))
         } else {
-            conversation.note_success().await;
             Attempt::Accepted((conversation, reply))
         }
     }
@@ -121,6 +123,23 @@ where
         let (mut conversation, _reply) = value;
         conversation.complete().await;
     }
+}
+
+async fn proxy_round_trip(
+    conversation: &mut impl ProxyConversation,
+    packet: Packet,
+) -> anyhow::Result<(Packet, bool)> {
+    let reply = conversation
+        .round_trip(packet)
+        .await
+        .context("Failed to complete a TACACS+ server round trip")?;
+    let rejected = is_error_reply(&reply).context("Invalid TACACS+ upstream ERROR reply");
+    if matches!(rejected, Ok(false)) {
+        conversation.note_success().await;
+    } else {
+        conversation.note_server_failure().await;
+    }
+    Ok((reply, rejected?))
 }
 
 pub(super) async fn run_proxy_session<Provider>(
@@ -267,10 +286,14 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
     let (mut conversation, first_reply) = match failure {
         Ok(value) => value,
         Err(error) => {
-            log::warn!(
-                "No TACACS+ server completed the proxy {} request: {error:#}",
-                operation.name()
-            );
+            if error.is::<InvalidConversationRequest>() {
+                log::warn!("Rejected a local proxy {} request: {error:#}", operation.name());
+            } else {
+                log::warn!(
+                    "No TACACS+ server completed the proxy {} request: {error:#}",
+                    operation.name()
+                );
+            }
             provider
                 .deadline(&routing)
                 .check()
@@ -401,13 +424,10 @@ where
             drop(continuation_permit);
             return Ok(());
         }
-        let upstream_reply = match conversation.round_trip(upstream_packet).await {
-            Ok(reply) => reply,
+        let (upstream_reply, _) = match proxy_round_trip(conversation, upstream_packet).await {
+            Ok(result) => result,
             Err(error) => {
-                log::warn!(
-                    "A continuing TACACS+ proxy round trip failed: {:#}",
-                    error.context("Failed to complete a TACACS+ server round trip")
-                );
+                log::warn!("A continuing TACACS+ proxy round trip failed: {error:#}");
                 provider
                     .deadline(routing)
                     .check()
@@ -425,11 +445,6 @@ where
         };
         let action = reply_action(&upstream_reply);
         channel.pending = None;
-        if is_error_reply(&upstream_reply) {
-            conversation.note_server_failure().await;
-        } else {
-            conversation.note_success().await;
-        }
         send_proxy_reply(
             &channel.replies,
             reply_obfuscation,

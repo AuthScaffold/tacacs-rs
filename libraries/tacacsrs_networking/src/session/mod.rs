@@ -22,7 +22,7 @@ mod manager;
 mod shared;
 mod shared_fixed;
 
-pub use conversation::ClientConversation;
+pub use conversation::{ClientConversation, InvalidConversationRequest};
 pub(crate) use handle::ClientSession;
 pub(crate) use channel::DuplexChannel;
 pub(crate) use dedicated::DedicatedSession;

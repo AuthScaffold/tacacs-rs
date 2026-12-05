@@ -255,7 +255,7 @@ class RedisInstance:
 class CertificateBundle:
     """OpenSSL CA and rotatable client PEM bundle for mounted-credential tests."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, with_intermediate: bool = False) -> None:
         self.root = root
         self.ca_pem = root / "ca.pem"
         self.ca_key = root / "ca.key"
@@ -279,6 +279,13 @@ class CertificateBundle:
             "-out",
             str(self.ca_pem),
         )
+        self.issuer_pem, self.issuer_key = self.ca_pem, self.ca_key
+        if with_intermediate:
+            self.issuer_pem, self.issuer_key = self.issue_certificate(
+                "e2e-issuer", serial=20,
+                extensions=("basicConstraints=critical,CA:TRUE,pathlen:0",
+                            "keyUsage=critical,keyCertSign,cRLSign"),
+            )
         self.fingerprint = self.issue_client_certificate(serial=2)
 
     @staticmethod
@@ -290,10 +297,13 @@ class CertificateBundle:
             stderr=subprocess.PIPE,
         ).stdout
 
-    def issue_client_certificate(self, *, serial: int) -> str:
-        key_path = self.root / "client.key"
-        csr_path = self.root / "client.csr"
-        crt_path = self.root / "client.crt"
+    def issue_certificate(
+        self, stem: str, *, serial: int, subject: str | None = None,
+        extensions: tuple[str, ...] = (),
+    ) -> tuple[Path, Path]:
+        key_path = self.root / f"{stem}.key"
+        csr_path = self.root / f"{stem}.csr"
+        crt_path = self.root / f"{stem}.crt"
         self._openssl(
             "req",
             "-new",
@@ -303,7 +313,8 @@ class CertificateBundle:
             "ec_paramgen_curve:prime256v1",
             "-nodes",
             "-subj",
-            "/CN=e2e-client",
+            f"/CN={subject or stem}",
+            *(arg for value in extensions for arg in ("-addext", value)),
             "-keyout",
             str(key_path),
             "-out",
@@ -315,18 +326,30 @@ class CertificateBundle:
             "-in",
             str(csr_path),
             "-CA",
-            str(self.ca_pem),
+            str(self.issuer_pem),
             "-CAkey",
-            str(self.ca_key),
+            str(self.issuer_key),
             "-set_serial",
             str(serial),
             "-days",
             "1",
+            "-copy_extensions",
+            "copy",
             "-out",
             str(crt_path),
         )
+        return crt_path, key_path
+
+    def issue_client_certificate(self, *, serial: int) -> str:
+        crt_path, key_path = self.issue_certificate("client", serial=serial, subject="e2e-client")
         staged = self.root / "client.pem.tmp"
-        staged.write_bytes(crt_path.read_bytes() + key_path.read_bytes())
+        staged.write_bytes(self.chain(crt_path) + key_path.read_bytes())
         os.replace(staged, self.client_pem)
         der = self._openssl("x509", "-in", str(crt_path), "-outform", "DER")
         return hashlib.sha256(der).hexdigest()
+
+    def chain(self, leaf: Path) -> bytes:
+        material = leaf.read_bytes()
+        if self.issuer_pem != self.ca_pem:
+            material += self.issuer_pem.read_bytes()
+        return material

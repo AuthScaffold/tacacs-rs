@@ -107,6 +107,8 @@ Revocation is checked only when a connection is established. No code in this cra
 Dedicated connections, shared connections, and promotion copies retain protected key owners until those owners drop.
 Each `SecretBytes` owner redacts its `Debug` output and zeroizes its key allocation on drop.
 
+With a configured key, the reader rejects `TAC_PLUS_UNENCRYPTED_FLAG` before reading the body, and the connection runtime closes the rejected connection. This policy applies to every packet on dedicated and shared connections. Without a key, the reader leaves bodies unchanged, including normal unobfuscated TACACS+ over TLS.
+
 Networking exposes packet bodies as byte slices and formats them as redacted metadata.
 `Packet::drop` zeroizes the owned body. This does not guarantee that every temporary serialization buffer is zeroized.
 The writer serializes the 12-byte header and body into one contiguous buffer and writes the complete frame.
