@@ -20,7 +20,7 @@ use super::{
 };
 
 impl AccountingOperation {
-    /// Builds the shell accounting body with combined START and STOP flags.
+    /// Builds one shell command accounting START record (RFC 8907, Section 8.3).
     #[must_use]
     pub fn to_request(&self) -> AccountingRequest {
         let mut args = vec!["service=shell".to_owned(), format!("cmd={}", self.command)];
@@ -30,7 +30,7 @@ impl AccountingOperation {
                 .map(|argument| format!("cmd-arg={argument}")),
         );
         AccountingRequest {
-            flags: TacacsAccountingFlags::START | TacacsAccountingFlags::STOP,
+            flags: TacacsAccountingFlags::START,
             authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodNone,
             priv_lvl: 0,
             authen_type: TacacsAuthenticationType::TacPlusAuthenTypeNotSet,
@@ -269,15 +269,16 @@ mod tests {
     }
 
     #[test]
-    fn logical_accounting_preserves_command_arguments() {
-        let request = AccountingOperation {
+    fn logical_accounting_encodes_one_command_start_record() -> anyhow::Result<()> {
+        let operation = AccountingOperation {
             user: "admin".to_owned(),
             port: "tty0".to_owned(),
             remote_address: "192.0.2.1".to_owned(),
             command: "show".to_owned(),
             command_arguments: vec!["users".to_owned(), "brief".to_owned()],
-        }
-        .to_request();
+        };
+        let exchange = operation.exchange()?;
+        let request = AccountingRequest::from_bytes(exchange.request_body().as_bytes())?;
         assert_eq!(
             request.args,
             [
@@ -287,6 +288,7 @@ mod tests {
                 "cmd-arg=brief"
             ]
         );
-        assert_eq!(request.flags, TacacsAccountingFlags::START | TacacsAccountingFlags::STOP);
+        assert_eq!(request.flags, TacacsAccountingFlags::START);
+        Ok(())
     }
 }

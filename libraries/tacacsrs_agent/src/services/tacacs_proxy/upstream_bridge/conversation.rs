@@ -4,8 +4,10 @@
 //! Each conversation owns upstream I/O deadlines and failure observation.
 //! Downstream forwarding reports protocol statuses separately.
 
+use std::future::Future;
+
 use async_trait::async_trait;
-use tacacsrs_networking::{ClientConversation, RequestDeadline};
+use tacacsrs_networking::{ClientConversation, InvalidConversationRequest, RequestDeadline};
 use tacacsrs_networking::retry::FailoverPlan;
 use tacacsrs_networking::routed::EndpointConnector;
 use tacacsrs_protocol::packet::Packet;
@@ -76,6 +78,31 @@ pub(super) struct ManagedProxyConversation<
     bound_server: BoundServer<Connector>,
     conversation: ClientConversation,
     deadline: RequestDeadline,
+}
+
+impl<Connector: EndpointConnector> ManagedProxyConversation<Connector> {
+    async fn observe_exchange<T>(
+        bound_server: &BoundServer<Connector>,
+        deadline: RequestDeadline,
+        exchange: impl Future<Output = anyhow::Result<T>> + Send,
+    ) -> anyhow::Result<T> {
+        let deadline = deadline.capped(bound_server.timeout_duration());
+        deadline
+            .run(async {
+                let mut observation = bound_server.observe_failure(deadline);
+                let result = exchange.await;
+                if result
+                    .as_ref()
+                    .is_err_and(|error| !error.is::<InvalidConversationRequest>())
+                {
+                    observation.fail();
+                } else {
+                    observation.disarm();
+                }
+                result
+            })
+            .await?
+    }
 }
 
 #[async_trait]
@@ -165,35 +192,21 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
     }
 
     async fn round_trip(&mut self, packet: Packet) -> anyhow::Result<Packet> {
-        let deadline = self.deadline.capped(self.bound_server.timeout_duration());
-        deadline
-            .run(async {
-                let mut observation = self.bound_server.observe_failure(deadline);
-                let result = self.conversation.round_trip(packet).await;
-                if result.is_ok() {
-                    observation.disarm();
-                } else {
-                    observation.fail();
-                }
-                result
-            })
-            .await?
+        Self::observe_exchange(
+            &self.bound_server,
+            self.deadline,
+            self.conversation.round_trip(packet),
+        )
+        .await
     }
 
     async fn send_abort(&mut self, packet: Packet) -> anyhow::Result<()> {
-        let deadline = self.deadline.capped(self.bound_server.timeout_duration());
-        deadline
-            .run(async {
-                let mut observation = self.bound_server.observe_failure(deadline);
-                let result = self.conversation.send_abort(packet).await;
-                if result.is_ok() {
-                    observation.disarm();
-                } else {
-                    observation.fail();
-                }
-                result
-            })
-            .await?
+        Self::observe_exchange(
+            &self.bound_server,
+            self.deadline,
+            self.conversation.send_abort(packet),
+        )
+        .await
     }
 
     async fn complete(&mut self) {
