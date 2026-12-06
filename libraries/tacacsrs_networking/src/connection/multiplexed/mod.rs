@@ -413,6 +413,18 @@ impl ConnectionRuntime {
                         .reject_fixed_response(session_id, error)
                         .into());
                 }
+                PacketReadResult::UnencryptedPacket { session_id } => {
+                    if let Some(conn) = owner.as_ref().and_then(std::sync::Weak::upgrade) {
+                        conn.evict_from_cache().await;
+                    }
+                    let error = protocol_failure(anyhow::anyhow!(
+                        "rejected unencrypted TACACS+ response: a shared secret requires body obfuscation"
+                    ));
+                    return Err(self
+                        .session_manager
+                        .reject_fixed_response(session_id, error)
+                        .into());
+                }
                 PacketReadResult::BodyReadError { session_id, error } => {
                     let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
                     log::error!(

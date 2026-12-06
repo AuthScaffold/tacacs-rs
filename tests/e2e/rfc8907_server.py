@@ -425,12 +425,16 @@ class Rfc8907Server:
         use_tls: bool = True,
         single_connect: bool = True,
         shared_secret: bytes | None = None,
+        address: str = "127.0.0.1",
+        tls_context: ssl.SSLContext | None = None,
     ) -> None:
+        if tls_context is not None and not use_tls:
+            raise ValueError("A TLS context requires a TLS upstream")
         self.use_tls = use_tls
         self.single_connect = single_connect
         self.shared_secret = None if use_tls else shared_secret
-        self._tls_ctx: ssl.SSLContext | None = None
-        if use_tls:
+        self._tls_ctx = tls_context
+        if use_tls and tls_context is None:
             cert_path = root / "rfc-upstream-cert.pem"
             key_path = root / "rfc-upstream-key.pem"
             subprocess.run(
@@ -464,7 +468,7 @@ class Rfc8907Server:
             self._tls_ctx = ctx
 
         self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._listener.bind(("127.0.0.1", 0))
+        self._listener.bind((address, 0))
         self._listener.listen(32)
         self._listener.settimeout(0.2)
         self.port = int(self._listener.getsockname()[1])
@@ -523,6 +527,7 @@ class Rfc8907Server:
                 with stream_cm as stream:
                     if isinstance(stream, ssl.SSLSocket):
                         stream.do_handshake()
+                        self._on_tls_handshake(stream)
                     while not self._stop.is_set():
                         has_buffered_tls = isinstance(stream, ssl.SSLSocket) and stream.pending() > 0
                         if not has_buffered_tls:
@@ -575,6 +580,9 @@ class Rfc8907Server:
             if not self._stop.is_set():
                 with self._lock:
                     self.errors.append(exc)
+
+    def _on_tls_handshake(self, stream: ssl.SSLSocket) -> None:
+        pass
 
     def _handle_packet(
         self,

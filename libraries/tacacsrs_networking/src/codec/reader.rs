@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use tacacsrs_protocol::constants::{TACACS_HEADER_LENGTH, TACACS_MAX_BODY_LENGTH};
 use tacacsrs_protocol::enumerations::TacacsFlags;
-use tacacsrs_protocol::packet::PacketTrait;
 use tacacsrs_protocol::{header::Header, packet::Packet};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tacacsrs_secrets::SecretBytes;
@@ -84,6 +83,13 @@ pub enum PacketReadResult {
         /// The maximum allowed body length.
         max_length: u32,
     },
+    /// The peer requested cleartext despite a configured obfuscation key.
+    ///
+    /// The body remains unread. The caller must close the connection.
+    UnencryptedPacket {
+        /// The session ID from the rejected packet.
+        session_id: u32,
+    },
     /// Reading the body from the connection failed.
     BodyReadError {
         session_id: u32,
@@ -105,11 +111,12 @@ pub struct PacketReader {
 
 impl PacketReader {
     /// Creates a `PacketReader` with an optional obfuscation key.
-    /// The reader retains the protected key owner until it drops.
     ///
-    /// # Arguments
-    /// * `obfuscation_key` - Optional key used to deobfuscate incoming packets.
-    ///   If `None`, packets are assumed to be unencrypted.
+    /// With a key, the reader rejects headers carrying
+    /// `TAC_PLUS_UNENCRYPTED_FLAG` before reading the body. The caller must close
+    /// the connection on this rejection. Without a key, the reader returns
+    /// packet bodies unchanged. The reader retains the protected key owner
+    /// until it drops.
     #[must_use]
     pub const fn new(obfuscation_key: Option<SecretBytes>) -> Self {
         Self {
@@ -192,6 +199,18 @@ impl PacketReader {
             };
         }
 
+        if self.obfuscation_key.is_some()
+            && header
+                .flags
+                .contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG)
+        {
+            log::warn!(
+                target: "tacacsrs_networking::codec::reader::read_packet",
+                "Rejected unencrypted packet for correlation {correlation}: a shared secret requires body obfuscation"
+            );
+            return PacketReadResult::UnencryptedPacket { session_id };
+        }
+
         log::trace!(
             target: "tacacsrs_networking::codec::reader::read_packet",
             "Received header for correlation {}. Reading a body of {} bytes",
@@ -237,20 +256,12 @@ impl PacketReader {
             }
         };
 
-        // Deobfuscate the packet when necessary.
-        let is_packet_deobfuscated = packet
-            .header()
-            .flags
-            .contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG);
-
         if let Some(key) = &self.obfuscation_key {
-            if !is_packet_deobfuscated {
-                packet = packet.to_deobfuscated(key.expose_secret());
-                log::trace!(
-                    target: "tacacsrs_networking::codec::reader::read_packet",
-                    "Deobfuscated packet for correlation {correlation}"
-                );
-            }
+            packet = packet.to_deobfuscated(key.expose_secret());
+            log::trace!(
+                target: "tacacsrs_networking::codec::reader::read_packet",
+                "Deobfuscated packet for correlation {correlation}"
+            );
         }
 
         if let Some(counters) = &self.counters {
@@ -285,6 +296,7 @@ impl PacketReader {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use tacacsrs_protocol::packet::PacketTrait;
     use tacacsrs_protocol::enumerations::{
         TacacsFlags, TacacsType, TacacsMajorVersion, TacacsMinorVersion,
     };
@@ -350,6 +362,72 @@ mod tests {
         match packet_reader.read_packet(&mut reader).await {
             PacketReadResult::HeaderReadError(_) => {}
             _ => panic!("expected HeaderReadError"),
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_key_rejects_cleartext_without_consuming_body() {
+        let header = create_test_header(12345, 4, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG);
+        let mut data = header.to_bytes().to_vec();
+        data.extend_from_slice(b"body");
+        let mut stream = Cursor::new(data);
+        let reader = PacketReader::new(Some(SecretBytes::new(b"shared-secret".to_vec())));
+
+        assert!(matches!(
+            reader.read_packet(&mut stream).await,
+            PacketReadResult::UnencryptedPacket { session_id: 12345 }
+        ));
+        assert_eq!(stream.position(), TACACS_HEADER_LENGTH as u64);
+    }
+
+    #[tokio::test]
+    async fn configured_key_rejects_cleartext_header_without_waiting_for_body() {
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        for key in [b"shared-secret".as_slice(), b"".as_slice()] {
+            for flags in [
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+            ] {
+                let header = create_test_header(12345, 4, flags);
+                let (mut stream, mut peer) = tokio::io::duplex(64);
+                peer.write_all(&header.to_bytes()).await.unwrap();
+                let reader = PacketReader::new(Some(SecretBytes::new(key.to_vec())));
+
+                let result =
+                    tokio::time::timeout(Duration::from_secs(1), reader.read_packet(&mut stream))
+                        .await
+                        .expect("cleartext rejection must not wait for body bytes");
+                assert!(matches!(
+                    result,
+                    PacketReadResult::UnencryptedPacket { session_id: 12345 }
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_key_deobfuscates_valid_packet() {
+        let key = b"shared-secret";
+        let packet = Packet::new(
+            create_test_header(12345, 4, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG),
+            b"body".to_vec(),
+        )
+        .unwrap()
+        .to_obfuscated(key);
+        let mut stream = Cursor::new(packet.to_bytes());
+        let reader = PacketReader::new(Some(SecretBytes::new(key.to_vec())));
+
+        match reader.read_packet(&mut stream).await {
+            PacketReadResult::Success(packet) => {
+                assert_eq!(packet.body(), b"body");
+                assert!(packet
+                    .header()
+                    .flags
+                    .contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG));
+            }
+            other => panic!("expected deobfuscated packet, got {other:?}"),
         }
     }
 

@@ -6,6 +6,22 @@ use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
 use super::ClientSession;
 
+/// A request the conversation rejected before submitting it to the transport.
+#[derive(Debug)]
+pub struct InvalidConversationRequest(anyhow::Error);
+
+impl std::fmt::Display for InvalidConversationRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TACACS+ conversation rejected the request before transmission")
+    }
+}
+
+impl std::error::Error for InvalidConversationRequest {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 /// A sequential TACACS+ conversation over a dedicated or shared connection.
 ///
 /// Each call to [`round_trip`](Self::round_trip) sends one odd-sequence client
@@ -43,10 +59,13 @@ impl ClientConversation {
     ///
     /// # Errors
     ///
-    /// Returns an error for an inactive conversation, invalid request metadata,
-    /// packet I/O failure, or a response that does not match the request.
+    /// Returns [`InvalidConversationRequest`] for an inactive conversation or
+    /// invalid request metadata. Packet I/O failures and mismatched replies
+    /// return separate errors.
     pub async fn round_trip(&mut self, request: Packet) -> anyhow::Result<Packet> {
-        self.state.validate_request(request.header())?;
+        self.state
+            .validate_request(request.header())
+            .map_err(InvalidConversationRequest)?;
         let result = self.round_trip_inner(request).await;
         if result.is_err() {
             self.complete().await;
@@ -61,10 +80,12 @@ impl ClientConversation {
     ///
     /// # Errors
     ///
-    /// Returns an error for an inactive conversation, invalid request metadata,
-    /// or packet write failure.
+    /// Returns [`InvalidConversationRequest`] for an inactive conversation or
+    /// invalid request metadata. Packet write failures return separate errors.
     pub async fn send_abort(&mut self, request: Packet) -> anyhow::Result<()> {
-        self.state.validate_request(request.header())?;
+        self.state
+            .validate_request(request.header())
+            .map_err(InvalidConversationRequest)?;
         let result = match self.session.as_ref() {
             Some(session) => session.send_abort_packet(request).await,
             None => Err(anyhow::anyhow!("TACACS+ conversation is complete")),

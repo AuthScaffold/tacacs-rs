@@ -81,7 +81,7 @@ An omitted server port now selects 49 for legacy TCP or 300 with `--use-tls`, in
 
 ### `accounting`
 
-Record command execution to a TACACS+ server.
+Send one command accounting START record to a TACACS+ server. Direct and agent IPC modes use the same command-accounting operation.
 
 ```bash
 tacon -s server:49 \
