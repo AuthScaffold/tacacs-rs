@@ -1,18 +1,24 @@
-use std::io::Cursor;
-
 use anyhow::Context;
-use byteorder::{BigEndian, ReadBytesExt};
 use num_enum::TryFromPrimitive;
 
-use crate::enumerations::{TacacsAuthenticationReplyFlags, TacacsAuthenticationStatus};
-use crate::wire_io::{read_bytes, read_string, require_exact_body_length};
-use crate::packet::{Packet, PacketTrait};
 use crate::body::TacacsBodyTrait;
+use crate::enumerations::{TacacsAuthenticationReplyFlags, TacacsAuthenticationStatus};
+use crate::packet::{Packet, PacketTrait};
+use crate::wire_io::WireReader;
 
 const AUTHENTICATION_REPLY_MIN_LENGTH: usize = 6;
 
 /// The byte offset of the status field within an authentication reply body.
 pub const AUTHENTICATION_REPLY_STATUS_OFFSET: usize = 0;
+
+/// Borrowed, validated view over an authentication `REPLY` body without heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthenticationReplyWire<'a> {
+    pub status: TacacsAuthenticationStatus,
+    pub flags: TacacsAuthenticationReplyFlags,
+    pub server_msg: &'a str,
+    pub data: &'a [u8],
+}
 
 //  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8
 // +----------------+----------------+----------------+----------------+
@@ -42,85 +48,66 @@ impl AuthenticationReply {
         data.get(AUTHENTICATION_REPLY_STATUS_OFFSET).copied()
     }
 
-    /// # Errors
-    /// Returns an error if the packet body is too short or contains invalid fields.
-    pub fn from_packet(packet: &Packet) -> anyhow::Result<Self> {
-        let expected_length = Self::size_from_bytes(packet.body())
-            .context("failed to determine the expected authentication reply length")?;
-        if packet.body().len() < expected_length {
-            anyhow::bail!(
-                "invalid authentication reply body length: expected {expected_length}, actual {}",
-                packet.body().len()
-            );
-        }
-
-        Self::from_bytes(packet.body()).context("invalid TACACS+ authentication reply")
-    }
-
-    fn size_from_bytes(data: &[u8]) -> anyhow::Result<usize> {
-        if data.len() < AUTHENTICATION_REPLY_MIN_LENGTH {
-            anyhow::bail!(
-                "authentication reply body is too short for fixed fields: expected at least {}, actual {}",
-                AUTHENTICATION_REPLY_MIN_LENGTH,
-                data.len()
-            );
-        }
-
-        let msg_len = usize::from(u16::from_be_bytes([data[2], data[3]]));
-        let data_len = usize::from(u16::from_be_bytes([data[4], data[5]]));
-
-        Ok(AUTHENTICATION_REPLY_MIN_LENGTH + msg_len + data_len)
-    }
-
-    /// Decodes a complete authentication reply body.
+    /// Validates and borrows a complete authentication `REPLY` body without heap allocation.
     ///
     /// # Errors
-    /// Returns an error if the body contains an invalid field or its length
-    /// differs from the length declared by its fields.
-    pub fn from_bytes_exact(data: &[u8]) -> anyhow::Result<Self> {
-        require_exact_body_length(data.len(), Self::size_from_bytes(data)?)?;
-        Self::from_bytes(data)
-    }
-
-    /// # Errors
-    /// Returns an error if the data is too short or contains invalid field values.
-    pub fn from_bytes(data: &[u8]) -> anyhow::Result<Self> {
-        let expected_length = Self::size_from_bytes(data)?;
-        if data.len() < expected_length {
+    /// Returns an error if the body length differs from its declared fields or
+    /// any field value is invalid.
+    pub fn validate_wire(data: &[u8]) -> anyhow::Result<AuthenticationReplyWire<'_>> {
+        if data.len() < AUTHENTICATION_REPLY_MIN_LENGTH {
             anyhow::bail!(
-                "authentication reply data is too short: expected {expected_length}, actual {}",
+                "invalid authentication reply body length: expected at least {AUTHENTICATION_REPLY_MIN_LENGTH}, actual {}",
                 data.len()
             );
         }
-
-        let mut cursor = Cursor::new(data);
+        let mut reader = WireReader::new(data);
         let status = TacacsAuthenticationStatus::try_from_primitive(
-            cursor
-                .read_u8()
-                .context("failed to read authentication status")?,
+            reader.read_u8("failed to read authentication status")?,
         )
         .context("invalid authentication status")?;
         let flags = TacacsAuthenticationReplyFlags::from_bits(
-            cursor
-                .read_u8()
-                .context("failed to read authentication reply flags")?,
+            reader.read_u8("failed to read authentication reply flags")?,
         )
         .context("invalid authentication reply flags")?;
-        let msg_len = cursor
-            .read_u16::<BigEndian>()
-            .context("failed to read msg_len")?;
-        let data_len = cursor
-            .read_u16::<BigEndian>()
-            .context("failed to read data_len")?;
+        let msg_len = usize::from(reader.read_u16("failed to read msg_len")?);
+        let data_len = usize::from(reader.read_u16("failed to read data_len")?);
 
-        let server_msg = read_string(&mut cursor, usize::from(msg_len))?;
-        let data = read_bytes(&mut cursor, usize::from(data_len))?;
+        let expected = AUTHENTICATION_REPLY_MIN_LENGTH + msg_len + data_len;
+        reader.ensure_exact_length(expected, "authentication reply")?;
 
-        Ok(Self {
+        let server_msg = reader.read_str(msg_len, "failed to read server_msg")?;
+        let payload = reader.read_bytes(data_len, "failed to read data")?;
+        reader.finish("authentication reply")?;
+
+        Ok(AuthenticationReplyWire {
             status,
             flags,
             server_msg,
-            data,
+            data: payload,
+        })
+    }
+
+    /// Decodes a complete authentication `REPLY` packet body.
+    ///
+    /// # Errors
+    /// Returns an error if the packet body length differs from its declared
+    /// fields or contains invalid values.
+    pub fn from_packet(packet: &Packet) -> anyhow::Result<Self> {
+        Self::from_bytes(packet.body()).context("invalid TACACS+ authentication reply")
+    }
+
+    /// Decodes a complete authentication `REPLY` body.
+    ///
+    /// # Errors
+    /// Returns an error if `data` does not match its declared length or
+    /// contains invalid field values.
+    pub fn from_bytes(data: &[u8]) -> anyhow::Result<Self> {
+        let wire = Self::validate_wire(data)?;
+        Ok(Self {
+            status: wire.status,
+            flags: wire.flags,
+            server_msg: wire.server_msg.to_owned(),
+            data: wire.data.to_vec(),
         })
     }
 }
@@ -208,11 +195,11 @@ mod tests {
         .unwrap();
 
         let err = AuthenticationReply::from_packet(&packet).unwrap_err();
+        let message = format!("{err:#}");
 
         assert!(
-            err.to_string()
-                .contains("invalid authentication reply body length"),
-            "Actual error: {err}"
+            message.contains("invalid authentication reply body length"),
+            "Actual error: {message}"
         );
     }
 

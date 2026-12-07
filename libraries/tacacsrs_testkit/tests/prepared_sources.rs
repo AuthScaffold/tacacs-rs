@@ -108,7 +108,7 @@ fn accounting_request() -> AccountingRequest {
     AccountingRequest {
         flags: TacacsAccountingFlags::STOP,
         authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodNone,
-        priv_lvl: 0,
+        priv_lvl: tacacsrs_protocol::privilege::PrivilegeLevel::MIN,
         authen_type: TacacsAuthenticationType::TacPlusAuthenTypeNotSet,
         authen_service: TacacsAuthenticationService::TacPlusAuthenSvcNone,
         user: "test-user".to_owned(),

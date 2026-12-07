@@ -68,8 +68,11 @@ pub use statistics::{
     ConnectionDetails, DiagnosticsSnapshot, DisconnectReason, OperationStatistics, ServerCounters,
     StatisticsSnapshot, TlsDetails,
 };
-pub use deadline::{DeadlineElapsed, RequestDeadline};
-pub use codec::{PacketBodyLimit, PacketReadResult, PacketReader, PacketWriteResult, PacketWriter};
+pub use deadline::{ActiveTurn, DeadlineElapsed, ExecutionBudget, RequestDeadline};
+pub use codec::{
+    DecodedFrame, FrameDecoder, FramePolicy, PacketBodyLimit, PacketReadResult, PacketReader,
+    PacketWriteResult, PacketWriter, WireObfuscation,
+};
 pub use endpoint::{ConnectionGuard, PreparedEndpoint};
 pub use preparation_payload::{PreparationPayload, PreparationPayloadLedger};
 pub use destination::ServerAddress;

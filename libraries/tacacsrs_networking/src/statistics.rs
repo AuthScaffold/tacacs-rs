@@ -124,43 +124,7 @@ pub(crate) enum CounterEvent {
 pub(crate) fn reply_classification(
     packet: &tacacsrs_protocol::packet::Packet,
 ) -> Option<(bool, bool)> {
-    use tacacsrs_protocol::enumerations::{
-        TacacsType, TacacsAuthenticationStatus, TacacsAuthorizationStatus, TacacsAccountingStatus,
-    };
-    use tacacsrs_protocol::packet::PacketTrait;
-    if !packet.header().seq_no.is_multiple_of(2) {
-        return None;
-    }
-    match packet.header().tacacs_type {
-        TacacsType::TacPlusAuthentication => {
-            let reply = tacacsrs_protocol::authentication::reply::AuthenticationReply::from_bytes(
-                packet.body(),
-            )
-            .ok()?;
-            Some((
-                reply.status == TacacsAuthenticationStatus::TacPlusAuthenStatusError,
-                !matches!(
-                    reply.status,
-                    TacacsAuthenticationStatus::TacPlusAuthenStatusGetdata
-                        | TacacsAuthenticationStatus::TacPlusAuthenStatusGetuser
-                        | TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass
-                ),
-            ))
-        }
-        TacacsType::TacPlusAuthorisation => {
-            let reply = tacacsrs_protocol::authorization::reply::AuthorizationReply::from_bytes(
-                packet.body(),
-            )
-            .ok()?;
-            Some((reply.status == TacacsAuthorizationStatus::TacPlusError, true))
-        }
-        TacacsType::TacPlusAccounting => {
-            let reply =
-                tacacsrs_protocol::accounting::reply::AccountingReply::from_bytes(packet.body())
-                    .ok()?;
-            Some((reply.status == TacacsAccountingStatus::TacPlusAcctStatusError, true))
-        }
-    }
+    tacacsrs_protocol::proxy_session::classify_reply_packet(packet)
 }
 
 pub(crate) struct ConnectionAttempt {

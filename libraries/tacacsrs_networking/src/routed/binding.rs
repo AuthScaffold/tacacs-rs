@@ -153,6 +153,68 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         }
     }
 
+    /// Runs one upstream exchange bounded by `caller_deadline` and `server_deadline`.
+    ///
+    /// Execution cancels at the earlier of `caller_deadline` and `server_deadline`,
+    /// while a server timeout failure is recorded only when `server_deadline`
+    /// itself elapsed.
+    ///
+    /// # Errors
+    /// Returns [`crate::DeadlineElapsed`] if the combined execution deadline expires.
+    pub async fn run_exchange_deadlines<Output, Error, Fut>(
+        &self,
+        caller_deadline: crate::RequestDeadline,
+        server_deadline: crate::RequestDeadline,
+        is_local_rejection: impl FnOnce(&Error) -> bool,
+        make_exchange: impl FnOnce(crate::RequestDeadline) -> Fut,
+    ) -> Result<Result<Output, Error>, crate::DeadlineElapsed>
+    where
+        Fut: std::future::Future<Output = Result<Output, Error>>,
+    {
+        let exec_deadline = crate::RequestDeadline::at(
+            caller_deadline
+                .expires_at()
+                .min(server_deadline.expires_at()),
+        );
+        exec_deadline
+            .run(async {
+                let mut observation = self.observe_failure(server_deadline);
+                let result = make_exchange(exec_deadline).await;
+                match &result {
+                    Ok(_) => observation.disarm(),
+                    Err(error) if is_local_rejection(error) => observation.disarm(),
+                    Err(_) => observation.fail(),
+                }
+                result
+            })
+            .await
+    }
+
+    /// Runs one upstream exchange bounded by `caller_deadline` and a fresh `server_budget`.
+    ///
+    /// # Errors
+    /// Returns [`crate::DeadlineElapsed`] if the combined execution deadline expires.
+    pub async fn run_exchange<Output, Error, Fut>(
+        &self,
+        caller_deadline: crate::RequestDeadline,
+        server_budget: std::time::Duration,
+        is_local_rejection: impl FnOnce(&Error) -> bool,
+        make_exchange: impl FnOnce(crate::RequestDeadline) -> Fut,
+    ) -> Result<Result<Output, Error>, crate::DeadlineElapsed>
+    where
+        Fut: std::future::Future<Output = Result<Output, Error>>,
+    {
+        let server_deadline =
+            crate::RequestDeadline::after(server_budget).unwrap_or(caller_deadline);
+        self.run_exchange_deadlines(
+            caller_deadline,
+            server_deadline,
+            is_local_rejection,
+            make_exchange,
+        )
+        .await
+    }
+
     /// Returns the selected prepared endpoint.
     #[must_use]
     pub fn endpoint(&self) -> &Endpoint {

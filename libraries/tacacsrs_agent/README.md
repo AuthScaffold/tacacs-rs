@@ -234,15 +234,13 @@ tacacsrs_agent
 │       │   └── unix  - Unix socket binding and cleanup
 │       └── upstream_bridge
 │           ├── conversation
-│           │          - managed conversations, upstream deadlines, and I/O observation
+│           │          - managed conversations and dual-deadline exchange execution
 │           ├── packet_io
 │           │          - downstream/upstream TACACS+ packet read/write helpers
-│           ├── reply_action
-│           │          - reply status classification for session completion
 │           ├── session
-│           │          - initial packet execution and conversation pinning
+│           │          - initial packet execution, prompt-idle window, and conversation pinning
 │           ├── session_mapping
-│           │          - TACACS+ session-id rewriting
+│           │          - TACACS+ session-id rewriting and cleartext flag normalization
 │           └── error - downstream/upstream connection error boundary
 ├── upstream         - TACACS+ upstream service boundary
 │   ├── router       - per-service facade over the upstream manager

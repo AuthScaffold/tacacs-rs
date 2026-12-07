@@ -277,18 +277,8 @@ impl PacketReader {
         session_id: u32,
         body_length: usize,
     ) -> Result<Vec<u8>, PacketReadResult> {
-        let mut body_buffer = Vec::new();
-        if let Err(error) = body_buffer.try_reserve_exact(body_length) {
-            return Err(PacketReadResult::BodyReadError {
-                session_id,
-                error: std::io::Error::new(
-                    std::io::ErrorKind::OutOfMemory,
-                    anyhow::Error::new(error).context("failed to allocate TACACS+ packet body"),
-                ),
-            });
-        }
-        body_buffer.resize(body_length, 0);
-        Ok(body_buffer)
+        super::frame::try_allocate_body(body_length)
+            .map_err(|error| PacketReadResult::BodyReadError { session_id, error })
     }
 }
 

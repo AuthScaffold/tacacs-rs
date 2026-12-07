@@ -70,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
         .execute(&AccountingExchange::new(AccountingRequest {
             flags: TacacsAccountingFlags::STOP,
             authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodNone,
-            priv_lvl: 0,
+            priv_lvl: tacacsrs_protocol::privilege::PrivilegeLevel::MIN,
             authen_type: TacacsAuthenticationType::TacPlusAuthenTypeNotSet,
             authen_service: TacacsAuthenticationService::TacPlusAuthenSvcNone,
             user: "admin".to_string(),

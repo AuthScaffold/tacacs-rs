@@ -1155,3 +1155,78 @@ async fn ordered_retry_does_not_revisit_primary_when_recovery_interval_elapses_m
         .expect("second request must fail over to backup");
     assert_eq!(second_response.server, "backup:49");
 }
+
+#[tokio::test(start_paused = true)]
+async fn ordered_retry_request_deadline_expiry_does_not_open_healthy_backup_circuit() {
+    use crate::config::RequestLimits;
+
+    let primary_entered = Arc::new(Notify::new());
+    let primary_release = Arc::new(Notify::new());
+    let backup_entered = Arc::new(Notify::new());
+    let backup_release = Arc::new(Notify::new());
+
+    let primary = Arc::new(ScriptedConnection {
+        accounting_status: TacacsAccountingStatus::TacPlusAcctStatusError,
+        accounting_barrier: Some((Arc::clone(&primary_entered), Arc::clone(&primary_release))),
+        ..ScriptedConnection::successful("primary:49")
+    });
+    let backup = Arc::new(ScriptedConnection {
+        accounting_barrier: Some((Arc::clone(&backup_entered), Arc::clone(&backup_release))),
+        ..ScriptedConnection::successful("backup:49")
+    });
+    let tertiary = Arc::new(ScriptedConnection::successful("tertiary:49"));
+    let mut map = HashMap::new();
+    map.insert(("primary:49".to_owned(), OperationKind::Accounting), primary);
+    map.insert(("backup:49".to_owned(), OperationKind::Accounting), backup);
+    map.insert(("tertiary:49".to_owned(), OperationKind::Accounting), tertiary);
+    let connector = Arc::new(OperationConnector::new(map));
+
+    let limits = RequestLimits::new(1024, 4)
+        .unwrap()
+        .with_request_timeout(Duration::from_secs(6))
+        .unwrap();
+    let policy = RuntimePolicy::new(
+        FailoverStrategy::OrderedSafeRetry,
+        FailoverStrategy::OrderedSafeRetry,
+        OperationPolicies::new(limits, limits, limits),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let manager = Arc::new(
+        UpstreamManager::new_shared_with_proxy_downstream_obfuscation(
+            vec![server("primary"), server("backup"), server("tertiary")],
+            PreparedProxyPolicy::unobfuscated(),
+            policy,
+            connector,
+            RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+            tacacsrs_config::prepare::PrepareOptions::default(),
+        )
+        .unwrap(),
+    );
+    let bridge = UpstreamBridge::new(manager);
+
+    let first_task = tokio::spawn({
+        let bridge = bridge.clone();
+        async move { bridge.execute_accounting_request(accounting()).await }
+    });
+    primary_entered.notified().await;
+    // Primary spends 4s of the 6s request budget before returning ERROR, leaving 2s (< 5s server timeout).
+    tokio::time::advance(Duration::from_secs(4)).await;
+    primary_release.notify_one();
+
+    backup_entered.notified().await;
+    // Backup has 5s server timeout, but caller's 6s total request budget expires after 2s.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(first_task.await.unwrap().is_err());
+
+    // Backup's circuit must still be closed (not blamed for caller's exhausted budget),
+    // so the next request routes to backup rather than skipping to tertiary.
+    let second_task = tokio::spawn({
+        let bridge = bridge.clone();
+        async move { bridge.execute_accounting_request(accounting()).await }
+    });
+    backup_entered.notified().await;
+    backup_release.notify_one();
+    let second = second_task.await.unwrap().unwrap();
+    assert_eq!(second.server, "backup:49");
+}
