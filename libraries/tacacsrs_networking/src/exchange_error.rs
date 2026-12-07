@@ -89,6 +89,12 @@ impl FixedExchangeError {
             .then_some(FailureCategory::Protocol)
     }
 
+    /// Returns whether this error was caused by an elapsed deadline or timer.
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        crate::routed::is_anyhow_timeout(&self.source)
+    }
+
     /// Converts this classified error to its detailed error chain.
     #[must_use]
     pub fn into_error(self) -> anyhow::Error {

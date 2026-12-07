@@ -18,19 +18,17 @@ impl AuthorizationExchange {
     /// # Errors
     /// Returns an error for invalid privilege, arguments, or codec field limits.
     pub fn new(request: AuthorizationRequest) -> anyhow::Result<Self> {
-        crate::privilege::PrivilegeLevel::try_from(request.priv_lvl)?;
-        let arguments = request
-            .args
-            .iter()
-            .map(|argument| crate::operations::AuthorizationArg::parse(argument))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        crate::operations::AuthorizationOperation::validate_service_and_command(
-            arguments
-                .iter()
-                .find(|argument| argument.name == "service")
-                .map(|argument| argument.value.as_str()),
-            arguments.iter().any(|argument| argument.name == "cmd"),
-        )?;
+        let mut service = None;
+        let mut has_cmd = false;
+        for argument in &request.args {
+            let (name, _, value) = crate::operations::AuthorizationArg::split_wire(argument)?;
+            if name == "service" && service.is_none() {
+                service = Some(value);
+            } else if name == "cmd" {
+                has_cmd = true;
+            }
+        }
+        crate::operations::AuthorizationOperation::validate_service_and_command(service, has_cmd)?;
         Self::prepare(request)
     }
 
@@ -82,7 +80,7 @@ mod tests {
     fn exchange_encodes_request_and_decodes_reply() -> anyhow::Result<()> {
         let exchange = AuthorizationExchange::new(AuthorizationRequest {
             authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
-            priv_lvl: 15,
+            priv_lvl: crate::privilege::PrivilegeLevel::MAX,
             authen_type: TacacsAuthenticationType::TacPlusAuthenTypePap,
             authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
             user: "admin".to_owned(),

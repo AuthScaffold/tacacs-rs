@@ -1,14 +1,30 @@
-use std::io::Cursor;
-
 use anyhow::Context;
-use byteorder::{BigEndian, ReadBytesExt};
 
-use crate::enumerations::TacacsAuthenticationContinueFlags;
-use crate::wire_io::{read_bytes, read_string, require_exact_body_length};
-use crate::packet::{Packet, PacketTrait};
 use crate::body::TacacsBodyTrait;
+use crate::enumerations::TacacsAuthenticationContinueFlags;
+use crate::packet::{Packet, PacketTrait};
+use crate::wire_io::WireReader;
 
 const AUTHENTICATION_CONTINUE_MIN_LENGTH: usize = 5;
+
+/// Borrowed, validated view over an authentication `CONTINUE` body without heap allocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AuthenticationContinueWire<'a> {
+    pub user_msg: &'a str,
+    pub data: &'a [u8],
+    pub flags: TacacsAuthenticationContinueFlags,
+}
+
+impl std::fmt::Debug for AuthenticationContinueWire<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AuthenticationContinueWire")
+            .field("user_msg_length", &self.user_msg.len())
+            .field("data_length", &self.data.len())
+            .field("flags", &self.flags)
+            .finish()
+    }
+}
 
 //  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8
 // +----------------+----------------+----------------+----------------+
@@ -27,78 +43,60 @@ pub struct AuthenticationContinue {
 }
 
 impl AuthenticationContinue {
-    /// # Errors
-    /// Returns an error if the packet body is too short or contains invalid fields.
-    pub fn from_packet(packet: &Packet) -> anyhow::Result<Self> {
-        let expected_length = Self::size_from_bytes(packet.body())
-            .context("failed to determine the expected authentication continue length")?;
-        if packet.body().len() < expected_length {
-            anyhow::bail!(
-                "invalid authentication continue body length: expected {expected_length}, actual {}",
-                packet.body().len()
-            );
-        }
-
-        Self::from_bytes(packet.body()).context("invalid TACACS+ authentication continue")
-    }
-
-    fn size_from_bytes(data: &[u8]) -> anyhow::Result<usize> {
-        if data.len() < AUTHENTICATION_CONTINUE_MIN_LENGTH {
-            anyhow::bail!(
-                "authentication continue body is too short for fixed fields: expected at least {}, actual {}",
-                AUTHENTICATION_CONTINUE_MIN_LENGTH,
-                data.len()
-            );
-        }
-
-        let user_msg_len = usize::from(u16::from_be_bytes([data[0], data[1]]));
-        let data_len = usize::from(u16::from_be_bytes([data[2], data[3]]));
-
-        Ok(AUTHENTICATION_CONTINUE_MIN_LENGTH + user_msg_len + data_len)
-    }
-
-    /// Decodes a complete authentication continue body.
+    /// Validates and borrows a complete authentication `CONTINUE` body without heap allocation.
     ///
     /// # Errors
-    /// Returns an error if the body contains an invalid field or its length
-    /// differs from the length declared by its fields.
-    pub fn from_bytes_exact(data: &[u8]) -> anyhow::Result<Self> {
-        require_exact_body_length(data.len(), Self::size_from_bytes(data)?)?;
-        Self::from_bytes(data)
-    }
-
-    /// # Errors
-    /// Returns an error if the data is too short or contains invalid field values.
-    pub fn from_bytes(data: &[u8]) -> anyhow::Result<Self> {
-        let expected_length = Self::size_from_bytes(data)?;
-        if data.len() < expected_length {
+    /// Returns an error if the body length differs from its declared fields or
+    /// any field value is invalid.
+    pub fn validate_wire(data: &[u8]) -> anyhow::Result<AuthenticationContinueWire<'_>> {
+        if data.len() < AUTHENTICATION_CONTINUE_MIN_LENGTH {
             anyhow::bail!(
-                "authentication continue data is too short: expected {expected_length}, actual {}",
+                "invalid authentication continue body length: expected at least {AUTHENTICATION_CONTINUE_MIN_LENGTH}, actual {}",
                 data.len()
             );
         }
-
-        let mut cursor = Cursor::new(data);
-        let user_msg_len = cursor
-            .read_u16::<BigEndian>()
-            .context("failed to read user_msg_len")?;
-        let data_len = cursor
-            .read_u16::<BigEndian>()
-            .context("failed to read data_len")?;
+        let mut reader = WireReader::new(data);
+        let user_msg_len = usize::from(reader.read_u16("failed to read user_msg_len")?);
+        let data_len = usize::from(reader.read_u16("failed to read data_len")?);
         let flags = TacacsAuthenticationContinueFlags::from_bits(
-            cursor
-                .read_u8()
-                .context("failed to read authentication continue flags")?,
+            reader.read_u8("failed to read authentication continue flags")?,
         )
         .context("invalid authentication continue flags")?;
 
-        let user_msg = read_string(&mut cursor, usize::from(user_msg_len))?;
-        let data = read_bytes(&mut cursor, usize::from(data_len))?;
+        let expected = AUTHENTICATION_CONTINUE_MIN_LENGTH + user_msg_len + data_len;
+        reader.ensure_exact_length(expected, "authentication continue")?;
 
-        Ok(Self {
+        let user_msg = reader.read_str(user_msg_len, "failed to read user_msg")?;
+        let payload = reader.read_bytes(data_len, "failed to read data")?;
+        reader.finish("authentication continue")?;
+
+        Ok(AuthenticationContinueWire {
             user_msg,
-            data,
+            data: payload,
             flags,
+        })
+    }
+
+    /// Decodes a complete authentication `CONTINUE` packet body.
+    ///
+    /// # Errors
+    /// Returns an error if the packet body length differs from its declared
+    /// fields or contains invalid values.
+    pub fn from_packet(packet: &Packet) -> anyhow::Result<Self> {
+        Self::from_bytes(packet.body()).context("invalid TACACS+ authentication continue")
+    }
+
+    /// Decodes a complete authentication `CONTINUE` body.
+    ///
+    /// # Errors
+    /// Returns an error if `data` does not match its declared length or
+    /// contains invalid field values.
+    pub fn from_bytes(data: &[u8]) -> anyhow::Result<Self> {
+        let wire = Self::validate_wire(data)?;
+        Ok(Self {
+            user_msg: wire.user_msg.to_owned(),
+            data: wire.data.to_vec(),
+            flags: wire.flags,
         })
     }
 }
@@ -143,7 +141,27 @@ mod tests {
         assert_eq!(decoded, continue_packet);
         let mut trailing = continue_packet.to_bytes().unwrap();
         trailing.push(0);
-        assert!(AuthenticationContinue::from_bytes_exact(&trailing).is_err());
+        assert!(AuthenticationContinue::from_bytes(&trailing).is_err());
+    }
+
+    #[test]
+    fn authentication_continue_wire_debug_redacts_credentials() {
+        let body = AuthenticationContinue {
+            user_msg: "super-secret-passcode".to_owned(),
+            data: b"raw-secret-challenge-bytes".to_vec(),
+            flags: TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT,
+        }
+        .to_bytes()
+        .unwrap();
+        let wire = AuthenticationContinue::validate_wire(&body).unwrap();
+        for formatted in [format!("{wire:?}"), format!("{wire:#?}")] {
+            assert!(!formatted.contains("super-secret-passcode"));
+            assert!(!formatted.contains("raw-secret-challenge-bytes"));
+            assert!(!formatted.contains(&format!("{:?}", b"raw-secret-challenge-bytes")));
+            assert!(formatted.contains("user_msg_length: 21"));
+            assert!(formatted.contains("data_length: 26"));
+            assert!(formatted.contains("TAC_PLUS_CONTINUE_FLAG_ABORT"));
+        }
     }
 
     #[test]
@@ -171,11 +189,11 @@ mod tests {
         .unwrap();
 
         let err = AuthenticationContinue::from_packet(&packet).unwrap_err();
+        let message = format!("{err:#}");
 
         assert!(
-            err.to_string()
-                .contains("invalid authentication continue body length"),
-            "Actual error: {err}"
+            message.contains("invalid authentication continue body length"),
+            "Actual error: {message}"
         );
     }
 

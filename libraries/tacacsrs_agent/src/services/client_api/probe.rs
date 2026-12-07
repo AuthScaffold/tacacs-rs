@@ -113,7 +113,7 @@ fn watchdog_request() -> AccountingRequest {
     AccountingRequest {
         flags: TacacsAccountingFlags::WATCHDOG,
         authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodNotSet,
-        priv_lvl: 0,
+        priv_lvl: tacacsrs_protocol::privilege::PrivilegeLevel::MIN,
         authen_type: TacacsAuthenticationType::TacPlusAuthenTypeNotSet,
         authen_service: TacacsAuthenticationService::TacPlusAuthenSvcNone,
         user: "tacacsrs-agent".to_owned(),

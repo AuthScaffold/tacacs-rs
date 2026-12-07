@@ -74,7 +74,7 @@ fn request_packet_with_minor(
 fn start(user: &str, authen_type: TacacsAuthenticationType, data: &[u8]) -> AuthenticationStart {
     AuthenticationStart {
         action: TacacsAuthenticationAction::TacPlusAuthenLogin,
-        priv_lvl: 1,
+        priv_lvl: tacacsrs_protocol::privilege::PrivilegeLevel::USER,
         authen_type,
         authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
         user: user.to_owned(),

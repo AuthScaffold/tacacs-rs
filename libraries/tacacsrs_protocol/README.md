@@ -31,6 +31,7 @@ response attributes.
 | `body` | The `TacacsBodyTrait` wire-serialization seam for message bodies |
 | `exchange` | Fixed accounting, PAP, and authorization exchanges without I/O |
 | `conversation` | Session identity, request/reply sequencing, and exhaustion |
+| `proxy_session` | Zero-allocation RFC 8907 proxy request/reply validation and continuation state |
 | `operations` | Shared logical requests, responses, wire conversion, and unchanged-command authorization decisions |
 | `failure` | Failure facts and the structured `ServiceError` for failed operations |
 | `privilege` | Privilege levels limited to 0 through 15 |

@@ -1,19 +1,32 @@
-use std::io::Cursor;
-
 use anyhow::Context;
-use byteorder::{BigEndian, ReadBytesExt};
 use num_enum::TryFromPrimitive;
 
-use crate::enumerations::TacacsAuthorizationStatus;
-use crate::wire_io::{read_string, require_exact_body_length};
-use crate::packet::{Packet, PacketTrait};
 use crate::body::TacacsBodyTrait;
+use crate::enumerations::TacacsAuthorizationStatus;
+use crate::packet::{Packet, PacketTrait};
+use crate::wire_io::{WireArgIter, WireReader};
 
 const AUTHORIZATION_REPLY_MIN_LENGTH: usize = 6;
-const AUTHORIZATION_REPLY_ARG_SIZE_OFFSET: usize = 6;
 
 /// The byte offset of the status field within an authorization reply body.
 pub const AUTHORIZATION_REPLY_STATUS_OFFSET: usize = 0;
+
+/// Borrowed, validated view over an authorization `REPLY` body without heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthorizationReplyWire<'a> {
+    pub status: TacacsAuthorizationStatus,
+    pub server_msg: &'a str,
+    pub data: &'a str,
+    arg_lengths: &'a [u8],
+    args_payload: &'a [u8],
+}
+
+impl<'a> AuthorizationReplyWire<'a> {
+    /// Returns a zero-allocation iterator over the validated UTF-8 arguments.
+    pub fn args(&self) -> impl ExactSizeIterator<Item = &'a str> {
+        WireArgIter::new(self.arg_lengths, self.args_payload)
+    }
+}
 
 //  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8
 // +----------------+----------------+----------------+----------------+
@@ -53,87 +66,69 @@ impl AuthorizationReply {
         data.get(AUTHORIZATION_REPLY_STATUS_OFFSET).copied()
     }
 
-    fn size_from_bytes(data: &[u8]) -> anyhow::Result<usize> {
-        if data.len() < AUTHORIZATION_REPLY_MIN_LENGTH {
-            anyhow::bail!(
-                "authorization reply body is too short for fixed fields: expected at least {}, actual {}",
-                AUTHORIZATION_REPLY_MIN_LENGTH,
-                data.len()
-            );
-        }
-
-        let arg_cnt = data[1] as usize;
-        let arg_sizes_end = AUTHORIZATION_REPLY_ARG_SIZE_OFFSET + arg_cnt;
-        if data.len() < arg_sizes_end {
-            anyhow::bail!(
-                "authorization reply body is too short for argument length fields: expected at least {arg_sizes_end}, actual {}",
-                data.len()
-            );
-        }
-
-        let msg_len = usize::from(u16::from_be_bytes([data[2], data[3]]));
-        let data_len = usize::from(u16::from_be_bytes([data[4], data[5]]));
-        let arg_lengths = data[AUTHORIZATION_REPLY_ARG_SIZE_OFFSET..arg_sizes_end]
-            .iter()
-            .map(|length| usize::from(*length))
-            .sum::<usize>();
-
-        Ok(AUTHORIZATION_REPLY_MIN_LENGTH + arg_cnt + msg_len + data_len + arg_lengths)
-    }
-
-    /// Decodes a complete authorization reply body.
+    /// Validates and borrows a complete authorization `REPLY` body without heap allocation.
     ///
     /// # Errors
-    /// Returns an error if the body contains an invalid field or its length
-    /// differs from the length declared by its fields.
-    pub fn from_bytes_exact(data: &[u8]) -> anyhow::Result<Self> {
-        require_exact_body_length(data.len(), Self::size_from_bytes(data)?)?;
-        Self::from_bytes(data)
-    }
-
-    /// # Errors
-    /// Returns an error if the data is too short or contains invalid field values.
-    pub fn from_bytes(data: &[u8]) -> anyhow::Result<Self> {
-        let expected_length = Self::size_from_bytes(data)?;
-        if data.len() < expected_length {
+    /// Returns an error if the body length differs from its declared fields or
+    /// any field value is invalid.
+    pub fn validate_wire(data: &[u8]) -> anyhow::Result<AuthorizationReplyWire<'_>> {
+        if data.len() < AUTHORIZATION_REPLY_MIN_LENGTH {
             anyhow::bail!(
-                "authorization reply data is too short: expected {expected_length}, actual {}",
+                "invalid authorization reply body length: expected at least {AUTHORIZATION_REPLY_MIN_LENGTH}, actual {}",
                 data.len()
             );
         }
-
-        let mut cursor = Cursor::new(data);
+        let mut reader = WireReader::new(data);
         let status = TacacsAuthorizationStatus::try_from_primitive(
-            cursor
-                .read_u8()
-                .context("failed to read authorization status")?,
+            reader.read_u8("failed to read authorization status")?,
         )
         .context("invalid authorization status")?;
-        let arg_cnt = cursor.read_u8().context("failed to read arg_cnt")?;
-        let msg_len = cursor
-            .read_u16::<BigEndian>()
-            .context("failed to read msg_len")?;
-        let data_len = cursor
-            .read_u16::<BigEndian>()
-            .context("failed to read data_len")?;
+        let arg_cnt = usize::from(reader.read_u8("failed to read arg_cnt")?);
+        let msg_len = usize::from(reader.read_u16("failed to read msg_len")?);
+        let data_len = usize::from(reader.read_u16("failed to read data_len")?);
 
-        let mut arg_sizes = Vec::with_capacity(usize::from(arg_cnt));
-        for _ in 0..arg_cnt {
-            arg_sizes.push(cursor.read_u8().context("failed to read argument length")?);
+        let arg_lengths = reader.read_bytes(
+            arg_cnt,
+            "authorization reply body is too short for argument length fields",
+        )?;
+        let args_total_len: usize = arg_lengths.iter().map(|&len| usize::from(len)).sum();
+        let expected =
+            AUTHORIZATION_REPLY_MIN_LENGTH + arg_cnt + msg_len + data_len + args_total_len;
+        reader.ensure_exact_length(expected, "authorization reply")?;
+
+        let server_msg = reader.read_str(msg_len, "failed to read server_msg")?;
+        let data_str = reader.read_str(data_len, "failed to read data")?;
+        let args_payload = reader.read_bytes(args_total_len, "failed to read args")?;
+        reader.finish("authorization reply")?;
+
+        let mut arg_reader = WireReader::new(args_payload);
+        for &arg_len in arg_lengths {
+            arg_reader
+                .read_str(usize::from(arg_len), "failed to read authorization reply argument")?;
         }
+        arg_reader.finish("authorization reply arguments")?;
 
-        let server_msg = read_string(&mut cursor, usize::from(msg_len))?;
-        let data = read_string(&mut cursor, usize::from(data_len))?;
-        let mut args = Vec::with_capacity(arg_sizes.len());
-        for arg_size in arg_sizes {
-            args.push(read_string(&mut cursor, usize::from(arg_size))?);
-        }
-
-        Ok(Self {
+        Ok(AuthorizationReplyWire {
             status,
             server_msg,
-            data,
-            args,
+            data: data_str,
+            arg_lengths,
+            args_payload,
+        })
+    }
+
+    /// Decodes a complete authorization `REPLY` body.
+    ///
+    /// # Errors
+    /// Returns an error if `data` does not match its declared length or
+    /// contains invalid field values.
+    pub fn from_bytes(data: &[u8]) -> anyhow::Result<Self> {
+        let wire = Self::validate_wire(data)?;
+        Ok(Self {
+            status: wire.status,
+            server_msg: wire.server_msg.to_owned(),
+            data: wire.data.to_owned(),
+            args: wire.args().map(str::to_owned).collect(),
         })
     }
 }

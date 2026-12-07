@@ -1,12 +1,11 @@
-use std::io::Cursor;
-use byteorder::{BigEndian, ReadBytesExt};
-use num_enum::TryFromPrimitive;
-use crate::constants::TACACS_ACCOUNTING_REPLY_MIN_LENGTH;
-use crate::wire_io::{read_string, require_exact_body_length};
-use crate::body::TacacsBodyTrait;
-use crate::packet::{Packet, PacketTrait};
 use anyhow::Context;
+use num_enum::TryFromPrimitive;
+
+use crate::body::TacacsBodyTrait;
+use crate::constants::TACACS_ACCOUNTING_REPLY_MIN_LENGTH;
 use crate::enumerations::TacacsAccountingStatus;
+use crate::packet::{Packet, PacketTrait};
+use crate::wire_io::WireReader;
 
 // 1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8
 // +----------------+----------------+----------------+----------------+
@@ -19,6 +18,14 @@ use crate::enumerations::TacacsAccountingStatus;
 
 /// The byte offset of the status field within an accounting reply body.
 pub const ACCOUNTING_REPLY_STATUS_OFFSET: usize = 4;
+
+/// Borrowed, validated view over an accounting `REPLY` body without heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountingReplyWire<'a> {
+    pub status: TacacsAccountingStatus,
+    pub server_msg: &'a str,
+    pub data: &'a str,
+}
 
 #[derive(Debug)]
 pub struct AccountingReply {
@@ -38,89 +45,59 @@ impl AccountingReply {
         bytes.get(ACCOUNTING_REPLY_STATUS_OFFSET).copied()
     }
 
-    /// # Errors
-    /// Returns an error if the packet body is too short or contains invalid fields.
-    pub fn from_packet(packet: &Packet) -> Result<Self, anyhow::Error> {
-        let expected_length = Self::size_from_bytes(packet.body())
-            .with_context(|| "failed to determine the expected accounting reply length")?;
-        if packet.body().len() < expected_length {
-            return Err(anyhow::Error::msg(format!(
-                "invalid accounting reply body length: expected {}, actual {}",
-                expected_length,
-                packet.body().len()
-            )));
-        }
-
-        match Self::from_bytes(packet.body()).with_context(|| "invalid TACACS+ accounting reply") {
-            Ok(reply) => Ok(reply),
-            Err(err) => Err(err),
-        }
-    }
-
-    fn size_from_bytes(data: &[u8]) -> Result<usize, anyhow::Error> {
-        let mut cursor = Cursor::new(data);
-
-        let server_msg_len = {
-            let len = cursor
-                .read_u16::<BigEndian>()
-                .with_context(|| "failed to read server_msg_len")?;
-            len as usize
-        };
-
-        let data_len = {
-            let len = cursor
-                .read_u16::<BigEndian>()
-                .with_context(|| "failed to read data_len")?;
-            len as usize
-        };
-
-        Ok(TACACS_ACCOUNTING_REPLY_MIN_LENGTH + server_msg_len + data_len)
-    }
-
-    /// Decodes a complete accounting reply body.
+    /// Validates and borrows a complete accounting `REPLY` body without heap allocation.
     ///
     /// # Errors
-    /// Returns an error if the body contains an invalid field or its length
-    /// differs from the length declared by its fields.
-    pub fn from_bytes_exact(bytes: &[u8]) -> anyhow::Result<Self> {
-        require_exact_body_length(bytes.len(), Self::size_from_bytes(bytes)?)?;
-        Self::from_bytes(bytes)
-    }
+    /// Returns an error if the body length differs from its declared fields or
+    /// any field value is invalid.
+    pub fn validate_wire(bytes: &[u8]) -> anyhow::Result<AccountingReplyWire<'_>> {
+        if bytes.len() < TACACS_ACCOUNTING_REPLY_MIN_LENGTH {
+            anyhow::bail!(
+                "invalid accounting reply body length: expected at least {TACACS_ACCOUNTING_REPLY_MIN_LENGTH}, actual {}",
+                bytes.len()
+            );
+        }
+        let mut reader = WireReader::new(bytes);
+        let server_msg_len = usize::from(reader.read_u16("failed to read server_msg_len")?);
+        let data_len = usize::from(reader.read_u16("failed to read data_len")?);
+        let status =
+            TacacsAccountingStatus::try_from_primitive(reader.read_u8("failed to read status")?)
+                .context("invalid accounting status")?;
 
-    /// # Errors
-    /// Returns an error if the data is too short or contains invalid field values.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, anyhow::Error> {
-        let mut cursor = Cursor::new(bytes);
+        let expected = TACACS_ACCOUNTING_REPLY_MIN_LENGTH + server_msg_len + data_len;
+        reader.ensure_exact_length(expected, "accounting reply")?;
 
-        let server_msg_len = {
-            let len = cursor
-                .read_u16::<BigEndian>()
-                .with_context(|| "failed to read server_msg_len")?;
-            len as usize
-        };
+        let server_msg = reader.read_str(server_msg_len, "failed to read server_msg")?;
+        let data = reader.read_str(data_len, "failed to read data")?;
+        reader.finish("accounting reply")?;
 
-        let data_len = {
-            let len = cursor
-                .read_u16::<BigEndian>()
-                .with_context(|| "failed to read data_len")?;
-            len as usize
-        };
-
-        let status = {
-            let status = cursor.read_u8().with_context(|| "failed to read status")?;
-            TacacsAccountingStatus::try_from_primitive(status)
-                .with_context(|| "invalid accounting status")?
-        };
-
-        let server_msg = read_string(&mut cursor, server_msg_len)
-            .with_context(|| "failed to read server_msg")?;
-
-        let data = read_string(&mut cursor, data_len).with_context(|| "failed to read data")?;
-
-        Ok(Self {
+        Ok(AccountingReplyWire {
             status,
             server_msg,
             data,
+        })
+    }
+
+    /// Decodes a complete accounting `REPLY` packet body.
+    ///
+    /// # Errors
+    /// Returns an error if the packet body length differs from its declared
+    /// fields or contains invalid values.
+    pub fn from_packet(packet: &Packet) -> Result<Self, anyhow::Error> {
+        Self::from_bytes(packet.body()).context("invalid TACACS+ accounting reply")
+    }
+
+    /// Decodes a complete accounting `REPLY` body.
+    ///
+    /// # Errors
+    /// Returns an error if `bytes` does not match its declared length or
+    /// contains invalid field values.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, anyhow::Error> {
+        let wire = Self::validate_wire(bytes)?;
+        Ok(Self {
+            status: wire.status,
+            server_msg: wire.server_msg.to_owned(),
+            data: wire.data.to_owned(),
         })
     }
 }
@@ -209,7 +186,12 @@ pub mod tests {
         assert!(reply.is_err());
 
         let error = reply.unwrap_err();
-        assert!(error.to_string().contains("failed to read data"), "Actual error: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid accounting reply body length"),
+            "Actual error: {error}"
+        );
     }
 
     #[test]
@@ -221,11 +203,10 @@ pub mod tests {
     }
 
     #[test]
-    fn test_reply_size_from_bytes() {
-        let bytes = generate_accounting_reply_data();
-        let size = AccountingReply::size_from_bytes(&bytes).unwrap();
-
-        assert_eq!(size, bytes.len());
+    fn test_reply_rejects_trailing_bytes() {
+        let mut bytes = generate_accounting_reply_data();
+        bytes.push(0);
+        assert!(AccountingReply::from_bytes(&bytes).is_err());
     }
 
     #[test]
@@ -274,9 +255,7 @@ pub mod tests {
         let reply = AccountingReply::from_packet(&packet);
 
         assert!(reply.is_err());
-        assert!(reply
-            .unwrap_err()
-            .to_string()
-            .contains("invalid accounting reply body length"));
+        let message = format!("{:#}", reply.unwrap_err());
+        assert!(message.contains("invalid accounting reply body length"));
     }
 }

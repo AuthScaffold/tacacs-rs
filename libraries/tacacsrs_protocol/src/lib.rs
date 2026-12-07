@@ -13,5 +13,6 @@ pub mod operations;
 pub mod failure;
 pub mod conversation;
 pub mod privilege;
+pub mod proxy_session;
 mod wire_io;
 mod obfuscation;

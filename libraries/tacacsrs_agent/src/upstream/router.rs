@@ -57,11 +57,20 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
         self.lease.reserve(body_length)
     }
 
-    pub(crate) async fn admit_reserved(
+    pub(crate) async fn admit_reserved_at(
         &self,
         reservation: tacacsrs_networking::admission::AdmissionReservation,
+        deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AdmissionPermit, AdmissionError> {
-        self.lease.admit_reserved(reservation).await
+        self.lease.admit_reserved_at(reservation, deadline).await
+    }
+
+    pub(crate) fn budget(&self) -> tacacsrs_networking::ExecutionBudget {
+        self.lease.budget()
+    }
+
+    pub(crate) fn initial_turn(&self) -> tacacsrs_networking::ActiveTurn {
+        self.lease.initial_turn()
     }
 
     pub(crate) fn deadline(&self) -> tacacsrs_networking::RequestDeadline {
@@ -72,11 +81,12 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
         self.lease.prompt_idle_timeout()
     }
 
-    pub(crate) fn resume_deadline(
+    pub(crate) fn attempt_server_deadline(
         &self,
-        remaining: std::time::Duration,
+        attempt_index: usize,
+        bound: &BoundServer<Connector>,
     ) -> tacacsrs_networking::RequestDeadline {
-        self.lease.resume_deadline(remaining)
+        self.lease.attempt_server_deadline(attempt_index, bound)
     }
 
     pub(crate) fn failover_plan(&self) -> FailoverPlan {
@@ -110,12 +120,12 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
         self.lease.admit(body_length).await
     }
 
-    pub(crate) async fn admit_with_deadline(
+    pub(crate) async fn admit_at(
         &self,
         body_length: usize,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AdmissionPermit, AdmissionError> {
-        self.lease.admit_with_deadline(body_length, deadline).await
+        self.lease.admit_at(body_length, deadline).await
     }
 }
 

@@ -2471,7 +2471,6 @@ version = "0.0.0-dev"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
- "byteorder",
  "md-5",
  "num_enum",
  "tacacsrs-secrets",

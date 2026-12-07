@@ -845,7 +845,7 @@ async fn client_api_serves_upstreams_and_reports_listening_while_proxy_waits_for
                 flags: tacacsrs_protocol::enumerations::TacacsAccountingFlags::WATCHDOG,
                 authen_method:
                     tacacsrs_protocol::enumerations::TacacsAuthenticationMethod::TacPlusAuthenMethodNotSet,
-                priv_lvl: 0,
+                priv_lvl: tacacsrs_protocol::privilege::PrivilegeLevel::MIN,
                 authen_type:
                     tacacsrs_protocol::enumerations::TacacsAuthenticationType::TacPlusAuthenTypeNotSet,
                 authen_service:

@@ -92,6 +92,42 @@ impl AuthorizationArg {
         Ok(())
     }
 
+    /// Splits and validates a raw TACACS+ argument-value string without heap allocation.
+    ///
+    /// Returns `(name, mandatory, value)` where `mandatory` is `true` for `=` and
+    /// `false` for `*`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the string has no separator or an empty name.
+    pub fn split_wire(raw: &str) -> anyhow::Result<(&str, bool, &str)> {
+        let eq_pos = raw.find('=');
+        let ast_pos = raw.find('*');
+        let (sep_pos, mandatory) = match (eq_pos, ast_pos) {
+            (Some(e), Some(a)) if e < a => (e, true),
+            (Some(_), Some(a)) => (a, false),
+            (Some(e), None) => (e, true),
+            (None, Some(a)) => (a, false),
+            (None, None) => {
+                anyhow::bail!("authorization argument has no separator ('=' or '*')")
+            }
+        };
+        let name = &raw[..sep_pos];
+        if name.is_empty() {
+            anyhow::bail!("authorization argument has an empty name");
+        }
+        Ok((name, mandatory, &raw[sep_pos + 1..]))
+    }
+
+    /// Validates a raw TACACS+ argument-value string on the wire without allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the string has no separator or an empty name.
+    pub fn validate_wire(raw: &str) -> anyhow::Result<()> {
+        Self::split_wire(raw).map(|_| ())
+    }
+
     /// Parses a raw TACACS+ argument-value string into an [`AuthorizationArg`].
     ///
     /// The separator is the first `=` or `*` found in the string. If both are
@@ -102,29 +138,12 @@ impl AuthorizationArg {
     ///
     /// Returns an error if the string contains neither `=` nor `*`.
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
-        let eq_pos = raw.find('=');
-        let ast_pos = raw.find('*');
-        let (sep_pos, mandatory) = match (eq_pos, ast_pos) {
-            (Some(e), Some(a)) => {
-                if e < a {
-                    (e, true)
-                } else {
-                    (a, false)
-                }
-            }
-            (Some(e), None) => (e, true),
-            (None, Some(a)) => (a, false),
-            (None, None) => {
-                anyhow::bail!("authorization argument {raw:?} has no separator ('=' or '*')")
-            }
-        };
-        let arg = Self {
-            name: raw[..sep_pos].to_owned(),
+        let (name, mandatory, value) = Self::split_wire(raw)?;
+        Ok(Self {
+            name: name.to_owned(),
             mandatory,
-            value: raw[sep_pos + 1..].to_owned(),
-        };
-        arg.validate()?;
-        Ok(arg)
+            value: value.to_owned(),
+        })
     }
 }
 
@@ -399,6 +418,26 @@ mod tests {
 
         let optional_error = AuthorizationArg::parse("*ssh").unwrap_err();
         assert!(optional_error.to_string().contains("empty name"));
+    }
+
+    #[test]
+    fn test_wire_argument_errors_omit_raw_values() {
+        for secret_input in [
+            "missing-sep-secret-sentinel",
+            "=empty-name-secret-sentinel",
+            "*opt-empty-secret-sentinel",
+        ] {
+            let split_err = AuthorizationArg::split_wire(secret_input).unwrap_err();
+            let validate_err = AuthorizationArg::validate_wire(secret_input).unwrap_err();
+            let parse_err = AuthorizationArg::parse(secret_input).unwrap_err();
+            for err in [split_err, validate_err, parse_err] {
+                let rendered = format!("{err} | {err:#} | {err:?}");
+                assert!(
+                    !rendered.contains("secret-sentinel"),
+                    "diagnostic leaked raw argument value: {rendered}"
+                );
+            }
+        }
     }
 
     #[test]

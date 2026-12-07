@@ -59,7 +59,10 @@ mod lifecycle;
 mod operation;
 
 pub use catalog::Endpoint;
-pub use binding::{BoundEndpoint, FailureObservation};
+pub use binding::{
+    BoundEndpoint, ExchangeFailure, FailureObservation, classify_anyhow_exchange_error,
+    is_anyhow_timeout,
+};
 pub use client::RoutedClient;
 pub use connector::{EndpointConnector, NativeConnector};
 pub use operation::OperationKind;

@@ -48,7 +48,8 @@ impl ClientSession {
     }
 
     pub(crate) fn record_terminal_reply(&self, reply: &Packet) {
-        if crate::statistics::reply_classification(reply).is_some_and(|(_, terminal)| terminal)
+        if crate::statistics::reply_classification(reply)
+            .is_some_and(tacacsrs_protocol::proxy_session::ReplyClassification::is_terminal)
             && !self.counted.swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             if let Some(counters) = &self.counters {
