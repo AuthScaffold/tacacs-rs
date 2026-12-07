@@ -173,6 +173,7 @@ Each canonical runtime policy leaf maps to a `TACACSD_POLICY_` variable. To form
 | `TACACSD_POLICY_MAX_UPSTREAM_PACKETS_PER_SECOND` | `512` |
 | `TACACSD_POLICY_MAX_PACKET_BODY_LENGTH` | `65536` |
 | `TACACSD_POLICY_MAX_PROXY_SESSIONS_PER_CONNECTION` | `64` |
+| `TACACSD_POLICY_PROXY_FRAME_READ_TIMEOUT_SECONDS` | `15` |
 | `TACACSD_POLICY_CLIENT_API_FAILOVER_STRATEGY` | `deferred-failover` |
 | `TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY` | `deferred-failover` |
 | `TACACSD_POLICY_CONNECT_PREFLIGHT` | `disabled` |
@@ -184,11 +185,12 @@ The failover strategies accept `deferred-failover` or `ordered-safe-retry`. With
 
 For a raw proxy deployment that needs same-request failover across its ordered upstreams, set `TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY=ordered-safe-retry` in the daemon's environment. This setting applies to the raw proxy. It does not change the Client API strategy or allow replay after uncertain delivery, such as a connection closing before the proxy receives an accounting reply.
 
-Connect preflight accepts `disabled` or `accounting-watchdog`. The `TACACSD_POLICY_AUTHENTICATION_`, `TACACSD_POLICY_AUTHORIZATION_`, and `TACACSD_POLICY_ACCOUNTING_` families each accept four suffixes:
+Connect preflight accepts `disabled` or `accounting-watchdog`. The `TACACSD_POLICY_AUTHENTICATION_`, `TACACSD_POLICY_AUTHORIZATION_`, and `TACACSD_POLICY_ACCOUNTING_` families accept these suffixes (`PROMPT_IDLE_TIMEOUT_SECONDS` applies to authentication only):
 
 | Suffix | Authentication default | Authorization default | Accounting default |
 | --- | --- | --- | --- |
 | `REQUEST_TIMEOUT_SECONDS` | `30` | `30` | `30` |
+| `PROMPT_IDLE_TIMEOUT_SECONDS` | `120` | — | — |
 | `MAX_BODY_LENGTH` | `4096` | `16384` | `16384` |
 | `MAX_IN_FLIGHT_REQUESTS` | `64` | `64` | `64` |
 | `MAX_PACKETS_PER_SECOND` | `128` | `256` | `512` |

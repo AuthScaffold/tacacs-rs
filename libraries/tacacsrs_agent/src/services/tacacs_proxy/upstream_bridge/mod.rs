@@ -635,6 +635,20 @@ mod tests {
             request.1
         }
 
+        fn resume_deadline(
+            &self,
+            _request: &Self::Request,
+            remaining: Duration,
+        ) -> tacacsrs_networking::RequestDeadline {
+            tacacsrs_networking::RequestDeadline::after(remaining).unwrap_or_else(|_| {
+                tacacsrs_networking::RequestDeadline::at(tokio::time::Instant::now())
+            })
+        }
+
+        fn prompt_idle_timeout(&self, _request: &Self::Request) -> Duration {
+            Duration::from_secs(120)
+        }
+
         async fn open_conversation(
             &self,
             _request: &Self::Request,
@@ -663,11 +677,15 @@ mod tests {
 
         async fn admit_continuation(
             &self,
-            request: &Self::Request,
-            body_length: usize,
+            _request: &Self::Request,
+            _body_length: usize,
+            deadline: tacacsrs_networking::RequestDeadline,
         ) -> Result<Option<AdmissionPermit>, AdmissionError> {
-            let reservation = self.reserve(request, body_length)?;
-            self.admit(request, reservation).await
+            let reservation = self
+                .admission
+                .reserve(deadline)
+                .map_err(|_| AdmissionError::Full)?;
+            self.admit(_request, reservation).await
         }
 
         fn failover_plan(&self, request: &Self::Request) -> FailoverPlan {
@@ -1136,6 +1154,8 @@ mod tests {
                     OperationPolicies::new(limits, limits, limits),
                     Duration::from_secs(30),
                 )
+                .unwrap()
+                .with_authentication_prompt_idle_timeout(duration)
                 .unwrap()
             };
             manager.reload_runtime_policy(policy(Duration::from_millis(500)));
@@ -2485,6 +2505,18 @@ mod tests {
                 request.deadline()
             }
 
+            fn resume_deadline(
+                &self,
+                request: &Self::Request,
+                remaining: Duration,
+            ) -> tacacsrs_networking::RequestDeadline {
+                request.resume_deadline(remaining)
+            }
+
+            fn prompt_idle_timeout(&self, request: &Self::Request) -> Duration {
+                request.prompt_idle_timeout()
+            }
+
             fn reserve(
                 &self,
                 request: &Self::Request,
@@ -2516,8 +2548,12 @@ mod tests {
                 &self,
                 request: &Self::Request,
                 body_length: usize,
+                deadline: tacacsrs_networking::RequestDeadline,
             ) -> Result<Option<AdmissionPermit>, AdmissionError> {
-                request.admit(body_length).await.map(Some)
+                request
+                    .admit_with_deadline(body_length, deadline)
+                    .await
+                    .map(Some)
             }
 
             fn failover_plan(&self, request: &Self::Request) -> FailoverPlan {
@@ -3212,7 +3248,7 @@ mod tests {
         use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
         use crate::upstream::NetworkUpstreamConnector;
 
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut primary_cfg = native_server(&primary);
@@ -3227,7 +3263,7 @@ mod tests {
             ));
             let limits = RequestLimits::new(1024, 4)
                 .unwrap()
-                .with_request_timeout(Duration::from_millis(250))
+                .with_request_timeout(Duration::from_millis(800))
                 .unwrap();
             manager.reload_runtime_policy(
                 RuntimePolicy::new(
@@ -3236,6 +3272,8 @@ mod tests {
                     OperationPolicies::new(limits, limits, limits),
                     Duration::from_secs(30),
                 )
+                .unwrap()
+                .with_authentication_prompt_idle_timeout(Duration::from_secs(5))
                 .unwrap(),
             );
             let provider = Arc::new(UpstreamConversationProvider::new(OperationRouter::new(
@@ -3263,6 +3301,8 @@ mod tests {
             .await;
             let (mut primary_peer, _) = primary.accept().await.unwrap();
             let first = read_packet(&mut primary_peer).await;
+            // Consume ~450 ms of the 800 ms active budget on START, leaving ~350 ms active budget.
+            tokio::time::sleep(Duration::from_millis(450)).await;
             write_packet(
                 &mut primary_peer,
                 &raw_packet(
@@ -3280,8 +3320,10 @@ mod tests {
             .await;
             let _prompt = read_packet(&mut client_stream).await;
 
-            // Stall nearly the entire 250 ms session budget at GETPASS, leaving ~15 ms.
-            tokio::time::sleep(Duration::from_millis(235)).await;
+            // Wait 500 ms at GETPASS (450 ms + 500 ms = 950 ms > 800 ms active budget),
+            // proving prompt idle wait uses prompt-idle-timeout-seconds instead of consuming
+            // the 800 ms active request budget.
+            tokio::time::sleep(Duration::from_millis(500)).await;
             write_packet(
                 &mut client_stream,
                 &test_packet_with_sequence(
@@ -3294,9 +3336,8 @@ mod tests {
             )
             .await;
             let _continued = read_packet(&mut primary_peer).await;
-            // Healthy server takes a normal 40 ms RTT, cut off by the caller's 250 ms session deadline.
-            tokio::time::sleep(Duration::from_millis(40)).await;
 
+            // Hold primary_peer past the ~350 ms remaining active budget (well below 5 s server timeout).
             let expired = read_packet(&mut client_stream).await;
             assert_eq!(expired.header().session_id, 1);
             assert!(reply_action::is_error_reply(&expired).unwrap());
@@ -3323,5 +3364,204 @@ mod tests {
         })
         .await
         .expect("stalled continuation scenario must complete");
+    }
+
+    #[tokio::test]
+    async fn split_header_and_body_frame_survives_preemption_past_server_timeout() {
+        use crate::EnabledServices;
+        use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
+        use crate::upstream::NetworkUpstreamConnector;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut primary_cfg = native_server(&primary);
+            primary_cfg.timeout = 1;
+            primary_cfg.single_connection = true;
+            let manager = Arc::new(UpstreamManager::new(
+                vec![primary_cfg],
+                NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default())
+                    .erased(),
+                Duration::from_secs(30),
+                RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+            ));
+            assert_eq!(
+                manager.proxy_transport_settings().read_timeout(),
+                Duration::from_secs(15),
+                "default proxy frame read timeout must allow 15 s header/body preemption"
+            );
+            manager.reload_runtime_policy(
+                RuntimePolicy::default()
+                    .with_proxy_frame_read_timeout(Duration::from_secs(3))
+                    .unwrap(),
+            );
+            assert_eq!(manager.proxy_transport_settings().read_timeout(), Duration::from_secs(3));
+
+            let bridge = UpstreamBridge::new(Arc::clone(&manager));
+            let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
+            let bridge_task =
+                tokio::spawn(
+                    async move { bridge.handle_connection(proxy_stream, "peer".into()).await },
+                );
+
+            let start_bytes = test_packet_with_sequence(
+                TacacsType::TacPlusAuthentication,
+                0x42,
+                1,
+                TacacsFlags::empty(),
+                b"start".to_vec(),
+            )
+            .to_bytes();
+            // Send 12-byte header, pause 1.2 s (> 1 s server timeout, < 3 s frame timeout), then body.
+            client_stream.write_all(&start_bytes[..12]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            client_stream.write_all(&start_bytes[12..]).await.unwrap();
+
+            let (mut primary_peer, _) = primary.accept().await.unwrap();
+            let first = read_packet(&mut primary_peer).await;
+            write_packet(
+                &mut primary_peer,
+                &raw_packet(
+                    TacacsType::TacPlusAuthentication,
+                    TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    first.header().session_id,
+                    2,
+                    TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
+                        | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                    authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusPass),
+                ),
+            )
+            .await;
+            let reply = read_packet(&mut client_stream).await;
+            assert_eq!(reply.header().session_id, 0x42);
+            assert_eq!(
+                AuthenticationReply::status_from_packet(&reply),
+                Some(TacacsAuthenticationStatus::TacPlusAuthenStatusPass as u8)
+            );
+            bridge_task.await.unwrap().unwrap();
+        })
+        .await
+        .expect("split header/body frame must survive scheduler preemption");
+    }
+
+    #[tokio::test]
+    async fn continuation_error_at_prompt_idle_boundary_preserves_healthy_upstream_circuit() {
+        use crate::EnabledServices;
+        use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
+        use crate::upstream::NetworkUpstreamConnector;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut primary_cfg = native_server(&primary);
+            primary_cfg.timeout = 5;
+            primary_cfg.single_connection = true;
+            let manager = Arc::new(UpstreamManager::new(
+                vec![primary_cfg, native_server(&backup)],
+                NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default())
+                    .erased(),
+                Duration::from_secs(30),
+                RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+            ));
+            manager.reload_runtime_policy(
+                RuntimePolicy::new(
+                    FailoverStrategy::OrderedSafeRetry,
+                    FailoverStrategy::OrderedSafeRetry,
+                    OperationPolicies::default(),
+                    Duration::from_secs(30),
+                )
+                .unwrap()
+                .with_authentication_prompt_idle_timeout(Duration::from_millis(600))
+                .unwrap(),
+            );
+            let provider = Arc::new(UpstreamConversationProvider::new(OperationRouter::new(
+                manager,
+                PolicyService::TacacsProxy,
+            )));
+
+            let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
+            let proxy = tokio::spawn(proxy_multiplexed_connection(
+                proxy_stream,
+                Duration::from_secs(5),
+                None,
+                Arc::clone(&provider),
+            ));
+            write_packet(
+                &mut client_stream,
+                &test_packet_with_sequence(
+                    TacacsType::TacPlusAuthentication,
+                    0x77,
+                    1,
+                    TacacsFlags::empty(),
+                    b"start".to_vec(),
+                ),
+            )
+            .await;
+            let (mut primary_peer, _) = primary.accept().await.unwrap();
+            let first = read_packet(&mut primary_peer).await;
+            // Upstream replies after 350 ms; proxy starts its 600 ms prompt timer upon delivery (~950 ms).
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            write_packet(
+                &mut primary_peer,
+                &raw_packet(
+                    TacacsType::TacPlusAuthentication,
+                    TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    first.header().session_id,
+                    2,
+                    TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
+                        | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                    authentication_reply_body(
+                        TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass,
+                    ),
+                ),
+            )
+            .await;
+            let _prompt = read_packet(&mut client_stream).await;
+
+            // Client waits 300 ms (still 300 ms before proxy's 600 ms prompt deadline,
+            // while >= 600 ms since START was sent so upstream's own 600 ms idle timer expired).
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            write_packet(
+                &mut client_stream,
+                &test_packet_with_sequence(
+                    TacacsType::TacPlusAuthentication,
+                    0x77,
+                    3,
+                    TacacsFlags::empty(),
+                    b"token".to_vec(),
+                ),
+            )
+            .await;
+            let continued = read_packet(&mut primary_peer).await;
+            write_packet(
+                &mut primary_peer,
+                &raw_packet(
+                    TacacsType::TacPlusAuthentication,
+                    TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    continued.header().session_id,
+                    4,
+                    TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
+                        | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                    authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusError),
+                ),
+            )
+            .await;
+            let terminal = read_packet(&mut client_stream).await;
+            assert_eq!(terminal.header().session_id, 0x77);
+            assert!(reply_action::is_error_reply(&terminal).unwrap());
+            proxy.await.unwrap().unwrap();
+
+            assert_eq!(
+                provider
+                    .capture_request(OperationKind::Authentication)
+                    .bind()
+                    .await
+                    .unwrap()
+                    .index,
+                0,
+                "upstream idle-session ERROR at prompt boundary must not open the primary circuit"
+            );
+        })
+        .await
+        .expect("prompt idle boundary scenario must complete");
     }
 }

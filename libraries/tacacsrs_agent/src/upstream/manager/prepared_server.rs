@@ -38,8 +38,4 @@ impl PreparedServer {
             client_certificate_sha256,
         })
     }
-
-    pub(super) fn config(&self) -> &TacacsPlusServer {
-        &self.server
-    }
 }

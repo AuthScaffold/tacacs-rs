@@ -1745,15 +1745,17 @@ pub mod tacacsrs {
     fn default_authentication_max_body_length() -> u32 { 4096 }
     fn default_authentication_max_in_flight_requests() -> u32 { 64 }
     fn default_authentication_max_packets_per_second() -> u32 { 128 }
+    fn default_authentication_prompt_idle_timeout_seconds() -> u32 { 120 }
 
     /// Shared authentication admission limits.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct Authentication {
-        /// Total request budget from capture before admission through completion.
-        /// Includes admission, connection setup, retries, and proxy continuations.
+        /// Active execution budget from capture before admission through completion.
+        /// Includes admission, connection setup, retries, and active proxy round trips.
+        /// Idle wait at an authentication prompt uses prompt-idle-timeout-seconds instead.
         /// Server timeouts can shorten individual stages but cannot extend this budget.
-        /// Reload does not change the deadline of an existing request.
+        /// Reload does not change the budget of an existing request.
         #[serde(rename = "request-timeout-seconds")]
         #[serde(default = "default_authentication_request_timeout_seconds")]
         pub request_timeout_seconds: u32,
@@ -1774,6 +1776,13 @@ pub mod tacacsrs {
         #[serde(rename = "max-packets-per-second")]
         #[serde(default = "default_authentication_max_packets_per_second")]
         pub max_packets_per_second: u32,
+        /// Maximum idle wait for one downstream authentication CONTINUE
+        /// packet after a server challenge reply.
+        /// Wait time at a prompt does not consume request-timeout-seconds.
+        /// Reload does not change the prompt timeout of an existing session.
+        #[serde(rename = "prompt-idle-timeout-seconds")]
+        #[serde(default = "default_authentication_prompt_idle_timeout_seconds")]
+        pub prompt_idle_timeout_seconds: u32,
     }
 
     impl Default for Authentication {
@@ -1783,6 +1792,7 @@ pub mod tacacsrs {
                 max_body_length: default_authentication_max_body_length(),
                 max_in_flight_requests: default_authentication_max_in_flight_requests(),
                 max_packets_per_second: default_authentication_max_packets_per_second(),
+                prompt_idle_timeout_seconds: default_authentication_prompt_idle_timeout_seconds(),
             }
         }
     }
@@ -1796,10 +1806,11 @@ pub mod tacacsrs {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct Authorization {
-        /// Total request budget from capture before admission through completion.
-        /// Includes admission, connection setup, retries, and proxy continuations.
+        /// Active execution budget from capture before admission through completion.
+        /// Includes admission, connection setup, retries, and active proxy round trips.
+        /// Idle wait at an authentication prompt uses prompt-idle-timeout-seconds instead.
         /// Server timeouts can shorten individual stages but cannot extend this budget.
-        /// Reload does not change the deadline of an existing request.
+        /// Reload does not change the budget of an existing request.
         #[serde(rename = "request-timeout-seconds")]
         #[serde(default = "default_authorization_request_timeout_seconds")]
         pub request_timeout_seconds: u32,
@@ -1842,10 +1853,11 @@ pub mod tacacsrs {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct Accounting {
-        /// Total request budget from capture before admission through completion.
-        /// Includes admission, connection setup, retries, and proxy continuations.
+        /// Active execution budget from capture before admission through completion.
+        /// Includes admission, connection setup, retries, and active proxy round trips.
+        /// Idle wait at an authentication prompt uses prompt-idle-timeout-seconds instead.
         /// Server timeouts can shorten individual stages but cannot extend this budget.
-        /// Reload does not change the deadline of an existing request.
+        /// Reload does not change the budget of an existing request.
         #[serde(rename = "request-timeout-seconds")]
         #[serde(default = "default_accounting_request_timeout_seconds")]
         pub request_timeout_seconds: u32,
@@ -1887,6 +1899,7 @@ pub mod tacacsrs {
     fn default_runtime_policy_max_upstream_packets_per_second() -> u32 { 512 }
     fn default_runtime_policy_max_packet_body_length() -> u32 { 65536 }
     fn default_runtime_policy_max_proxy_sessions_per_connection() -> u16 { 64 }
+    fn default_runtime_policy_proxy_frame_read_timeout_seconds() -> u32 { 15 }
     fn default_runtime_policy_client_api_failover_strategy() -> FailoverStrategy { FailoverStrategy::DeferredFailover }
     fn default_runtime_policy_tacacs_proxy_failover_strategy() -> FailoverStrategy { FailoverStrategy::DeferredFailover }
     fn default_runtime_policy_connect_preflight() -> ConnectPreflight { ConnectPreflight::Disabled }
@@ -1950,6 +1963,12 @@ pub mod tacacsrs {
         #[serde(rename = "max-proxy-sessions-per-connection")]
         #[serde(default = "default_runtime_policy_max_proxy_sessions_per_connection")]
         pub max_proxy_sessions_per_connection: u16,
+        /// Maximum time to complete one downstream TACACS+ proxy packet frame
+        /// or to wait on an idle connection with no active session.
+        /// Allows process preemption between header and body writes.
+        #[serde(rename = "proxy-frame-read-timeout-seconds")]
+        #[serde(default = "default_runtime_policy_proxy_frame_read_timeout_seconds")]
+        pub proxy_frame_read_timeout_seconds: u32,
         /// Failover policy for requests received through the local client API.
         #[serde(rename = "client-api-failover-strategy")]
         #[serde(default = "default_runtime_policy_client_api_failover_strategy")]
@@ -1989,6 +2008,7 @@ pub mod tacacsrs {
                 max_upstream_packets_per_second: default_runtime_policy_max_upstream_packets_per_second(),
                 max_packet_body_length: default_runtime_policy_max_packet_body_length(),
                 max_proxy_sessions_per_connection: default_runtime_policy_max_proxy_sessions_per_connection(),
+                proxy_frame_read_timeout_seconds: default_runtime_policy_proxy_frame_read_timeout_seconds(),
                 client_api_failover_strategy: default_runtime_policy_client_api_failover_strategy(),
                 tacacs_proxy_failover_strategy: default_runtime_policy_tacacs_proxy_failover_strategy(),
                 connect_preflight: default_runtime_policy_connect_preflight(),

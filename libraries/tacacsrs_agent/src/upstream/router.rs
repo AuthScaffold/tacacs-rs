@@ -68,6 +68,17 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
         self.lease.deadline()
     }
 
+    pub(crate) fn prompt_idle_timeout(&self) -> std::time::Duration {
+        self.lease.prompt_idle_timeout()
+    }
+
+    pub(crate) fn resume_deadline(
+        &self,
+        remaining: std::time::Duration,
+    ) -> tacacsrs_networking::RequestDeadline {
+        self.lease.resume_deadline(remaining)
+    }
+
     pub(crate) fn failover_plan(&self) -> FailoverPlan {
         self.lease.failover_plan()
     }
@@ -97,6 +108,14 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
         body_length: usize,
     ) -> Result<AdmissionPermit, AdmissionError> {
         self.lease.admit(body_length).await
+    }
+
+    pub(crate) async fn admit_with_deadline(
+        &self,
+        body_length: usize,
+        deadline: tacacsrs_networking::RequestDeadline,
+    ) -> Result<AdmissionPermit, AdmissionError> {
+        self.lease.admit_with_deadline(body_length, deadline).await
     }
 }
 

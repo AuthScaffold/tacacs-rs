@@ -473,26 +473,29 @@ The separate `tacacsrs:runtime-policy` container under `ietf-system:system` conf
     "max-upstream-packets-per-second": 512,
     "max-packet-body-length": 65536,
     "max-proxy-sessions-per-connection": 64,
+    "proxy-frame-read-timeout-seconds": 15,
     "authentication": {
       "max-body-length": 4096,
       "max-in-flight-requests": 64,
       "max-packets-per-second": 128,
-      "request-timeout-seconds": 30
+      "request-timeout-seconds": 30,
+      "prompt-idle-timeout-seconds": 120
     }
   }
 }
 ```
 
-Each operation container (`authentication`, `authorization`, and `accounting`) sets four limits:
+Each operation container (`authentication`, `authorization`, and `accounting`) sets four shared limits, and `authentication` adds `prompt-idle-timeout-seconds`:
 
 | Leaf | Default | Meaning |
 | --- | --- | --- |
-| `request-timeout-seconds` | `30` | Total budget for the request, including admission, connection setup, and retries. |
+| `request-timeout-seconds` | `30` | Active execution budget for the request, including admission, connection setup, retries, and active continuation round trips. |
+| `prompt-idle-timeout-seconds` | `120` (authentication only) | Maximum idle wait for one downstream `CONTINUE` packet after a server challenge reply, without consuming `request-timeout-seconds`. |
 | `max-body-length` | `4096` for authentication, `16384` for authorization and accounting | Largest request body. The value must not exceed `max-packet-body-length`. |
 | `max-in-flight-requests` | `64` | Requests that wait for an upstream server reply at one time. A multi-packet proxy session releases its slot while it waits for the client's `CONTINUE` input, and acquires a slot again for the next upstream round trip. |
 | `max-packets-per-second` | `128` for authentication, `256` for authorization, `512` for accounting | Steady upstream packet rate for the operation. |
 
-Three top-level leaves apply to all operations. `max-packet-body-length` (default 65536) bounds the frame buffer for downstream proxy requests and upstream server replies. `max-proxy-sessions-per-connection` (default 64) bounds the concurrent active sessions on one single-connect proxy connection. `max-upstream-packets-per-second` (default 512) bounds the combined upstream packet rate of all three operations. Every rate limiter allows a one-second burst, and paces excess arrivals in FIFO order up to the active server timeout and the request deadline. [Runtime policy](agent.md#runtime-policy) in the agent chapter describes how admission and the limiters interact.
+Four top-level leaves apply to downstream proxy framing and aggregate operation limits. `max-packet-body-length` (default 65536) bounds the frame buffer for downstream proxy requests and upstream server replies. `max-proxy-sessions-per-connection` (default 64) bounds the concurrent active sessions on one single-connect proxy connection. `proxy-frame-read-timeout-seconds` (default 15) bounds the time to complete one downstream proxy packet frame or wait on an idle socket without active sessions, tolerating scheduler preemption between header and body writes. `max-upstream-packets-per-second` (default 512) bounds the combined upstream packet rate of all three operations. Every rate limiter allows a one-second burst, and paces excess arrivals in FIFO order up to the active server timeout and the request deadline. [Runtime policy](agent.md#runtime-policy) in the agent chapter describes how admission and the limiters interact.
 
 ### Connect preflight
 

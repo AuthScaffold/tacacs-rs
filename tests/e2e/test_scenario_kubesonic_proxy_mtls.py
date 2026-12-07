@@ -45,13 +45,15 @@ from rfc8907_server import (
 from tacacs_wire import (
     ACCT_STATUS_ERROR,
     ACCT_STATUS_SUCCESS,
-    AUTHEN_STATUS_ERROR,
     AUTHEN_STATUS_GETPASS,
     AUTHEN_STATUS_PASS,
+    HEADER_STRUCT,
     TAC_PLUS_ACCT,
     TAC_PLUS_AUTHEN,
     TAC_PLUS_AUTHOR,
     TAC_PLUS_SINGLE_CONNECT_FLAG,
+    TAC_PLUS_UNENCRYPTED_FLAG,
+    TAC_PLUS_VERSION_1_0,
     RawPacket,
     decode_acct_status,
     decode_authen_status,
@@ -495,8 +497,11 @@ def test_kubesonic_ordered_retry_isolates_malformed_and_stalled_local_clients(
         seed_rows(harness, peers)
         port = start_agent(
             harness,
+            TACACSD_UPSTREAM_CONNECT_TIMEOUT_SECONDS="1",
             TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY="ordered-safe-retry",
-            TACACSD_POLICY_AUTHENTICATION_REQUEST_TIMEOUT_SECONDS="2",
+            TACACSD_POLICY_PROXY_FRAME_READ_TIMEOUT_SECONDS="4",
+            TACACSD_POLICY_AUTHENTICATION_REQUEST_TIMEOUT_SECONDS="1",
+            TACACSD_POLICY_AUTHENTICATION_PROMPT_IDLE_TIMEOUT_SECONDS="3",
         )
         wait_until(lambda: harness.check_health("readiness"), "initial three-peer catalog")
 
@@ -567,18 +572,34 @@ def test_kubesonic_ordered_retry_isolates_malformed_and_stalled_local_clients(
         assert len(a.receipts()) == baseline_a
         assert not b.receipts() and not c.receipts()
 
-        # 3. Stalling a pinned ASCII prompt for nearly the 2s session budget cannot open A's circuit.
-        with start_ascii(port, 0x7901) as stalled:
-            a.respond(reply_delay=0.15)
-            time.sleep(1.92)
-            body = AuthenContinueBody("alice-correct-pw", b"").to_bytes()
-            send_packet(stalled, tacacs_type=TAC_PLUS_AUTHEN, seq_no=3, session_id=0x7901, body=body)
-            reply = read_packet(stalled)
-            assert (reply.session_id, reply.seq_no) == (0x7901, 4)
-            assert decode_authen_status(reply)[0] == AUTHEN_STATUS_ERROR
-            stalled.settimeout(2)
-            assert stalled.recv(16) == b""
-        a.respond()
+        # 3. Split header/body libtac preemption (> 1s upstream timeout, < 4s frame timeout)
+        #    and ASCII prompt token-generation wait (> 1s request timeout, < 3s prompt idle timeout)
+        #    complete with PASS, while an abandoned prompt closes at 3s without opening A's circuit.
+        start_body = AuthenStartBody(
+            AUTHEN_ACTION_LOGIN, 1, AUTHEN_TYPE_ASCII, AUTHEN_SVC_LOGIN,
+            "alice", "tty0", "192.0.2.5", b"",
+        ).to_bytes()
+        start_header = HEADER_STRUCT.pack(
+            TAC_PLUS_VERSION_1_0,
+            TAC_PLUS_AUTHEN,
+            1,
+            TAC_PLUS_UNENCRYPTED_FLAG,
+            0x7901,
+            len(start_body),
+        )
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as preempted:
+            preempted.sendall(start_header)
+            time.sleep(1.3)
+            preempted.sendall(start_body)
+            prompt = read_packet(preempted)
+            assert (prompt.session_id, prompt.seq_no) == (0x7901, 2)
+            assert decode_authen_status(prompt)[0] == AUTHEN_STATUS_GETPASS
+            time.sleep(1.5)
+            finish_ascii(preempted, 0x7901, password="alice-correct-pw")
+
+        with start_ascii(port, 0x7902) as abandoned:
+            abandoned.settimeout(4.5)
+            assert abandoned.recv(16) == b""
 
         # Benign non-single-connect client traffic remains on primary peer A's original TLS connection.
         expect_status(
