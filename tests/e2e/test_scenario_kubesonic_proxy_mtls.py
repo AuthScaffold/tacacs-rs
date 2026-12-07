@@ -47,10 +47,13 @@ from tacacs_wire import (
     ACCT_STATUS_SUCCESS,
     AUTHEN_STATUS_GETPASS,
     AUTHEN_STATUS_PASS,
+    HEADER_STRUCT,
     TAC_PLUS_ACCT,
     TAC_PLUS_AUTHEN,
     TAC_PLUS_AUTHOR,
     TAC_PLUS_SINGLE_CONNECT_FLAG,
+    TAC_PLUS_UNENCRYPTED_FLAG,
+    TAC_PLUS_VERSION_1_0,
     RawPacket,
     decode_acct_status,
     decode_authen_status,
@@ -112,6 +115,7 @@ class Peer(Rfc8907Server):
         self._receipts: list[Receipt] = []
         self._authorization_error = False
         self._accounting_response = "normal"
+        self._reply_delay = 0.0
 
     def _on_tls_handshake(self, stream: ssl.SSLSocket) -> None:
         cert = stream.getpeercert(binary_form=True)
@@ -136,6 +140,9 @@ class Peer(Rfc8907Server):
                 bool(pkt.flags & TAC_PLUS_SINGLE_CONNECT_FLAG),
             ))
             accounting_response = self._accounting_response
+            reply_delay = self._reply_delay
+        if reply_delay > 0:
+            time.sleep(reply_delay)
         body, terminal = super()._handle_packet(pkt, sessions)
         if pkt.tacacs_type == TAC_PLUS_ACCT and accounting_response == "no-reply":
             return None, terminal
@@ -143,10 +150,17 @@ class Peer(Rfc8907Server):
             return encode_acct_reply(ACCT_STATUS_ERROR, b"service unavailable"), terminal
         return body, terminal
 
-    def respond(self, *, authorization_error: bool = False, accounting: str = "normal") -> None:
+    def respond(
+        self,
+        *,
+        authorization_error: bool = False,
+        accounting: str = "normal",
+        reply_delay: float = 0.0,
+    ) -> None:
         with self._lock:
             self._authorization_error = authorization_error
             self._accounting_response = accounting
+            self._reply_delay = reply_delay
 
     def receipts(self, packet_type: int | None = None) -> list[Receipt]:
         with self._lock:
@@ -470,3 +484,130 @@ def test_proxy_applies_rotated_chain_and_recovers_configdb(kubesonic_lab: KubeSo
         assert any("after-redis-restart" in peer.accounting_commands() for peer in peers)
         harness.stop_agent()
         assert not harness.api_socket.exists()
+
+
+def test_kubesonic_ordered_retry_isolates_malformed_and_stalled_local_clients(
+    kubesonic_lab: KubeSonicHarness,
+) -> None:
+    """Verifies KubeSONiC ordered-safe-retry rejects obfuscated, malformed, and stalled local traffic without poisoning upstream routes."""
+    harness = kubesonic_lab
+    with running_peers(harness) as peers:
+        a, b, c = peers
+        harness.redis.start()
+        seed_rows(harness, peers)
+        port = start_agent(
+            harness,
+            TACACSD_UPSTREAM_CONNECT_TIMEOUT_SECONDS="1",
+            TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY="ordered-safe-retry",
+            TACACSD_POLICY_PROXY_FRAME_READ_TIMEOUT_SECONDS="4",
+            TACACSD_POLICY_AUTHENTICATION_REQUEST_TIMEOUT_SECONDS="1",
+            TACACSD_POLICY_AUTHENTICATION_PROMPT_IDLE_TIMEOUT_SECONDS="3",
+        )
+        wait_until(lambda: harness.check_health("readiness"), "initial three-peer catalog")
+
+        # Establish single-connect mTLS session on primary peer A.
+        audit(port, "warmup-primary")
+        assert a.connections_accepted == 1
+        baseline_a = len(a.receipts())
+
+        # 1. Obfuscated frame (flags=0x00) on KubeSONiC local TCP hop closes only the offending socket
+        #    before reaching peer A's shared TLS 1.3 connection.
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as bad_flags:
+            send_packet(
+                bad_flags,
+                tacacs_type=TAC_PLUS_ACCT,
+                seq_no=1,
+                session_id=0x7701,
+                body=b"obfuscated-payload",
+                secret=b"unexpected-local-key",
+            )
+            bad_flags.settimeout(2)
+            assert bad_flags.recv(16) == b""
+        assert a.connections_accepted == 1
+        assert len(a.receipts()) == baseline_a
+
+        # 2. Protocol-invalid requests (ASCII with minor_version=1, truncated body, START|STOP) return
+        #    local ERROR without opening circuits on A or replaying to B and C.
+        invalid_requests = [
+            (
+                TAC_PLUS_AUTHEN,
+                1,
+                AuthenStartBody(
+                    AUTHEN_ACTION_LOGIN, 1, AUTHEN_TYPE_ASCII, AUTHEN_SVC_LOGIN,
+                    "alice", "tty0", "192.0.2.5", b"",
+                ).to_bytes(),
+            ),
+            (TAC_PLUS_AUTHEN, 0, b"\xff"),
+            (
+                TAC_PLUS_ACCT,
+                0,
+                AcctRequestBody(
+                    ACCT_FLAG_START | ACCT_FLAG_STOP,
+                    AUTHEN_METH_TACACSPLUS,
+                    1,
+                    AUTHEN_TYPE_ASCII,
+                    AUTHEN_SVC_LOGIN,
+                    "alice",
+                    "tty0",
+                    "192.0.2.5",
+                    ["service=shell"],
+                ).to_bytes(),
+            ),
+        ]
+        for idx, (ptype, minor, body) in enumerate(invalid_requests, start=1):
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sid = 0x7800 + idx
+                send_packet(
+                    sock,
+                    tacacs_type=ptype,
+                    seq_no=1,
+                    session_id=sid,
+                    body=body,
+                    minor_version=minor,
+                )
+                reply = read_packet(sock)
+                assert (reply.session_id, reply.seq_no) == (sid, 2)
+                sock.settimeout(2)
+                assert sock.recv(16) == b""
+        assert len(a.receipts()) == baseline_a
+        assert not b.receipts() and not c.receipts()
+
+        # 3. Split header/body libtac preemption (> 1s upstream timeout, < 4s frame timeout)
+        #    and ASCII prompt token-generation wait (> 1s request timeout, < 3s prompt idle timeout)
+        #    complete with PASS, while an abandoned prompt closes at 3s without opening A's circuit.
+        start_body = AuthenStartBody(
+            AUTHEN_ACTION_LOGIN, 1, AUTHEN_TYPE_ASCII, AUTHEN_SVC_LOGIN,
+            "alice", "tty0", "192.0.2.5", b"",
+        ).to_bytes()
+        start_header = HEADER_STRUCT.pack(
+            TAC_PLUS_VERSION_1_0,
+            TAC_PLUS_AUTHEN,
+            1,
+            TAC_PLUS_UNENCRYPTED_FLAG,
+            0x7901,
+            len(start_body),
+        )
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as preempted:
+            preempted.sendall(start_header)
+            time.sleep(1.3)
+            preempted.sendall(start_body)
+            prompt = read_packet(preempted)
+            assert (prompt.session_id, prompt.seq_no) == (0x7901, 2)
+            assert decode_authen_status(prompt)[0] == AUTHEN_STATUS_GETPASS
+            time.sleep(1.5)
+            finish_ascii(preempted, 0x7901, password="alice-correct-pw")
+
+        with start_ascii(port, 0x7902) as abandoned:
+            abandoned.settimeout(4.5)
+            assert abandoned.recv(16) == b""
+
+        # Benign non-single-connect client traffic remains on primary peer A's original TLS connection.
+        expect_status(
+            tacon(harness, port, "authentication", "--password-stdin", password="alice-correct-pw\n"),
+            "Pass",
+        )
+        audit(port, "still-on-primary")
+        assert a.connections_accepted == 1
+        assert "still-on-primary" in a.accounting_commands()
+        assert not b.receipts() and not c.receipts()
+        harness.stop_agent()

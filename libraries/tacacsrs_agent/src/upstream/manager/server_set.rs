@@ -32,18 +32,25 @@ pub(super) struct RuntimeRoutingSnapshot<
     pub(super) credential_lifetime: crate::runtime::CredentialLifetime,
 }
 
-/// Returns the operation deadline, capped by the snapshot's credential lifetime.
-fn request_deadline<Connector: EndpointConnector>(
+/// Caps a relative budget by the snapshot's credential lifetime.
+fn bounded_deadline<Connector: EndpointConnector>(
     runtime: &RuntimeRoutingSnapshot<Connector>,
-    operation: OperationKind,
+    timeout: Duration,
 ) -> RequestDeadline {
-    let timeout = runtime.runtime_policy.limits(operation).request_timeout();
     let deadline = RequestDeadline::after(timeout)
         .unwrap_or_else(|_| RequestDeadline::at(tokio::time::Instant::now()));
     runtime
         .credential_lifetime
         .deadline
         .map_or(deadline, |expiry| RequestDeadline::at(deadline.expires_at().min(expiry)))
+}
+
+/// Returns the operation deadline, capped by the snapshot's credential lifetime.
+fn request_deadline<Connector: EndpointConnector>(
+    runtime: &RuntimeRoutingSnapshot<Connector>,
+    operation: OperationKind,
+) -> RequestDeadline {
+    bounded_deadline(runtime, runtime.runtime_policy.limits(operation).request_timeout())
 }
 
 /// One request's immutable routing and retry-policy inputs.
@@ -54,6 +61,7 @@ pub(crate) struct RoutingLease<
     pub(super) operation: OperationKind,
     plan: FailoverPlan,
     deadline: RequestDeadline,
+    prompt_idle_timeout: Duration,
 }
 
 impl<Connector: EndpointConnector> RoutingLease<Connector> {
@@ -66,11 +74,13 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
             .runtime_policy
             .failover_plan(service, runtime.server_set.client.eligible_count(operation));
         let deadline = request_deadline(&runtime, operation);
+        let prompt_idle_timeout = runtime.runtime_policy.authentication_prompt_idle_timeout();
         Self {
             runtime,
             operation,
             plan,
             deadline,
+            prompt_idle_timeout,
         }
     }
 
@@ -82,13 +92,22 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         self.deadline
     }
 
+    pub(crate) const fn prompt_idle_timeout(&self) -> Duration {
+        self.prompt_idle_timeout
+    }
+
+    pub(crate) fn resume_deadline(&self, remaining: Duration) -> RequestDeadline {
+        bounded_deadline(&self.runtime, remaining)
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.runtime.generation
     }
 
-    pub(crate) fn reserve(
+    pub(crate) fn reserve_with_deadline(
         &self,
         body_length: usize,
+        deadline: RequestDeadline,
     ) -> Result<tacacsrs_networking::admission::AdmissionReservation, AdmissionError> {
         self.validate_body_length(body_length)?;
         let runtime = &self.runtime;
@@ -96,12 +115,20 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         if runtime.server_set.client.eligible_count(operation) == 0 {
             return Err(AdmissionError::NoEligibleServer { operation });
         }
-        runtime.admission.reserve(operation, self.deadline())
+        runtime.admission.reserve(operation, deadline)
     }
 
-    pub(crate) async fn admit_reserved(
+    pub(crate) fn reserve(
+        &self,
+        body_length: usize,
+    ) -> Result<tacacsrs_networking::admission::AdmissionReservation, AdmissionError> {
+        self.reserve_with_deadline(body_length, self.deadline())
+    }
+
+    pub(crate) async fn admit_reserved_with_deadline(
         &self,
         reservation: tacacsrs_networking::admission::AdmissionReservation,
+        deadline: RequestDeadline,
     ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
         let runtime = &self.runtime;
         let operation = self.operation;
@@ -114,7 +141,15 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
             .unwrap_or(Duration::ZERO);
         runtime
             .admission
-            .admit_reserved(operation, reservation, self.deadline(), wait_timeout)
+            .admit_reserved(operation, reservation, deadline, wait_timeout)
+            .await
+    }
+
+    pub(crate) async fn admit_reserved(
+        &self,
+        reservation: tacacsrs_networking::admission::AdmissionReservation,
+    ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
+        self.admit_reserved_with_deadline(reservation, self.deadline())
             .await
     }
 
@@ -122,8 +157,17 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         &self,
         body_length: usize,
     ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
-        let reservation = self.reserve(body_length)?;
-        self.admit_reserved(reservation).await
+        self.admit_with_deadline(body_length, self.deadline()).await
+    }
+
+    pub(crate) async fn admit_with_deadline(
+        &self,
+        body_length: usize,
+        deadline: RequestDeadline,
+    ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
+        let reservation = self.reserve_with_deadline(body_length, deadline)?;
+        self.admit_reserved_with_deadline(reservation, deadline)
+            .await
     }
 
     pub(crate) fn validate_body_length(&self, body_length: usize) -> Result<(), AdmissionError> {

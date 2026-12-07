@@ -101,10 +101,11 @@ module: tacacsrs
        +--rw client-api-failover-strategy?, tacacs-proxy-failover-strategy?
        +--rw connect-preflight?
        +--rw max-upstream-packets-per-second?, max-packet-body-length?
-       +--rw max-proxy-sessions-per-connection?
+       +--rw max-proxy-sessions-per-connection?, proxy-frame-read-timeout-seconds?
        +--rw authentication, authorization, accounting
           +--rw request-timeout-seconds?, max-body-length?
           +--rw max-in-flight-requests?, max-packets-per-second?
+          +--rw prompt-idle-timeout-seconds?  (authentication only)
 ```
 
 The tree shows the split between the two configuration resources. Everything under `tacacs-plus` describes upstream servers and can change with each source snapshot. The `local-services` and `runtime-policy` containers sit beside `tacacs-plus` under `/sys:system` and describe the local daemon, so the agent loads and reloads them separately. The operator view of these resources is in [configuration sources](configuration.md#configuration-sources) and [runtime policy](configuration.md#runtime-policy).

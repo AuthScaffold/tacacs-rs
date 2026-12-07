@@ -214,9 +214,11 @@ pub struct RuntimePolicy {
     tacacs_proxy_failover_strategy: FailoverStrategy,
     connect_preflight: tacacsrs_networking::ConnectPreflight,
     operations: OperationPolicies,
+    authentication_prompt_idle_timeout: Duration,
     max_upstream_packets_per_second: NonZeroU32,
     max_packet_body_length: NonZeroU32,
     max_proxy_sessions_per_connection: usize,
+    proxy_frame_read_timeout: Duration,
     failover_recovery_interval: Duration,
     shutdown_timeout: Duration,
     source_stale_timeout: Duration,
@@ -268,6 +270,9 @@ impl RuntimePolicy {
                     )),
                 },
             ),
+            authentication_prompt_idle_timeout: Duration::from_secs(u64::from(
+                authentication.prompt_idle_timeout_seconds,
+            )),
             max_upstream_packets_per_second: NonZeroU32::new(
                 policy.max_upstream_packets_per_second,
             )
@@ -277,6 +282,9 @@ impl RuntimePolicy {
             max_proxy_sessions_per_connection: usize::from(
                 policy.max_proxy_sessions_per_connection,
             ),
+            proxy_frame_read_timeout: Duration::from_secs(u64::from(
+                policy.proxy_frame_read_timeout_seconds,
+            )),
             failover_recovery_interval: Duration::from_secs(u64::from(
                 policy.failover_recovery_interval_seconds,
             )),
@@ -326,6 +334,9 @@ impl RuntimePolicy {
             tacacs_proxy_failover_strategy,
             connect_preflight: preflight_from_yang(defaults.connect_preflight),
             operations,
+            authentication_prompt_idle_timeout: Duration::from_secs(u64::from(
+                tacacsrs_config::tacacsrs::Authentication::default().prompt_idle_timeout_seconds,
+            )),
             max_upstream_packets_per_second: NonZeroU32::new(
                 defaults.max_upstream_packets_per_second,
             )
@@ -336,6 +347,9 @@ impl RuntimePolicy {
             max_proxy_sessions_per_connection: usize::from(
                 defaults.max_proxy_sessions_per_connection,
             ),
+            proxy_frame_read_timeout: Duration::from_secs(u64::from(
+                defaults.proxy_frame_read_timeout_seconds,
+            )),
             failover_recovery_interval,
             shutdown_timeout: Duration::from_secs(u64::from(
                 tacacsrs_config::tacacsrs::RuntimePolicy::default().shutdown_timeout_seconds,
@@ -458,6 +472,49 @@ impl RuntimePolicy {
     #[must_use]
     pub const fn max_proxy_sessions_per_connection(&self) -> usize {
         self.max_proxy_sessions_per_connection
+    }
+
+    /// Overrides the frame and idle read timeout for downstream TACACS+ proxy connections.
+    ///
+    /// # Errors
+    /// Returns an error for a zero timeout or an unsupported clock range.
+    pub fn with_proxy_frame_read_timeout(mut self, timeout: Duration) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !timeout.is_zero(),
+            "The proxy frame read timeout must be greater than zero"
+        );
+        tacacsrs_networking::RequestDeadline::after(timeout)?;
+        self.proxy_frame_read_timeout = timeout;
+        Ok(self)
+    }
+
+    /// Returns the frame and idle read timeout for downstream TACACS+ proxy connections.
+    #[must_use]
+    pub const fn proxy_frame_read_timeout(&self) -> Duration {
+        self.proxy_frame_read_timeout
+    }
+
+    /// Overrides the idle wait budget for one downstream authentication `CONTINUE` packet.
+    ///
+    /// # Errors
+    /// Returns an error for a zero timeout or an unsupported clock range.
+    pub fn with_authentication_prompt_idle_timeout(
+        mut self,
+        timeout: Duration,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !timeout.is_zero(),
+            "The authentication prompt idle timeout must be greater than zero"
+        );
+        tacacsrs_networking::RequestDeadline::after(timeout)?;
+        self.authentication_prompt_idle_timeout = timeout;
+        Ok(self)
+    }
+
+    /// Returns the idle wait budget for one downstream authentication `CONTINUE` packet.
+    #[must_use]
+    pub const fn authentication_prompt_idle_timeout(&self) -> Duration {
+        self.authentication_prompt_idle_timeout
     }
 
     /// Returns the interval before a failed route receives one recovery trial.
@@ -608,6 +665,8 @@ mod tests {
         assert_eq!(policy.max_upstream_packets_per_second().get(), 512);
         assert_eq!(policy.max_packet_body_length().get(), 65536);
         assert_eq!(policy.max_proxy_sessions_per_connection(), 64);
+        assert_eq!(policy.proxy_frame_read_timeout(), Duration::from_secs(15));
+        assert_eq!(policy.authentication_prompt_idle_timeout(), Duration::from_secs(120));
     }
 
     #[test]
@@ -636,6 +695,12 @@ mod tests {
             .is_err());
         assert!(RuntimePolicy::default()
             .with_max_proxy_sessions_per_connection(0)
+            .is_err());
+        assert!(RuntimePolicy::default()
+            .with_proxy_frame_read_timeout(Duration::ZERO)
+            .is_err());
+        assert!(RuntimePolicy::default()
+            .with_authentication_prompt_idle_timeout(Duration::ZERO)
             .is_err());
     }
 

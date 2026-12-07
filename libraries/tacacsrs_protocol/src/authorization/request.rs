@@ -7,7 +7,7 @@ use num_enum::TryFromPrimitive;
 use crate::enumerations::{
     TacacsAuthenticationMethod, TacacsAuthenticationService, TacacsAuthenticationType,
 };
-use crate::wire_io::read_string;
+use crate::wire_io::{read_string, require_exact_body_length};
 use crate::packet::{Packet, PacketTrait};
 use crate::body::TacacsBodyTrait;
 
@@ -93,6 +93,16 @@ impl AuthorizationRequest {
                 .sum::<usize>();
 
         Ok(fixed_and_sizes + string_lengths)
+    }
+
+    /// Decodes a complete authorization request body.
+    ///
+    /// # Errors
+    /// Returns an error if the body contains an invalid field or its length
+    /// differs from the length declared by its fields.
+    pub fn from_bytes_exact(data: &[u8]) -> anyhow::Result<Self> {
+        require_exact_body_length(data.len(), Self::size_from_bytes(data)?)?;
+        Self::from_bytes(data)
     }
 
     /// # Errors
@@ -216,5 +226,8 @@ mod tests {
         let decoded = AuthorizationRequest::from_bytes(&request.to_bytes().unwrap()).unwrap();
 
         assert_eq!(decoded, request);
+        let mut trailing = request.to_bytes().unwrap();
+        trailing.push(0);
+        assert!(AuthorizationRequest::from_bytes_exact(&trailing).is_err());
     }
 }

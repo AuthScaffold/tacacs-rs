@@ -51,6 +51,16 @@ import socket
 import subprocess
 
 from conftest import ProcessManager, reserve_loopback_port, wait_until
+from rfc8907_server import (
+    ACCT_FLAG_STOP,
+    AUTHEN_ACTION_LOGIN,
+    AUTHEN_METH_TACACSPLUS,
+    AUTHEN_SVC_LOGIN,
+    AUTHEN_TYPE_ASCII,
+    AcctRequestBody,
+    AuthenContinueBody,
+    AuthenStartBody,
+)
 from tacacs_wire import (
     ACCT_STATUS_SUCCESS,
     AUTHEN_STATUS_GETPASS,
@@ -144,7 +154,16 @@ def test_stalled_ascii_logins_do_not_starve_new_logins_auditd_or_ipc(
                     tacacs_type=TAC_PLUS_AUTHEN,
                     seq_no=1,
                     session_id=session_id,
-                    body=f"ascii-start-{index}".encode("ascii"),
+                    body=AuthenStartBody(
+                        AUTHEN_ACTION_LOGIN,
+                        1,
+                        AUTHEN_TYPE_ASCII,
+                        AUTHEN_SVC_LOGIN,
+                        f"alice-{index}",
+                        "pts/0",
+                        "192.0.2.10",
+                        b"",
+                    ).to_bytes(),
                     secret=PROXY_SECRET,
                     single_connect=False,
                 )
@@ -163,7 +182,16 @@ def test_stalled_ascii_logins_do_not_starve_new_logins_auditd_or_ipc(
                     tacacs_type=TAC_PLUS_AUTHEN,
                     seq_no=1,
                     session_id=sid9,
-                    body=b"ascii-start-9",
+                    body=AuthenStartBody(
+                        AUTHEN_ACTION_LOGIN,
+                        1,
+                        AUTHEN_TYPE_ASCII,
+                        AUTHEN_SVC_LOGIN,
+                        "alice-9",
+                        "pts/0",
+                        "192.0.2.10",
+                        b"",
+                    ).to_bytes(),
                     secret=PROXY_SECRET,
                     single_connect=False,
                 )
@@ -175,7 +203,7 @@ def test_stalled_ascii_logins_do_not_starve_new_logins_auditd_or_ipc(
                     tacacs_type=TAC_PLUS_AUTHEN,
                     seq_no=3,
                     session_id=sid9,
-                    body=b"ascii-password-9",
+                    body=AuthenContinueBody(user_msg="ascii-password-9", data=b"").to_bytes(),
                     secret=PROXY_SECRET,
                     single_connect=False,
                 )
@@ -193,7 +221,17 @@ def test_stalled_ascii_logins_do_not_starve_new_logins_auditd_or_ipc(
                     tacacs_type=TAC_PLUS_ACCT,
                     seq_no=1,
                     session_id=audit_sid,
-                    body=b"auditd-execve-record",
+                    body=AcctRequestBody(
+                        ACCT_FLAG_STOP,
+                        AUTHEN_METH_TACACSPLUS,
+                        1,
+                        AUTHEN_TYPE_ASCII,
+                        AUTHEN_SVC_LOGIN,
+                        "sonic-admin",
+                        "pts/0",
+                        "192.0.2.50",
+                        ["service=shell", "cmd=auditd-execve-record"],
+                    ).to_bytes(),
                     secret=PROXY_SECRET,
                     single_connect=False,
                 )
@@ -249,7 +287,7 @@ def test_stalled_ascii_logins_do_not_starve_new_logins_auditd_or_ipc(
                         tacacs_type=TAC_PLUS_AUTHEN,
                         seq_no=3,
                         session_id=session_id,
-                        body=b"delayed-password",
+                        body=AuthenContinueBody(user_msg="delayed-password", data=b"").to_bytes(),
                         secret=PROXY_SECRET,
                         single_connect=False,
                     )

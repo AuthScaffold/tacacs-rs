@@ -85,7 +85,9 @@ The defaults suit a single host with many short TACACS+ requests. Size the daemo
 | `max-packets-per-second` | `128`, `256`, `512` | Steady upstream packet rate for authentication, authorization, and accounting. |
 | `max-upstream-packets-per-second` | `512` | Combined upstream packet rate of all operations. |
 | `max-proxy-sessions-per-connection` | `64` | Concurrent sessions on one single-connect proxy connection. |
-| `request-timeout-seconds` | `30` | Total budget for each operation, including admission, connection setup, and retries. |
+| `proxy-frame-read-timeout-seconds` | `15` | Time to complete one downstream proxy packet frame or wait on an idle socket with no active session. |
+| `request-timeout-seconds` | `30` | Active execution budget for each operation, including admission, connection setup, and retries. |
+| `prompt-idle-timeout-seconds` | `120` | Idle wait for one authentication `CONTINUE` packet at a challenge prompt. |
 | `shutdown-timeout-seconds` | `30` | Upper bound for graceful teardown. |
 
 IPC and proxy clients share each operation's admission capacity and rate limiters. The [SONiC unit file](sonic/tacacsrs-agentd.service) sets `LimitNOFILE=4096` for the daemon's open file descriptors. For the listener settings, see [canonical listener resource](agent.md#canonical-listener-resource). For the admission and timeout settings, see [runtime policy](agent.md#runtime-policy).

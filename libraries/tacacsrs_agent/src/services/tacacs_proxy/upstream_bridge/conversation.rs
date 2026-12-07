@@ -5,6 +5,7 @@
 //! Downstream forwarding reports protocol statuses separately.
 
 use std::future::Future;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tacacsrs_networking::{ClientConversation, InvalidConversationRequest, RequestDeadline};
@@ -23,6 +24,8 @@ pub(super) trait ProxyConversation: Send + Sync {
     async fn round_trip(&mut self, packet: Packet) -> anyhow::Result<Packet>;
     async fn send_abort(&mut self, packet: Packet) -> anyhow::Result<()>;
     async fn complete(&mut self);
+    fn set_deadline(&mut self, _deadline: RequestDeadline) {}
+    fn note_client_wait(&mut self, _elapsed: Duration) {}
     async fn note_success(&self) {}
     async fn note_server_failure(&self) {}
 }
@@ -36,6 +39,8 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
 
     fn capture_request(&self, operation: OperationKind) -> Self::Request;
     fn deadline(&self, request: &Self::Request) -> RequestDeadline;
+    fn resume_deadline(&self, request: &Self::Request, remaining: Duration) -> RequestDeadline;
+    fn prompt_idle_timeout(&self, request: &Self::Request) -> Duration;
     fn reserve(
         &self,
         request: &Self::Request,
@@ -54,6 +59,7 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
         &self,
         request: &Self::Request,
         body_length: usize,
+        deadline: RequestDeadline,
     ) -> Result<Option<AdmissionPermit>, AdmissionError>;
     fn failover_plan(&self, request: &Self::Request) -> FailoverPlan;
     fn max_packet_body_length(&self) -> std::num::NonZeroU32;
@@ -78,18 +84,28 @@ pub(super) struct ManagedProxyConversation<
     bound_server: BoundServer<Connector>,
     conversation: ClientConversation,
     deadline: RequestDeadline,
+    client_wait: Duration,
 }
 
 impl<Connector: EndpointConnector> ManagedProxyConversation<Connector> {
     async fn observe_exchange<T>(
         bound_server: &BoundServer<Connector>,
         deadline: RequestDeadline,
+        client_wait: Duration,
         exchange: impl Future<Output = anyhow::Result<T>> + Send,
     ) -> anyhow::Result<T> {
-        let deadline = deadline.capped(bound_server.timeout_duration());
-        deadline
+        let server_timeout = bound_server.timeout_duration();
+        let exec_deadline = deadline.capped(server_timeout);
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.expires_at().saturating_duration_since(now);
+        let health_deadline = if remaining < server_timeout && client_wait > remaining {
+            RequestDeadline::after(server_timeout).unwrap_or(exec_deadline)
+        } else {
+            exec_deadline
+        };
+        exec_deadline
             .run(async {
-                let mut observation = bound_server.observe_failure(deadline);
+                let mut observation = bound_server.observe_failure(health_deadline);
                 let result = exchange.await;
                 if result
                     .as_ref()
@@ -131,6 +147,14 @@ where
         request.deadline()
     }
 
+    fn resume_deadline(&self, request: &Self::Request, remaining: Duration) -> RequestDeadline {
+        request.resume_deadline(remaining)
+    }
+
+    fn prompt_idle_timeout(&self, request: &Self::Request) -> Duration {
+        request.prompt_idle_timeout()
+    }
+
     async fn open_conversation(
         &self,
         request: &Self::Request,
@@ -153,6 +177,7 @@ where
             bound_server,
             conversation,
             deadline,
+            client_wait: Duration::ZERO,
         })
     }
 
@@ -168,8 +193,12 @@ where
         &self,
         request: &Self::Request,
         body_length: usize,
+        deadline: RequestDeadline,
     ) -> Result<Option<AdmissionPermit>, AdmissionError> {
-        request.admit(body_length).await.map(Some)
+        request
+            .admit_with_deadline(body_length, deadline)
+            .await
+            .map(Some)
     }
 
     fn failover_plan(&self, request: &Self::Request) -> FailoverPlan {
@@ -195,6 +224,7 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
         Self::observe_exchange(
             &self.bound_server,
             self.deadline,
+            self.client_wait,
             self.conversation.round_trip(packet),
         )
         .await
@@ -204,13 +234,26 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
         Self::observe_exchange(
             &self.bound_server,
             self.deadline,
+            self.client_wait,
             self.conversation.send_abort(packet),
         )
         .await
     }
 
     async fn complete(&mut self) {
-        self.conversation.complete().await;
+        let _completed = self
+            .deadline
+            .capped(self.bound_server.timeout_duration())
+            .run(self.conversation.complete())
+            .await;
+    }
+
+    fn set_deadline(&mut self, deadline: RequestDeadline) {
+        self.deadline = deadline;
+    }
+
+    fn note_client_wait(&mut self, elapsed: Duration) {
+        self.client_wait = self.client_wait.saturating_add(elapsed);
     }
 
     async fn note_success(&self) {

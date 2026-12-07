@@ -1,9 +1,21 @@
-//! TACACS+ session ID mapping for the raw proxy.
+//! TACACS+ session ID and header flag normalization for the raw proxy.
 
+use tacacsrs_protocol::enumerations::TacacsFlags;
 use tacacsrs_protocol::packet::Packet;
 
 pub(super) fn rewrite_session_id(packet: Packet, session_id: u32) -> Packet {
     packet.with_session_id(session_id)
+}
+
+/// Rewrites the session ID and normalizes request flags to internal cleartext form.
+///
+/// Downstream `SINGLE_CONNECT` and custom flags belong to the local hop only.
+/// Upstream single-connect negotiation and body obfuscation are applied by the
+/// upstream connection runtime and [`tacacsrs_networking::PacketWriter`].
+pub(super) fn prepare_upstream_packet(packet: Packet, upstream_session_id: u32) -> Packet {
+    packet
+        .with_session_id(upstream_session_id)
+        .with_flags(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG)
 }
 
 #[cfg(test)]

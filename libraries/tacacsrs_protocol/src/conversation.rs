@@ -2,7 +2,7 @@
 
 use anyhow::Context;
 
-use crate::enumerations::{TacacsMajorVersion, TacacsMinorVersion, TacacsType};
+use crate::enumerations::{TacacsFlags, TacacsMajorVersion, TacacsMinorVersion, TacacsType};
 use crate::header::Header;
 
 /// Validates the identity and sequence of one client-side TACACS+ conversation.
@@ -31,7 +31,8 @@ impl ConversationState {
     /// # Errors
     ///
     /// Rejects a closed conversation, overlapping request, exhausted sequence,
-    /// or changed session identity. Rejected requests do not change state.
+    /// non-cleartext or transport-reserved flags, or changed session identity.
+    /// Rejected requests do not change state.
     pub fn validate_request(&mut self, header: &Header) -> anyhow::Result<()> {
         if self.pending_reply.is_some() {
             anyhow::bail!("TACACS+ conversation already awaits a reply");
@@ -42,6 +43,7 @@ impl ConversationState {
         if header.session_id != self.session_id
             || header.major_version != TacacsMajorVersion::TacacsPlusMajor1
             || header.seq_no != expected
+            || header.flags != TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
         {
             anyhow::bail!("unexpected TACACS+ conversation request header");
         }
@@ -153,5 +155,21 @@ mod tests {
         state.complete();
         assert!(state.validate_response(&header(2)).is_err());
         assert!(state.validate_request(&header(1)).is_err());
+    }
+
+    #[test]
+    fn request_requires_cleartext_flag_without_transport_or_custom_flags() {
+        let mut state = ConversationState::new(17);
+        for flags in [
+            TacacsFlags::empty(),
+            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+            TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+            TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG | TacacsFlags::TAC_PLUS_CUSTOM_FLAG_1,
+        ] {
+            let mut rejected = header(1);
+            rejected.flags = flags;
+            assert!(state.validate_request(&rejected).is_err());
+        }
+        state.validate_request(&header(1)).unwrap();
     }
 }
