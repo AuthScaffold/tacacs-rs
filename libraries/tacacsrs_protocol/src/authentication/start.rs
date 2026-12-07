@@ -8,7 +8,7 @@ use zeroize::Zeroize;
 use crate::enumerations::{
     TacacsAuthenticationAction, TacacsAuthenticationService, TacacsAuthenticationType,
 };
-use crate::wire_io::{read_bytes, read_string};
+use crate::wire_io::{read_bytes, read_string, require_exact_body_length};
 use crate::packet::{Packet, PacketTrait};
 use crate::body::TacacsBodyTrait;
 
@@ -94,6 +94,16 @@ impl AuthenticationStart {
             + usize::from(data[5])
             + usize::from(data[6])
             + usize::from(data[7]))
+    }
+
+    /// Decodes a complete authentication start body.
+    ///
+    /// # Errors
+    /// Returns an error if the body contains an invalid field or its length
+    /// differs from the length declared by its fields.
+    pub fn from_bytes_exact(data: &[u8]) -> anyhow::Result<Self> {
+        require_exact_body_length(data.len(), Self::size_from_bytes(data)?)?;
+        Self::from_bytes(data)
     }
 
     /// # Errors
@@ -201,6 +211,9 @@ mod tests {
         let decoded = AuthenticationStart::from_bytes(&start.to_bytes().unwrap()).unwrap();
 
         assert_eq!(decoded, start);
+        let mut trailing = start.to_bytes().unwrap();
+        trailing.push(0);
+        assert!(AuthenticationStart::from_bytes_exact(&trailing).is_err());
     }
 
     #[test]

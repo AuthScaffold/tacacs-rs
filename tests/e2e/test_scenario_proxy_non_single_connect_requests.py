@@ -612,7 +612,7 @@ def test_non_single_connect_accounting_record_types(
                 ["task_id=44", "event=trigger-follow"],
                 ACCT_STATUS_FOLLOW,
             ),
-            # RFC 8907 Section 7.1 forbids setting START and STOP together; server returns ERROR.
+            # RFC 8907 Section 7.1 forbids setting START and STOP together; proxy rejects locally with ERROR.
             (
                 0x4007,
                 ACCT_FLAG_START | ACCT_FLAG_STOP,
@@ -646,9 +646,9 @@ def test_non_single_connect_accounting_record_types(
                 assert reply.status == expected_status
                 _assert_immediate_proxy_eof(sock)
 
-        # Six valid records (excluding the rejected START|STOP flag combination) were recorded upstream.
+        # Six valid records (excluding the locally rejected START|STOP flag combination) reached upstream.
         assert len(upstream.accounting_records) == 6
         if upstream_tls_single_connect:
             assert upstream.connections_accepted == 1
         else:
-            assert upstream.connections_accepted == len(cases)
+            assert upstream.connections_accepted == 6

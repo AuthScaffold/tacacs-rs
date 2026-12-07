@@ -21,7 +21,7 @@ use self::reply_action::{ReplyAction, reply_action};
 #[cfg(test)]
 use self::conversation::ProxyConversation;
 #[cfg(test)]
-use self::session_mapping::rewrite_session_id;
+use self::session_mapping::{prepare_upstream_packet, rewrite_session_id};
 use crate::config::{PolicyService, PreparedProxyPolicy};
 use crate::upstream::OperationRouter;
 use crate::upstream::manager::UpstreamManager;
@@ -33,6 +33,7 @@ mod conversation;
 mod error_reply;
 mod packet_io;
 mod reply_action;
+mod request_validation;
 mod session;
 mod session_mapping;
 
@@ -420,7 +421,7 @@ where
 
         let downstream_session_id =
             downstream_session_id.expect("the downstream session ID must be set");
-        let upstream_packet = rewrite_session_id(downstream_packet, upstream_session_id);
+        let upstream_packet = prepare_upstream_packet(downstream_packet, upstream_session_id);
 
         let upstream_reply =
             tokio::time::timeout(timeout, upstream_conversation.round_trip(upstream_packet))
@@ -704,8 +705,9 @@ mod tests {
         test_packet_with_sequence(tacacs_type, session_id, 2, TacacsFlags::empty(), body)
     }
 
-    fn test_packet_with_sequence(
+    fn raw_packet(
         tacacs_type: TacacsType,
+        minor_version: TacacsMinorVersion,
         session_id: u32,
         seq_no: u8,
         flags: TacacsFlags,
@@ -714,16 +716,134 @@ mod tests {
         Packet::new(
             Header {
                 major_version: TacacsMajorVersion::TacacsPlusMajor1,
-                minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                minor_version,
                 tacacs_type,
                 seq_no,
-                flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG | flags,
+                flags,
                 session_id,
                 length: u32::try_from(body.len()).unwrap(),
             },
             body,
         )
         .unwrap()
+    }
+
+    fn valid_test_request_body(tacacs_type: TacacsType, seq_no: u8, seed: Vec<u8>) -> Vec<u8> {
+        use tacacsrs_protocol::accounting::request::AccountingRequest;
+        use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
+        use tacacsrs_protocol::authentication::start::AuthenticationStart;
+        use tacacsrs_protocol::authorization::request::AuthorizationRequest;
+        use tacacsrs_protocol::enumerations::{
+            TacacsAccountingFlags, TacacsAuthenticationAction, TacacsAuthenticationContinueFlags,
+            TacacsAuthenticationMethod, TacacsAuthenticationService, TacacsAuthenticationType,
+        };
+
+        if seq_no.is_multiple_of(2) {
+            return seed;
+        }
+        let candidate = raw_packet(
+            tacacs_type,
+            TacacsMinorVersion::TacacsPlusMinorVerDefault,
+            1,
+            seq_no,
+            TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+            seed.clone(),
+        );
+        let already_valid = if seq_no == 1 {
+            request_validation::validate_initial_request(&candidate).is_ok()
+        } else {
+            request_validation::validate_continuation_request(&candidate, Some(seq_no)).is_ok()
+        };
+        if already_valid {
+            return seed;
+        }
+        match tacacs_type {
+            TacacsType::TacPlusAuthentication if seq_no == 1 => AuthenticationStart {
+                action: TacacsAuthenticationAction::TacPlusAuthenLogin,
+                priv_lvl: 1,
+                authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+                authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+                user: "alice".to_owned(),
+                port: "tty0".to_owned(),
+                rem_address: "192.0.2.1".to_owned(),
+                data: seed[..seed.len().min(255)].to_vec(),
+            }
+            .to_bytes()
+            .unwrap(),
+            TacacsType::TacPlusAuthentication => AuthenticationContinue {
+                user_msg: String::new(),
+                data: if seed.len() >= 5 {
+                    vec![1; seed.len() - 5]
+                } else {
+                    seed
+                },
+                flags: TacacsAuthenticationContinueFlags::empty(),
+            }
+            .to_bytes()
+            .unwrap(),
+            TacacsType::TacPlusAuthorisation => AuthorizationRequest {
+                authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
+                priv_lvl: 1,
+                authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+                authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+                user: "alice".to_owned(),
+                port: "tty0".to_owned(),
+                rem_address: "192.0.2.1".to_owned(),
+                args: vec!["service=shell".to_owned(), "cmd=show".to_owned()],
+            }
+            .to_bytes()
+            .unwrap(),
+            TacacsType::TacPlusAccounting => {
+                let mut args = vec!["service=shell".to_owned()];
+                let mut current_len =
+                    9 + 1 + "alice".len() + "tty0".len() + "192.0.2.1".len() + args[0].len();
+                let mut user = "alice".to_owned();
+                let mut port = "tty0".to_owned();
+                if seed.len() > 65_000 {
+                    user = "u".repeat(255);
+                    port = "p".repeat(255);
+                    current_len += 510 - "alice".len() - "tty0".len();
+                }
+                while current_len < seed.len() && args.len() < 255 {
+                    let needed = (seed.len() - current_len).saturating_sub(1);
+                    let value_len = needed.saturating_sub("cmd-arg=".len()).clamp(1, 247);
+                    let arg = format!("cmd-arg={}", "x".repeat(value_len));
+                    current_len += 1 + arg.len();
+                    args.push(arg);
+                }
+                AccountingRequest {
+                    flags: TacacsAccountingFlags::STOP,
+                    authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
+                    priv_lvl: 1,
+                    authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+                    authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+                    user,
+                    port,
+                    rem_address: "192.0.2.1".to_owned(),
+                    args,
+                }
+                .to_bytes()
+                .unwrap()
+            }
+        }
+    }
+
+    fn test_packet_with_sequence(
+        tacacs_type: TacacsType,
+        session_id: u32,
+        seq_no: u8,
+        flags: TacacsFlags,
+        body: Vec<u8>,
+    ) -> Packet {
+        let body = valid_test_request_body(tacacs_type, seq_no, body);
+        raw_packet(
+            tacacs_type,
+            TacacsMinorVersion::TacacsPlusMinorVerDefault,
+            session_id,
+            seq_no,
+            TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG | flags,
+            body,
+        )
     }
 
     fn accounting_reply_body(status: TacacsAccountingStatus) -> Vec<u8> {
@@ -1983,19 +2103,21 @@ mod tests {
         let secret = b"proxy-secret";
         let downstream_id = 0x1111_2222;
         let upstream_id = 0x3333_4444;
-        let start = test_packet_with_sequence(
+        let start = raw_packet(
             TacacsType::TacPlusAuthentication,
+            TacacsMinorVersion::TacacsPlusMinorVerDefault,
             downstream_id,
             1,
-            TacacsFlags::empty(),
+            TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
             b"start".to_vec(),
         )
         .to_obfuscated(secret);
-        let continuation = test_packet_with_sequence(
+        let continuation = raw_packet(
             TacacsType::TacPlusAuthentication,
+            TacacsMinorVersion::TacacsPlusMinorVerDefault,
             downstream_id,
             3,
-            TacacsFlags::empty(),
+            TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
             b"continue".to_vec(),
         );
         let prompt_body =
@@ -2237,7 +2359,7 @@ mod tests {
     async fn single_connect_connection_enforces_runtime_session_and_body_limits() {
         let session_cap = 4_usize;
         let raised_cap = 6_usize;
-        let large_body = vec![0x5a_u8; 80 * 1024];
+        let large_body = vec![0x5a_u8; 65_700];
         let mut sessions: Vec<_> = (0..session_cap)
             .map(|index| {
                 FakeProxySession::new(u32::try_from(index + 1000).unwrap(), Vec::new())
@@ -2717,5 +2839,489 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert_eq!(client_stream.read(&mut [0; 1]).await.unwrap(), 0);
         assert_eq!(completions.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn multiplexed_proxy_rejects_obfuscated_header_when_unobfuscated_and_strips_downstream_flags(
+    ) {
+        use tokio::io::AsyncReadExt;
+
+        for flags in [
+            TacacsFlags::empty(),
+            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+            TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG | TacacsFlags::TAC_PLUS_CUSTOM_FLAG_1,
+        ] {
+            let provider = Arc::new(FakeConversationProvider::new(Vec::new()));
+            let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
+            let request = raw_packet(
+                TacacsType::TacPlusAccounting,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                0x1111_2222,
+                1,
+                flags,
+                vec![0; 16],
+            );
+            client_stream
+                .write_all(&request.header().to_bytes())
+                .await
+                .unwrap();
+
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                proxy_multiplexed_connection(
+                    proxy_stream,
+                    Duration::from_secs(30),
+                    None,
+                    Arc::clone(&provider),
+                ),
+            )
+            .await
+            .expect("header rejection must not wait for body bytes");
+            assert!(matches!(result, Err(ProxyConnectionError::Downstream(_))));
+            assert_eq!(provider.opened(), 0);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), client_stream.read(&mut [0; 1]))
+                    .await
+                    .expect("rejected client must close without a reply")
+                    .unwrap(),
+                0
+            );
+        }
+
+        // Also verify obfuscated CONTINUE after unobfuscated START is rejected on header alone,
+        // and that downstream SINGLE_CONNECT is stripped before reaching the upstream conversation.
+        let session = FakeProxySession::new(
+            0x2222,
+            vec![test_packet(
+                TacacsType::TacPlusAuthentication,
+                0x2222,
+                authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass),
+            )],
+        );
+        let provider = Arc::new(FakeConversationProvider::new(vec![session]));
+        let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
+        let proxy_task = tokio::spawn(proxy_multiplexed_connection(
+            proxy_stream,
+            Duration::from_secs(30),
+            None,
+            Arc::clone(&provider),
+        ));
+        write_packet(
+            &mut client_stream,
+            &test_packet_with_sequence(
+                TacacsType::TacPlusAuthentication,
+                0x1111,
+                1,
+                TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                b"start".to_vec(),
+            ),
+        )
+        .await;
+        let prompt = read_packet(&mut client_stream).await;
+        assert!(prompt
+            .header()
+            .flags
+            .contains(TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG));
+        let bad_continue = raw_packet(
+            TacacsType::TacPlusAuthentication,
+            TacacsMinorVersion::TacacsPlusMinorVerDefault,
+            0x1111,
+            3,
+            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+            vec![0; 16],
+        );
+        client_stream
+            .write_all(&bad_continue.header().to_bytes())
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), proxy_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(ProxyConnectionError::Downstream(_))));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), client_stream.read(&mut [0; 1]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_proxy_rejects_invalid_requests_locally_without_opening_circuits_or_replaying()
+    {
+        use tacacsrs_protocol::accounting::request::AccountingRequest;
+        use tacacsrs_protocol::authentication::start::AuthenticationStart;
+        use tacacsrs_protocol::authorization::request::AuthorizationRequest;
+        use tacacsrs_protocol::enumerations::{
+            TacacsAccountingFlags, TacacsAuthenticationAction, TacacsAuthenticationMethod,
+            TacacsAuthenticationService, TacacsAuthenticationType,
+        };
+        use crate::EnabledServices;
+        use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
+        use crate::upstream::NetworkUpstreamConnector;
+
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut primary_cfg = native_server(&primary);
+        primary_cfg.single_connection = true;
+        let mut backup_cfg = native_server(&backup);
+        backup_cfg.single_connection = true;
+        let manager = Arc::new(UpstreamManager::new(
+            vec![primary_cfg, backup_cfg],
+            NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
+            Duration::from_secs(30),
+            RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+        ));
+        manager.reload_runtime_policy(
+            RuntimePolicy::new(
+                FailoverStrategy::OrderedSafeRetry,
+                FailoverStrategy::OrderedSafeRetry,
+                OperationPolicies::default(),
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        let provider = Arc::new(UpstreamConversationProvider::new(OperationRouter::new(
+            Arc::clone(&manager),
+            PolicyService::TacacsProxy,
+        )));
+
+        let ascii_start = AuthenticationStart {
+            action: TacacsAuthenticationAction::TacPlusAuthenLogin,
+            priv_lvl: 1,
+            authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+            authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+            user: "alice".to_owned(),
+            port: "tty0".to_owned(),
+            rem_address: "192.0.2.1".to_owned(),
+            data: Vec::new(),
+        }
+        .to_bytes()
+        .unwrap();
+        let pap_start = AuthenticationStart {
+            action: TacacsAuthenticationAction::TacPlusAuthenLogin,
+            priv_lvl: 1,
+            authen_type: TacacsAuthenticationType::TacPlusAuthenTypePap,
+            authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+            user: "alice".to_owned(),
+            port: "tty0".to_owned(),
+            rem_address: "192.0.2.1".to_owned(),
+            data: b"secret".to_vec(),
+        }
+        .to_bytes()
+        .unwrap();
+        let mut trailing_author = AuthorizationRequest {
+            authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
+            priv_lvl: 1,
+            authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+            authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+            user: "alice".to_owned(),
+            port: "tty0".to_owned(),
+            rem_address: "192.0.2.1".to_owned(),
+            args: vec!["service=shell".to_owned()],
+        }
+        .to_bytes()
+        .unwrap();
+        trailing_author.push(0xff);
+        let bad_arg_author = AuthorizationRequest {
+            authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
+            priv_lvl: 1,
+            authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+            authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+            user: "alice".to_owned(),
+            port: "tty0".to_owned(),
+            rem_address: "192.0.2.1".to_owned(),
+            args: vec!["missing-separator".to_owned()],
+        }
+        .to_bytes()
+        .unwrap();
+        let bad_flags_acct = AccountingRequest {
+            flags: TacacsAccountingFlags::START | TacacsAccountingFlags::STOP,
+            authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
+            priv_lvl: 1,
+            authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+            authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+            user: "alice".to_owned(),
+            port: "tty0".to_owned(),
+            rem_address: "192.0.2.1".to_owned(),
+            args: vec!["service=shell".to_owned()],
+        }
+        .to_bytes()
+        .unwrap();
+
+        let invalid_packets = [
+            raw_packet(
+                TacacsType::TacPlusAuthentication,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                1,
+                1,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                vec![0xff],
+            ),
+            raw_packet(
+                TacacsType::TacPlusAuthentication,
+                TacacsMinorVersion::TacacsPlusMinorVerOne,
+                2,
+                1,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                ascii_start.clone(),
+            ),
+            raw_packet(
+                TacacsType::TacPlusAuthentication,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                3,
+                1,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                pap_start,
+            ),
+            raw_packet(
+                TacacsType::TacPlusAuthorisation,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                4,
+                1,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                trailing_author,
+            ),
+            raw_packet(
+                TacacsType::TacPlusAuthorisation,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                5,
+                1,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                bad_arg_author,
+            ),
+            raw_packet(
+                TacacsType::TacPlusAccounting,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                6,
+                1,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                bad_flags_acct,
+            ),
+        ];
+
+        for packet in invalid_packets {
+            let expected_id = packet.header().session_id;
+            let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
+            let proxy = tokio::spawn(proxy_multiplexed_connection(
+                proxy_stream,
+                Duration::from_secs(5),
+                None,
+                Arc::clone(&provider),
+            ));
+            write_packet(&mut client_stream, &packet).await;
+            let reply = read_packet(&mut client_stream).await;
+            assert_eq!(reply.header().session_id, expected_id);
+            assert!(reply_action::is_error_reply(&reply).unwrap());
+            proxy.await.unwrap().unwrap();
+        }
+
+        // Neither primary nor backup received any connection or had its circuit opened.
+        for listener in [&primary, &backup] {
+            let accept = listener.accept();
+            tokio::pin!(accept);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(accept.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        for op in [
+            OperationKind::Authentication,
+            OperationKind::Authorization,
+            OperationKind::Accounting,
+        ] {
+            assert_eq!(provider.capture_request(op).bind().await.unwrap().index, 0);
+        }
+
+        // Also verify a malformed AuthenticationContinue on a pinned session does not break
+        // the shared upstream connection or open primary's circuit.
+        let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(proxy_multiplexed_connection(
+            proxy_stream,
+            Duration::from_secs(5),
+            None,
+            Arc::clone(&provider),
+        ));
+        write_packet(
+            &mut client_stream,
+            &raw_packet(
+                TacacsType::TacPlusAuthentication,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                0x99,
+                1,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                ascii_start,
+            ),
+        )
+        .await;
+        let (mut primary_peer, _) = primary.accept().await.unwrap();
+        let first_req = read_packet(&mut primary_peer).await;
+        assert_eq!(
+            first_req.header().flags,
+            TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG
+        );
+        write_packet(
+            &mut primary_peer,
+            &raw_packet(
+                TacacsType::TacPlusAuthentication,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                first_req.header().session_id,
+                2,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass),
+            ),
+        )
+        .await;
+        let _prompt = read_packet(&mut client_stream).await;
+
+        // Send a truncated 1-byte CONTINUE body.
+        write_packet(
+            &mut client_stream,
+            &raw_packet(
+                TacacsType::TacPlusAuthentication,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                0x99,
+                3,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                vec![0xaa],
+            ),
+        )
+        .await;
+        let err_reply = read_packet(&mut client_stream).await;
+        assert_eq!(err_reply.header().session_id, 0x99);
+        assert!(reply_action::is_error_reply(&err_reply).unwrap());
+        proxy.await.unwrap().unwrap();
+        assert_eq!(
+            provider
+                .capture_request(OperationKind::Authentication)
+                .bind()
+                .await
+                .unwrap()
+                .index,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn client_stalled_continuation_expiry_preserves_healthy_upstream_circuit() {
+        use crate::config::RequestLimits;
+        use crate::EnabledServices;
+        use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
+        use crate::upstream::NetworkUpstreamConnector;
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut primary_cfg = native_server(&primary);
+            primary_cfg.timeout = 5;
+            primary_cfg.single_connection = true;
+            let manager = Arc::new(UpstreamManager::new(
+                vec![primary_cfg, native_server(&backup)],
+                NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default())
+                    .erased(),
+                Duration::from_secs(30),
+                RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+            ));
+            let limits = RequestLimits::new(1024, 4)
+                .unwrap()
+                .with_request_timeout(Duration::from_millis(250))
+                .unwrap();
+            manager.reload_runtime_policy(
+                RuntimePolicy::new(
+                    FailoverStrategy::OrderedSafeRetry,
+                    FailoverStrategy::OrderedSafeRetry,
+                    OperationPolicies::new(limits, limits, limits),
+                    Duration::from_secs(30),
+                )
+                .unwrap(),
+            );
+            let provider = Arc::new(UpstreamConversationProvider::new(OperationRouter::new(
+                manager,
+                PolicyService::TacacsProxy,
+            )));
+
+            let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
+            let proxy = tokio::spawn(proxy_multiplexed_connection(
+                proxy_stream,
+                Duration::from_secs(5),
+                None,
+                Arc::clone(&provider),
+            ));
+            write_packet(
+                &mut client_stream,
+                &test_packet_with_sequence(
+                    TacacsType::TacPlusAuthentication,
+                    1,
+                    1,
+                    TacacsFlags::empty(),
+                    b"start".to_vec(),
+                ),
+            )
+            .await;
+            let (mut primary_peer, _) = primary.accept().await.unwrap();
+            let first = read_packet(&mut primary_peer).await;
+            write_packet(
+                &mut primary_peer,
+                &raw_packet(
+                    TacacsType::TacPlusAuthentication,
+                    TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    first.header().session_id,
+                    2,
+                    TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
+                        | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                    authentication_reply_body(
+                        TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass,
+                    ),
+                ),
+            )
+            .await;
+            let _prompt = read_packet(&mut client_stream).await;
+
+            // Stall nearly the entire 250 ms session budget at GETPASS, leaving ~15 ms.
+            tokio::time::sleep(Duration::from_millis(235)).await;
+            write_packet(
+                &mut client_stream,
+                &test_packet_with_sequence(
+                    TacacsType::TacPlusAuthentication,
+                    1,
+                    3,
+                    TacacsFlags::empty(),
+                    b"password".to_vec(),
+                ),
+            )
+            .await;
+            let _continued = read_packet(&mut primary_peer).await;
+            // Healthy server takes a normal 40 ms RTT, cut off by the caller's 250 ms session deadline.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let expired = read_packet(&mut client_stream).await;
+            assert_eq!(expired.header().session_id, 1);
+            assert!(reply_action::is_error_reply(&expired).unwrap());
+            proxy.await.unwrap().unwrap();
+
+            // Primary's circuit must remain closed and active; backup was never contacted.
+            assert_eq!(
+                provider
+                    .capture_request(OperationKind::Authentication)
+                    .bind()
+                    .await
+                    .unwrap()
+                    .index,
+                0,
+                "client-stalled session expiry must not open a healthy upstream's circuit"
+            );
+            let backup_accept = backup.accept();
+            tokio::pin!(backup_accept);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(backup_accept.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        })
+        .await
+        .expect("stalled continuation scenario must complete");
     }
 }

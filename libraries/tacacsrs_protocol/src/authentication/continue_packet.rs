@@ -4,7 +4,7 @@ use anyhow::Context;
 use byteorder::{BigEndian, ReadBytesExt};
 
 use crate::enumerations::TacacsAuthenticationContinueFlags;
-use crate::wire_io::{read_bytes, read_string};
+use crate::wire_io::{read_bytes, read_string, require_exact_body_length};
 use crate::packet::{Packet, PacketTrait};
 use crate::body::TacacsBodyTrait;
 
@@ -55,6 +55,16 @@ impl AuthenticationContinue {
         let data_len = usize::from(u16::from_be_bytes([data[2], data[3]]));
 
         Ok(AUTHENTICATION_CONTINUE_MIN_LENGTH + user_msg_len + data_len)
+    }
+
+    /// Decodes a complete authentication continue body.
+    ///
+    /// # Errors
+    /// Returns an error if the body contains an invalid field or its length
+    /// differs from the length declared by its fields.
+    pub fn from_bytes_exact(data: &[u8]) -> anyhow::Result<Self> {
+        require_exact_body_length(data.len(), Self::size_from_bytes(data)?)?;
+        Self::from_bytes(data)
     }
 
     /// # Errors
@@ -131,6 +141,9 @@ mod tests {
             AuthenticationContinue::from_bytes(&continue_packet.to_bytes().unwrap()).unwrap();
 
         assert_eq!(decoded, continue_packet);
+        let mut trailing = continue_packet.to_bytes().unwrap();
+        trailing.push(0);
+        assert!(AuthenticationContinue::from_bytes_exact(&trailing).is_err());
     }
 
     #[test]

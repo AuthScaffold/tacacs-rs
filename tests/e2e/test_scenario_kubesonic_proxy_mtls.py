@@ -45,6 +45,7 @@ from rfc8907_server import (
 from tacacs_wire import (
     ACCT_STATUS_ERROR,
     ACCT_STATUS_SUCCESS,
+    AUTHEN_STATUS_ERROR,
     AUTHEN_STATUS_GETPASS,
     AUTHEN_STATUS_PASS,
     TAC_PLUS_ACCT,
@@ -112,6 +113,7 @@ class Peer(Rfc8907Server):
         self._receipts: list[Receipt] = []
         self._authorization_error = False
         self._accounting_response = "normal"
+        self._reply_delay = 0.0
 
     def _on_tls_handshake(self, stream: ssl.SSLSocket) -> None:
         cert = stream.getpeercert(binary_form=True)
@@ -136,6 +138,9 @@ class Peer(Rfc8907Server):
                 bool(pkt.flags & TAC_PLUS_SINGLE_CONNECT_FLAG),
             ))
             accounting_response = self._accounting_response
+            reply_delay = self._reply_delay
+        if reply_delay > 0:
+            time.sleep(reply_delay)
         body, terminal = super()._handle_packet(pkt, sessions)
         if pkt.tacacs_type == TAC_PLUS_ACCT and accounting_response == "no-reply":
             return None, terminal
@@ -143,10 +148,17 @@ class Peer(Rfc8907Server):
             return encode_acct_reply(ACCT_STATUS_ERROR, b"service unavailable"), terminal
         return body, terminal
 
-    def respond(self, *, authorization_error: bool = False, accounting: str = "normal") -> None:
+    def respond(
+        self,
+        *,
+        authorization_error: bool = False,
+        accounting: str = "normal",
+        reply_delay: float = 0.0,
+    ) -> None:
         with self._lock:
             self._authorization_error = authorization_error
             self._accounting_response = accounting
+            self._reply_delay = reply_delay
 
     def receipts(self, packet_type: int | None = None) -> list[Receipt]:
         with self._lock:
@@ -470,3 +482,111 @@ def test_proxy_applies_rotated_chain_and_recovers_configdb(kubesonic_lab: KubeSo
         assert any("after-redis-restart" in peer.accounting_commands() for peer in peers)
         harness.stop_agent()
         assert not harness.api_socket.exists()
+
+
+def test_kubesonic_ordered_retry_isolates_malformed_and_stalled_local_clients(
+    kubesonic_lab: KubeSonicHarness,
+) -> None:
+    """Verifies KubeSONiC ordered-safe-retry rejects obfuscated, malformed, and stalled local traffic without poisoning upstream routes."""
+    harness = kubesonic_lab
+    with running_peers(harness) as peers:
+        a, b, c = peers
+        harness.redis.start()
+        seed_rows(harness, peers)
+        port = start_agent(
+            harness,
+            TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY="ordered-safe-retry",
+            TACACSD_POLICY_AUTHENTICATION_REQUEST_TIMEOUT_SECONDS="2",
+        )
+        wait_until(lambda: harness.check_health("readiness"), "initial three-peer catalog")
+
+        # Establish single-connect mTLS session on primary peer A.
+        audit(port, "warmup-primary")
+        assert a.connections_accepted == 1
+        baseline_a = len(a.receipts())
+
+        # 1. Obfuscated frame (flags=0x00) on KubeSONiC local TCP hop closes only the offending socket
+        #    before reaching peer A's shared TLS 1.3 connection.
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as bad_flags:
+            send_packet(
+                bad_flags,
+                tacacs_type=TAC_PLUS_ACCT,
+                seq_no=1,
+                session_id=0x7701,
+                body=b"obfuscated-payload",
+                secret=b"unexpected-local-key",
+            )
+            bad_flags.settimeout(2)
+            assert bad_flags.recv(16) == b""
+        assert a.connections_accepted == 1
+        assert len(a.receipts()) == baseline_a
+
+        # 2. Protocol-invalid requests (ASCII with minor_version=1, truncated body, START|STOP) return
+        #    local ERROR without opening circuits on A or replaying to B and C.
+        invalid_requests = [
+            (
+                TAC_PLUS_AUTHEN,
+                1,
+                AuthenStartBody(
+                    AUTHEN_ACTION_LOGIN, 1, AUTHEN_TYPE_ASCII, AUTHEN_SVC_LOGIN,
+                    "alice", "tty0", "192.0.2.5", b"",
+                ).to_bytes(),
+            ),
+            (TAC_PLUS_AUTHEN, 0, b"\xff"),
+            (
+                TAC_PLUS_ACCT,
+                0,
+                AcctRequestBody(
+                    ACCT_FLAG_START | ACCT_FLAG_STOP,
+                    AUTHEN_METH_TACACSPLUS,
+                    1,
+                    AUTHEN_TYPE_ASCII,
+                    AUTHEN_SVC_LOGIN,
+                    "alice",
+                    "tty0",
+                    "192.0.2.5",
+                    ["service=shell"],
+                ).to_bytes(),
+            ),
+        ]
+        for idx, (ptype, minor, body) in enumerate(invalid_requests, start=1):
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sid = 0x7800 + idx
+                send_packet(
+                    sock,
+                    tacacs_type=ptype,
+                    seq_no=1,
+                    session_id=sid,
+                    body=body,
+                    minor_version=minor,
+                )
+                reply = read_packet(sock)
+                assert (reply.session_id, reply.seq_no) == (sid, 2)
+                sock.settimeout(2)
+                assert sock.recv(16) == b""
+        assert len(a.receipts()) == baseline_a
+        assert not b.receipts() and not c.receipts()
+
+        # 3. Stalling a pinned ASCII prompt for nearly the 2s session budget cannot open A's circuit.
+        with start_ascii(port, 0x7901) as stalled:
+            a.respond(reply_delay=0.15)
+            time.sleep(1.92)
+            body = AuthenContinueBody("alice-correct-pw", b"").to_bytes()
+            send_packet(stalled, tacacs_type=TAC_PLUS_AUTHEN, seq_no=3, session_id=0x7901, body=body)
+            reply = read_packet(stalled)
+            assert (reply.session_id, reply.seq_no) == (0x7901, 4)
+            assert decode_authen_status(reply)[0] == AUTHEN_STATUS_ERROR
+            stalled.settimeout(2)
+            assert stalled.recv(16) == b""
+        a.respond()
+
+        # Benign non-single-connect client traffic remains on primary peer A's original TLS connection.
+        expect_status(
+            tacon(harness, port, "authentication", "--password-stdin", password="alice-correct-pw\n"),
+            "Pass",
+        )
+        audit(port, "still-on-primary")
+        assert a.connections_accepted == 1
+        assert "still-on-primary" in a.accounting_commands()
+        assert not b.receipts() and not c.receipts()
+        harness.stop_agent()

@@ -19,7 +19,7 @@ The following table summarizes the differences:
 
 The `--kubesonic` flag is exclusive. If you combine it with another flag, such as `--worker-threads`, `--host-integration`, `--runtime-policy`, or `-v`, the command line is rejected. All other controls come from the environment.
 
-The KubeSONiC raw proxy expects unobfuscated TACACS+ on the local TCP hop. The profile does not read a downstream shared secret from the environment or from a ConfigDB `passkey`. Before you deploy, confirm that PAM, auditd, and the native SONiC Bash client use the TACACS+ unencrypted flag. Restrict access to the listener to the intended host or container network. Upstream mutual TLS protects traffic after it leaves the agent.
+The KubeSONiC raw proxy requires unobfuscated TACACS+ on the local TCP hop and rejects headers that omit `TAC_PLUS_UNENCRYPTED_FLAG` before reading the body. The profile does not read a downstream shared secret from the environment or from a ConfigDB `passkey`. Before you deploy, confirm that PAM, auditd, and the native SONiC Bash client set the TACACS+ unencrypted flag. Restrict access to the listener to the intended host or container network. Upstream mutual TLS protects traffic after it leaves the agent.
 
 ## Architecture
 

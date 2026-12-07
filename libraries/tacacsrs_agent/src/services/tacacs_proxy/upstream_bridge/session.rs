@@ -12,8 +12,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
-use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
-use tacacsrs_protocol::enumerations::{TacacsAuthenticationContinueFlags, TacacsType};
+use tacacsrs_protocol::enumerations::TacacsAuthenticationContinueFlags;
 use tacacsrs_protocol::header::Header;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 use tacacsrs_networking::{InvalidConversationRequest, RequestDeadline};
@@ -27,7 +26,8 @@ use super::conversation::{ProxyConversation, ProxyConversationProvider};
 use super::error_reply::local_error_reply;
 use super::packet_io;
 use super::reply_action::{ReplyAction, is_error_reply, reply_action};
-use super::session_mapping::rewrite_session_id;
+use super::request_validation::{validate_continuation_request, validate_initial_request};
+use super::session_mapping::{prepare_upstream_packet, rewrite_session_id};
 use crate::upstream::OperationKind;
 
 pub(super) struct SessionPacket {
@@ -97,7 +97,7 @@ where
                 .clone()
                 .expect("the proxy request is available for each attempt")
         };
-        let upstream_packet = rewrite_session_id(upstream_packet, upstream_session_id);
+        let upstream_packet = prepare_upstream_packet(upstream_packet, upstream_session_id);
         let (reply, rejected) = match proxy_round_trip(&mut conversation, upstream_packet).await {
             Ok(result) => result,
             Err(error) => {
@@ -235,9 +235,25 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
     let Some(first_request) = channel.packets.recv().await else {
         return Ok(());
     };
-    channel.pending = Some(PendingRequest::new(&first_request));
     let operation = OperationKind::try_from(first_request.packet.header().tacacs_type)
         .expect("each TACACS+ packet type maps to an operation");
+    if let Err(error) = validate_initial_request(&first_request.packet) {
+        log::warn!(
+            "Rejected an invalid local proxy {} request before upstream routing: {error:#}",
+            operation.name()
+        );
+        drop(reservation);
+        return send_local_validation_error(
+            &channel.replies,
+            first_request.packet.header(),
+            first_request.reply_obfuscation,
+            first_request.advertise_single_connect,
+            provider.deadline(&routing),
+            error,
+        )
+        .await;
+    }
+    channel.pending = Some(PendingRequest::new(&first_request));
     let admission_permit = match provider.admit(&routing, reservation).await {
         Ok(permit) => permit,
         Err(error) => {
@@ -311,6 +327,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
     };
 
     let action = reply_action(&first_reply);
+    let wait_started = (action == ReplyAction::Continue).then(tokio::time::Instant::now);
     channel.pending = None;
     send_proxy_reply(
         &channel.replies,
@@ -341,12 +358,14 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
         ReplyAction::Continue => {
             // Release upstream admission while waiting on downstream client input.
             drop(admission_permit);
+            let wait_started = wait_started.expect("continue action records downstream wait start");
             let result = run_pinned_proxy_session(
                 downstream_session_id,
                 &routing,
                 provider,
                 &mut conversation,
                 channel,
+                wait_started,
             )
             .await;
             conversation.complete().await;
@@ -361,6 +380,7 @@ async fn run_pinned_proxy_session<Conversation, Provider>(
     provider: &Provider,
     conversation: &mut Conversation,
     channel: &mut SessionChannel,
+    mut wait_started: tokio::time::Instant,
 ) -> Result<(), ProxyConnectionError>
 where
     Conversation: ProxyConversation,
@@ -371,13 +391,36 @@ where
             "The TACACS+ server session completed before the proxy session continued"
         ))
     })?;
+    let mut expected_seq_no = Some(3_u8);
     while let Some(request) = channel.packets.recv().await {
-        channel.pending = Some(PendingRequest::new(&request));
+        conversation.note_client_wait(wait_started.elapsed());
         let SessionPacket {
             packet: request_packet,
             reply_obfuscation,
             advertise_single_connect,
         } = request;
+        let continuation = match validate_continuation_request(&request_packet, expected_seq_no) {
+            Ok(continuation) => continuation,
+            Err(error) => {
+                log::warn!(
+                        "Rejected an invalid continuing proxy request before upstream transmission: {error:#}"
+                    );
+                return send_local_validation_error(
+                    &channel.replies,
+                    request_packet.header(),
+                    reply_obfuscation,
+                    advertise_single_connect,
+                    provider.deadline(routing),
+                    error,
+                )
+                .await;
+            }
+        };
+        channel.pending = Some(PendingRequest {
+            header: request_packet.header().clone(),
+            obfuscation: reply_obfuscation,
+            advertise_single_connect,
+        });
         let continuation_permit = match provider
             .admit_continuation(routing, request_packet.body().len())
             .await
@@ -404,8 +447,10 @@ where
             }
         };
         let request_header = request_packet.header().clone();
-        let is_abort = is_authentication_continue_abort(&request_packet);
-        let upstream_packet = rewrite_session_id(request_packet, upstream_session_id);
+        let is_abort = continuation
+            .flags
+            .contains(TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT);
+        let upstream_packet = prepare_upstream_packet(request_packet, upstream_session_id);
         if is_abort {
             channel.pending = None;
             match conversation.send_abort(upstream_packet).await {
@@ -444,6 +489,12 @@ where
             }
         };
         let action = reply_action(&upstream_reply);
+        if action == ReplyAction::Continue {
+            wait_started = tokio::time::Instant::now();
+            expected_seq_no = expected_seq_no
+                .and_then(|seq| seq.checked_add(2))
+                .filter(|seq| *seq < u8::MAX);
+        }
         channel.pending = None;
         send_proxy_reply(
             &channel.replies,
@@ -472,16 +523,29 @@ where
     Ok(())
 }
 
-fn is_authentication_continue_abort(packet: &Packet) -> bool {
-    let header = packet.header();
-    header.tacacs_type == TacacsType::TacPlusAuthentication
-        && header.seq_no >= 3
-        && header.seq_no % 2 == 1
-        && AuthenticationContinue::from_packet(packet).is_ok_and(|continuation| {
-            continuation
-                .flags
-                .contains(TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT)
-        })
+async fn send_local_validation_error(
+    replies: &mpsc::Sender<SessionReply>,
+    request: &Header,
+    obfuscation: packet_io::DownstreamObfuscation,
+    advertise_single_connect: bool,
+    deadline: RequestDeadline,
+    validation_error: anyhow::Error,
+) -> Result<(), ProxyConnectionError> {
+    if request.seq_no == u8::MAX {
+        return Err(ProxyConnectionError::Downstream(validation_error));
+    }
+    let reply = local_error_reply(request, "Invalid TACACS+ proxy request")
+        .map_err(ProxyConnectionError::Downstream)?;
+    send_proxy_reply(
+        replies,
+        obfuscation,
+        advertise_single_connect,
+        reply,
+        request.session_id,
+        false,
+        deadline,
+    )
+    .await
 }
 
 /// Sends a local `ERROR` reply when no server completed a request.

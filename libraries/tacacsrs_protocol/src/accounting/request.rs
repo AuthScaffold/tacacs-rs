@@ -4,6 +4,7 @@ use crate::enumerations::{
 };
 use crate::packet::{Packet, PacketTrait};
 use crate::body::TacacsBodyTrait;
+use crate::wire_io::require_exact_body_length;
 use std::io::{Cursor, Read};
 use byteorder::ReadBytesExt;
 use anyhow::{Context, Result};
@@ -101,6 +102,7 @@ impl AccountingRequest {
                 data.len()
             )));
         }
+        length += arg_cnt as usize;
         for i in 0..arg_cnt {
             let arg_len = data[TACACS_ACCOUNTING_ARG_SIZE_OFFSET + i as usize];
             length += arg_len as usize;
@@ -128,6 +130,16 @@ impl AccountingRequest {
             String::from_utf8(buffer).with_context(|| "data is not a valid UTF-8 string")?;
 
         Ok(string)
+    }
+
+    /// Decodes a complete accounting request body.
+    ///
+    /// # Errors
+    /// Returns an error if the body contains an invalid field or its length
+    /// differs from the length declared by its fields.
+    pub fn from_bytes_exact(data: &[u8]) -> anyhow::Result<Self> {
+        require_exact_body_length(data.len(), Self::size_from_bytes(data)?)?;
+        Self::from_bytes(data)
     }
 
     /// # Errors
@@ -314,6 +326,14 @@ mod tests {
     }
 
     #[test]
+    fn test_from_bytes_exact_rejects_trailing_bytes() {
+        let mut data = generate_accounting_request_data();
+        assert!(AccountingRequest::from_bytes_exact(&data).is_ok());
+        data.push(0);
+        assert!(AccountingRequest::from_bytes_exact(&data).is_err());
+    }
+
+    #[test]
     fn test_size_from_bytes_missing_arg_size_fields() {
         // arg_cnt is 3, but no argument length octets follow.
         let data: Vec<u8> = vec![0, 0, 0, 0, 0, 0, 0, 0, 3]; // 9 octets with no argument lengths
@@ -365,7 +385,7 @@ mod tests {
         ];
 
         let size = AccountingRequest::size_from_bytes(&data).unwrap();
-        assert_eq!(size, TACACS_ACCOUNTING_REQUEST_MIN_LENGTH + 1 + 2 + 3 + 4 + 5 + 6);
+        assert_eq!(size, TACACS_ACCOUNTING_REQUEST_MIN_LENGTH + 3 + 1 + 2 + 3 + 4 + 5 + 6);
     }
 
     #[test]

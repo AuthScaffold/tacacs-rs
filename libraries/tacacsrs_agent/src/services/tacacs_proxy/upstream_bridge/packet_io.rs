@@ -40,7 +40,8 @@ pub(super) struct DownstreamPacket {
 /// [`ProxyConnectionError::Downstream`], which closes only this client
 /// connection without stopping other client connections or the proxy listener.
 /// A configured key requires obfuscated packets, including continuations.
-/// Cleartext headers are rejected before body allocation or reads.
+/// Without a key, every packet must set [`TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG`].
+/// Disallowed headers are rejected before body allocation or reads.
 pub(super) struct DownstreamReader<Stream> {
     stream: BufReader<Stream>,
     obfuscation_key: Option<SecretBytes>,
@@ -197,6 +198,20 @@ where
                 bail!(
                     "Rejected unencrypted TACACS+ proxy packet: a downstream shared secret requires body obfuscation"
                 );
+            }
+            if self.obfuscation_key.is_none()
+                && !header
+                    .flags
+                    .contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG)
+            {
+                bail!(
+                    "Rejected obfuscated TACACS+ proxy packet: an unobfuscated downstream proxy requires TAC_PLUS_UNENCRYPTED_FLAG"
+                );
+            }
+            if header.flags.intersects(
+                TacacsFlags::TAC_PLUS_CUSTOM_FLAG_1 | TacacsFlags::TAC_PLUS_CUSTOM_FLAG_2,
+            ) {
+                bail!("Rejected TACACS+ proxy packet with nonstandard reserved header flags");
             }
             let body_length = usize::try_from(header.length)
                 .context("TACACS+ proxy packet body length exceeds platform usize")?;
