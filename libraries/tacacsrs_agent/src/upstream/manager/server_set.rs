@@ -7,9 +7,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use tacacsrs_config::{TacacsPlusServer, TacacsPlusServerExt};
-use tacacsrs_networking::routed::{BoundEndpoint, EndpointConnector, RoutedClient};
+use tacacsrs_networking::routed::{BoundEndpoint, EndpointConnector, ExchangeFailure, RoutedClient};
 use tacacsrs_networking::retry::FailoverPlan;
-use tacacsrs_networking::{ExecutionBudget, RequestDeadline};
+use tacacsrs_networking::{ActiveTurn, ExecutionBudget, RequestDeadline};
 
 use super::prepared_server::PreparedServer;
 use crate::config::{PolicyService, PreparedProxyPolicy, RuntimePolicy};
@@ -40,7 +40,7 @@ pub(crate) struct RoutingLease<
     pub(super) operation: OperationKind,
     plan: FailoverPlan,
     budget: ExecutionBudget,
-    initial_deadline: RequestDeadline,
+    initial_turn: ActiveTurn,
     prompt_idle_timeout: Duration,
 }
 
@@ -50,6 +50,7 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         service: PolicyService,
         operation: OperationKind,
     ) -> Self {
+        let captured_at = tokio::time::Instant::now();
         let plan = runtime
             .runtime_policy
             .failover_plan(service, runtime.server_set.client.eligible_count(operation));
@@ -57,14 +58,14 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
             runtime.runtime_policy.limits(operation).request_timeout(),
             runtime.credential_lifetime.deadline,
         );
-        let initial_deadline = budget.start_turn().deadline();
+        let initial_turn = budget.start_turn_at(captured_at);
         let prompt_idle_timeout = runtime.runtime_policy.authentication_prompt_idle_timeout();
         Self {
             runtime,
             operation,
             plan,
             budget,
-            initial_deadline,
+            initial_turn,
             prompt_idle_timeout,
         }
     }
@@ -77,16 +78,30 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         self.budget
     }
 
+    pub(crate) const fn initial_turn(&self) -> ActiveTurn {
+        self.initial_turn
+    }
+
     pub(crate) const fn deadline(&self) -> RequestDeadline {
-        self.initial_deadline
+        self.initial_turn.deadline()
     }
 
     pub(crate) const fn prompt_idle_timeout(&self) -> Duration {
         self.prompt_idle_timeout
     }
 
-    pub(crate) fn server_budget(&self, bound: &BoundServer<Connector>) -> Duration {
-        bound.timeout_duration().min(self.budget.total())
+    pub(crate) fn attempt_server_deadline(
+        &self,
+        attempt_index: usize,
+        bound: &BoundServer<Connector>,
+    ) -> RequestDeadline {
+        let server_budget = ExecutionBudget::new(self.budget.total(), None);
+        let turn = if attempt_index == 0 {
+            server_budget.start_turn_at(self.initial_turn.started_at())
+        } else {
+            server_budget.start_turn()
+        };
+        turn.deadline().capped(bound.timeout_duration())
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -245,35 +260,14 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
         &self,
         caller_deadline: tacacsrs_networking::RequestDeadline,
         server_deadline: tacacsrs_networking::RequestDeadline,
-        is_local_rejection: impl FnOnce(&Error) -> bool,
+        classify_error: impl FnOnce(&Error) -> ExchangeFailure,
         make_exchange: impl FnOnce(tacacsrs_networking::RequestDeadline) -> Fut,
     ) -> Result<Result<Output, Error>, tacacsrs_networking::DeadlineElapsed>
     where
         Fut: std::future::Future<Output = Result<Output, Error>>,
     {
         self.binding
-            .run_exchange_deadlines(
-                caller_deadline,
-                server_deadline,
-                is_local_rejection,
-                make_exchange,
-            )
-            .await
-    }
-
-    /// Executes one upstream exchange bounded by `caller_deadline` and a fresh `server_budget`.
-    pub(crate) async fn run_exchange<Output, Error, Fut>(
-        &self,
-        caller_deadline: tacacsrs_networking::RequestDeadline,
-        server_budget: Duration,
-        is_local_rejection: impl FnOnce(&Error) -> bool,
-        make_exchange: impl FnOnce(tacacsrs_networking::RequestDeadline) -> Fut,
-    ) -> Result<Result<Output, Error>, tacacsrs_networking::DeadlineElapsed>
-    where
-        Fut: std::future::Future<Output = Result<Output, Error>>,
-    {
-        self.binding
-            .run_exchange(caller_deadline, server_budget, is_local_rejection, make_exchange)
+            .run_exchange_deadlines(caller_deadline, server_deadline, classify_error, make_exchange)
             .await
     }
 

@@ -416,7 +416,7 @@ fn validate_authorization_request(
     );
     for argument in request.args() {
         AuthorizationArg::validate_wire(argument)
-            .map_err(|_| anyhow::anyhow!("invalid TACACS+ authorization argument"))?;
+            .context("invalid TACACS+ authorization argument")?;
     }
     Ok(())
 }
@@ -446,8 +446,7 @@ fn validate_accounting_request(
         "TACACS+ accounting STOP and WATCHDOG flags are mutually exclusive"
     );
     for argument in request.args() {
-        AuthorizationArg::validate_wire(argument)
-            .map_err(|_| anyhow::anyhow!("invalid TACACS+ accounting argument"))?;
+        AuthorizationArg::validate_wire(argument).context("invalid TACACS+ accounting argument")?;
     }
     Ok(())
 }

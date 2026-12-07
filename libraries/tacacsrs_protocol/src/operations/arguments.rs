@@ -109,7 +109,7 @@ impl AuthorizationArg {
             (Some(e), None) => (e, true),
             (None, Some(a)) => (a, false),
             (None, None) => {
-                anyhow::bail!("authorization argument {raw:?} has no separator ('=' or '*')")
+                anyhow::bail!("authorization argument has no separator ('=' or '*')")
             }
         };
         let name = &raw[..sep_pos];
@@ -418,6 +418,26 @@ mod tests {
 
         let optional_error = AuthorizationArg::parse("*ssh").unwrap_err();
         assert!(optional_error.to_string().contains("empty name"));
+    }
+
+    #[test]
+    fn test_wire_argument_errors_omit_raw_values() {
+        for secret_input in [
+            "missing-sep-secret-sentinel",
+            "=empty-name-secret-sentinel",
+            "*opt-empty-secret-sentinel",
+        ] {
+            let split_err = AuthorizationArg::split_wire(secret_input).unwrap_err();
+            let validate_err = AuthorizationArg::validate_wire(secret_input).unwrap_err();
+            let parse_err = AuthorizationArg::parse(secret_input).unwrap_err();
+            for err in [split_err, validate_err, parse_err] {
+                let rendered = format!("{err} | {err:#} | {err:?}");
+                assert!(
+                    !rendered.contains("secret-sentinel"),
+                    "diagnostic leaked raw argument value: {rendered}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -187,8 +187,7 @@ async fn complete_conversation<Conversation: ProxyConversation>(
 struct ProxyAttempt<'session, Provider: ProxyConversationProvider> {
     provider: &'session Provider,
     routing: &'session Provider::Request,
-    caller_deadline: RequestDeadline,
-    unbounded_turn_deadline: RequestDeadline,
+    initial_turn: tacacsrs_networking::ActiveTurn,
     request_timeout: Duration,
     operation: OperationKind,
     state: &'session mut ProxySessionState,
@@ -218,16 +217,17 @@ where
             attempt_index + 1,
         );
         self.state.reset_for_first_packet_retry();
+        let caller_deadline = self.initial_turn.deadline();
         let server_budget = ExecutionBudget::new(self.request_timeout, None);
-        let server_turn = server_budget.start_turn();
-        let server_deadline = if attempt_index == 0 {
-            self.unbounded_turn_deadline
+        let server_turn = if attempt_index == 0 {
+            server_budget.start_turn_at(self.initial_turn.started_at())
         } else {
-            server_turn.deadline()
+            server_budget.start_turn()
         };
+        let server_deadline = server_turn.deadline();
         let mut conversation = match self
             .provider
-            .open_conversation(self.routing, self.caller_deadline, server_deadline)
+            .open_conversation(self.routing, caller_deadline, server_deadline)
             .await
         {
             Ok(conversation) => conversation,
@@ -241,7 +241,7 @@ where
 
         let Some(upstream_session_id) = conversation.session_id() else {
             conversation.note_server_failure().await;
-            complete_conversation(&mut conversation, self.caller_deadline, server_deadline).await;
+            complete_conversation(&mut conversation, caller_deadline, server_deadline).await;
             return Attempt::Failed {
                 error: anyhow::anyhow!(
                     "The TACACS+ server session completed before the proxy session started"
@@ -268,8 +268,7 @@ where
         {
             Ok(reply) => reply,
             Err(error) => {
-                complete_conversation(&mut conversation, self.caller_deadline, server_deadline)
-                    .await;
+                complete_conversation(&mut conversation, caller_deadline, server_deadline).await;
                 if error.is::<InvalidConversationRequest>() {
                     return Attempt::Aborted(error);
                 }
@@ -305,8 +304,7 @@ where
             }
             Err(error) => {
                 conversation.note_server_failure().await;
-                complete_conversation(&mut conversation, self.caller_deadline, server_deadline)
-                    .await;
+                complete_conversation(&mut conversation, caller_deadline, server_deadline).await;
                 Attempt::Failed {
                     error,
                     disposition: AttemptDisposition::OutcomeUnknown,
@@ -317,8 +315,12 @@ where
 
     async fn discard(&mut self, value: Self::Value) {
         let (mut conversation, _reply, _outcome, _budget, server_turn, _sent_at) = value;
-        complete_conversation(&mut conversation, self.caller_deadline, server_turn.deadline())
-            .await;
+        complete_conversation(
+            &mut conversation,
+            self.initial_turn.deadline(),
+            server_turn.deadline(),
+        )
+        .await;
     }
 }
 
@@ -383,9 +385,8 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
 ) -> Result<(), ProxyConnectionError> {
     let mut budget = provider.budget(&routing);
     let request_timeout = budget.total();
-    let unbounded_first = ExecutionBudget::new(request_timeout, None).start_turn();
-    let turn = budget.start_turn();
-    let deadline = turn.deadline();
+    let initial_turn = provider.initial_turn(&routing);
+    let deadline = initial_turn.deadline();
     let initial = deadline
         .run(async {
             let Some(first_request) = channel.packets.recv().await else {
@@ -445,8 +446,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
             let mut attempt = ProxyAttempt {
                 provider,
                 routing: &routing,
-                caller_deadline: deadline,
-                unbounded_turn_deadline: unbounded_first.deadline(),
+                initial_turn,
                 request_timeout,
                 operation,
                 state: &mut state,
@@ -462,7 +462,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                 conversation,
                 first_reply,
                 reply_outcome,
-                mut server_budget,
+                server_budget,
                 server_turn,
                 turn_sent_at,
             ) = match outcome {
@@ -504,31 +504,34 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                     deadline,
                 )
                 .await?;
-            server_budget.finish_turn(server_turn);
             Ok(Some((
                 conversation,
                 admission_permit,
                 state,
                 reply_outcome,
                 server_budget,
+                server_turn,
                 turn_sent_at,
             )))
         })
         .await
         .map_err(|elapsed| ProxyConnectionError::Upstream(elapsed.into()))??;
 
-    budget.finish_turn(turn);
     let Some((
         mut conversation,
         admission_permit,
         mut state,
         reply_outcome,
         mut server_budget,
+        server_turn,
         turn_sent_at,
     )) = initial
     else {
         return Ok(());
     };
+    let paused_at = Instant::now();
+    budget.finish_turn_at(initial_turn, paused_at);
+    server_budget.finish_turn_at(server_turn, paused_at);
 
     match reply_outcome {
         ProxyReplyOutcome::TerminalDecision | ProxyReplyOutcome::TerminalError => {
@@ -600,8 +603,9 @@ where
         .recv_continue(downstream_session_id, &mut channel.packets)
         .await
     {
-        let turn = budget.start_turn();
-        let server_turn = server_budget.start_turn();
+        let resumed_at = Instant::now();
+        let turn = budget.start_turn_at(resumed_at);
+        let server_turn = server_budget.start_turn_at(resumed_at);
         let deadline = turn.deadline();
         conversation.set_deadlines(deadline, server_turn.deadline());
 
@@ -765,8 +769,9 @@ where
 
         let keep_continuing = match turn_result {
             Ok(result) => {
-                budget.finish_turn(turn);
-                server_budget.finish_turn(server_turn);
+                let paused_at = Instant::now();
+                budget.finish_turn_at(turn, paused_at);
+                server_budget.finish_turn_at(server_turn, paused_at);
                 result?
             }
             Err(elapsed) => {

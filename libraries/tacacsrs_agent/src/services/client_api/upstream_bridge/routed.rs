@@ -120,12 +120,22 @@ where
             .with_server(bound_server.connection.server_address());
             return Attempt::Aborted(self.with_attempt_context(error, attempt_index));
         }
-        let server_budget = self.routing.server_budget(&bound_server);
+        let server_deadline = self
+            .routing
+            .attempt_server_deadline(attempt_index, &bound_server);
         let response = bound_server
-            .run_exchange(
+            .run_exchange_deadlines(
                 deadline,
-                server_budget,
-                |error: &UpstreamRequestError| error.kind() == AttemptFailureKind::InvalidRequest,
+                server_deadline,
+                |error: &UpstreamRequestError| {
+                    if error.kind() == AttemptFailureKind::InvalidRequest {
+                        tacacsrs_networking::routed::ExchangeFailure::LocalRejection
+                    } else if error.is_timeout() {
+                        tacacsrs_networking::routed::ExchangeFailure::TimedOut
+                    } else {
+                        tacacsrs_networking::routed::ExchangeFailure::Upstream
+                    }
+                },
                 |attempt_deadline| {
                     Operation::send(&*bound_server.connection, self.exchange, attempt_deadline)
                 },

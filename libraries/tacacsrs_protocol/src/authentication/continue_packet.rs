@@ -8,11 +8,22 @@ use crate::wire_io::WireReader;
 const AUTHENTICATION_CONTINUE_MIN_LENGTH: usize = 5;
 
 /// Borrowed, validated view over an authentication `CONTINUE` body without heap allocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AuthenticationContinueWire<'a> {
     pub user_msg: &'a str,
     pub data: &'a [u8],
     pub flags: TacacsAuthenticationContinueFlags,
+}
+
+impl std::fmt::Debug for AuthenticationContinueWire<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AuthenticationContinueWire")
+            .field("user_msg_length", &self.user_msg.len())
+            .field("data_length", &self.data.len())
+            .field("flags", &self.flags)
+            .finish()
+    }
 }
 
 //  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8
@@ -131,6 +142,26 @@ mod tests {
         let mut trailing = continue_packet.to_bytes().unwrap();
         trailing.push(0);
         assert!(AuthenticationContinue::from_bytes(&trailing).is_err());
+    }
+
+    #[test]
+    fn authentication_continue_wire_debug_redacts_credentials() {
+        let body = AuthenticationContinue {
+            user_msg: "super-secret-passcode".to_owned(),
+            data: b"raw-secret-challenge-bytes".to_vec(),
+            flags: TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT,
+        }
+        .to_bytes()
+        .unwrap();
+        let wire = AuthenticationContinue::validate_wire(&body).unwrap();
+        for formatted in [format!("{wire:?}"), format!("{wire:#?}")] {
+            assert!(!formatted.contains("super-secret-passcode"));
+            assert!(!formatted.contains("raw-secret-challenge-bytes"));
+            assert!(!formatted.contains(&format!("{:?}", b"raw-secret-challenge-bytes")));
+            assert!(formatted.contains("user_msg_length: 21"));
+            assert!(formatted.contains("data_length: 26"));
+            assert!(formatted.contains("TAC_PLUS_CONTINUE_FLAG_ABORT"));
+        }
     }
 
     #[test]

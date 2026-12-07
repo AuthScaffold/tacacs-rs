@@ -487,6 +487,7 @@ mod tests {
         replies: Mutex<VecDeque<Packet>>,
         session_id: u32,
         reply_delay: Duration,
+        stall_after_replies: bool,
         stall_complete: bool,
         completions: Option<Arc<AtomicUsize>>,
     }
@@ -499,6 +500,7 @@ mod tests {
                 replies: Mutex::new(replies.into()),
                 session_id,
                 reply_delay: Duration::ZERO,
+                stall_after_replies: false,
                 stall_complete: false,
                 completions: None,
             }
@@ -506,6 +508,11 @@ mod tests {
 
         fn with_reply_delay(mut self, reply_delay: Duration) -> Self {
             self.reply_delay = reply_delay;
+            self
+        }
+
+        fn with_stall_after_replies(mut self) -> Self {
+            self.stall_after_replies = true;
             self
         }
 
@@ -536,11 +543,13 @@ mod tests {
             if !self.reply_delay.is_zero() {
                 tokio::time::sleep(self.reply_delay).await;
             }
-            self.replies
-                .lock()
-                .await
-                .pop_front()
-                .ok_or_else(|| anyhow::anyhow!("The fake proxy reply is missing"))
+            if let Some(reply) = self.replies.lock().await.pop_front() {
+                Ok(reply)
+            } else if self.stall_after_replies {
+                std::future::pending::<anyhow::Result<Packet>>().await
+            } else {
+                Err(anyhow::anyhow!("The fake proxy reply is missing"))
+            }
         }
 
         async fn send_abort(&mut self, packet: Packet) -> anyhow::Result<()> {
@@ -614,7 +623,8 @@ mod tests {
     #[async_trait]
     impl ProxyConversationProvider for FakeConversationProvider {
         type Conversation = FakeProxySession;
-        type Request = (FailoverPlan, tacacsrs_networking::ExecutionBudget);
+        type Request =
+            (FailoverPlan, tacacsrs_networking::ExecutionBudget, tacacsrs_networking::ActiveTurn);
         type Reservation = tacacsrs_networking::admission::AdmissionReservation;
 
         fn reserve(
@@ -623,7 +633,7 @@ mod tests {
             _body_length: usize,
         ) -> Result<Self::Reservation, AdmissionError> {
             self.admission
-                .reserve(request.1.start_turn().deadline())
+                .reserve(request.2.deadline())
                 .map_err(|_| AdmissionError::Full)
         }
 
@@ -635,14 +645,21 @@ mod tests {
                 Duration::from_secs(30),
             )
             .expect("test policy");
+            let budget = tacacsrs_networking::ExecutionBudget::new(Duration::from_secs(30), None);
+            let initial_turn = budget.start_turn();
             (
                 policy.failover_plan(PolicyService::TacacsProxy, self.eligible_server_count),
-                tacacsrs_networking::ExecutionBudget::new(Duration::from_secs(30), None),
+                budget,
+                initial_turn,
             )
         }
 
         fn budget(&self, request: &Self::Request) -> tacacsrs_networking::ExecutionBudget {
             request.1
+        }
+
+        fn initial_turn(&self, request: &Self::Request) -> tacacsrs_networking::ActiveTurn {
+            request.2
         }
 
         fn prompt_idle_timeout(&self, _request: &Self::Request) -> Duration {
@@ -2516,6 +2533,10 @@ mod tests {
                 request.budget()
             }
 
+            fn initial_turn(&self, request: &Self::Request) -> tacacsrs_networking::ActiveTurn {
+                request.initial_turn()
+            }
+
             fn deadline(&self, request: &Self::Request) -> tacacsrs_networking::RequestDeadline {
                 request.deadline()
             }
@@ -3908,5 +3929,274 @@ mod tests {
 
         drop(client_stream);
         proxy_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_proxy_session_poll_preserves_captured_deadline_and_deducts_delay_before_prompt(
+    ) {
+        use std::collections::HashMap;
+        use crate::EnabledServices;
+        use crate::config::RequestLimits;
+        use crate::runtime::RuntimeHealthPublisher;
+        use crate::test_support::{FakeConnection, FakeConnector};
+        use super::packet_io::DownstreamObfuscation;
+        use super::session::{SessionPacket, run_proxy_session};
+
+        struct RoutedScriptedProvider {
+            router: OperationRouter<crate::upstream::manager::ServiceConnector>,
+            sessions: Mutex<VecDeque<FakeProxySession>>,
+        }
+
+        #[async_trait]
+        impl ProxyConversationProvider for RoutedScriptedProvider {
+            type Conversation = FakeProxySession;
+            type Request =
+                crate::upstream::RequestRouting<crate::upstream::manager::ServiceConnector>;
+            type Reservation = tacacsrs_networking::admission::AdmissionReservation;
+
+            fn capture_request(&self, operation: OperationKind) -> Self::Request {
+                self.router.capture_request(operation)
+            }
+
+            fn budget(&self, request: &Self::Request) -> tacacsrs_networking::ExecutionBudget {
+                request.budget()
+            }
+
+            fn initial_turn(&self, request: &Self::Request) -> tacacsrs_networking::ActiveTurn {
+                request.initial_turn()
+            }
+
+            fn deadline(&self, request: &Self::Request) -> tacacsrs_networking::RequestDeadline {
+                request.deadline()
+            }
+
+            fn prompt_idle_timeout(&self, request: &Self::Request) -> Duration {
+                request.prompt_idle_timeout()
+            }
+
+            fn reserve(
+                &self,
+                request: &Self::Request,
+                body_length: usize,
+            ) -> Result<Self::Reservation, AdmissionError> {
+                request.reserve(body_length)
+            }
+
+            async fn open_conversation(
+                &self,
+                _request: &Self::Request,
+                _caller_deadline: tacacsrs_networking::RequestDeadline,
+                _server_deadline: tacacsrs_networking::RequestDeadline,
+            ) -> anyhow::Result<Self::Conversation> {
+                self.sessions
+                    .lock()
+                    .await
+                    .pop_front()
+                    .ok_or_else(|| anyhow::anyhow!("missing scripted session"))
+            }
+
+            async fn admit(
+                &self,
+                request: &Self::Request,
+                reservation: Self::Reservation,
+                deadline: tacacsrs_networking::RequestDeadline,
+            ) -> Result<Option<AdmissionPermit>, AdmissionError> {
+                request
+                    .admit_reserved_at(reservation, deadline)
+                    .await
+                    .map(Some)
+            }
+
+            async fn admit_continuation(
+                &self,
+                request: &Self::Request,
+                body_length: usize,
+                deadline: tacacsrs_networking::RequestDeadline,
+            ) -> Result<Option<AdmissionPermit>, AdmissionError> {
+                request.admit_at(body_length, deadline).await.map(Some)
+            }
+
+            fn failover_plan(&self, request: &Self::Request) -> FailoverPlan {
+                request.failover_plan()
+            }
+
+            fn max_packet_body_length(&self) -> std::num::NonZeroU32 {
+                self.router.max_packet_body_length()
+            }
+
+            fn max_sessions_per_connection(&self) -> usize {
+                self.router.max_proxy_sessions_per_connection()
+            }
+        }
+
+        let connection = Arc::new(FakeConnection {
+            address: "server:49".to_owned(),
+            usable: AtomicBool::new(true),
+            fail_next_request: AtomicBool::new(false),
+        });
+        let connector =
+            Arc::new(FakeConnector::new(HashMap::from([("server:49".to_owned(), connection)])));
+        let mut server = tacacsrs_config::TacacsPlusServerBuilder::new(
+            "server",
+            tacacsrs_config::TacacsPlusServerType::all(),
+            "127.0.0.1",
+            49,
+        )
+        .with_timeout(5)
+        .build();
+        server.name = "server:49".to_owned();
+        server.address = "server".to_owned();
+        server.single_connection = true;
+        let manager = Arc::new(UpstreamManager::new(
+            vec![server],
+            connector as Arc<crate::upstream::UpstreamConnector>,
+            Duration::from_secs(30),
+            RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+        ));
+        let limits = RequestLimits::new(4096, 8)
+            .unwrap()
+            .with_request_timeout(Duration::from_secs(1))
+            .unwrap();
+        manager.reload_runtime_policy(
+            RuntimePolicy::new(
+                FailoverStrategy::OrderedSafeRetry,
+                FailoverStrategy::OrderedSafeRetry,
+                OperationPolicies::new(limits, limits, limits),
+                Duration::from_secs(30),
+            )
+            .unwrap()
+            .with_authentication_prompt_idle_timeout(Duration::from_secs(10))
+            .unwrap(),
+        );
+
+        let provider = Arc::new(RoutedScriptedProvider {
+            router: OperationRouter::new(manager, PolicyService::TacacsProxy),
+            sessions: Mutex::new(VecDeque::from([FakeProxySession::new(
+                0x4444,
+                vec![test_packet(
+                    TacacsType::TacPlusAuthentication,
+                    0x4444,
+                    authentication_reply_body(
+                        TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass,
+                    ),
+                )],
+            )
+            .with_stall_after_replies()])),
+        });
+
+        // 1. If scheduling delays first poll past captured 1s deadline, session expires immediately
+        // without opening any upstream conversation or delivering past deadline.
+        let expired_routing = provider.capture_request(OperationKind::Authentication);
+        let expired_reservation = provider.reserve(&expired_routing, 5).unwrap();
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        let (tx1, rx1) = tokio::sync::mpsc::channel(4);
+        let (out_tx1, mut out_rx1) = tokio::sync::mpsc::channel(4);
+        tx1.send(SessionPacket {
+            packet: test_packet_with_sequence(
+                TacacsType::TacPlusAuthentication,
+                1,
+                1,
+                TacacsFlags::empty(),
+                b"start".to_vec(),
+            ),
+            reply_obfuscation: DownstreamObfuscation::Unobfuscated,
+            advertise_single_connect: false,
+        })
+        .await
+        .unwrap();
+        let immediate = tokio::time::Instant::now();
+        run_proxy_session(
+            1,
+            Duration::from_secs(5),
+            provider.as_ref(),
+            expired_routing,
+            expired_reservation,
+            rx1,
+            out_tx1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(immediate.elapsed(), Duration::ZERO);
+        assert!(out_rx1.try_recv().is_err());
+        assert_eq!(
+            provider.sessions.lock().await.len(),
+            1,
+            "expired captured turn must not open an upstream session when polled late"
+        );
+
+        // 2. If scheduling delays first poll by 600ms (< 1000ms), that 600ms is deducted from the
+        // 1000ms budget before pausing at GETPASS, leaving only 400ms for CONTINUE.
+        let delayed_routing = provider.capture_request(OperationKind::Authentication);
+        let delayed_reservation = provider.reserve(&delayed_routing, 5).unwrap();
+        tokio::time::advance(Duration::from_millis(600)).await;
+
+        let (tx2, rx2) = tokio::sync::mpsc::channel(4);
+        let (out_tx2, mut out_rx2) = tokio::sync::mpsc::channel(4);
+        tx2.send(SessionPacket {
+            packet: test_packet_with_sequence(
+                TacacsType::TacPlusAuthentication,
+                2,
+                1,
+                TacacsFlags::empty(),
+                b"start".to_vec(),
+            ),
+            reply_obfuscation: DownstreamObfuscation::Unobfuscated,
+            advertise_single_connect: false,
+        })
+        .await
+        .unwrap();
+        let session_task = tokio::spawn({
+            let provider = Arc::clone(&provider);
+            async move {
+                run_proxy_session(
+                    2,
+                    Duration::from_secs(5),
+                    provider.as_ref(),
+                    delayed_routing,
+                    delayed_reservation,
+                    rx2,
+                    out_tx2,
+                )
+                .await
+            }
+        });
+
+        let mut prompt = out_rx2.recv().await.expect("GETPASS prompt");
+        assert_eq!(
+            AuthenticationReply::status_from_packet(&prompt.packet),
+            Some(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass as u8)
+        );
+        if let Some(done) = prompt.delivered.take() {
+            let _ = done.send(());
+        }
+        tokio::task::yield_now().await;
+        // Pause 2s at prompt (does not consume ExecutionBudget).
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let cont_started = tokio::time::Instant::now();
+        tx2.send(SessionPacket {
+            packet: test_packet_with_sequence(
+                TacacsType::TacPlusAuthentication,
+                2,
+                3,
+                TacacsFlags::empty(),
+                b"password".to_vec(),
+            ),
+            reply_obfuscation: DownstreamObfuscation::Unobfuscated,
+            advertise_single_connect: false,
+        })
+        .await
+        .unwrap();
+        let mut timeout_reply = out_rx2.recv().await.expect("timeout ERROR reply");
+        assert_eq!(
+            cont_started.elapsed(),
+            Duration::from_millis(400),
+            "600ms pre-poll delay must be deducted from 1000ms budget before pausing at prompt"
+        );
+        assert!(tacacsrs_protocol::proxy_session::is_validated_error_reply(&timeout_reply.packet)
+            .unwrap());
+        if let Some(done) = timeout_reply.delivered.take() {
+            let _ = done.send(());
+        }
+        session_task.await.unwrap().unwrap();
     }
 }

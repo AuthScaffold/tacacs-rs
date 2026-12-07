@@ -96,6 +96,12 @@ pub struct ActiveTurn {
 }
 
 impl ActiveTurn {
+    /// Returns the instant when this active turn started.
+    #[must_use]
+    pub const fn started_at(self) -> Instant {
+        self.started_at
+    }
+
     /// Returns the absolute deadline bounding this active turn.
     #[must_use]
     pub const fn deadline(self) -> RequestDeadline {
@@ -132,10 +138,9 @@ impl ExecutionBudget {
         self.total
     }
 
-    /// Starts an active turn bounded by the remaining budget and any hard expiry.
+    /// Starts an active turn at `now`, bounded by the remaining budget and any hard expiry.
     #[must_use]
-    pub fn start_turn(&self) -> ActiveTurn {
-        let now = Instant::now();
+    pub fn start_turn_at(&self, now: Instant) -> ActiveTurn {
         let unspent_expiry = now.checked_add(self.remaining).unwrap_or(now);
         let expires_at = self
             .hard_expiry
@@ -146,9 +151,22 @@ impl ExecutionBudget {
         }
     }
 
+    /// Starts an active turn bounded by the remaining budget and any hard expiry.
+    #[must_use]
+    pub fn start_turn(&self) -> ActiveTurn {
+        self.start_turn_at(Instant::now())
+    }
+
+    /// Deducts the duration elapsed between `turn.started_at()` and `now`, then pauses the budget.
+    pub fn finish_turn_at(&mut self, turn: ActiveTurn, now: Instant) {
+        self.remaining = self
+            .remaining
+            .saturating_sub(now.saturating_duration_since(turn.started_at));
+    }
+
     /// Deducts the elapsed duration of `turn` and pauses the budget.
     pub fn finish_turn(&mut self, turn: ActiveTurn) {
-        self.remaining = self.remaining.saturating_sub(turn.started_at.elapsed());
+        self.finish_turn_at(turn, Instant::now());
     }
 
     /// Marks the remaining active budget as completely exhausted.

@@ -1,17 +1,16 @@
 //! Managed upstream conversations for the raw proxy.
 //!
 //! The provider adapts captured routing and admission to raw conversations.
-//! Each conversation executes exchanges through [`BoundEndpoint::run_exchange`](tacacsrs_networking::routed::BoundEndpoint::run_exchange)
+//! Each conversation executes exchanges through
+//! [`BoundEndpoint::run_exchange_deadlines`](tacacsrs_networking::routed::BoundEndpoint::run_exchange_deadlines)
 //! so caller turn deadlines and per-server health timeouts remain decoupled.
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tacacsrs_networking::retry::FailoverPlan;
-use tacacsrs_networking::routed::EndpointConnector;
-use tacacsrs_networking::{
-    ClientConversation, ExecutionBudget, InvalidConversationRequest, RequestDeadline,
-};
+use tacacsrs_networking::routed::{EndpointConnector, classify_anyhow_exchange_error};
+use tacacsrs_networking::{ActiveTurn, ClientConversation, ExecutionBudget, RequestDeadline};
 use tacacsrs_protocol::packet::Packet;
 
 use crate::upstream::manager::BoundServer;
@@ -41,8 +40,9 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
 
     fn capture_request(&self, operation: OperationKind) -> Self::Request;
     fn budget(&self, request: &Self::Request) -> ExecutionBudget;
+    fn initial_turn(&self, request: &Self::Request) -> ActiveTurn;
     fn deadline(&self, request: &Self::Request) -> RequestDeadline {
-        self.budget(request).start_turn().deadline()
+        self.initial_turn(request).deadline()
     }
     fn prompt_idle_timeout(&self, request: &Self::Request) -> Duration;
     fn reserve(
@@ -120,6 +120,10 @@ where
         request.budget()
     }
 
+    fn initial_turn(&self, request: &Self::Request) -> ActiveTurn {
+        request.initial_turn()
+    }
+
     fn deadline(&self, request: &Self::Request) -> RequestDeadline {
         request.deadline()
     }
@@ -141,7 +145,7 @@ where
             .run_exchange_deadlines(
                 caller_deadline,
                 attempt_server_deadline,
-                |_: &anyhow::Error| false,
+                classify_anyhow_exchange_error,
                 |_| connection.open_conversation(),
             )
             .await??;
@@ -202,7 +206,7 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
             .run_exchange_deadlines(
                 self.caller_deadline,
                 round_trip_server_deadline,
-                |error: &anyhow::Error| error.is::<InvalidConversationRequest>(),
+                classify_anyhow_exchange_error,
                 |_| conversation.round_trip(packet),
             )
             .await?
@@ -217,7 +221,7 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
             .run_exchange_deadlines(
                 self.caller_deadline,
                 abort_server_deadline,
-                |error: &anyhow::Error| error.is::<InvalidConversationRequest>(),
+                classify_anyhow_exchange_error,
                 |_| conversation.send_abort(packet),
             )
             .await?

@@ -8,6 +8,41 @@ use super::catalog::CachedConnection;
 use super::circuit::RecoveryPermit;
 use super::client::FailureKind;
 
+/// Classification of an exchange error returned inside [`BoundEndpoint::run_exchange_deadlines`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExchangeFailure {
+    /// Local validation rejected the request before upstream transmission.
+    LocalRejection,
+    /// The exchange enforced its execution deadline or timer and timed out.
+    TimedOut,
+    /// Upstream transport or protocol I/O failed.
+    Upstream,
+}
+
+/// Returns `true` when `error`'s causal chain contains an elapsed deadline or timeout.
+#[must_use]
+pub fn is_anyhow_timeout(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<crate::DeadlineElapsed>()
+            || cause.is::<tokio::time::error::Elapsed>()
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+    })
+}
+
+/// Classifies an [`anyhow::Error`] from a conversation or transport operation.
+#[must_use]
+pub fn classify_anyhow_exchange_error(error: &anyhow::Error) -> ExchangeFailure {
+    if error.is::<crate::InvalidConversationRequest>() {
+        ExchangeFailure::LocalRejection
+    } else if is_anyhow_timeout(error) {
+        ExchangeFailure::TimedOut
+    } else {
+        ExchangeFailure::Upstream
+    }
+}
+
 /// How a binding with an open circuit can close that circuit.
 pub(super) enum RecoveryClaim {
     Trial(RecoveryPermit),
@@ -70,6 +105,11 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
         } else {
             FailureKind::Transport
         };
+        self.record_failure(kind);
+    }
+
+    fn fail_with_kind(mut self, kind: FailureKind) {
+        self.armed = false;
         self.record_failure(kind);
     }
 
@@ -157,7 +197,11 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     ///
     /// Execution cancels at the earlier of `caller_deadline` and `server_deadline`,
     /// while a server timeout failure is recorded only when `server_deadline`
-    /// itself elapsed.
+    /// came first (or tied with `caller_deadline`) and elapsed. Caller-first
+    /// cancellation — including timeout errors returned by an exchange that
+    /// enforces `exec_deadline` itself, or late polling after both deadlines —
+    /// disarms failure reporting while preserving upstream transport/protocol
+    /// failure reports that occurred before execution expiry.
     ///
     /// # Errors
     /// Returns [`crate::DeadlineElapsed`] if the combined execution deadline expires.
@@ -165,25 +209,46 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         &self,
         caller_deadline: crate::RequestDeadline,
         server_deadline: crate::RequestDeadline,
-        is_local_rejection: impl FnOnce(&Error) -> bool,
+        classify_error: impl FnOnce(&Error) -> ExchangeFailure,
         make_exchange: impl FnOnce(crate::RequestDeadline) -> Fut,
     ) -> Result<Result<Output, Error>, crate::DeadlineElapsed>
     where
         Fut: std::future::Future<Output = Result<Output, Error>>,
     {
-        let exec_deadline = crate::RequestDeadline::at(
+        let caller_first = caller_deadline.expires_at() < server_deadline.expires_at();
+        let exec_deadline = if caller_first {
             caller_deadline
-                .expires_at()
-                .min(server_deadline.expires_at()),
-        );
+        } else {
+            server_deadline
+        };
         exec_deadline
             .run(async {
                 let mut observation = self.observe_failure(server_deadline);
+                if caller_first {
+                    observation.disarm();
+                }
                 let result = make_exchange(exec_deadline).await;
                 match &result {
                     Ok(_) => observation.disarm(),
-                    Err(error) if is_local_rejection(error) => observation.disarm(),
-                    Err(_) => observation.fail(),
+                    Err(error) => match classify_error(error) {
+                        ExchangeFailure::LocalRejection => observation.disarm(),
+                        ExchangeFailure::TimedOut
+                            if caller_first && exec_deadline.check().is_err() =>
+                        {
+                            observation.disarm();
+                        }
+                        ExchangeFailure::TimedOut
+                            if !caller_first && exec_deadline.check().is_err() =>
+                        {
+                            observation.fail_with_kind(FailureKind::Server);
+                        }
+                        ExchangeFailure::TimedOut | ExchangeFailure::Upstream if caller_first => {
+                            observation.fail_with_kind(FailureKind::Transport);
+                        }
+                        ExchangeFailure::TimedOut | ExchangeFailure::Upstream => {
+                            observation.fail();
+                        }
+                    },
                 }
                 result
             })
@@ -198,7 +263,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         &self,
         caller_deadline: crate::RequestDeadline,
         server_budget: std::time::Duration,
-        is_local_rejection: impl FnOnce(&Error) -> bool,
+        classify_error: impl FnOnce(&Error) -> ExchangeFailure,
         make_exchange: impl FnOnce(crate::RequestDeadline) -> Fut,
     ) -> Result<Result<Output, Error>, crate::DeadlineElapsed>
     where
@@ -206,13 +271,8 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     {
         let server_deadline =
             crate::RequestDeadline::after(server_budget).unwrap_or(caller_deadline);
-        self.run_exchange_deadlines(
-            caller_deadline,
-            server_deadline,
-            is_local_rejection,
-            make_exchange,
-        )
-        .await
+        self.run_exchange_deadlines(caller_deadline, server_deadline, classify_error, make_exchange)
+            .await
     }
 
     /// Returns the selected prepared endpoint.
