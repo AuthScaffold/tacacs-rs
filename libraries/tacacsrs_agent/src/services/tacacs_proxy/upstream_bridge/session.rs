@@ -48,6 +48,7 @@ struct ProxyAttempt<'session, Provider: ProxyConversationProvider> {
     provider: &'session Provider,
     routing: &'session Provider::Request,
     operation: OperationKind,
+    deadline: RequestDeadline,
     /// Held only while another attempt can still replay this packet.
     request: Option<Packet>,
     max_attempts: usize,
@@ -58,7 +59,7 @@ impl<Provider> FailoverAttempt for ProxyAttempt<'_, Provider>
 where
     Provider: ProxyConversationProvider,
 {
-    type Value = (Provider::Conversation, Packet);
+    type Value = (Provider::Conversation, Packet, tokio::time::Instant);
     type Error = anyhow::Error;
 
     async fn attempt(&mut self, attempt_index: usize) -> Attempt<Self::Value, Self::Error> {
@@ -79,7 +80,7 @@ where
 
         let Some(upstream_session_id) = conversation.session_id() else {
             conversation.note_server_failure().await;
-            conversation.complete().await;
+            complete_conversation(&mut conversation, self.deadline).await;
             return Attempt::Failed {
                 error: anyhow::anyhow!(
                     "The TACACS+ server session completed before the proxy session started"
@@ -98,10 +99,11 @@ where
                 .expect("the proxy request is available for each attempt")
         };
         let upstream_packet = prepare_upstream_packet(upstream_packet, upstream_session_id);
+        let turn_sent_at = tokio::time::Instant::now();
         let (reply, rejected) = match proxy_round_trip(&mut conversation, upstream_packet).await {
             Ok(result) => result,
             Err(error) => {
-                conversation.complete().await;
+                complete_conversation(&mut conversation, self.deadline).await;
                 if error.is::<InvalidConversationRequest>() {
                     return Attempt::Aborted(error);
                 }
@@ -113,16 +115,24 @@ where
         };
 
         if rejected {
-            Attempt::Rejected((conversation, reply))
+            Attempt::Rejected((conversation, reply, turn_sent_at))
         } else {
-            Attempt::Accepted((conversation, reply))
+            Attempt::Accepted((conversation, reply, turn_sent_at))
         }
     }
 
     async fn discard(&mut self, value: Self::Value) {
-        let (mut conversation, _reply) = value;
-        conversation.complete().await;
+        let (mut conversation, _reply, _turn_sent_at) = value;
+        complete_conversation(&mut conversation, self.deadline).await;
     }
+}
+
+async fn complete_conversation<Conversation: ProxyConversation>(
+    conversation: &mut Conversation,
+    deadline: RequestDeadline,
+) {
+    conversation.set_deadline(deadline);
+    let _completed = deadline.run(conversation.complete()).await;
 }
 
 async fn proxy_round_trip(
@@ -277,7 +287,6 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                     first_request.reply_obfuscation,
                     first_request.advertise_single_connect,
                     initial_deadline,
-                    error,
                 )
                 .await?;
                 return Ok(None);
@@ -320,10 +329,10 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                 provider,
                 routing: &routing,
                 operation,
+                deadline: initial_deadline,
                 request: Some(first_packet),
                 max_attempts,
             };
-            let turn_sent_at = tokio::time::Instant::now();
             let failure = match run_with_failover(plan, &mut attempt).await {
                 FailoverOutcome::Accepted(value) | FailoverOutcome::Rejected(value) => Ok(value),
                 FailoverOutcome::Failed(error) | FailoverOutcome::Aborted(error) => Err(error),
@@ -331,7 +340,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                     Err(anyhow::anyhow!("No TACACS+ server was eligible"))
                 }
             };
-            let (conversation, first_reply) = match failure {
+            let (conversation, first_reply, turn_sent_at) = match failure {
                 Ok(value) => value,
                 Err(error) => {
                     if error.is::<InvalidConversationRequest>() {
@@ -384,23 +393,23 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
 
     match action {
         ReplyAction::Complete => {
-            conversation.complete().await;
             drop(admission_permit);
+            complete_conversation(&mut conversation, initial_deadline).await;
             Ok(())
         }
         ReplyAction::Unsupported(status) => {
-            conversation.note_server_failure().await;
-            conversation.complete().await;
             drop(admission_permit);
+            let _noted = initial_deadline
+                .run(conversation.note_server_failure())
+                .await;
+            complete_conversation(&mut conversation, initial_deadline).await;
             log::warn!(
                 "Closing the TACACS+ proxy session because reply status {status} is not supported"
             );
             Ok(())
         }
         ReplyAction::Continue => {
-            let remaining_active = initial_deadline
-                .expires_at()
-                .saturating_duration_since(tokio::time::Instant::now());
+            let mut remaining_active = initial_deadline.remaining();
             // Release upstream admission and pause the active request budget
             // while waiting on downstream client input.
             drop(admission_permit);
@@ -410,11 +419,12 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                 provider,
                 &mut conversation,
                 channel,
-                remaining_active,
+                &mut remaining_active,
                 turn_sent_at,
             )
             .await;
-            conversation.complete().await;
+            let cleanup_deadline = provider.resume_deadline(&routing, remaining_active);
+            complete_conversation(&mut conversation, cleanup_deadline).await;
             result
         }
     }
@@ -426,7 +436,7 @@ async fn run_pinned_proxy_session<Conversation, Provider>(
     provider: &Provider,
     conversation: &mut Conversation,
     channel: &mut SessionChannel,
-    mut remaining_active: Duration,
+    remaining_active: &mut Duration,
     mut last_turn_sent_at: tokio::time::Instant,
 ) -> Result<(), ProxyConnectionError>
 where
@@ -456,7 +466,7 @@ where
             }
         };
         conversation.note_client_wait(wait_started.elapsed());
-        let active_deadline = provider.resume_deadline(routing, remaining_active);
+        let active_deadline = provider.resume_deadline(routing, *remaining_active);
         conversation.set_deadline(active_deadline);
         let SessionPacket {
             packet: request_packet,
@@ -464,7 +474,7 @@ where
             advertise_single_connect,
         } = request;
 
-        let keep_continuing = active_deadline
+        let turn_result = active_deadline
             .run(async {
                 let continuation = match validate_continuation_request(
                     &request_packet,
@@ -481,7 +491,6 @@ where
                             reply_obfuscation,
                             advertise_single_connect,
                             active_deadline,
-                            error,
                         )
                         .await?;
                         return Ok(false);
@@ -502,19 +511,21 @@ where
                             "Rejected a continuing proxy request before upstream transmission: {error}"
                         );
                         channel.pending = None;
-                        let reply =
-                            local_error_reply(request_packet.header(), &error.to_string())
-                                .map_err(ProxyConnectionError::Downstream)?;
-                        send_proxy_reply(
-                            &channel.replies,
-                            reply_obfuscation,
-                            advertise_single_connect,
-                            reply,
-                            downstream_session_id,
-                            false,
-                            active_deadline,
-                        )
-                        .await?;
+                        if request_packet.header().seq_no != u8::MAX {
+                            let reply =
+                                local_error_reply(request_packet.header(), &error.to_string())
+                                    .map_err(ProxyConnectionError::Downstream)?;
+                            send_proxy_reply(
+                                &channel.replies,
+                                reply_obfuscation,
+                                advertise_single_connect,
+                                reply,
+                                downstream_session_id,
+                                false,
+                                active_deadline,
+                            )
+                            .await?;
+                        }
                         return Ok(false);
                     }
                 };
@@ -587,9 +598,6 @@ where
                         expected_seq_no = expected_seq_no
                             .and_then(|seq| seq.checked_add(2))
                             .filter(|seq| *seq < u8::MAX);
-                        remaining_active = active_deadline
-                            .expires_at()
-                            .saturating_duration_since(tokio::time::Instant::now());
                         Ok(true)
                     }
                     ReplyAction::Complete => Ok(false),
@@ -602,8 +610,18 @@ where
                     }
                 }
             })
-            .await
-            .map_err(|elapsed| ProxyConnectionError::Upstream(elapsed.into()))??;
+            .await;
+
+        let keep_continuing = match turn_result {
+            Ok(result) => {
+                *remaining_active = active_deadline.remaining();
+                result?
+            }
+            Err(elapsed) => {
+                *remaining_active = Duration::ZERO;
+                return Err(ProxyConnectionError::Upstream(elapsed.into()));
+            }
+        };
 
         if !keep_continuing {
             return Ok(());
@@ -617,10 +635,9 @@ async fn send_local_validation_error(
     obfuscation: packet_io::DownstreamObfuscation,
     advertise_single_connect: bool,
     deadline: RequestDeadline,
-    validation_error: anyhow::Error,
 ) -> Result<(), ProxyConnectionError> {
     if request.seq_no == u8::MAX {
-        return Err(ProxyConnectionError::Downstream(validation_error));
+        return Ok(());
     }
     let reply = local_error_reply(request, "Invalid TACACS+ proxy request")
         .map_err(ProxyConnectionError::Downstream)?;
@@ -648,6 +665,9 @@ async fn send_local_error(
     advertise_single_connect: bool,
     deadline: RequestDeadline,
 ) -> Result<(), ProxyConnectionError> {
+    if request.seq_no == u8::MAX {
+        return Ok(());
+    }
     let reply = local_error_reply(request, "No TACACS+ server completed the request")
         .map_err(ProxyConnectionError::Downstream)?;
     send_proxy_reply(

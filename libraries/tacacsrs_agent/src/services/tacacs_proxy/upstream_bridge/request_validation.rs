@@ -107,6 +107,22 @@ fn validate_authentication_start(
                 start.action == TacacsAuthenticationAction::TacPlusAuthenLogin,
                 "TACACS+ single-exchange authentication requires LOGIN action"
             );
+            ensure!(
+                !start.user.is_empty(),
+                "TACACS+ single-exchange authentication requires a username"
+            );
+            match start.authen_type {
+                TacacsAuthenticationType::TacPlusAuthenTypeChap => ensure!(
+                    start.data.len() >= 18,
+                    "TACACS+ CHAP authentication START data is too short"
+                ),
+                TacacsAuthenticationType::TacPlusAuthenTypeMschap
+                | TacacsAuthenticationType::TacPlusAuthenTypeMschapv2 => ensure!(
+                    start.data.len() >= 50,
+                    "TACACS+ MS-CHAP authentication START data is too short"
+                ),
+                _ => {}
+            }
         }
     }
     Ok(())
@@ -129,7 +145,8 @@ fn validate_authorization_request(
         "TACACS+ authorization request requires at least one argument"
     );
     for argument in &request.args {
-        AuthorizationArg::parse(argument).context("invalid TACACS+ authorization argument")?;
+        AuthorizationArg::parse(argument)
+            .map_err(|_| anyhow::anyhow!("invalid TACACS+ authorization argument"))?;
     }
     Ok(())
 }
@@ -161,7 +178,126 @@ fn validate_accounting_request(
         "TACACS+ accounting STOP and WATCHDOG flags are mutually exclusive"
     );
     for argument in &request.args {
-        AuthorizationArg::parse(argument).context("invalid TACACS+ accounting argument")?;
+        AuthorizationArg::parse(argument)
+            .map_err(|_| anyhow::anyhow!("invalid TACACS+ accounting argument"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tacacsrs_protocol::body::TacacsBodyTrait;
+    use tacacsrs_protocol::enumerations::{
+        TacacsAuthenticationMethod, TacacsAuthenticationService, TacacsFlags,
+    };
+    use tacacsrs_protocol::header::Header;
+
+    use super::*;
+
+    fn packet(
+        tacacs_type: TacacsType,
+        minor_version: TacacsMinorVersion,
+        seq_no: u8,
+        body: Vec<u8>,
+    ) -> Packet {
+        Packet::new(
+            Header {
+                major_version: TacacsMajorVersion::TacacsPlusMajor1,
+                minor_version,
+                tacacs_type,
+                seq_no,
+                flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                session_id: 1,
+                length: u32::try_from(body.len()).unwrap(),
+            },
+            body,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn single_exchange_authentication_rejects_empty_user_and_truncated_challenge_data() {
+        for (authen_type, user, data) in [
+            (TacacsAuthenticationType::TacPlusAuthenTypePap, "", b"secret".as_slice()),
+            (TacacsAuthenticationType::TacPlusAuthenTypeChap, "", &[0_u8; 18]),
+            (TacacsAuthenticationType::TacPlusAuthenTypeChap, "bob", &[0_u8; 17]),
+            (TacacsAuthenticationType::TacPlusAuthenTypeMschap, "bob", &[0_u8; 49]),
+            (TacacsAuthenticationType::TacPlusAuthenTypeMschapv2, "", &[0_u8; 50]),
+        ] {
+            let body = AuthenticationStart {
+                action: TacacsAuthenticationAction::TacPlusAuthenLogin,
+                priv_lvl: 1,
+                authen_type,
+                authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+                user: user.to_owned(),
+                port: "tty0".to_owned(),
+                rem_address: "192.0.2.1".to_owned(),
+                data: data.to_vec(),
+            }
+            .to_bytes()
+            .unwrap();
+            let candidate = packet(
+                TacacsType::TacPlusAuthentication,
+                TacacsMinorVersion::TacacsPlusMinorVerOne,
+                1,
+                body,
+            );
+            assert!(validate_initial_request(&candidate).is_err(), "{authen_type:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_argument_errors_omit_sensitive_argument_contents() {
+        for bad_arg in [
+            "enable-secret-sentinel",
+            "=secret-sentinel",
+            "bad=name=secret-sentinel",
+        ] {
+            if AuthorizationArg::parse(bad_arg).is_ok() {
+                continue;
+            }
+            let authz_body = AuthorizationRequest {
+                authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
+                priv_lvl: 1,
+                authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+                authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+                user: "alice".to_owned(),
+                port: "tty0".to_owned(),
+                rem_address: "192.0.2.1".to_owned(),
+                args: vec![bad_arg.to_owned()],
+            }
+            .to_bytes()
+            .unwrap();
+            let authz_err = validate_initial_request(&packet(
+                TacacsType::TacPlusAuthorisation,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                1,
+                authz_body,
+            ))
+            .unwrap_err();
+            assert!(!format!("{authz_err:#} {authz_err:?}").contains("secret-sentinel"));
+
+            let acct_body = AccountingRequest {
+                flags: TacacsAccountingFlags::STOP,
+                authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
+                priv_lvl: 1,
+                authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+                authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+                user: "alice".to_owned(),
+                port: "tty0".to_owned(),
+                rem_address: "192.0.2.1".to_owned(),
+                args: vec![bad_arg.to_owned()],
+            }
+            .to_bytes()
+            .unwrap();
+            let acct_err = validate_initial_request(&packet(
+                TacacsType::TacPlusAccounting,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                1,
+                acct_body,
+            ))
+            .unwrap_err();
+            assert!(!format!("{acct_err:#} {acct_err:?}").contains("secret-sentinel"));
+        }
+    }
 }

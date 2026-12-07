@@ -241,7 +241,11 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
     }
 
     async fn complete(&mut self) {
-        self.conversation.complete().await;
+        let _completed = self
+            .deadline
+            .capped(self.bound_server.timeout_duration())
+            .run(self.conversation.complete())
+            .await;
     }
 
     fn set_deadline(&mut self, deadline: RequestDeadline) {
