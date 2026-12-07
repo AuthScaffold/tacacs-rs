@@ -281,7 +281,7 @@ where
         };
 
         match self.state.on_reply(&reply) {
-            Ok(outcome @ ProxyReplyOutcome::Complete { is_error: true }) => {
+            Ok(outcome @ ProxyReplyOutcome::TerminalError) => {
                 conversation.note_server_failure().await;
                 Attempt::Rejected((
                     conversation,
@@ -531,7 +531,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
     };
 
     match reply_outcome {
-        ProxyReplyOutcome::Complete { .. } => {
+        ProxyReplyOutcome::TerminalDecision | ProxyReplyOutcome::TerminalError => {
             drop(admission_permit);
             let cleanup_server = server_budget.start_turn().deadline();
             complete_conversation(&mut conversation, deadline, cleanup_server).await;
@@ -701,12 +701,12 @@ where
                 let outcome = match state.on_reply(&reply_packet) {
                     Ok(outcome) => {
                         match outcome {
-                            ProxyReplyOutcome::Complete { is_error: true } => {
+                            ProxyReplyOutcome::TerminalError => {
                                 if !idle_window.upstream_may_have_expired() {
                                     conversation.note_server_failure().await;
                                 }
                             }
-                            ProxyReplyOutcome::Complete { is_error: false }
+                            ProxyReplyOutcome::TerminalDecision
                             | ProxyReplyOutcome::Challenge
                             | ProxyReplyOutcome::Unsupported(_) => {
                                 conversation.note_success().await;
@@ -749,7 +749,9 @@ where
                         idle_window.turn_sent_at = current_turn_sent_at;
                         Ok(true)
                     }
-                    ProxyReplyOutcome::Complete { .. } => Ok(false),
+                    ProxyReplyOutcome::TerminalDecision | ProxyReplyOutcome::TerminalError => {
+                        Ok(false)
+                    }
                     ProxyReplyOutcome::Unsupported(status) => {
                         conversation.note_server_failure().await;
                         log::warn!(

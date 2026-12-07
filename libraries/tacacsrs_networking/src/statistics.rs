@@ -123,7 +123,7 @@ pub(crate) enum CounterEvent {
 
 pub(crate) fn reply_classification(
     packet: &tacacsrs_protocol::packet::Packet,
-) -> Option<(bool, bool)> {
+) -> Option<tacacsrs_protocol::proxy_session::ReplyClassification> {
     tacacsrs_protocol::proxy_session::classify_reply_packet(packet)
 }
 
@@ -353,7 +353,10 @@ mod tests {
             session_id: 1,
             length: u32::try_from(body.len()).unwrap(),
         };
-        assert_eq!(reply_classification(&Packet::new(header, body).unwrap()), Some((false, true)));
+        assert_eq!(
+            reply_classification(&Packet::new(header, body).unwrap()),
+            Some(tacacsrs_protocol::proxy_session::ReplyClassification::TerminalDecision)
+        );
     }
 
     #[tokio::test]

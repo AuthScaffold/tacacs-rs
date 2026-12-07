@@ -266,7 +266,9 @@ impl PacketReader {
 
         if let Some(counters) = &self.counters {
             counters.record(crate::statistics::CounterEvent::MessageReceived);
-            if crate::statistics::reply_classification(&packet).is_some_and(|(error, _)| error) {
+            if crate::statistics::reply_classification(&packet)
+                .is_some_and(tacacsrs_protocol::proxy_session::ReplyClassification::is_error)
+            {
                 counters.record(crate::statistics::CounterEvent::ErrorReceived);
             }
         }

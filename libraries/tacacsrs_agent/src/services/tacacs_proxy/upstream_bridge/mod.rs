@@ -443,7 +443,8 @@ where
 
         match action {
             tacacsrs_protocol::proxy_session::ProxyReplyOutcome::Challenge => {}
-            tacacsrs_protocol::proxy_session::ProxyReplyOutcome::Complete { .. } => {
+            tacacsrs_protocol::proxy_session::ProxyReplyOutcome::TerminalDecision
+            | tacacsrs_protocol::proxy_session::ProxyReplyOutcome::TerminalError => {
                 return Ok(());
             }
             tacacsrs_protocol::proxy_session::ProxyReplyOutcome::Unsupported(status) => {
