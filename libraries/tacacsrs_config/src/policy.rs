@@ -91,7 +91,15 @@ pub fn validate_runtime_policy(policy: &RuntimePolicy) -> anyhow::Result<()> {
         policy.max_proxy_sessions_per_connection > 0,
         "runtime-policy/max-proxy-sessions-per-connection must be greater than zero"
     );
+    ensure!(
+        policy.proxy_frame_read_timeout_seconds > 0,
+        "runtime-policy/proxy-frame-read-timeout-seconds must be greater than zero"
+    );
     let authentication = policy.authentication.clone().unwrap_or_default();
+    ensure!(
+        authentication.prompt_idle_timeout_seconds > 0,
+        "runtime-policy/authentication/prompt-idle-timeout-seconds must be greater than zero"
+    );
     let authorization = policy.authorization.clone().unwrap_or_default();
     let accounting = policy.accounting.clone().unwrap_or_default();
     for (operation, body, in_flight, rate, timeout) in [
@@ -212,6 +220,7 @@ mod tests {
         assert_eq!(policy.max_upstream_packets_per_second, 512);
         assert_eq!(policy.max_packet_body_length, 65536);
         assert_eq!(policy.max_proxy_sessions_per_connection, 64);
+        assert_eq!(policy.proxy_frame_read_timeout_seconds, 15);
         assert!(policy.authentication.is_none());
         assert_eq!(crate::tacacsrs::Authentication::default().max_body_length, 4096);
         assert_eq!(crate::tacacsrs::Authentication::default().max_packets_per_second, 128);
@@ -219,6 +228,7 @@ mod tests {
         assert_eq!(crate::tacacsrs::Authorization::default().max_packets_per_second, 256);
         assert_eq!(crate::tacacsrs::Accounting::default().max_packets_per_second, 512);
         assert_eq!(crate::tacacsrs::Authentication::default().request_timeout_seconds, 30);
+        assert_eq!(crate::tacacsrs::Authentication::default().prompt_idle_timeout_seconds, 120);
 
         let watchdog_policy = parse_runtime_policy(
             br#"{"tacacsrs:runtime-policy":{"connect-preflight":"accounting-watchdog"}}"#,
@@ -261,12 +271,15 @@ mod tests {
             r#"{"tacacsrs:runtime-policy":{"max-packet-body-length":0}}"#,
             r#"{"tacacsrs:runtime-policy":{"max-packet-body-length":8192}}"#,
             r#"{"tacacsrs:runtime-policy":{"max-proxy-sessions-per-connection":0}}"#,
+            r#"{"tacacsrs:runtime-policy":{"proxy-frame-read-timeout-seconds":0}}"#,
             r#"{"tacacsrs:runtime-policy":{"accounting":{"max-body-length":0}}}"#,
             r#"{"tacacsrs:runtime-policy":{"accounting":{"max-body-length":65537}}}"#,
             r#"{"tacacsrs:runtime-policy":{"authorization":{"max-in-flight-requests":0}}}"#,
             r#"{"tacacsrs:runtime-policy":{"authentication":{"max-packets-per-second":0}}}"#,
             r#"{"tacacsrs:runtime-policy":{"max-upstream-packets-per-second":0}}"#,
             r#"{"tacacsrs:runtime-policy":{"authentication":{"request-timeout-seconds":0}}}"#,
+            r#"{"tacacsrs:runtime-policy":{"authentication":{"prompt-idle-timeout-seconds":0}}}"#,
+            r#"{"tacacsrs:runtime-policy":{"authorization":{"prompt-idle-timeout-seconds":120}}}"#,
             r#"{"tacacsrs:runtime-policy":{"connect-preflight":"invalid"}}"#,
         ] {
             assert!(parse_runtime_policy(input.as_bytes()).is_err(), "accepted {input}");

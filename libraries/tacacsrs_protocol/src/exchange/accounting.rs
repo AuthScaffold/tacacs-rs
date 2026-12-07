@@ -18,7 +18,6 @@ impl AccountingExchange {
     /// # Errors
     /// Returns an error for invalid privilege or fields that exceed codec limits.
     pub fn new(request: AccountingRequest) -> anyhow::Result<Self> {
-        crate::privilege::PrivilegeLevel::try_from(request.priv_lvl)?;
         Ok(Self {
             body: PreparedBody::encode(&request)?,
         })
@@ -60,7 +59,7 @@ mod tests {
         let exchange = AccountingExchange::new(AccountingRequest {
             flags: TacacsAccountingFlags::START,
             authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodNone,
-            priv_lvl: 0,
+            priv_lvl: crate::privilege::PrivilegeLevel::MIN,
             authen_type: TacacsAuthenticationType::TacPlusAuthenTypeNotSet,
             authen_service: TacacsAuthenticationService::TacPlusAuthenSvcNone,
             user: "admin".to_owned(),

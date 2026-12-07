@@ -1,19 +1,43 @@
 //! The bounded TACACS+ privilege-level field.
 
 /// A TACACS+ privilege level in the inclusive range 0 through 15.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrivilegeLevel(u8);
 
 impl PrivilegeLevel {
-    /// The lowest protocol privilege level.
+    /// The lowest protocol privilege level (`0`).
     pub const MIN: Self = Self(0);
-    /// The highest protocol privilege level.
+    /// Standard unprivileged user level (`1`).
+    pub const USER: Self = Self(1);
+    /// The highest protocol privilege level (`15`).
     pub const MAX: Self = Self(15);
+
+    /// Creates a privilege level when `value` is within `0..=15`.
+    #[must_use]
+    pub const fn new(value: u8) -> Option<Self> {
+        if value <= 15 {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
 
     /// Returns the validated wire value.
     #[must_use]
     pub const fn get(self) -> u8 {
         self.0
+    }
+}
+
+impl std::fmt::Display for PrivilegeLevel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl From<PrivilegeLevel> for u8 {
+    fn from(value: PrivilegeLevel) -> Self {
+        value.0
     }
 }
 

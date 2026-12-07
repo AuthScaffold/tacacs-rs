@@ -30,10 +30,10 @@ impl PapAuthenticationExchange {
     ) -> anyhow::Result<Self> {
         let user = user.into();
         anyhow::ensure!(!user.is_empty(), "PAP authentication requires a user name");
-        crate::privilege::PrivilegeLevel::try_from(privilege_level)?;
+        let priv_lvl = crate::privilege::PrivilegeLevel::try_from(privilege_level)?;
         let start = AuthenticationStart {
             action: TacacsAuthenticationAction::TacPlusAuthenLogin,
-            priv_lvl: privilege_level,
+            priv_lvl,
             authen_type: TacacsAuthenticationType::TacPlusAuthenTypePap,
             authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
             user,

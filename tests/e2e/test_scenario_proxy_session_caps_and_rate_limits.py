@@ -54,6 +54,14 @@ import threading
 import time
 
 from conftest import ProcessManager, reserve_loopback_port, wait_until
+from rfc8907_server import (
+    ACCT_FLAG_STOP,
+    AUTHEN_METH_TACACSPLUS,
+    AUTHEN_SVC_LOGIN,
+    AUTHEN_TYPE_ASCII,
+    AcctRequestBody,
+    AuthorRequestBody,
+)
 from tacacs_wire import (
     ACCT_STATUS_ERROR,
     ACCT_STATUS_SUCCESS,
@@ -73,6 +81,48 @@ from tacacs_wire import (
 
 PROXY_SECRET = b"single-connect-proxy-secret"
 HOLD_MARKER = b"HOLD:"
+
+
+def _author_body(cmd: str = "show") -> bytes:
+    return AuthorRequestBody(
+        AUTHEN_METH_TACACSPLUS,
+        1,
+        AUTHEN_TYPE_ASCII,
+        AUTHEN_SVC_LOGIN,
+        "alice",
+        "pts/0",
+        "192.0.2.10",
+        ["service=shell", f"cmd={cmd}"],
+    ).to_bytes()
+
+
+def _acct_body(tag: str, min_bytes: int = 0) -> bytes:
+    args = ["service=shell", f"cmd={tag}"]
+    while len(
+        AcctRequestBody(
+            ACCT_FLAG_STOP,
+            AUTHEN_METH_TACACSPLUS,
+            1,
+            AUTHEN_TYPE_ASCII,
+            AUTHEN_SVC_LOGIN,
+            "alice",
+            "pts/0",
+            "192.0.2.10",
+            args,
+        ).to_bytes()
+    ) < min_bytes:
+        args.append("cmd-arg=" + ("y" * 240))
+    return AcctRequestBody(
+        ACCT_FLAG_STOP,
+        AUTHEN_METH_TACACSPLUS,
+        1,
+        AUTHEN_TYPE_ASCII,
+        AUTHEN_SVC_LOGIN,
+        "alice",
+        "pts/0",
+        "192.0.2.10",
+        args,
+    ).to_bytes()
 
 
 class ProxyPolicyHarness:
@@ -98,7 +148,7 @@ class ProxyPolicyHarness:
         self.upstream = ScriptedTlsUpstream(root, responder=self._responder)
 
     def _responder(self, request: RawPacket) -> bytes:
-        if request.tacacs_type == TAC_PLUS_ACCT and request.body.startswith(HOLD_MARKER):
+        if request.tacacs_type == TAC_PLUS_ACCT and HOLD_MARKER in request.body:
             with self._held_lock:
                 self._held_arrived += 1
             assert self.release_held.wait(
@@ -139,7 +189,7 @@ class ProxyPolicyHarness:
             tacacs_type=TAC_PLUS_AUTHOR,
             seq_no=1,
             session_id=warmup_session_id,
-            body=b"negotiate-single-connect",
+            body=_author_body("negotiate-single-connect"),
             secret=PROXY_SECRET,
             single_connect=True,
         )
@@ -222,7 +272,7 @@ def test_single_connect_per_connection_session_cap(
                 tacacs_type=TAC_PLUS_ACCT,
                 seq_no=1,
                 session_id=sid,
-                body=HOLD_MARKER + f"{sid:#x}".encode("ascii"),
+                body=_acct_body(f"HOLD:{sid:#x}"),
                 secret=PROXY_SECRET,
                 single_connect=True,
             )
@@ -233,7 +283,7 @@ def test_single_connect_per_connection_session_cap(
             tacacs_type=TAC_PLUS_ACCT,
             seq_no=1,
             session_id=0x4003,
-            body=b"excess-third-session",
+            body=_acct_body("excess-third-session"),
             secret=PROXY_SECRET,
             single_connect=True,
         )
@@ -278,7 +328,7 @@ def test_token_bucket_packet_rate_pacing_and_operation_isolation(
                 tacacs_type=TAC_PLUS_ACCT,
                 seq_no=1,
                 session_id=sid,
-                body=b"paced-accounting",
+                body=_acct_body("paced-accounting"),
                 secret=PROXY_SECRET,
                 single_connect=True,
             )
@@ -295,7 +345,7 @@ def test_token_bucket_packet_rate_pacing_and_operation_isolation(
             tacacs_type=TAC_PLUS_AUTHOR,
             seq_no=1,
             session_id=0x5100,
-            body=b"author-request",
+            body=_author_body("author-request"),
             secret=PROXY_SECRET,
             single_connect=True,
         )
@@ -344,7 +394,7 @@ def test_packet_body_length_limit_isolates_offending_connection(
             tacacs_type=TAC_PLUS_ACCT,
             seq_no=1,
             session_id=0x6002,
-            body=b"normal-body",
+            body=_acct_body("normal-body"),
             secret=PROXY_SECRET,
             single_connect=True,
         )
@@ -394,7 +444,7 @@ def test_live_runtime_policy_reload_updates_open_single_connect_stream(
                 tacacs_type=TAC_PLUS_ACCT,
                 seq_no=1,
                 session_id=sid,
-                body=HOLD_MARKER + (b"y" * 8192),
+                body=_acct_body(f"HOLD:{sid:#x}", min_bytes=8192),
                 secret=PROXY_SECRET,
                 single_connect=True,
             )

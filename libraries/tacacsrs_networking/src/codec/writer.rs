@@ -74,6 +74,10 @@ impl PacketWriter {
     }
 
     /// Encodes and writes one TACACS+ packet as one contiguous buffer.
+    ///
+    /// When no obfuscation key is configured, the packet must carry
+    /// [`TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG`] so an obfuscated frame cannot
+    /// be transmitted on a keyless TCP or TLS connection.
     pub async fn write_packet<Writer>(
         &self,
         writer: &mut Writer,
@@ -82,6 +86,17 @@ impl PacketWriter {
     where
         Writer: AsyncWrite + Unpin + ?Sized,
     {
+        if self.obfuscation_key.is_none()
+            && !packet
+                .header()
+                .flags
+                .contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG)
+        {
+            return PacketWriteResult::WriteError(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "rejected obfuscated TACACS+ packet: keyless writer requires TAC_PLUS_UNENCRYPTED_FLAG",
+            ));
+        }
         let packet = self.prepare_packet(packet);
         let bytes = packet.to_bytes();
 
@@ -279,5 +294,29 @@ mod tests {
             .flags
             .contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG));
         assert_eq!(prepared.body(), &body); // The body must not change.
+    }
+
+    #[tokio::test]
+    async fn keyless_writer_rejects_obfuscated_packet_without_writing_bytes() {
+        let counters = crate::ServerCounters::default();
+        let writer = PacketWriter::new(None).with_counters(Some(counters.clone()));
+        for flags in [
+            TacacsFlags::empty(),
+            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+        ] {
+            let packet = create_test_packet(12345, vec![0x01, 0x02], flags);
+            let mut output = CountingWriter::default();
+            match writer.write_packet(&mut output, packet).await {
+                PacketWriteResult::WriteError(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+                }
+                PacketWriteResult::Success => {
+                    panic!("keyless writer must reject packets without TAC_PLUS_UNENCRYPTED_FLAG")
+                }
+            }
+            assert!(output.bytes.is_empty());
+            assert_eq!(output.write_count, 0);
+        }
+        assert_eq!(counters.snapshot().messages_sent, 0);
     }
 }

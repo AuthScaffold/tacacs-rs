@@ -45,9 +45,23 @@ const AUTHENTICATION_RESTART: u8 = TacacsAuthenticationStatus::TacPlusAuthenStat
 const UNKNOWN_STATUS: u8 = 0x7f;
 
 fn request_packet(session_id: u32, seq_no: u8, body: Vec<u8>) -> anyhow::Result<Packet> {
+    request_packet_with_minor(
+        session_id,
+        seq_no,
+        TacacsMinorVersion::TacacsPlusMinorVerDefault,
+        body,
+    )
+}
+
+fn request_packet_with_minor(
+    session_id: u32,
+    seq_no: u8,
+    minor_version: TacacsMinorVersion,
+    body: Vec<u8>,
+) -> anyhow::Result<Packet> {
     let header = Header {
         major_version: TacacsMajorVersion::TacacsPlusMajor1,
-        minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+        minor_version,
         tacacs_type: TacacsType::TacPlusAuthentication,
         seq_no,
         flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
@@ -60,7 +74,7 @@ fn request_packet(session_id: u32, seq_no: u8, body: Vec<u8>) -> anyhow::Result<
 fn start(user: &str, authen_type: TacacsAuthenticationType, data: &[u8]) -> AuthenticationStart {
     AuthenticationStart {
         action: TacacsAuthenticationAction::TacPlusAuthenLogin,
-        priv_lvl: 1,
+        priv_lvl: tacacsrs_protocol::privilege::PrivilegeLevel::USER,
         authen_type,
         authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
         user: user.to_owned(),
@@ -133,7 +147,12 @@ async fn raw_authentication(port: u16, user: &str) -> anyhow::Result<Packet> {
             .to_bytes()?;
     let reply = tokio::time::timeout(
         OPERATION_LIMIT,
-        conversation.round_trip(request_packet(session_id, 1, body)?),
+        conversation.round_trip(request_packet_with_minor(
+            session_id,
+            1,
+            TacacsMinorVersion::TacacsPlusMinorVerOne,
+            body,
+        )?),
     )
     .await
     .context("the raw authentication exceeded the operation limit")??;

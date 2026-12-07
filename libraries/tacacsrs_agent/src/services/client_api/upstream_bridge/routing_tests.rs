@@ -35,6 +35,7 @@ struct ScriptedConnection {
     fail_authentication: AtomicBool,
     fail_accounting: AtomicBool,
     fail_authorization: AtomicBool,
+    enforce_deadline_internally: bool,
     authentication_status: TacacsAuthenticationStatus,
     accounting_status: TacacsAccountingStatus,
     authorization_args: Vec<String>,
@@ -51,6 +52,7 @@ impl ScriptedConnection {
             fail_authentication: AtomicBool::new(false),
             fail_accounting: AtomicBool::new(false),
             fail_authorization: AtomicBool::new(false),
+            enforce_deadline_internally: false,
             authentication_status: TacacsAuthenticationStatus::TacPlusAuthenStatusPass,
             accounting_status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
             authorization_args: Vec::new(),
@@ -86,19 +88,30 @@ impl UpstreamConnection for ScriptedConnection {
     async fn send_accounting(
         &self,
         exchange: &AccountingExchange,
-        _deadline: tacacsrs_networking::RequestDeadline,
+        deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AccountingReply, UpstreamRequestError> {
         self.bodies
             .lock()
             .await
             .push(exchange.request_body().as_bytes().to_vec());
         self.accounting_started.notify_one();
-        if !self.accounting_delay.is_zero() {
-            tokio::time::sleep(self.accounting_delay).await;
-        }
-        if let Some((entered, release)) = &self.accounting_barrier {
-            entered.notify_one();
-            release.notified().await;
+        let wait = async {
+            if !self.accounting_delay.is_zero() {
+                tokio::time::sleep(self.accounting_delay).await;
+            }
+            if let Some((entered, release)) = &self.accounting_barrier {
+                entered.notify_one();
+                release.notified().await;
+            }
+        };
+        if self.enforce_deadline_internally {
+            deadline.run(wait).await.map_err(|elapsed| {
+                UpstreamRequestError::outcome_unknown(
+                    anyhow::Error::new(elapsed).context("exchange deadline elapsed"),
+                )
+            })?;
+        } else {
+            wait.await;
         }
         if self.fail_accounting.swap(false, Ordering::AcqRel) {
             return Err(UpstreamRequestError::outcome_unknown(anyhow::anyhow!(
@@ -1154,4 +1167,203 @@ async fn ordered_retry_does_not_revisit_primary_when_recovery_interval_elapses_m
         .unwrap()
         .expect("second request must fail over to backup");
     assert_eq!(second_response.server, "backup:49");
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordered_retry_request_deadline_expiry_does_not_open_healthy_backup_circuit() {
+    use crate::config::RequestLimits;
+
+    let primary_entered = Arc::new(Notify::new());
+    let primary_release = Arc::new(Notify::new());
+    let backup_entered = Arc::new(Notify::new());
+    let backup_release = Arc::new(Notify::new());
+
+    let primary = Arc::new(ScriptedConnection {
+        accounting_status: TacacsAccountingStatus::TacPlusAcctStatusError,
+        accounting_barrier: Some((Arc::clone(&primary_entered), Arc::clone(&primary_release))),
+        ..ScriptedConnection::successful("primary:49")
+    });
+    let backup = Arc::new(ScriptedConnection {
+        accounting_barrier: Some((Arc::clone(&backup_entered), Arc::clone(&backup_release))),
+        ..ScriptedConnection::successful("backup:49")
+    });
+    let tertiary = Arc::new(ScriptedConnection::successful("tertiary:49"));
+    let mut map = HashMap::new();
+    map.insert(("primary:49".to_owned(), OperationKind::Accounting), primary);
+    map.insert(("backup:49".to_owned(), OperationKind::Accounting), backup);
+    map.insert(("tertiary:49".to_owned(), OperationKind::Accounting), tertiary);
+    let connector = Arc::new(OperationConnector::new(map));
+
+    let limits = RequestLimits::new(1024, 4)
+        .unwrap()
+        .with_request_timeout(Duration::from_secs(6))
+        .unwrap();
+    let policy = RuntimePolicy::new(
+        FailoverStrategy::OrderedSafeRetry,
+        FailoverStrategy::OrderedSafeRetry,
+        OperationPolicies::new(limits, limits, limits),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let manager = Arc::new(
+        UpstreamManager::new_shared_with_proxy_downstream_obfuscation(
+            vec![server("primary"), server("backup"), server("tertiary")],
+            PreparedProxyPolicy::unobfuscated(),
+            policy,
+            connector,
+            RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+            tacacsrs_config::prepare::PrepareOptions::default(),
+        )
+        .unwrap(),
+    );
+    let bridge = UpstreamBridge::new(manager);
+
+    let first_task = tokio::spawn({
+        let bridge = bridge.clone();
+        async move { bridge.execute_accounting_request(accounting()).await }
+    });
+    primary_entered.notified().await;
+    // Primary spends 4s of the 6s request budget before returning ERROR, leaving 2s (< 5s server timeout).
+    tokio::time::advance(Duration::from_secs(4)).await;
+    primary_release.notify_one();
+
+    backup_entered.notified().await;
+    // Backup has 5s server timeout, but caller's 6s total request budget expires after 2s.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(first_task.await.unwrap().is_err());
+
+    // Backup's circuit must still be closed (not blamed for caller's exhausted budget),
+    // so the next request routes to backup rather than skipping to tertiary.
+    let second_task = tokio::spawn({
+        let bridge = bridge.clone();
+        async move { bridge.execute_accounting_request(accounting()).await }
+    });
+    backup_entered.notified().await;
+    backup_release.notify_one();
+    let second = second_task.await.unwrap().unwrap();
+    assert_eq!(second.server, "backup:49");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_first_attempt_after_admission_delay_opens_circuit_while_retry_inner_timeout_spares_backup(
+) {
+    use crate::config::{PolicyService, RequestLimits};
+    use crate::upstream::OperationRouter;
+
+    // Case 1: request_timeout (3s) <= server.timeout (5s) and admission delays attempt 0 by 1s.
+    // Attempt 0's server_deadline must remain anchored at capture (t + 3s == caller_deadline)
+    // so a stalled primary opens its circuit instead of hiding behind a fresh 3s server budget.
+    let primary = Arc::new(ScriptedConnection {
+        enforce_deadline_internally: true,
+        accounting_delay: Duration::from_secs(60),
+        ..ScriptedConnection::successful("primary:49")
+    });
+    let backup = Arc::new(ScriptedConnection::successful("backup:49"));
+    let connector = Arc::new(OperationConnector::new(operation_map(
+        primary.clone(),
+        backup,
+        OperationKind::Accounting,
+    )));
+    let limits = RequestLimits::new(1024, 1)
+        .unwrap()
+        .with_request_timeout(Duration::from_secs(3))
+        .unwrap();
+    let policy = RuntimePolicy::new(
+        FailoverStrategy::OrderedSafeRetry,
+        FailoverStrategy::OrderedSafeRetry,
+        OperationPolicies::new(limits, limits, limits),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let manager = Arc::new(
+        UpstreamManager::new_shared_with_proxy_downstream_obfuscation(
+            vec![server("primary"), server("backup")],
+            PreparedProxyPolicy::unobfuscated(),
+            policy,
+            connector,
+            RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+            tacacsrs_config::prepare::PrepareOptions::default(),
+        )
+        .unwrap(),
+    );
+    let occupied = OperationRouter::new(manager.clone(), PolicyService::TacacsProxy)
+        .capture_request(OperationKind::Accounting)
+        .admit(1)
+        .await
+        .unwrap();
+    let bridge = UpstreamBridge::new(manager);
+
+    let stalled = tokio::spawn({
+        let bridge = bridge.clone();
+        async move { bridge.execute_accounting_request(accounting()).await }
+    });
+    tokio::task::yield_now().await;
+    // Consume 1s in admission queue before Attempt 0 binds and starts on primary.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop(occupied);
+    primary.accounting_started.notified().await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let err = stalled.await.unwrap().unwrap_err();
+    assert_eq!(err.facts.category(), tacacsrs_protocol::failure::FailureCategory::Deadline);
+
+    // Primary's circuit must be open, routing the next request to backup:49.
+    let next = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap();
+    assert_eq!(next.server, "backup:49");
+
+    // Case 2: On retry (attempt 1), when backup enforces attempt_deadline internally and returns
+    // FixedExchangeError wrapping DeadlineElapsed while caller_deadline < server_deadline,
+    // backup's circuit remains closed rather than being blamed as a transport failure.
+    let primary_err = Arc::new(ScriptedConnection {
+        accounting_status: TacacsAccountingStatus::TacPlusAcctStatusError,
+        accounting_delay: Duration::from_secs(4),
+        ..ScriptedConnection::successful("primary:49")
+    });
+    let backup_slow = Arc::new(ScriptedConnection {
+        enforce_deadline_internally: true,
+        accounting_delay: Duration::from_secs(3),
+        ..ScriptedConnection::successful("backup:49")
+    });
+    let tertiary = Arc::new(ScriptedConnection::successful("tertiary:49"));
+    let mut map = HashMap::new();
+    map.insert(("primary:49".to_owned(), OperationKind::Accounting), primary_err);
+    map.insert(("backup:49".to_owned(), OperationKind::Accounting), backup_slow.clone());
+    map.insert(("tertiary:49".to_owned(), OperationKind::Accounting), tertiary);
+    let limits6 = RequestLimits::new(1024, 4)
+        .unwrap()
+        .with_request_timeout(Duration::from_secs(6))
+        .unwrap();
+    let manager2 = Arc::new(
+        UpstreamManager::new_shared_with_proxy_downstream_obfuscation(
+            vec![server("primary"), server("backup"), server("tertiary")],
+            PreparedProxyPolicy::unobfuscated(),
+            RuntimePolicy::new(
+                FailoverStrategy::OrderedSafeRetry,
+                FailoverStrategy::OrderedSafeRetry,
+                OperationPolicies::new(limits6, limits6, limits6),
+                Duration::from_secs(60),
+            )
+            .unwrap(),
+            Arc::new(OperationConnector::new(map)),
+            RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+            tacacsrs_config::prepare::PrepareOptions::default(),
+        )
+        .unwrap(),
+    );
+    let bridge2 = UpstreamBridge::new(manager2);
+    let retry_err = bridge2
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap_err();
+    assert_eq!(retry_err.facts.category(), tacacsrs_protocol::failure::FailureCategory::Deadline);
+
+    // Backup took 2s before caller's 6s total budget expired (< 5s server timeout),
+    // and can finish its 3s reply on a fresh 6s request because its circuit stayed closed!
+    let recovered = bridge2
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap();
+    assert_eq!(recovered.server, "backup:49");
 }

@@ -21,7 +21,7 @@
 //! the [`publication`] module for the full write-path and lock-order contract.
 
 use std::sync::{Arc, RwLock as StdRwLock};
-use tacacsrs_config::{TacacsPlusServer, TacacsPlusServerExt};
+use tacacsrs_config::TacacsPlusServer;
 use tacacsrs_config::prepare::PrepareOptions;
 use tacacsrs_networking::routed::EndpointConnector;
 
@@ -410,14 +410,10 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
 
     pub(crate) fn proxy_transport_settings(&self) -> ProxyTransportSettings {
         let runtime = self.current_runtime();
-        let read_timeout = runtime
-            .server_set
-            .servers
-            .iter()
-            .map(|server| server.config().timeout_duration())
-            .max()
-            .unwrap_or_else(|| std::time::Duration::from_secs(5));
-        ProxyTransportSettings::new(read_timeout, runtime.proxy_downstream_obfuscation.clone())
+        ProxyTransportSettings::new(
+            runtime.runtime_policy.proxy_frame_read_timeout(),
+            runtime.proxy_downstream_obfuscation.clone(),
+        )
     }
 
     pub(crate) fn max_packet_body_length(&self) -> std::num::NonZeroU32 {

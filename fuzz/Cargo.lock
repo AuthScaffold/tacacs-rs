@@ -30,12 +30,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "byteorder"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
-
-[[package]]
 name = "cc"
 version = "1.2.61"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -288,7 +282,6 @@ version = "0.0.0-dev"
 dependencies = [
  "anyhow",
  "bitflags",
- "byteorder",
  "md-5",
  "num_enum",
  "tacacsrs-secrets",

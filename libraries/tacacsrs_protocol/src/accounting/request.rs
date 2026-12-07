@@ -1,14 +1,37 @@
+use anyhow::{Context, Result};
+use num_enum::TryFromPrimitive;
+
+use crate::body::TacacsBodyTrait;
+use crate::constants::TACACS_ACCOUNTING_REQUEST_MIN_LENGTH;
 use crate::enumerations::{
     TacacsAccountingFlags, TacacsAuthenticationMethod, TacacsAuthenticationService,
     TacacsAuthenticationType,
 };
 use crate::packet::{Packet, PacketTrait};
-use crate::body::TacacsBodyTrait;
-use std::io::{Cursor, Read};
-use byteorder::ReadBytesExt;
-use anyhow::{Context, Result};
-use num_enum::TryFromPrimitive;
-use crate::constants::{TACACS_ACCOUNTING_REQUEST_MIN_LENGTH, TACACS_ACCOUNTING_ARG_SIZE_OFFSET};
+use crate::privilege::PrivilegeLevel;
+use crate::wire_io::{WireArgIter, WireReader};
+
+/// Borrowed, validated view over an accounting `REQUEST` body without heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountingRequestWire<'a> {
+    pub flags: TacacsAccountingFlags,
+    pub authen_method: TacacsAuthenticationMethod,
+    pub priv_lvl: PrivilegeLevel,
+    pub authen_type: TacacsAuthenticationType,
+    pub authen_service: TacacsAuthenticationService,
+    pub user: &'a str,
+    pub port: &'a str,
+    pub rem_address: &'a str,
+    arg_lengths: &'a [u8],
+    args_payload: &'a [u8],
+}
+
+impl<'a> AccountingRequestWire<'a> {
+    /// Returns a zero-allocation iterator over the validated UTF-8 arguments.
+    pub fn args(&self) -> impl ExactSizeIterator<Item = &'a str> {
+        WireArgIter::new(self.arg_lengths, self.args_payload)
+    }
+}
 
 // 1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8
 // +----------------+----------------+----------------+----------------+
@@ -37,7 +60,7 @@ use crate::constants::{TACACS_ACCOUNTING_REQUEST_MIN_LENGTH, TACACS_ACCOUNTING_A
 pub struct AccountingRequest {
     pub flags: TacacsAccountingFlags,
     pub authen_method: TacacsAuthenticationMethod,
-    pub priv_lvl: u8,
+    pub priv_lvl: PrivilegeLevel,
     pub authen_type: TacacsAuthenticationType,
     pub authen_service: TacacsAuthenticationService,
     pub user: String,
@@ -47,174 +70,67 @@ pub struct AccountingRequest {
 }
 
 impl AccountingRequest {
+    /// Validates and borrows a complete accounting `REQUEST` body without heap allocation.
+    ///
     /// # Errors
-    /// Returns an error if the packet body is too short or contains invalid fields.
-    pub fn from_packet(packet: &Packet) -> Result<Self, anyhow::Error> {
-        // Make sure that the packet body has the expected length.
-        let expected_length = Self::size_from_bytes(packet.body())
-            .with_context(|| "failed to determine the expected accounting request length")?;
-        if packet.body().len() < expected_length {
-            return Err(anyhow::Error::msg(format!(
-                "invalid accounting request body length: expected {}, actual {}",
-                expected_length,
-                packet.body().len()
-            )));
-        }
-
-        let accounting_request = match Self::from_bytes(packet.body()) {
-            Ok(accounting_request) => accounting_request,
-            Err(err) => {
-                let context = format!("invalid TACACS+ accounting request: {err}");
-                return Err(err).with_context(|| context);
-            }
-        };
-
-        Ok(accounting_request)
-    }
-
-    fn size_from_bytes(data: &[u8]) -> Result<usize, anyhow::Error> {
+    /// Returns an error if the body length differs from its declared fields or
+    /// any field value is invalid.
+    pub fn validate_wire(data: &[u8]) -> anyhow::Result<AccountingRequestWire<'_>> {
         if data.len() < TACACS_ACCOUNTING_REQUEST_MIN_LENGTH {
-            return Err(anyhow::Error::msg(format!(
-                "accounting request body is too short for fixed fields: expected at least {}, actual {}",
-                TACACS_ACCOUNTING_REQUEST_MIN_LENGTH,
+            anyhow::bail!(
+                "accounting request body is too short for fixed fields: expected at least {TACACS_ACCOUNTING_REQUEST_MIN_LENGTH}, actual {}",
                 data.len()
-            )));
+            );
         }
+        let mut reader = WireReader::new(data);
+        let flags =
+            TacacsAccountingFlags::from_bits(reader.read_u8("failed to read accounting flags")?)
+                .context("invalid accounting flags")?;
+        let authen_method = TacacsAuthenticationMethod::try_from_primitive(
+            reader.read_u8("failed to read authen_method")?,
+        )
+        .context("invalid authen_method")?;
+        let priv_lvl = PrivilegeLevel::try_from(reader.read_u8("failed to read priv_lvl")?)
+            .context("invalid accounting privilege level")?;
+        let authen_type = TacacsAuthenticationType::try_from_primitive(
+            reader.read_u8("failed to read authen_type")?,
+        )
+        .context("invalid authen_type")?;
+        let authen_service = TacacsAuthenticationService::try_from_primitive(
+            reader.read_u8("failed to read authen_service")?,
+        )
+        .context("invalid authen_service")?;
+        let user_len = usize::from(reader.read_u8("failed to read user_len")?);
+        let port_len = usize::from(reader.read_u8("failed to read port_len")?);
+        let rem_addr_len = usize::from(reader.read_u8("failed to read rem_addr_len")?);
+        let arg_cnt = usize::from(reader.read_u8("failed to read arg_cnt")?);
 
-        let mut length = TACACS_ACCOUNTING_REQUEST_MIN_LENGTH;
+        let arg_lengths = reader.read_bytes(
+            arg_cnt,
+            "accounting request body is too short for argument length fields",
+        )?;
+        let args_total_len: usize = arg_lengths.iter().map(|&len| usize::from(len)).sum();
+        let expected = TACACS_ACCOUNTING_REQUEST_MIN_LENGTH
+            + arg_cnt
+            + user_len
+            + port_len
+            + rem_addr_len
+            + args_total_len;
+        reader.ensure_exact_length(expected, "accounting request")?;
 
-        let user_len = data[5];
-        let port_len = data[6];
-        let rem_addr_len = data[7];
+        let user = reader.read_str(user_len, "failed to read user")?;
+        let port = reader.read_str(port_len, "failed to read port")?;
+        let rem_address = reader.read_str(rem_addr_len, "failed to read rem_address")?;
+        let args_payload = reader.read_bytes(args_total_len, "failed to read args")?;
+        reader.finish("accounting request")?;
 
-        length += user_len as usize;
-        length += port_len as usize;
-        length += rem_addr_len as usize;
-
-        // Add the lengths of the variable-length arguments. Their length
-        // octets start at TACACS_ACCOUNTING_ARG_SIZE_OFFSET.
-        let arg_cnt = data[8];
-        let arg_sizes_end = TACACS_ACCOUNTING_ARG_SIZE_OFFSET + arg_cnt as usize;
-        if data.len() < arg_sizes_end {
-            return Err(anyhow::Error::msg(format!(
-                "accounting request body is too short for argument length fields: expected at least {arg_sizes_end}, actual {}",
-                data.len()
-            )));
+        let mut arg_reader = WireReader::new(args_payload);
+        for &arg_len in arg_lengths {
+            arg_reader.read_str(usize::from(arg_len), "failed to read accounting argument")?;
         }
-        for i in 0..arg_cnt {
-            let arg_len = data[TACACS_ACCOUNTING_ARG_SIZE_OFFSET + i as usize];
-            length += arg_len as usize;
-        }
+        arg_reader.finish("accounting arguments")?;
 
-        Ok(length)
-    }
-
-    fn read_string(cursor: &mut Cursor<&[u8]>, len: usize) -> Result<String, anyhow::Error> {
-        // The packet data length bounds the cursor position. The length fits in usize.
-        #[allow(clippy::cast_possible_truncation)]
-        let remaining_buffer = cursor.get_ref().len() - cursor.position() as usize;
-        if remaining_buffer < len {
-            return Err(anyhow::Error::msg(
-                "cannot read the string: the remaining buffer is too short",
-            ));
-        }
-
-        let mut buffer = vec![0; len];
-        cursor
-            .read_exact(&mut buffer)
-            .with_context(|| format!("failed to read {len} bytes from the cursor"))?;
-
-        let string =
-            String::from_utf8(buffer).with_context(|| "data is not a valid UTF-8 string")?;
-
-        Ok(string)
-    }
-
-    /// # Errors
-    /// Returns an error if the data is too short or contains invalid field values.
-    pub fn from_bytes(data: &[u8]) -> Result<Self, anyhow::Error> {
-        if data.len() < TACACS_ACCOUNTING_REQUEST_MIN_LENGTH {
-            return Err(anyhow::Error::msg("data is too short for an accounting request"));
-        }
-
-        let mut cursor = Cursor::new(data);
-
-        let flags = {
-            let a = cursor
-                .read_u8()
-                .with_context(|| "failed to read accounting flags")?;
-            TacacsAccountingFlags::from_bits(a).with_context(|| "invalid accounting flags")?
-        };
-
-        let authen_method = {
-            let data = cursor
-                .read_u8()
-                .with_context(|| "failed to read authen_method")?;
-            TacacsAuthenticationMethod::try_from_primitive(data)
-                .with_context(|| "invalid authen_method")?
-        };
-
-        let priv_lvl = cursor
-            .read_u8()
-            .with_context(|| "failed to read priv_lvl")?;
-
-        let authen_type = {
-            let data = cursor
-                .read_u8()
-                .with_context(|| "failed to read authen_type")?;
-            TacacsAuthenticationType::try_from_primitive(data)
-                .with_context(|| "invalid authen_type")?
-        };
-
-        let authen_service = {
-            let a = cursor
-                .read_u8()
-                .with_context(|| "failed to read authen_service")?;
-            TacacsAuthenticationService::try_from_primitive(a)
-                .with_context(|| "invalid authen_service")?
-        };
-
-        let user_len = cursor
-            .read_u8()
-            .with_context(|| "failed to read user_len")?;
-
-        let port_len = cursor
-            .read_u8()
-            .with_context(|| "failed to read port_len")?;
-
-        let rem_addr_len = cursor
-            .read_u8()
-            .with_context(|| "failed to read rem_addr_len")?;
-
-        let arg_cnt = cursor.read_u8().with_context(|| "failed to read arg_cnt")?;
-
-        let mut arg_sizes: Vec<u8> = Vec::new();
-        for _ in 0..arg_cnt {
-            let arg_size = cursor
-                .read_u8()
-                .with_context(|| "failed to read arg_size")?;
-
-            arg_sizes.push(arg_size);
-        }
-
-        let user = Self::read_string(&mut cursor, user_len as usize)
-            .with_context(|| "failed to read user")?;
-
-        let port = Self::read_string(&mut cursor, port_len as usize)
-            .with_context(|| "failed to read port")?;
-
-        let rem_address = Self::read_string(&mut cursor, rem_addr_len as usize)
-            .with_context(|| "failed to read rem_address")?;
-
-        let mut args: Vec<String> = Vec::new();
-        for arg_size in arg_sizes {
-            let arg = Self::read_string(&mut cursor, arg_size as usize)
-                .with_context(|| "failed to read arg")?;
-
-            args.push(arg);
-        }
-
-        Ok(Self {
+        Ok(AccountingRequestWire {
             flags,
             authen_method,
             priv_lvl,
@@ -223,7 +139,37 @@ impl AccountingRequest {
             user,
             port,
             rem_address,
-            args,
+            arg_lengths,
+            args_payload,
+        })
+    }
+
+    /// Decodes a complete accounting `REQUEST` packet body.
+    ///
+    /// # Errors
+    /// Returns an error if the packet body length differs from its declared
+    /// fields or contains invalid values.
+    pub fn from_packet(packet: &Packet) -> Result<Self, anyhow::Error> {
+        Self::from_bytes(packet.body()).context("invalid TACACS+ accounting request")
+    }
+
+    /// Decodes a complete accounting `REQUEST` body.
+    ///
+    /// # Errors
+    /// Returns an error if `data` does not match its declared length or
+    /// contains invalid field values.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, anyhow::Error> {
+        let wire = Self::validate_wire(data)?;
+        Ok(Self {
+            flags: wire.flags,
+            authen_method: wire.authen_method,
+            priv_lvl: wire.priv_lvl,
+            authen_type: wire.authen_type,
+            authen_service: wire.authen_service,
+            user: wire.user.to_owned(),
+            port: wire.port.to_owned(),
+            rem_address: wire.rem_address.to_owned(),
+            args: wire.args().map(str::to_owned).collect(),
         })
     }
 }
@@ -249,7 +195,7 @@ impl TacacsBodyTrait for AccountingRequest {
         let mut data = Vec::with_capacity(total);
         data.push(self.flags.bits());
         data.push(self.authen_method as u8);
-        data.push(self.priv_lvl);
+        data.push(self.priv_lvl.get());
         data.push(self.authen_type as u8);
         data.push(self.authen_service as u8);
         data.push(user_len);
@@ -306,26 +252,32 @@ mod tests {
     }
 
     #[test]
-    fn test_size_from_bytes_too_short() {
+    fn test_too_short_body_is_rejected() {
         let data: Vec<u8> = vec![0; TACACS_ACCOUNTING_REQUEST_MIN_LENGTH - 1];
-        let err = AccountingRequest::size_from_bytes(&data)
-            .expect_err("a short body must cause the length calculation to fail");
+        let err = AccountingRequest::from_bytes(&data)
+            .expect_err("a short body must cause decoding to fail");
         assert!(err.to_string().contains("body is too short"), "Actual error: {err}");
     }
 
     #[test]
-    fn test_size_from_bytes_missing_arg_size_fields() {
+    fn test_from_bytes_rejects_trailing_bytes() {
+        let mut data = generate_accounting_request_data();
+        assert!(AccountingRequest::from_bytes(&data).is_ok());
+        data.push(0);
+        assert!(AccountingRequest::from_bytes(&data).is_err());
+    }
+
+    #[test]
+    fn test_missing_arg_size_fields_is_rejected() {
         // arg_cnt is 3, but no argument length octets follow.
-        let data: Vec<u8> = vec![0, 0, 0, 0, 0, 0, 0, 0, 3]; // 9 octets with no argument lengths
-        let err = AccountingRequest::size_from_bytes(&data)
-            .expect_err("missing argument lengths must cause the length calculation to fail");
+        let data: Vec<u8> = vec![0, 0, 0, 0, 0, 0, 0, 0, 3];
+        let err = AccountingRequest::from_bytes(&data)
+            .expect_err("missing argument lengths must cause decoding to fail");
         assert!(err.to_string().contains("body is too short"), "Actual error: {err}");
     }
 
     #[test]
     fn test_from_packet_short_body_does_not_panic() {
-        // A body shorter than TACACS_ACCOUNTING_REQUEST_MIN_LENGTH must return
-        // an error. It must not cause a panic.
         let header = Header {
             major_version: TacacsMajorVersion::TacacsPlusMajor1,
             minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
@@ -341,42 +293,6 @@ mod tests {
     }
 
     #[test]
-    fn test_size_from_bytes() {
-        let data: Vec<u8> = vec![0; TACACS_ACCOUNTING_REQUEST_MIN_LENGTH];
-        let size = AccountingRequest::size_from_bytes(&data).unwrap();
-        assert_eq!(size, TACACS_ACCOUNTING_REQUEST_MIN_LENGTH);
-    }
-
-    #[test]
-    fn test_size_from_bytes_with_args() {
-        let data: Vec<u8> = vec![
-            0, // 0: flags
-            0, // 1: authen_method
-            0, // 2: priv_lvl
-            0, // 3: authen_type
-            0, // 4: authen_service
-            1, // 5: user_len
-            2, // 6: port_len
-            3, // 7: rem_addr_len
-            3, // 8: arg_cnt
-            4, // 9+0: arg_1_len
-            5, // 9+1: arg_2_len
-            6, // 9+2: arg_3_len
-        ];
-
-        let size = AccountingRequest::size_from_bytes(&data).unwrap();
-        assert_eq!(size, TACACS_ACCOUNTING_REQUEST_MIN_LENGTH + 1 + 2 + 3 + 4 + 5 + 6);
-    }
-
-    #[test]
-    fn test_read_string() {
-        let data = vec![65_u8, 66, 67, 68, 69, 70];
-        let mut cursor = Cursor::new(data.as_slice());
-        let string = AccountingRequest::read_string(&mut cursor, 6).unwrap();
-        assert_eq!(string, "ABCDEF");
-    }
-
-    #[test]
     fn test_from_data() {
         let data = generate_accounting_request_data();
         let accounting_request = AccountingRequest::from_bytes(data.as_slice()).unwrap();
@@ -386,7 +302,7 @@ mod tests {
             accounting_request.authen_method,
             TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus
         );
-        assert_eq!(accounting_request.priv_lvl, 0);
+        assert_eq!(accounting_request.priv_lvl, PrivilegeLevel::MIN);
         assert_eq!(accounting_request.authen_type, TacacsAuthenticationType::TacPlusAuthenTypePap);
         assert_eq!(
             accounting_request.authen_service,
@@ -411,10 +327,11 @@ mod tests {
     }
 
     #[test]
-    fn test_read_string_exception_not_enough_data() {
+    fn test_wire_reader_rejects_short_remaining_buffer() {
         let data = vec![65_u8, 66, 67, 68, 69, 70];
-        let mut cursor = Cursor::new(data.as_slice());
-        let err = AccountingRequest::read_string(&mut cursor, 700)
+        let mut reader = WireReader::new(data.as_slice());
+        let err = reader
+            .read_str(700, "failed to read string")
             .expect_err("a short remaining buffer must cause string conversion to fail");
         assert!(err.to_string().contains("remaining buffer is too short"), "Actual error: {err}");
     }
@@ -424,11 +341,7 @@ mod tests {
         let data = vec![65_u8, 66, 67, 68, 69, 70];
         let err = AccountingRequest::from_bytes(data.as_slice())
             .expect_err("short data must cause from_bytes to fail");
-        assert!(
-            err.to_string()
-                .contains("data is too short for an accounting request"),
-            "Actual error: {err}"
-        );
+        assert!(err.to_string().contains("body is too short"), "Actual error: {err}");
     }
 
     #[test]
@@ -473,7 +386,7 @@ mod tests {
         data.truncate(TACACS_ACCOUNTING_REQUEST_MIN_LENGTH);
         let err = AccountingRequest::from_bytes(data.as_slice())
             .expect_err("a missing arg_size must cause packet parsing to fail");
-        assert!(err.to_string().contains("arg_size"), "Actual error: {err}");
+        assert!(err.to_string().contains("argument length fields"), "Actual error: {err}");
     }
 
     #[test]
@@ -517,10 +430,10 @@ mod tests {
 
         let err = AccountingRequest::from_packet(&packet)
             .expect_err("an invalid body length must cause packet parsing to fail");
+        let message = format!("{err:#}");
         assert!(
-            err.to_string()
-                .contains("invalid accounting request body length"),
-            "Actual error: {err}"
+            message.contains("invalid accounting request body length"),
+            "Actual error: {message}"
         );
     }
 }

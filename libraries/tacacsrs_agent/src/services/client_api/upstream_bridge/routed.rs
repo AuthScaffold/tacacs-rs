@@ -120,18 +120,26 @@ where
             .with_server(bound_server.connection.server_address());
             return Attempt::Aborted(self.with_attempt_context(error, attempt_index));
         }
-        let attempt_deadline = deadline.capped(bound_server.timeout_duration());
-        let response = attempt_deadline
-            .run(async {
-                let mut observation = bound_server.observe_failure(attempt_deadline);
-                let response = Operation::send(&*bound_server.connection, self.exchange, attempt_deadline).await;
-                if response.is_ok() || matches!(&response, Err(error) if error.kind() == AttemptFailureKind::InvalidRequest) {
-                    observation.disarm();
-                } else {
-                    observation.fail();
-                }
-                response
-            })
+        let server_deadline = self
+            .routing
+            .attempt_server_deadline(attempt_index, &bound_server);
+        let response = bound_server
+            .run_exchange_deadlines(
+                deadline,
+                server_deadline,
+                |error: &UpstreamRequestError| {
+                    if error.kind() == AttemptFailureKind::InvalidRequest {
+                        tacacsrs_networking::routed::ExchangeFailure::LocalRejection
+                    } else if error.is_timeout() {
+                        tacacsrs_networking::routed::ExchangeFailure::TimedOut
+                    } else {
+                        tacacsrs_networking::routed::ExchangeFailure::Upstream
+                    }
+                },
+                |attempt_deadline| {
+                    Operation::send(&*bound_server.connection, self.exchange, attempt_deadline)
+                },
+            )
             .await
             .map_err(UpstreamRequestError::outcome_unknown)
             .and_then(std::convert::identity);

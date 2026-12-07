@@ -66,6 +66,11 @@ impl UpstreamRequestError {
         self.kind
     }
 
+    #[must_use]
+    pub(crate) fn is_timeout(&self) -> bool {
+        tacacsrs_networking::routed::is_anyhow_timeout(&self.source)
+    }
+
     pub(crate) fn into_service_error(self) -> ServiceError {
         let (category, phase, delivery) = match self.kind {
             AttemptFailureKind::InvalidRequest => {
@@ -78,14 +83,11 @@ impl UpstreamRequestError {
                 (FailureCategory::Transport, FailurePhase::Upstream, DeliveryState::OutcomeUnknown)
             }
         };
-        let category = self.category.unwrap_or_else(|| {
-            if self.source.is::<tokio::time::error::Elapsed>()
-                || self.source.is::<tacacsrs_networking::DeadlineElapsed>()
-            {
-                FailureCategory::Deadline
-            } else {
-                category
-            }
+        let is_timeout = self.is_timeout();
+        let category = self.category.unwrap_or(if is_timeout {
+            FailureCategory::Deadline
+        } else {
+            category
         });
         ServiceError::new(self.to_string(), FailureFacts::new(category, phase, delivery))
     }

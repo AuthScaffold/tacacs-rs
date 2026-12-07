@@ -1,6 +1,6 @@
 [package]
 name = "tacacsrs-agentd"
-version = "2026.1206.0"
+version = "2026.1207.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

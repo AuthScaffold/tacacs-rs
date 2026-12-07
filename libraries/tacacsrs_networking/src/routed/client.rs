@@ -2042,4 +2042,103 @@ mod tests {
         let next = client.bind(auth, HOLD).await.unwrap();
         assert_eq!(next.endpoint().name(), "secondary");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn caller_first_inner_timeout_and_late_poll_preserve_connection_and_circuit() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        use crate::routed::{ExchangeFailure, classify_anyhow_exchange_error};
+
+        let client = distinct_pair();
+        let op = OperationKind::Accounting;
+
+        // Unproven backup connection: inner exchange enforces exec_deadline and returns Ok(Err(TimedOut))
+        // right as caller_deadline expires while server_deadline still has time left.
+        let unproven = client.bind(op, HOLD).await.unwrap();
+        let initial_gen = unproven.connection_generation();
+        let caller_deadline = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+        let server_deadline = crate::RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let result: Result<Result<(), crate::FixedExchangeError>, crate::DeadlineElapsed> =
+            unproven
+                .run_exchange_deadlines(
+                    caller_deadline,
+                    server_deadline,
+                    |error: &crate::FixedExchangeError| {
+                        if error.is_timeout() {
+                            ExchangeFailure::TimedOut
+                        } else {
+                            ExchangeFailure::Upstream
+                        }
+                    },
+                    |exec_deadline| async move {
+                        let Err(elapsed) = exec_deadline
+                            .run(tokio::time::sleep(Duration::from_secs(10)))
+                            .await
+                        else {
+                            unreachable!();
+                        };
+                        Err(crate::FixedExchangeError::outcome_unknown(elapsed))
+                    },
+                )
+                .await;
+        assert!(matches!(result, Ok(Err(_))));
+        assert!(
+            !client.catalog.endpoints[0].operation(op).circuit.is_open(),
+            "caller-first inner timeout must not open an unproven backup circuit"
+        );
+        assert_eq!(client.connector.retired.load(Ordering::Acquire), 0);
+
+        // Proven backup connection: inner timeout and late poll past both deadlines keep the
+        // shared connection attached and circuit closed.
+        unproven.note_success().await;
+        let proven = client.bind(op, HOLD).await.unwrap();
+        assert_eq!(proven.connection_generation(), initial_gen);
+
+        let caller_deadline = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+        let server_deadline = crate::RequestDeadline::after(Duration::from_secs(2)).unwrap();
+        let late_exchange = proven.run_exchange_deadlines(
+            caller_deadline,
+            server_deadline,
+            classify_anyhow_exchange_error,
+            |_| async { std::future::pending::<anyhow::Result<()>>().await },
+        );
+        tokio::pin!(late_exchange);
+        std::future::poll_fn(|cx| {
+            assert!(late_exchange.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        // Advance past BOTH caller_deadline (1s) and server_deadline (2s) before polling again.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(late_exchange.await.is_err());
+        assert!(
+            !client.catalog.endpoints[0].operation(op).circuit.is_open(),
+            "resuming after both deadlines must not blame the server when caller_deadline came first"
+        );
+        assert_eq!(client.connector.retired.load(Ordering::Acquire), 0);
+        let rebound = client.bind(op, HOLD).await.unwrap();
+        assert_eq!(rebound.connection_generation(), initial_gen);
+
+        // Upstream transport failure before caller_deadline still detaches the connection.
+        let caller_deadline = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+        let server_deadline = crate::RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let transport_err: Result<anyhow::Result<()>, crate::DeadlineElapsed> = rebound
+            .run_exchange_deadlines(
+                caller_deadline,
+                server_deadline,
+                classify_anyhow_exchange_error,
+                |_| async { Err(anyhow::anyhow!("upstream reset")) },
+            )
+            .await;
+        assert!(matches!(transport_err, Ok(Err(_))));
+        tokio::task::yield_now().await;
+        let reconnected = client.bind(op, HOLD).await.unwrap();
+        assert_ne!(
+            reconnected.connection_generation(),
+            initial_gen,
+            "non-timeout upstream failure before execution expiry must still detach the connection"
+        );
+        assert_eq!(client.connector.retired.load(Ordering::Acquire), 1);
+    }
 }

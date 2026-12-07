@@ -1,18 +1,29 @@
-use std::io::Cursor;
-
 use anyhow::Context;
-use byteorder::ReadBytesExt;
 use num_enum::TryFromPrimitive;
 use zeroize::Zeroize;
 
+use crate::body::TacacsBodyTrait;
 use crate::enumerations::{
     TacacsAuthenticationAction, TacacsAuthenticationService, TacacsAuthenticationType,
 };
-use crate::wire_io::{read_bytes, read_string};
 use crate::packet::{Packet, PacketTrait};
-use crate::body::TacacsBodyTrait;
+use crate::privilege::PrivilegeLevel;
+use crate::wire_io::WireReader;
 
 const AUTHENTICATION_START_MIN_LENGTH: usize = 8;
+
+/// Borrowed, validated view over an authentication `START` body without heap allocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AuthenticationStartWire<'a> {
+    pub action: TacacsAuthenticationAction,
+    pub priv_lvl: PrivilegeLevel,
+    pub authen_type: TacacsAuthenticationType,
+    pub authen_service: TacacsAuthenticationService,
+    pub user: &'a str,
+    pub port: &'a str,
+    pub rem_address: &'a str,
+    pub data: &'a [u8],
+}
 
 //  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8
 // +----------------+----------------+----------------+----------------+
@@ -32,7 +43,7 @@ const AUTHENTICATION_START_MIN_LENGTH: usize = 8;
 #[derive(Clone, PartialEq, Eq)]
 pub struct AuthenticationStart {
     pub action: TacacsAuthenticationAction,
-    pub priv_lvl: u8,
+    pub priv_lvl: PrivilegeLevel,
     pub authen_type: TacacsAuthenticationType,
     pub authen_service: TacacsAuthenticationService,
     pub user: String,
@@ -65,73 +76,49 @@ impl Drop for AuthenticationStart {
 }
 
 impl AuthenticationStart {
+    /// Validates and borrows a complete authentication `START` body without heap allocation.
+    ///
     /// # Errors
-    /// Returns an error if the packet body is too short or contains invalid fields.
-    pub fn from_packet(packet: &Packet) -> anyhow::Result<Self> {
-        let expected_length = Self::size_from_bytes(packet.body())
-            .context("failed to determine the expected authentication start length")?;
-        if packet.body().len() < expected_length {
-            anyhow::bail!(
-                "invalid authentication start body length: expected {expected_length}, actual {}",
-                packet.body().len()
-            );
-        }
-
-        Self::from_bytes(packet.body()).context("invalid TACACS+ authentication start")
-    }
-
-    fn size_from_bytes(data: &[u8]) -> anyhow::Result<usize> {
+    /// Returns an error if the body length differs from its declared fields or
+    /// any field value is invalid.
+    pub fn validate_wire(data: &[u8]) -> anyhow::Result<AuthenticationStartWire<'_>> {
         if data.len() < AUTHENTICATION_START_MIN_LENGTH {
             anyhow::bail!(
-                "authentication start body is too short for fixed fields: expected at least {}, actual {}",
-                AUTHENTICATION_START_MIN_LENGTH,
+                "invalid authentication start body length: expected at least {AUTHENTICATION_START_MIN_LENGTH}, actual {}",
                 data.len()
             );
         }
-
-        Ok(AUTHENTICATION_START_MIN_LENGTH
-            + usize::from(data[4])
-            + usize::from(data[5])
-            + usize::from(data[6])
-            + usize::from(data[7]))
-    }
-
-    /// # Errors
-    /// Returns an error if the data is too short or contains invalid field values.
-    pub fn from_bytes(data: &[u8]) -> anyhow::Result<Self> {
-        let expected_length = Self::size_from_bytes(data)?;
-        if data.len() < expected_length {
-            anyhow::bail!(
-                "authentication start data is too short: expected {expected_length}, actual {}",
-                data.len()
-            );
-        }
-
-        let mut cursor = Cursor::new(data);
+        let mut reader = WireReader::new(data);
         let action = TacacsAuthenticationAction::try_from_primitive(
-            cursor.read_u8().context("failed to read action")?,
+            reader.read_u8("failed to read action")?,
         )
         .context("invalid authentication action")?;
-        let priv_lvl = cursor.read_u8().context("failed to read priv_lvl")?;
+        let priv_lvl = PrivilegeLevel::try_from(reader.read_u8("failed to read priv_lvl")?)
+            .context("invalid authentication privilege level")?;
         let authen_type = TacacsAuthenticationType::try_from_primitive(
-            cursor.read_u8().context("failed to read authen_type")?,
+            reader.read_u8("failed to read authen_type")?,
         )
         .context("invalid authentication authen_type")?;
         let authen_service = TacacsAuthenticationService::try_from_primitive(
-            cursor.read_u8().context("failed to read authen_service")?,
+            reader.read_u8("failed to read authen_service")?,
         )
         .context("invalid authentication authen_service")?;
-        let user_len = cursor.read_u8().context("failed to read user_len")?;
-        let port_len = cursor.read_u8().context("failed to read port_len")?;
-        let rem_addr_len = cursor.read_u8().context("failed to read rem_addr_len")?;
-        let data_len = cursor.read_u8().context("failed to read data_len")?;
+        let user_len = usize::from(reader.read_u8("failed to read user_len")?);
+        let port_len = usize::from(reader.read_u8("failed to read port_len")?);
+        let rem_addr_len = usize::from(reader.read_u8("failed to read rem_addr_len")?);
+        let data_len = usize::from(reader.read_u8("failed to read data_len")?);
 
-        let user = read_string(&mut cursor, usize::from(user_len))?;
-        let port = read_string(&mut cursor, usize::from(port_len))?;
-        let rem_address = read_string(&mut cursor, usize::from(rem_addr_len))?;
-        let data = read_bytes(&mut cursor, usize::from(data_len))?;
+        let expected =
+            AUTHENTICATION_START_MIN_LENGTH + user_len + port_len + rem_addr_len + data_len;
+        reader.ensure_exact_length(expected, "authentication start")?;
 
-        Ok(Self {
+        let user = reader.read_str(user_len, "failed to read user")?;
+        let port = reader.read_str(port_len, "failed to read port")?;
+        let rem_address = reader.read_str(rem_addr_len, "failed to read rem_address")?;
+        let payload = reader.read_bytes(data_len, "failed to read data")?;
+        reader.finish("authentication start")?;
+
+        Ok(AuthenticationStartWire {
             action,
             priv_lvl,
             authen_type,
@@ -139,7 +126,35 @@ impl AuthenticationStart {
             user,
             port,
             rem_address,
-            data,
+            data: payload,
+        })
+    }
+
+    /// Decodes a complete authentication `START` packet body.
+    ///
+    /// # Errors
+    /// Returns an error if the packet body length differs from its declared
+    /// fields or contains invalid values.
+    pub fn from_packet(packet: &Packet) -> anyhow::Result<Self> {
+        Self::from_bytes(packet.body()).context("invalid TACACS+ authentication start")
+    }
+
+    /// Decodes a complete authentication `START` body.
+    ///
+    /// # Errors
+    /// Returns an error if `data` does not match its declared length or
+    /// contains invalid field values.
+    pub fn from_bytes(data: &[u8]) -> anyhow::Result<Self> {
+        let wire = Self::validate_wire(data)?;
+        Ok(Self {
+            action: wire.action,
+            priv_lvl: wire.priv_lvl,
+            authen_type: wire.authen_type,
+            authen_service: wire.authen_service,
+            user: wire.user.to_owned(),
+            port: wire.port.to_owned(),
+            rem_address: wire.rem_address.to_owned(),
+            data: wire.data.to_vec(),
         })
     }
 }
@@ -163,7 +178,7 @@ impl TacacsBodyTrait for AuthenticationStart {
 
         let mut bytes = Vec::with_capacity(total);
         bytes.push(self.action as u8);
-        bytes.push(self.priv_lvl);
+        bytes.push(self.priv_lvl.get());
         bytes.push(self.authen_type as u8);
         bytes.push(self.authen_service as u8);
         bytes.push(user_len);
@@ -189,7 +204,7 @@ mod tests {
     fn authentication_start_round_trips() {
         let start = AuthenticationStart {
             action: TacacsAuthenticationAction::TacPlusAuthenLogin,
-            priv_lvl: 15,
+            priv_lvl: PrivilegeLevel::MAX,
             authen_type: TacacsAuthenticationType::TacPlusAuthenTypePap,
             authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
             user: "admin".to_owned(),
@@ -201,13 +216,16 @@ mod tests {
         let decoded = AuthenticationStart::from_bytes(&start.to_bytes().unwrap()).unwrap();
 
         assert_eq!(decoded, start);
+        let mut trailing = start.to_bytes().unwrap();
+        trailing.push(0);
+        assert!(AuthenticationStart::from_bytes(&trailing).is_err());
     }
 
     #[test]
     fn authentication_start_debug_redacts_data() {
         let start = AuthenticationStart {
             action: TacacsAuthenticationAction::TacPlusAuthenLogin,
-            priv_lvl: 15,
+            priv_lvl: PrivilegeLevel::MAX,
             authen_type: TacacsAuthenticationType::TacPlusAuthenTypePap,
             authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
             user: "admin".to_owned(),
@@ -268,11 +286,11 @@ mod tests {
         .unwrap();
 
         let err = AuthenticationStart::from_packet(&packet).unwrap_err();
+        let message = format!("{err:#}");
 
         assert!(
-            err.to_string()
-                .contains("invalid authentication start body length"),
-            "Actual error: {err}"
+            message.contains("invalid authentication start body length"),
+            "Actual error: {message}"
         );
     }
 
@@ -280,7 +298,7 @@ mod tests {
     fn authentication_start_rejects_invalid_action() {
         let mut body = AuthenticationStart {
             action: TacacsAuthenticationAction::TacPlusAuthenLogin,
-            priv_lvl: 15,
+            priv_lvl: PrivilegeLevel::MAX,
             authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
             authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
             user: String::new(),

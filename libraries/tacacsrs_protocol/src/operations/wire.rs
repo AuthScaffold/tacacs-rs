@@ -32,7 +32,7 @@ impl AccountingOperation {
         AccountingRequest {
             flags: TacacsAccountingFlags::START,
             authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodNone,
-            priv_lvl: 0,
+            priv_lvl: crate::privilege::PrivilegeLevel::MIN,
             authen_type: TacacsAuthenticationType::TacPlusAuthenTypeNotSet,
             authen_service: TacacsAuthenticationService::TacPlusAuthenSvcNone,
             user: self.user.clone(),
@@ -100,7 +100,7 @@ impl AuthorizationOperation {
             self.authentication_context.protocol_fields();
         Ok(AuthorizationRequest {
             authen_method,
-            priv_lvl: self.privilege_level.get(),
+            priv_lvl: self.privilege_level,
             authen_type,
             authen_service,
             user: self.user.clone(),
@@ -263,7 +263,7 @@ mod tests {
                     "protocol*ssh"
                 ]
             );
-            assert_eq!(wire.priv_lvl, 15);
+            assert_eq!(wire.priv_lvl, crate::privilege::PrivilegeLevel::MAX);
         }
         Ok(())
     }

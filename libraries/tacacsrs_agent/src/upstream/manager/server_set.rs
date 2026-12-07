@@ -7,9 +7,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use tacacsrs_config::{TacacsPlusServer, TacacsPlusServerExt};
-use tacacsrs_networking::routed::{BoundEndpoint, EndpointConnector, RoutedClient};
+use tacacsrs_networking::routed::{BoundEndpoint, EndpointConnector, ExchangeFailure, RoutedClient};
 use tacacsrs_networking::retry::FailoverPlan;
-use tacacsrs_networking::RequestDeadline;
+use tacacsrs_networking::{ActiveTurn, ExecutionBudget, RequestDeadline};
 
 use super::prepared_server::PreparedServer;
 use crate::config::{PolicyService, PreparedProxyPolicy, RuntimePolicy};
@@ -32,28 +32,16 @@ pub(super) struct RuntimeRoutingSnapshot<
     pub(super) credential_lifetime: crate::runtime::CredentialLifetime,
 }
 
-/// Returns the operation deadline, capped by the snapshot's credential lifetime.
-fn request_deadline<Connector: EndpointConnector>(
-    runtime: &RuntimeRoutingSnapshot<Connector>,
-    operation: OperationKind,
-) -> RequestDeadline {
-    let timeout = runtime.runtime_policy.limits(operation).request_timeout();
-    let deadline = RequestDeadline::after(timeout)
-        .unwrap_or_else(|_| RequestDeadline::at(tokio::time::Instant::now()));
-    runtime
-        .credential_lifetime
-        .deadline
-        .map_or(deadline, |expiry| RequestDeadline::at(deadline.expires_at().min(expiry)))
-}
-
-/// One request's immutable routing and retry-policy inputs.
+/// One request's immutable routing, execution budget, and retry-policy inputs.
 pub(crate) struct RoutingLease<
     Connector: EndpointConnector = crate::upstream::NetworkUpstreamConnector,
 > {
     pub(super) runtime: Arc<RuntimeRoutingSnapshot<Connector>>,
     pub(super) operation: OperationKind,
     plan: FailoverPlan,
-    deadline: RequestDeadline,
+    budget: ExecutionBudget,
+    initial_turn: ActiveTurn,
+    prompt_idle_timeout: Duration,
 }
 
 impl<Connector: EndpointConnector> RoutingLease<Connector> {
@@ -62,15 +50,23 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         service: PolicyService,
         operation: OperationKind,
     ) -> Self {
+        let captured_at = tokio::time::Instant::now();
         let plan = runtime
             .runtime_policy
             .failover_plan(service, runtime.server_set.client.eligible_count(operation));
-        let deadline = request_deadline(&runtime, operation);
+        let budget = ExecutionBudget::new(
+            runtime.runtime_policy.limits(operation).request_timeout(),
+            runtime.credential_lifetime.deadline,
+        );
+        let initial_turn = budget.start_turn_at(captured_at);
+        let prompt_idle_timeout = runtime.runtime_policy.authentication_prompt_idle_timeout();
         Self {
             runtime,
             operation,
             plan,
-            deadline,
+            budget,
+            initial_turn,
+            prompt_idle_timeout,
         }
     }
 
@@ -78,17 +74,44 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         self.plan
     }
 
+    pub(crate) const fn budget(&self) -> ExecutionBudget {
+        self.budget
+    }
+
+    pub(crate) const fn initial_turn(&self) -> ActiveTurn {
+        self.initial_turn
+    }
+
     pub(crate) const fn deadline(&self) -> RequestDeadline {
-        self.deadline
+        self.initial_turn.deadline()
+    }
+
+    pub(crate) const fn prompt_idle_timeout(&self) -> Duration {
+        self.prompt_idle_timeout
+    }
+
+    pub(crate) fn attempt_server_deadline(
+        &self,
+        attempt_index: usize,
+        bound: &BoundServer<Connector>,
+    ) -> RequestDeadline {
+        let server_budget = ExecutionBudget::new(self.budget.total(), None);
+        let turn = if attempt_index == 0 {
+            server_budget.start_turn_at(self.initial_turn.started_at())
+        } else {
+            server_budget.start_turn()
+        };
+        turn.deadline().capped(bound.timeout_duration())
     }
 
     pub(crate) fn generation(&self) -> u64 {
         self.runtime.generation
     }
 
-    pub(crate) fn reserve(
+    pub(crate) fn reserve_at(
         &self,
         body_length: usize,
+        deadline: RequestDeadline,
     ) -> Result<tacacsrs_networking::admission::AdmissionReservation, AdmissionError> {
         self.validate_body_length(body_length)?;
         let runtime = &self.runtime;
@@ -96,12 +119,20 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         if runtime.server_set.client.eligible_count(operation) == 0 {
             return Err(AdmissionError::NoEligibleServer { operation });
         }
-        runtime.admission.reserve(operation, self.deadline())
+        runtime.admission.reserve(operation, deadline)
     }
 
-    pub(crate) async fn admit_reserved(
+    pub(crate) fn reserve(
+        &self,
+        body_length: usize,
+    ) -> Result<tacacsrs_networking::admission::AdmissionReservation, AdmissionError> {
+        self.reserve_at(body_length, self.deadline())
+    }
+
+    pub(crate) async fn admit_reserved_at(
         &self,
         reservation: tacacsrs_networking::admission::AdmissionReservation,
+        deadline: RequestDeadline,
     ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
         let runtime = &self.runtime;
         let operation = self.operation;
@@ -114,16 +145,32 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
             .unwrap_or(Duration::ZERO);
         runtime
             .admission
-            .admit_reserved(operation, reservation, self.deadline(), wait_timeout)
+            .admit_reserved(operation, reservation, deadline, wait_timeout)
             .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn admit_reserved(
+        &self,
+        reservation: tacacsrs_networking::admission::AdmissionReservation,
+    ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
+        self.admit_reserved_at(reservation, self.deadline()).await
     }
 
     pub(crate) async fn admit(
         &self,
         body_length: usize,
     ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
-        let reservation = self.reserve(body_length)?;
-        self.admit_reserved(reservation).await
+        self.admit_at(body_length, self.deadline()).await
+    }
+
+    pub(crate) async fn admit_at(
+        &self,
+        body_length: usize,
+        deadline: RequestDeadline,
+    ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
+        let reservation = self.reserve_at(body_length, deadline)?;
+        self.admit_reserved_at(reservation, deadline).await
     }
 
     pub(crate) fn validate_body_length(&self, body_length: usize) -> Result<(), AdmissionError> {
@@ -208,12 +255,20 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
         self.binding.note_success().await;
     }
 
-    /// Arms deadline-aware failure reporting for upstream I/O.
-    pub(crate) fn observe_failure(
+    /// Executes one upstream exchange bounded by `caller_deadline` and `server_deadline`.
+    pub(crate) async fn run_exchange_deadlines<Output, Error, Fut>(
         &self,
-        deadline: tacacsrs_networking::RequestDeadline,
-    ) -> tacacsrs_networking::routed::FailureObservation<Connector> {
-        self.binding.observe_failure(deadline)
+        caller_deadline: tacacsrs_networking::RequestDeadline,
+        server_deadline: tacacsrs_networking::RequestDeadline,
+        classify_error: impl FnOnce(&Error) -> ExchangeFailure,
+        make_exchange: impl FnOnce(tacacsrs_networking::RequestDeadline) -> Fut,
+    ) -> Result<Result<Output, Error>, tacacsrs_networking::DeadlineElapsed>
+    where
+        Fut: std::future::Future<Output = Result<Output, Error>>,
+    {
+        self.binding
+            .run_exchange_deadlines(caller_deadline, server_deadline, classify_error, make_exchange)
+            .await
     }
 
     /// Returns the configured upstream server selected for this request.

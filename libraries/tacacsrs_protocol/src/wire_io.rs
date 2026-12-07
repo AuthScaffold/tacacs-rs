@@ -1,48 +1,108 @@
-//! Helpers for reading length-prefixed TACACS+ wire fields and checking lengths.
+//! Zero-copy slice cursor and exact framing helpers for TACACS+ packet bodies.
 
-use std::io::{Cursor, Read};
-use anyhow::Context;
-
-pub(crate) fn require_exact_body_length(actual: usize, expected: usize) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        actual == expected,
-        "reply body length does not match its fields: expected {expected}, actual {actual}"
-    );
-    Ok(())
+/// Sequential borrowed reader over one complete TACACS+ packet body.
+pub(crate) struct WireReader<'a> {
+    data: &'a [u8],
+    offset: usize,
 }
 
-pub(crate) fn read_bytes(cursor: &mut Cursor<&[u8]>, len: usize) -> Result<Vec<u8>, anyhow::Error> {
-    // The packet data length bounds the cursor position. The length fits in usize.
-    #[allow(clippy::cast_possible_truncation)]
-    let remaining_buffer = cursor.get_ref().len() - cursor.position() as usize;
-    if remaining_buffer < len {
-        return Err(anyhow::Error::msg("cannot read bytes: the remaining buffer is too short"));
+impl<'a> WireReader<'a> {
+    #[must_use]
+    pub(crate) const fn new(data: &'a [u8]) -> Self {
+        Self { data, offset: 0 }
     }
 
-    let mut buffer = vec![0; len];
-    cursor
-        .read_exact(&mut buffer)
-        .with_context(|| format!("failed to read {len} bytes from the cursor"))?;
-
-    Ok(buffer)
-}
-
-pub(crate) fn read_string(cursor: &mut Cursor<&[u8]>, len: usize) -> Result<String, anyhow::Error> {
-    // The packet data length bounds the cursor position. The length fits in usize.
-    #[allow(clippy::cast_possible_truncation)]
-    let remaining_buffer = cursor.get_ref().len() - cursor.position() as usize;
-    if remaining_buffer < len {
-        return Err(anyhow::Error::msg(
-            "cannot read the string: the remaining buffer is too short",
-        ));
+    pub(crate) fn ensure_exact_length(&self, expected: usize, kind: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.data.len() == expected,
+            "invalid {kind} body length: expected {expected}, actual {}",
+            self.data.len()
+        );
+        Ok(())
     }
 
-    let mut buffer = vec![0; len];
-    cursor
-        .read_exact(&mut buffer)
-        .with_context(|| format!("failed to read {len} bytes from the cursor"))?;
+    pub(crate) fn read_u8(&mut self, context: &'static str) -> anyhow::Result<u8> {
+        let Some(&byte) = self.data.get(self.offset) else {
+            anyhow::bail!("{context}: unexpected end of buffer");
+        };
+        self.offset += 1;
+        Ok(byte)
+    }
 
-    let string = String::from_utf8(buffer).with_context(|| "data is not a valid UTF-8 string")?;
+    pub(crate) fn read_u16(&mut self, context: &'static str) -> anyhow::Result<u16> {
+        let bytes = self.read_bytes(2, context)?;
+        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
 
-    Ok(string)
+    pub(crate) fn read_bytes(
+        &mut self,
+        len: usize,
+        context: &'static str,
+    ) -> anyhow::Result<&'a [u8]> {
+        let Some(end) = self.offset.checked_add(len) else {
+            anyhow::bail!("{context}: length overflow");
+        };
+        let Some(slice) = self.data.get(self.offset..end) else {
+            anyhow::bail!("{context}: the remaining buffer is too short");
+        };
+        self.offset = end;
+        Ok(slice)
+    }
+
+    pub(crate) fn read_str(
+        &mut self,
+        len: usize,
+        context: &'static str,
+    ) -> anyhow::Result<&'a str> {
+        let slice = self.read_bytes(len, context)?;
+        std::str::from_utf8(slice)
+            .map_err(|err| anyhow::anyhow!("{context}: data is not a valid UTF-8 string: {err}"))
+    }
+
+    pub(crate) fn finish(self, kind: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.offset == self.data.len(),
+            "invalid {kind} body length: expected {}, actual {}",
+            self.offset,
+            self.data.len()
+        );
+        Ok(())
+    }
 }
+
+/// Iterates pre-validated UTF-8 argument slices described by 1-byte length octets.
+pub(crate) struct WireArgIter<'a> {
+    lengths: &'a [u8],
+    payload: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> WireArgIter<'a> {
+    #[must_use]
+    pub(crate) const fn new(lengths: &'a [u8], payload: &'a [u8]) -> Self {
+        Self {
+            lengths,
+            payload,
+            offset: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for WireArgIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&len, rest) = self.lengths.split_first()?;
+        self.lengths = rest;
+        let end = self.offset + usize::from(len);
+        let raw = &self.payload[self.offset..end];
+        self.offset = end;
+        Some(std::str::from_utf8(raw).expect("validated UTF-8 argument slice"))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.lengths.len(), Some(self.lengths.len()))
+    }
+}
+
+impl ExactSizeIterator for WireArgIter<'_> {}
