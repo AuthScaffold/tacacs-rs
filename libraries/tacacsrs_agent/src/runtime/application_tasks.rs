@@ -106,14 +106,19 @@ impl Drop for CriticalTasks {
 }
 
 /// Drives the domain future in place so forced service cleanup cannot drop it.
-pub(super) async fn supervise(
+pub(super) async fn supervise<OnShutdown, Shutdown>(
     stop: impl Future<Output = ()>,
     service: impl Future<Output = anyhow::Result<()>>,
     mut tasks: CriticalTasks,
     cancellation: CancellationToken,
     health: RuntimeHealthPublisher,
     deadline: impl FnOnce() -> anyhow::Result<super::shutdown::ShutdownDeadlines>,
-) -> anyhow::Result<()> {
+    on_shutdown: OnShutdown,
+) -> anyhow::Result<()>
+where
+    OnShutdown: FnOnce(tokio::time::Instant) -> Shutdown,
+    Shutdown: Future<Output = ()>,
+{
     tokio::pin!(service);
     let mut health_events = health.subscribe();
     let domain_stopping = async {
@@ -183,10 +188,55 @@ pub(super) async fn supervise(
             },
         }
     }
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(overall) => {}
+        _ = on_shutdown(overall) => {}
+    }
     health.set_lifecycle(if result.is_err() {
         RuntimeLifecycle::Failed
     } else {
         RuntimeLifecycle::Stopped
     });
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::{EnabledServices, RuntimeHealthPublisher};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_callback_receives_the_captured_overall_deadline() {
+        let cancellation = CancellationToken::new();
+        let tasks = CriticalTasks::new(cancellation.clone());
+        let health = RuntimeHealthPublisher::new(EnabledServices::CLIENT_API);
+        let overall = tokio::time::Instant::now() + Duration::from_secs(5);
+        let requests = overall - Duration::from_secs(1);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+
+        supervise(
+            std::future::ready(()),
+            async { Ok(()) },
+            tasks,
+            cancellation,
+            health,
+            || {
+                Ok(super::super::shutdown::ShutdownDeadlines {
+                    overall: tacacsrs_networking::RequestDeadline::at(overall),
+                    requests: tacacsrs_networking::RequestDeadline::at(requests),
+                })
+            },
+            move |deadline| async move {
+                let _ = sender.send(deadline);
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(receiver.await.unwrap(), overall);
+    }
 }

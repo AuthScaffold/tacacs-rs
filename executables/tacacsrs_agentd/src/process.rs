@@ -52,8 +52,8 @@ impl Logging {
 
     /// Installs the process logger.
     ///
-    /// Keep the returned guard until the process exits. Dropping the guard
-    /// writes every queued record and stops the log output thread.
+    /// Keep the returned guard until shutdown. The host passes its captured
+    /// shutdown deadline to the guard so queued records cannot delay exit.
     pub(crate) fn initialize(&self) -> anyhow::Result<Option<LogWriterGuard>> {
         match self {
             Self::Explicit { filter, style } => {

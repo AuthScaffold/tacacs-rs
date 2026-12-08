@@ -46,6 +46,49 @@ async fn clean_idle_peer_close_is_successful_retirement() {
 }
 
 #[tokio::test]
+async fn malformed_connection_records_failure_before_cache_eviction_resets_negotiation() {
+    let cache = Arc::new(crate::single_connect::SharedConnectionCache::default());
+    let state = Arc::new(crate::single_connect::NegotiationState::new(
+        crate::single_connect::SingleConnectionState::Initial,
+    ));
+    let publication =
+        crate::single_connect::FirstReplyPublication::begin(Arc::clone(&cache), Arc::clone(&state))
+            .expect("the initial negotiation can begin");
+    let connection = Arc::new(MultiplexedConnection::new_negotiating(
+        None,
+        crate::PacketBodyLimit::default(),
+        None,
+        publication,
+        Arc::downgrade(&cache),
+        Arc::downgrade(&state),
+        cache.begin_transport(),
+    ));
+    cache.store_for_test(Arc::clone(&connection)).await;
+
+    let cache_lock = cache.lock_for_test().await;
+    let eviction = tokio::spawn({
+        let connection = Arc::clone(&connection);
+        async move { connection.evict_from_cache().await }
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while cache.transport_failure_origin().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("failure is recorded before eviction waits for the cache lock");
+    assert!(
+        cache.begin_transport_unless_failed().is_err(),
+        "a concurrent caller must not start a replacement transport in the eviction gap"
+    );
+
+    drop(cache_lock);
+    eviction.await.unwrap();
+    assert_eq!(state.snapshot(), crate::single_connect::SingleConnectionState::Initial);
+    assert!(cache.current().await.is_none());
+}
+
+#[tokio::test]
 async fn peer_close_with_an_active_session_remains_an_error() {
     let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
     let session = connection.create_session().unwrap();

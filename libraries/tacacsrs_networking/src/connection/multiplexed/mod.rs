@@ -188,6 +188,7 @@ impl MultiplexedConnection {
     }
 
     async fn evict_from_cache(self: &Arc<Self>) {
+        self.record_transport_failure();
         if let Some((cache, state)) = &self.cache_eviction {
             if let (Some(cache), Some(state)) = (cache.upgrade(), state.upgrade()) {
                 cache

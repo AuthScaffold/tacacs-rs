@@ -34,6 +34,8 @@ struct ScriptedConnection {
     address: String,
     fail_authentication: AtomicBool,
     fail_accounting: AtomicBool,
+    fail_accounting_protocol: AtomicBool,
+    fail_accounting_protocol_transport: AtomicBool,
     fail_authorization: AtomicBool,
     enforce_deadline_internally: bool,
     authentication_status: TacacsAuthenticationStatus,
@@ -82,6 +84,8 @@ impl ScriptedConnection {
             address: address.to_owned(),
             fail_authentication: AtomicBool::new(false),
             fail_accounting: AtomicBool::new(false),
+            fail_accounting_protocol: AtomicBool::new(false),
+            fail_accounting_protocol_transport: AtomicBool::new(false),
             fail_authorization: AtomicBool::new(false),
             enforce_deadline_internally: false,
             authentication_status: TacacsAuthenticationStatus::TacPlusAuthenStatusPass,
@@ -171,6 +175,19 @@ impl crate::upstream::UpstreamAttempt for ScriptedConnection {
         if self.fail_accounting.swap(false, Ordering::AcqRel) {
             return Err(UpstreamRequestError::outcome_unknown(anyhow::anyhow!(
                 "injected accounting transport failure"
+            )));
+        }
+        if self.fail_accounting_protocol.swap(false, Ordering::AcqRel) {
+            return Err(UpstreamRequestError::protocol_error(anyhow::anyhow!(
+                "injected accounting reply validation failure"
+            )));
+        }
+        if self
+            .fail_accounting_protocol_transport
+            .swap(false, Ordering::AcqRel)
+        {
+            return Err(UpstreamRequestError::protocol_transport_error(anyhow::anyhow!(
+                "injected malformed accounting reply header"
             )));
         }
         Ok(AccountingReply {
@@ -1118,6 +1135,76 @@ async fn malformed_authorization_reply_is_reported_as_protocol_failure() {
             .await,
         0
     );
+}
+
+#[tokio::test]
+async fn malformed_accounting_reply_does_not_fail_the_route_or_replay() {
+    let primary = Arc::new(ScriptedConnection {
+        fail_accounting_protocol: AtomicBool::new(true),
+        ..ScriptedConnection::successful("primary:49")
+    });
+    let backup = Arc::new(ScriptedConnection::successful("backup:49"));
+    let connector = Arc::new(OperationConnector::new(operation_map(
+        Arc::clone(&primary),
+        backup,
+        OperationKind::Accounting,
+    )));
+    let bridge = bridge(Arc::clone(&connector), FailoverStrategy::OrderedSafeRetry);
+
+    let error = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap_err();
+    assert_eq!(error.facts.category(), tacacsrs_protocol::failure::FailureCategory::Protocol);
+    assert_eq!(error.facts.delivery(), tacacsrs_protocol::failure::DeliveryState::OutcomeUnknown);
+    assert_eq!(error.facts.retry_advice(), tacacsrs_protocol::failure::RetryAdvice::Never);
+    assert_eq!(
+        connector
+            .attempts("backup:49", OperationKind::Accounting)
+            .await,
+        0,
+        "an outcome-unknown request must not be replayed"
+    );
+
+    let response = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .expect("reply validation failure must not open the primary route circuit");
+    assert_eq!(response.server, "primary:49");
+    assert_eq!(primary.bodies.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn malformed_accounting_header_fails_the_route_without_replaying() {
+    let primary = Arc::new(ScriptedConnection {
+        fail_accounting_protocol_transport: AtomicBool::new(true),
+        ..ScriptedConnection::successful("primary:49")
+    });
+    let backup = Arc::new(ScriptedConnection::successful("backup:49"));
+    let connector = Arc::new(OperationConnector::new(operation_map(
+        primary,
+        backup,
+        OperationKind::Accounting,
+    )));
+    let bridge = bridge(Arc::clone(&connector), FailoverStrategy::OrderedSafeRetry);
+
+    let error = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap_err();
+    assert_eq!(error.facts.category(), tacacsrs_protocol::failure::FailureCategory::Protocol);
+    assert_eq!(error.facts.retry_advice(), tacacsrs_protocol::failure::RetryAdvice::Never);
+    assert_eq!(
+        connector
+            .attempts("backup:49", OperationKind::Accounting)
+            .await,
+        0
+    );
+    let next = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap();
+    assert_eq!(next.server, "backup:49");
 }
 
 #[tokio::test]

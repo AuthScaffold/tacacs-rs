@@ -20,6 +20,7 @@ pub(crate) enum AttemptFailureKind {
 pub(crate) struct UpstreamRequestError {
     kind: AttemptFailureKind,
     category: Option<FailureCategory>,
+    response_validation: bool,
     source: anyhow::Error,
 }
 
@@ -28,6 +29,7 @@ impl UpstreamRequestError {
         Self {
             kind: AttemptFailureKind::InvalidRequest,
             category: None,
+            response_validation: false,
             source: source.into(),
         }
     }
@@ -36,6 +38,7 @@ impl UpstreamRequestError {
         Self {
             kind: AttemptFailureKind::OutcomeUnknown,
             category: None,
+            response_validation: false,
             source: source.into(),
         }
     }
@@ -44,6 +47,17 @@ impl UpstreamRequestError {
         Self {
             kind: AttemptFailureKind::OutcomeUnknown,
             category: Some(FailureCategory::Protocol),
+            response_validation: true,
+            source: source.into(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn protocol_transport_error(source: impl Into<anyhow::Error>) -> Self {
+        Self {
+            kind: AttemptFailureKind::OutcomeUnknown,
+            category: Some(FailureCategory::Protocol),
+            response_validation: false,
             source: source.into(),
         }
     }
@@ -54,9 +68,11 @@ impl UpstreamRequestError {
             TransmissionState::OutcomeUnknown => AttemptFailureKind::OutcomeUnknown,
         };
         let category = error.known_category();
+        let response_validation = error.is_response_validation_failure();
         Self {
             kind,
             category,
+            response_validation,
             source: error.into_error().context(context),
         }
     }
@@ -64,6 +80,11 @@ impl UpstreamRequestError {
     #[must_use]
     pub(crate) const fn kind(&self) -> AttemptFailureKind {
         self.kind
+    }
+
+    #[must_use]
+    pub(crate) const fn is_response_validation_failure(&self) -> bool {
+        self.response_validation
     }
 
     #[must_use]
@@ -137,6 +158,7 @@ mod tests {
         let unsent = UpstreamRequestError {
             kind: AttemptFailureKind::NotSent,
             category: None,
+            response_validation: false,
             source: anyhow::anyhow!("failure"),
         }
         .into_service_error();

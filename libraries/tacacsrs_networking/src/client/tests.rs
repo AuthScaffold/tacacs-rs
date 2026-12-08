@@ -1100,6 +1100,7 @@ async fn dedicated_fixed_exchange_marks_valid_wrong_type_and_minor_as_protocol()
         };
         assert_eq!(error.transmission_state(), crate::TransmissionState::OutcomeUnknown);
         assert_eq!(error.known_category(), Some(FailureCategory::Protocol));
+        assert!(!error.is_response_validation_failure());
         assert_malformed_exchange_diagnostics(&snapshot);
     }
 }
@@ -1158,8 +1159,60 @@ async fn malformed_fixed_reply_bodies_and_pap_getpass_are_protocol_failures() {
         let error = result.unwrap_err();
         assert_eq!(error.transmission_state(), crate::TransmissionState::OutcomeUnknown);
         assert_eq!(error.known_category(), Some(FailureCategory::Protocol));
+        assert!(error.is_response_validation_failure());
         assert_malformed_exchange_diagnostics(&snapshot);
     }
+}
+
+#[tokio::test]
+async fn malformed_reply_body_preserves_confirmed_shared_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release, wait_for_release) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        for malformed in [false, true, false] {
+            let PacketReadResult::Success(request) =
+                PacketReader::new(None).read_packet(&mut stream).await
+            else {
+                panic!("request must decode");
+            };
+            let body = if malformed {
+                vec![0]
+            } else {
+                AccountingReply {
+                    status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
+                    server_msg: String::new(),
+                    data: String::new(),
+                }
+                .to_bytes()
+                .unwrap()
+            };
+            let mut header = request.header().clone();
+            header.seq_no += 1;
+            header.flags =
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG;
+            header.length = u32::try_from(body.len()).unwrap();
+            stream
+                .write_all(&Packet::new(header, body).unwrap().to_bytes())
+                .await
+                .unwrap();
+        }
+        wait_for_release.await.unwrap();
+    });
+    let mut endpoint = server_template();
+    endpoint.address = address.try_into().unwrap();
+    let counters = endpoint.counters();
+    let client = TacacsClient::connect_prepared(endpoint).await.unwrap();
+    let exchange = test_accounting_exchange(accounting_watchdog_preflight_request());
+
+    client.execute_classified(&exchange).await.unwrap();
+    let error = client.execute_classified(&exchange).await.unwrap_err();
+    assert!(error.is_response_validation_failure());
+    client.execute_classified(&exchange).await.unwrap();
+    assert_eq!(counters.snapshot().connection_opens, 1);
+    release.send(()).unwrap();
+    peer.await.unwrap();
 }
 
 #[tokio::test]
@@ -1250,6 +1303,7 @@ async fn invalid_single_connect_first_reply_is_not_promoted() {
     .unwrap()
     .unwrap_err();
     assert_eq!(error.known_category(), Some(FailureCategory::Protocol));
+    assert!(!error.is_response_validation_failure());
     tokio::time::timeout(Duration::from_secs(1), server_task)
         .await
         .unwrap()

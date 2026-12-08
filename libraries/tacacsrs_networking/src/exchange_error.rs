@@ -54,6 +54,7 @@ pub enum TransmissionState {
 pub struct FixedExchangeError {
     state: TransmissionState,
     source: anyhow::Error,
+    response_validation: bool,
 }
 
 impl FixedExchangeError {
@@ -61,6 +62,7 @@ impl FixedExchangeError {
         Self {
             state: TransmissionState::NotSent,
             source: source.into(),
+            response_validation: false,
         }
     }
 
@@ -68,11 +70,25 @@ impl FixedExchangeError {
         Self {
             state: TransmissionState::OutcomeUnknown,
             source: source.into(),
+            response_validation: false,
         }
     }
 
     pub(crate) fn protocol_outcome_unknown(source: impl Into<anyhow::Error>) -> Self {
         Self::outcome_unknown(protocol_failure(source))
+    }
+
+    pub(crate) fn response_validation_failure(source: impl Into<anyhow::Error>) -> Self {
+        Self {
+            response_validation: true,
+            ..Self::protocol_outcome_unknown(source)
+        }
+    }
+
+    /// Returns whether a correctly framed response failed operation-level validation.
+    #[must_use]
+    pub const fn is_response_validation_failure(&self) -> bool {
+        self.response_validation
     }
 
     /// Returns the conservative transmission state.

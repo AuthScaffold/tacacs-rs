@@ -16,6 +16,8 @@ use super::request::{AttemptState, RejectedEndpoint};
 pub enum ExchangeFailure {
     /// Local validation rejected the request before upstream transmission.
     LocalRejection,
+    /// A validly framed reply failed operation-level protocol validation.
+    ResponseValidation,
     /// The exchange enforced its execution deadline or timer and timed out.
     TimedOut,
     /// Upstream transport or protocol I/O failed.
@@ -272,6 +274,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                     Ok(_) => observation.disarm(),
                     Err(error) => match classify_error(error) {
                         ExchangeFailure::LocalRejection => observation.disarm(),
+                        ExchangeFailure::ResponseValidation => observation.disarm(),
                         ExchangeFailure::TimedOut
                             if caller_first && exec_deadline.check().is_err() =>
                         {

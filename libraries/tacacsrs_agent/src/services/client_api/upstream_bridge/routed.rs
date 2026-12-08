@@ -140,6 +140,8 @@ where
                 |error: &UpstreamRequestError| {
                     if error.kind() == AttemptFailureKind::InvalidRequest {
                         tacacsrs_networking::routed::ExchangeFailure::LocalRejection
+                    } else if error.is_response_validation_failure() {
+                        tacacsrs_networking::routed::ExchangeFailure::ResponseValidation
                     } else if error.is_timeout() {
                         tacacsrs_networking::routed::ExchangeFailure::TimedOut
                     } else {

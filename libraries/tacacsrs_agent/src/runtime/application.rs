@@ -155,6 +155,28 @@ impl AgentRuntime {
         listeners: Vec<Box<dyn RuntimeListenerService>>,
         services: Vec<Arc<dyn HostedService>>,
     ) -> anyhow::Result<()> {
+        self.run_until_with_shutdown(stop, listeners, services, |_| async {})
+            .await
+    }
+
+    /// Runs the application and invokes `on_shutdown` within the captured shutdown deadline.
+    ///
+    /// The callback runs after listeners and hosted services stop. Its future is
+    /// dropped when the overall shutdown deadline expires.
+    ///
+    /// # Errors
+    /// Returns a service, task, or cleanup error.
+    pub async fn run_until_with_shutdown<OnShutdown, Shutdown>(
+        self,
+        stop: impl Future<Output = ()> + Send,
+        listeners: Vec<Box<dyn RuntimeListenerService>>,
+        services: Vec<Arc<dyn HostedService>>,
+        on_shutdown: OnShutdown,
+    ) -> anyhow::Result<()>
+    where
+        OnShutdown: FnOnce(tokio::time::Instant) -> Shutdown + Send,
+        Shutdown: Future<Output = ()> + Send,
+    {
         let cancellation = CancellationToken::new();
         let _cancel_on_drop = cancellation.clone().drop_guard();
         tokio::pin!(stop);
@@ -182,9 +204,15 @@ impl AgentRuntime {
             .service
             .serve_until(cancellation.clone().cancelled_owned(), listeners);
         // Supervision publishes the draining state before it cancels the hosted services.
-        supervise(stop, serving, tasks, cancellation, self.health, || {
-            self.service.shutdown_deadlines()
-        })
+        supervise(
+            stop,
+            serving,
+            tasks,
+            cancellation,
+            self.health,
+            || self.service.shutdown_deadlines(),
+            on_shutdown,
+        )
         .await
     }
 }

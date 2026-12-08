@@ -189,7 +189,7 @@ where
         Ok(reply) => reply,
         Err(error) => {
             session.reject_malformed_response().await;
-            return Err(FixedExchangeError::protocol_outcome_unknown(error));
+            return Err(FixedExchangeError::response_validation_failure(error));
         }
     };
     session.record_terminal_reply(&response);
