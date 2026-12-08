@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
-dill = { version = "0.17.2", default-features = false }
+dill = { version = "0.18.0", default-features = false }
 tacacsrs-lifecycle = { path = "../tacacsrs_lifecycle" }
 
 [dev-dependencies]
