@@ -89,8 +89,19 @@ async fn invalid_header_and_excessive_body_are_protocol_failures() {
         .header()
         .clone();
     excessive_header.length = TACACS_MAX_BODY_LENGTH + 1;
+    let missing_cleartext_flag = test_packet(2, TacacsFlags::empty(), b"unread body");
+    let reserved_flag = test_packet(
+        2,
+        TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG | TacacsFlags::TAC_PLUS_CUSTOM_FLAG_1,
+        b"unread body",
+    );
 
-    for bytes in [invalid_header, excessive_header.to_bytes()] {
+    for bytes in [
+        invalid_header,
+        excessive_header.to_bytes(),
+        missing_cleartext_flag.header().to_bytes(),
+        reserved_flag.header().to_bytes(),
+    ] {
         let mock = MockTransport::new();
         let coordinator = mock.coordinator();
         coordinator

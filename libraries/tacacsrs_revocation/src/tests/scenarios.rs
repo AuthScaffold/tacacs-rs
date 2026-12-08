@@ -439,12 +439,12 @@ async fn back_off_makes_the_next_connection_fail_fast() {
     let fixture = Fixture::new().await;
     fixture.server.route(INTERMEDIATE, Response::Stall);
     let mut settings = fixture.settings(RevocationEnforcement::HardFail);
-    settings.fetch_timeout = Duration::from_millis(500);
+    settings.fetch_timeout = Duration::from_secs(1);
     let (verifier, _sender) = start(settings);
 
     let started = Instant::now();
     assert_unverified(&check(&verifier, &fixture.pki.path(&fixture.leaf(10))).await);
-    assert!(started.elapsed() >= Duration::from_millis(450));
+    assert!(started.elapsed() >= Duration::from_millis(950));
 
     let started = Instant::now();
     assert_unverified(&check(&verifier, &fixture.pki.path(&fixture.leaf(11))).await);
@@ -525,7 +525,7 @@ async fn a_slow_body_hits_the_fetch_timeout() {
     let fixture = Fixture::new().await;
     fixture.server.route(INTERMEDIATE, Response::Stall);
     let mut settings = fixture.settings(RevocationEnforcement::HardFail);
-    settings.fetch_timeout = Duration::from_millis(300);
+    settings.fetch_timeout = Duration::from_secs(1);
     let (verifier, _sender) = start(settings);
     let started = Instant::now();
     assert_unverified(&check(&verifier, &fixture.pki.path(&fixture.leaf(10))).await);

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use num_enum::TryFromPrimitive;
 
 use crate::body::TacacsBodyTrait;
@@ -8,6 +8,7 @@ use crate::enumerations::{
     TacacsAuthenticationType,
 };
 use crate::packet::{Packet, PacketTrait};
+use crate::operations::AuthorizationArg;
 use crate::privilege::PrivilegeLevel;
 use crate::wire_io::{WireArgIter, WireReader};
 
@@ -30,6 +31,28 @@ impl<'a> AccountingRequestWire<'a> {
     /// Returns a zero-allocation iterator over the validated UTF-8 arguments.
     pub fn args(&self) -> impl ExactSizeIterator<Item = &'a str> {
         WireArgIter::new(self.arg_lengths, self.args_payload)
+    }
+
+    pub(crate) fn validate_semantics(&self) -> Result<()> {
+        ensure!(
+            !self.flags.is_empty(),
+            "TACACS+ accounting request requires at least one record flag"
+        );
+        ensure!(
+            !(self.flags.contains(TacacsAccountingFlags::START)
+                && self.flags.contains(TacacsAccountingFlags::STOP)),
+            "TACACS+ accounting START and STOP flags are mutually exclusive"
+        );
+        ensure!(
+            !(self.flags.contains(TacacsAccountingFlags::STOP)
+                && self.flags.contains(TacacsAccountingFlags::WATCHDOG)),
+            "TACACS+ accounting STOP and WATCHDOG flags are mutually exclusive"
+        );
+        for argument in self.args() {
+            AuthorizationArg::validate_wire(argument)
+                .context("invalid TACACS+ accounting argument")?;
+        }
+        Ok(())
     }
 }
 
