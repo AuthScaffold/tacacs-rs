@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 
 use tacacsrs_protocol::packet::PacketTrait;
 
-use crate::codec::{PacketReadResult, PacketReader};
+use crate::codec::{FrameDecoder, FramePolicy};
 use crate::transport::abstractions::Transport;
 
 use super::channel_reader::ChannelReader;
@@ -85,7 +85,7 @@ impl MockTransport {
     ///
     /// 1. Reads complete TACACS+ packets from a [`ChannelReader`] that wraps
     ///    the byte channel fed by [`MockWriteHalf`]. Packet framing, header
-    ///    parsing, and body reassembly are delegated to [`PacketReader`].
+    ///    parsing, and body reassembly are delegated to [`FrameDecoder`].
     /// 2. Records each parsed request in [`MockState::requests`].
     /// 3. Finds a matching reply in [`MockState::replies`] for the next
     ///    expected sequence number (`request_seq + 1`).
@@ -107,18 +107,17 @@ impl MockTransport {
         read_tx: mpsc::UnboundedSender<Vec<u8>>,
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
-            // Wrap the channel in AsyncRead. PacketReader then handles framing
-            // and reassembly.
-            //
-            // Create the reader without an obfuscation key. The mock operates
-            // like a network capture: it records and replays raw bytes. Tests
-            // must deobfuscate captured bodies before they inspect cleartext.
-            let packet_reader = PacketReader::new(None);
+            // Capture wire bytes without enforcing an endpoint's obfuscation policy.
+            let mut decoder = FrameDecoder::new(FramePolicy::Raw);
+            let max_body_length =
+                std::num::NonZeroU32::new(tacacsrs_protocol::constants::TACACS_MAX_BODY_LENGTH)
+                    .unwrap();
             let mut reader = ChannelReader::new(write_rx);
 
             loop {
-                match packet_reader.read_packet(&mut reader).await {
-                    PacketReadResult::Success(request) => {
+                match decoder.read_frame(&mut reader, || max_body_length).await {
+                    Ok(Some(frame)) => {
+                        let request = frame.packet;
                         let session_id = request.header().session_id;
                         let request_seq = request.header().seq_no;
                         // A TACACS+ server reply has seq_no = request_seq + 1.
@@ -173,26 +172,14 @@ impl MockTransport {
                         }
                     }
                     // The channel reached EOF because MockWriteHalf was dropped.
-                    PacketReadResult::HeaderReadError(_) => {
+                    Ok(None) => {
                         log::info!("Mock write processor: channel reached EOF. Stopping");
                         break;
                     }
                     // All other errors indicate a test failure.
-                    PacketReadResult::HeaderParseError(e) => panic!(
-                        "mock transport write processor failed to parse the header: {e}"
-                    ),
-                    PacketReadResult::BodyLengthExceeded { session_id, body_length, max_length } => panic!(
-                        "mock transport write processor received body length {body_length}, which exceeds maximum {max_length}, for session {session_id}"
-                    ),
-                    PacketReadResult::BodyReadError { session_id, error } => panic!(
-                        "mock transport write processor failed to read the body for session {session_id}: {error}"
-                    ),
-                    PacketReadResult::UnencryptedPacket { session_id } => panic!(
-                        "mock transport write processor unexpectedly required obfuscation for session {session_id}"
-                    ),
-                    PacketReadResult::PacketCreateError { session_id, error } => panic!(
-                        "mock transport write processor failed to create the packet for session {session_id}: {error}"
-                    ),
+                    Err(error) => {
+                        panic!("mock transport write processor failed to read the frame: {error:#}")
+                    }
                 }
             }
         })

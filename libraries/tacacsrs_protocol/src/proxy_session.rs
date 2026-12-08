@@ -12,9 +12,9 @@ use crate::authentication::{
 };
 use crate::authorization::{reply::AuthorizationReply, request::AuthorizationRequest};
 use crate::enumerations::{
-    TacacsAccountingFlags, TacacsAccountingStatus, TacacsAuthenticationAction,
-    TacacsAuthenticationContinueFlags, TacacsAuthenticationStatus, TacacsAuthenticationType,
-    TacacsAuthorizationStatus, TacacsMajorVersion, TacacsMinorVersion, TacacsType,
+    TacacsAccountingStatus, TacacsAuthenticationAction, TacacsAuthenticationContinueFlags,
+    TacacsAuthenticationStatus, TacacsAuthenticationType, TacacsAuthorizationStatus,
+    TacacsMajorVersion, TacacsMinorVersion, TacacsType,
 };
 use crate::operations::AuthorizationArg;
 use crate::packet::{Packet, PacketTrait};
@@ -431,32 +431,15 @@ fn validate_accounting_request(
     );
     let request = AccountingRequest::validate_wire(body)
         .context("invalid TACACS+ accounting request body")?;
-    ensure!(
-        !request.flags.is_empty(),
-        "TACACS+ accounting request requires at least one record flag"
-    );
-    ensure!(
-        !(request.flags.contains(TacacsAccountingFlags::START)
-            && request.flags.contains(TacacsAccountingFlags::STOP)),
-        "TACACS+ accounting START and STOP flags are mutually exclusive"
-    );
-    ensure!(
-        !(request.flags.contains(TacacsAccountingFlags::STOP)
-            && request.flags.contains(TacacsAccountingFlags::WATCHDOG)),
-        "TACACS+ accounting STOP and WATCHDOG flags are mutually exclusive"
-    );
-    for argument in request.args() {
-        AuthorizationArg::validate_wire(argument).context("invalid TACACS+ accounting argument")?;
-    }
-    Ok(())
+    request.validate_semantics()
 }
 
 #[cfg(test)]
 mod tests {
     use crate::body::TacacsBodyTrait;
     use crate::enumerations::{
-        TacacsAuthenticationMethod, TacacsAuthenticationReplyFlags, TacacsAuthenticationService,
-        TacacsFlags,
+        TacacsAccountingFlags, TacacsAuthenticationMethod, TacacsAuthenticationReplyFlags,
+        TacacsAuthenticationService, TacacsFlags,
     };
     use crate::header::Header;
     use crate::privilege::PrivilegeLevel;

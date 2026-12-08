@@ -67,6 +67,21 @@ pub(crate) fn try_allocate_body(body_length: usize) -> Result<Vec<u8>, std::io::
     Ok(buffer)
 }
 
+pub(super) fn validate_strict_flags(flags: TacacsFlags, obfuscated: bool) -> anyhow::Result<()> {
+    if obfuscated && flags.contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG) {
+        bail!("Rejected unencrypted TACACS+ packet: a shared secret requires body obfuscation");
+    }
+    if !obfuscated && !flags.contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG) {
+        bail!(
+            "Rejected obfuscated TACACS+ packet: an unobfuscated endpoint requires TAC_PLUS_UNENCRYPTED_FLAG"
+        );
+    }
+    if flags.intersects(TacacsFlags::TAC_PLUS_CUSTOM_FLAG_1 | TacacsFlags::TAC_PLUS_CUSTOM_FLAG_2) {
+        bail!("Rejected TACACS+ packet with nonstandard reserved header flags");
+    }
+    Ok(())
+}
+
 /// Stateful, cancellation-safe TACACS+ frame reader.
 pub struct FrameDecoder {
     policy: FramePolicy,
@@ -204,32 +219,8 @@ impl FrameDecoder {
     fn validate_flags(policy: &FramePolicy, flags: TacacsFlags) -> anyhow::Result<()> {
         match policy {
             FramePolicy::Raw => Ok(()),
-            FramePolicy::CleartextOnly => {
-                if !flags.contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG) {
-                    bail!(
-                        "Rejected obfuscated TACACS+ packet: an unobfuscated endpoint requires TAC_PLUS_UNENCRYPTED_FLAG"
-                    );
-                }
-                if flags.intersects(
-                    TacacsFlags::TAC_PLUS_CUSTOM_FLAG_1 | TacacsFlags::TAC_PLUS_CUSTOM_FLAG_2,
-                ) {
-                    bail!("Rejected TACACS+ packet with nonstandard reserved header flags");
-                }
-                Ok(())
-            }
-            FramePolicy::Obfuscated(_) => {
-                if flags.contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG) {
-                    bail!(
-                        "Rejected unencrypted TACACS+ packet: a shared secret requires body obfuscation"
-                    );
-                }
-                if flags.intersects(
-                    TacacsFlags::TAC_PLUS_CUSTOM_FLAG_1 | TacacsFlags::TAC_PLUS_CUSTOM_FLAG_2,
-                ) {
-                    bail!("Rejected TACACS+ packet with nonstandard reserved header flags");
-                }
-                Ok(())
-            }
+            FramePolicy::CleartextOnly => validate_strict_flags(flags, false),
+            FramePolicy::Obfuscated(_) => validate_strict_flags(flags, true),
         }
     }
 }

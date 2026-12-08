@@ -369,7 +369,9 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            PacketReader::new(None).read_packet(&mut peer).await,
+            PacketReader::new(Some(tacacsrs_secrets::SecretBytes::new(key.to_vec())))
+                .read_packet(&mut peer)
+                .await,
             PacketReadResult::Success(_)
         ));
         let cleartext =

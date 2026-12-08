@@ -471,7 +471,7 @@ mod tests {
     use tacacsrs_protocol::header::Header;
     use tacacsrs_protocol::packet::{Packet, PacketTrait};
     use tacacsrs_protocol::body::TacacsBodyTrait;
-    use tacacsrs_networking::{PacketReadResult, PacketReader};
+    use tacacsrs_networking::{FrameDecoder, FramePolicy};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Mutex;
 
@@ -732,11 +732,15 @@ mod tests {
     }
 
     async fn read_packet(stream: &mut (impl AsyncRead + Unpin)) -> Packet {
-        let reader = PacketReader::new(None);
-        match reader.read_packet(stream).await {
-            PacketReadResult::Success(packet) => packet,
-            _ => panic!("the packet read must succeed"),
-        }
+        FrameDecoder::new(FramePolicy::Raw)
+            .read_frame(stream, || {
+                std::num::NonZeroU32::new(tacacsrs_protocol::constants::TACACS_MAX_BODY_LENGTH)
+                    .unwrap()
+            })
+            .await
+            .expect("the frame read must succeed")
+            .expect("the peer must send a frame")
+            .packet
     }
 
     fn test_packet(tacacs_type: TacacsType, session_id: u32, body: Vec<u8>) -> Packet {

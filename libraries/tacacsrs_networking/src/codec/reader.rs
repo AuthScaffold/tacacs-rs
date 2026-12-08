@@ -72,7 +72,7 @@ pub enum PacketReadResult {
     Success(Packet),
     /// Reading the header failed because the connection closed or an error occurred.
     HeaderReadError(std::io::Error),
-    /// Parsing the header bytes failed.
+    /// Parsing the header bytes or validating the header flags failed.
     HeaderParseError(anyhow::Error),
     /// Body length exceeds maximum allowed size.
     BodyLengthExceeded {
@@ -114,9 +114,9 @@ impl PacketReader {
     ///
     /// With a key, the reader rejects headers carrying
     /// `TAC_PLUS_UNENCRYPTED_FLAG` before reading the body. The caller must close
-    /// the connection on this rejection. Without a key, the reader returns
-    /// packet bodies unchanged. The reader retains the protected key owner
-    /// until it drops.
+    /// the connection on this rejection. Without a key, the reader requires that flag and returns packet bodies unchanged.
+    /// Both modes reject reserved flags before reading the body. The caller must close the connection on any flag rejection.
+    /// The reader retains the protected key owner until it drops.
     #[must_use]
     pub const fn new(obfuscation_key: Option<SecretBytes>) -> Self {
         Self {
@@ -209,6 +209,12 @@ impl PacketReader {
                 "Rejected unencrypted packet for correlation {correlation}: a shared secret requires body obfuscation"
             );
             return PacketReadResult::UnencryptedPacket { session_id };
+        }
+
+        if let Err(error) =
+            super::frame::validate_strict_flags(header.flags, self.obfuscation_key.is_some())
+        {
+            return PacketReadResult::HeaderParseError(error);
         }
 
         log::trace!(
@@ -420,6 +426,72 @@ mod tests {
                     .contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG));
             }
             other => panic!("expected deobfuscated packet, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_flags_before_reading_body() {
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        for key in [None, Some(SecretBytes::new(b"shared-secret".to_vec()))] {
+            let base = if key.is_some() {
+                TacacsFlags::empty()
+            } else {
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
+            };
+            for flags in [
+                base ^ TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                base | TacacsFlags::TAC_PLUS_CUSTOM_FLAG_1,
+                base | TacacsFlags::TAC_PLUS_CUSTOM_FLAG_2,
+                base | TacacsFlags::TAC_PLUS_CUSTOM_FLAG_1
+                    | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+            ] {
+                let header = create_test_header(12345, 4, flags);
+                let (mut stream, mut peer) = tokio::io::duplex(64);
+                peer.write_all(&header.to_bytes()).await.unwrap();
+                let reader = PacketReader::new(key.clone());
+                let result =
+                    tokio::time::timeout(Duration::from_secs(1), reader.read_packet(&mut stream))
+                        .await
+                        .expect("invalid flags must be rejected without waiting for body bytes");
+                assert!(matches!(
+                    result,
+                    PacketReadResult::HeaderParseError(_)
+                        | PacketReadResult::UnencryptedPacket { .. }
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_single_connect_in_both_wire_modes() {
+        for key in [None, Some(SecretBytes::new(b"shared-secret".to_vec()))] {
+            let packet = Packet::new(
+                create_test_header(
+                    12345,
+                    4,
+                    TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
+                        | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                ),
+                b"body".to_vec(),
+            )
+            .unwrap();
+            let packet = match &key {
+                Some(key) => packet.to_obfuscated(key.expose_secret()),
+                None => packet,
+            };
+            let mut stream = Cursor::new(packet.to_bytes());
+            match PacketReader::new(key).read_packet(&mut stream).await {
+                PacketReadResult::Success(packet) => {
+                    assert_eq!(packet.body(), b"body");
+                    assert!(packet
+                        .header()
+                        .flags
+                        .contains(TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG));
+                }
+                other => panic!("expected valid single-connect packet, got {other:?}"),
+            }
         }
     }
 
