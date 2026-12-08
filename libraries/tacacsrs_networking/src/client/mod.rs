@@ -70,6 +70,7 @@ pub struct TacacsClient {
     single_connection_state: Arc<NegotiationState>,
     /// Coalesces concurrent transport establishment attempts before negotiation begins.
     pending_connect: Mutex<Option<Arc<ConnectAttempt>>>,
+    report_transport_failure: bool,
 }
 
 impl Drop for TacacsClient {
@@ -95,6 +96,7 @@ impl TacacsClient {
                 },
             )),
             pending_connect: Mutex::new(None),
+            report_transport_failure: false,
         }
     }
 
@@ -112,6 +114,19 @@ impl TacacsClient {
         let connection = Self::from_prepared(endpoint);
         connection.run_preflight().await?;
         Ok(connection)
+    }
+
+    /// Leaves unexpected shared-transport reconnect decisions to a routed owner.
+    #[must_use]
+    pub fn with_routed_failover(mut self) -> Self {
+        self.report_transport_failure = true;
+        self
+    }
+
+    /// Reports whether the shared transport encountered an unexpected failure.
+    #[must_use]
+    pub fn transport_failed(&self) -> bool {
+        self.shared_connection.transport_failed()
     }
 
     /// Stops the cached shared connection from accepting new sessions.

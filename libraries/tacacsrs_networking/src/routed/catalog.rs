@@ -130,6 +130,7 @@ pub(super) struct EndpointSlot<Connector: EndpointConnector> {
     pub(super) connect_lock: Mutex<()>,
     pub(super) completed_connect_attempts: AtomicU64,
     pub(super) connection_generation: AtomicU64,
+    pub(super) failed_generation: AtomicU64,
     /// The latest connection generation that completed a valid exchange.
     pub(super) proven_generation: AtomicU64,
     /// Bindings that still hold a connection from this slot.
@@ -138,6 +139,8 @@ pub(super) struct EndpointSlot<Connector: EndpointConnector> {
     /// unused-connection sweep cannot retire a connection that a new binding
     /// has just received.
     pub(super) bindings: AtomicUsize,
+    pub(super) unused_since: StateMutex<Option<tokio::time::Instant>>,
+    pub(super) eviction_epoch: AtomicU64,
     pub(super) operations: [OperationSlot; 3],
     pub(super) lifecycle: Arc<EndpointLifecycle<Connector>>,
     runtime: Weak<RoutingRuntime<Connector>>,
@@ -155,8 +158,11 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             connect_lock: Mutex::new(()),
             completed_connect_attempts: AtomicU64::new(0),
             connection_generation: AtomicU64::new(0),
+            failed_generation: AtomicU64::new(u64::MAX),
             proven_generation: AtomicU64::new(u64::MAX),
             bindings: AtomicUsize::new(0),
+            unused_since: StateMutex::new(None),
+            eviction_epoch: AtomicU64::new(0),
             lifecycle,
             operations: std::array::from_fn(|_| OperationSlot::default()),
             runtime,
@@ -192,6 +198,7 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
                 .filter_map(|(index, slot)| slot.endpoint.supports(operation).then_some(index))
                 .collect(),
             active_position: StateMutex::new(0),
+            revision: AtomicU64::new(0),
         });
         Self {
             endpoints,
@@ -214,6 +221,18 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
     /// that a reload which moves every operation away from an endpoint can
     /// retire its connection.
     pub(super) fn routes_to(self: &Arc<Self>, slot: &Arc<EndpointSlot<Connector>>) -> bool {
+        let current = self.latest_retaining(slot);
+        current
+            .endpoints
+            .iter()
+            .position(|other| Arc::ptr_eq(other, slot))
+            .is_some_and(|index| current.is_active_anywhere(index))
+    }
+
+    pub(super) fn latest_retaining(
+        self: &Arc<Self>,
+        slot: &Arc<EndpointSlot<Connector>>,
+    ) -> Arc<Self> {
         let mut current = Arc::clone(self);
         loop {
             let next = current
@@ -229,10 +248,6 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
             }
         }
         current
-            .endpoints
-            .iter()
-            .position(|other| Arc::ptr_eq(other, slot))
-            .is_some_and(|index| current.is_active_anywhere(index))
     }
 
     pub(super) fn route(&self, operation: OperationKind) -> &OperationRoute {
@@ -250,6 +265,7 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
 pub(super) struct OperationRoute {
     pub(super) indices: Vec<usize>,
     pub(super) active_position: StateMutex<usize>,
+    pub(super) revision: AtomicU64,
 }
 
 impl OperationRoute {
@@ -271,6 +287,8 @@ impl OperationRoute {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.indices[*active] == failed_index {
             *active = (*active + 1) % self.indices.len();
+            self.revision
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
     }
 }

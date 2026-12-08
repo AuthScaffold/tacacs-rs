@@ -177,6 +177,10 @@ impl TacacsClient {
 
         loop {
             self.lifecycle.ensure_open()?;
+            anyhow::ensure!(
+                !self.report_transport_failure || !self.transport_failed(),
+                "The shared TACACS+ transport failed; routed selection must choose another endpoint"
+            );
             if let Some(deadline) = deadline {
                 deadline.check()?;
             }

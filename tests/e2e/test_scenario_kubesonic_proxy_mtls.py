@@ -337,21 +337,20 @@ def test_three_mtls_peers_mix_aaa_and_fail_over(
             assert a.accounting_commands() == ["cli-command", "login-start", "watchdog"]
 
             a.respond(authorization_error=True)
-            recovery_due = time.monotonic() + RECOVERY_SECONDS
             expected = "Error" if strategy == "deferred-failover" else "PassAdd"
             expect_status(authz(harness, port, "show", "version"), expected)
             assert len(b.receipts(TAC_PLUS_AUTHOR)) == (expected == "PassAdd")
-            expect_status(authz(harness, port, "show", "clock"), "PassAdd")
-            expect_status(authz(harness, port, "show", "interfaces"), "PassAdd")
-            assert len(b.receipts(TAC_PLUS_AUTHOR)) == (3 if expected == "PassAdd" else 2)
+            expect_status(authz(harness, port, "show", "clock"), expected)
+            expect_status(authz(harness, port, "show", "interfaces"), expected)
+            assert len(b.receipts(TAC_PLUS_AUTHOR)) == (3 if expected == "PassAdd" else 0)
             assert not c.receipts()
             finish_ascii(login, 101, password="alice-correct-pw")
             finish_ascii(denied, 102, password="wrong-test-password")
             finish_ascii(aborted, 103, abort=True)
 
         assert a.fingerprints() == [harness.pki.fingerprint]
-        assert b.fingerprints() == [harness.pki.fingerprint]
-        for peer in (a, b):
+        assert b.fingerprints() == ([harness.pki.fingerprint] if expected == "PassAdd" else [])
+        for peer in ((a, b) if expected == "PassAdd" else (a,)):
             receipts = peer.receipts()
             assert receipts[0].single_connect
             assert all(packet.connection == 0 for packet in receipts)
@@ -364,15 +363,26 @@ def test_three_mtls_peers_mix_aaa_and_fail_over(
             wait_until(lambda: "audit-peer-closed" in a.accounting_commands(), "peer receipt before close", timeout=1)
             a.disconnect()
             unacknowledged.result()
+        recovery_due = time.monotonic() + RECOVERY_SECONDS
         assert [peer.accounting_commands().count("audit-peer-closed") for peer in peers] == [1, 0, 0]
 
-        audit(port, "uncertain-audit", status=ACCT_STATUS_ERROR)
-        assert [peer.accounting_commands().count("uncertain-audit") for peer in peers] == [1, 0, 0]
+        audit(port, "after-transport-failure")
+        assert [peer.accounting_commands().count("after-transport-failure") for peer in peers] == [0, 1, 0]
         b.respond(accounting="error")
         audit(port, "audit-during-failover",
               status=ACCT_STATUS_SUCCESS if expected == "PassAdd" else ACCT_STATUS_ERROR)
-        assert b.accounting_commands() == ["audit-during-failover"]
+        assert b.accounting_commands() == ["after-transport-failure", "audit-during-failover"]
         assert c.accounting_commands().count("audit-during-failover") == (expected == "PassAdd")
+
+        if strategy == "deferred-failover":
+            b.respond(accounting="no-reply")
+            with ThreadPoolExecutor(max_workers=1) as clients:
+                pending = clients.submit(audit, port, "audit-b-peer-closed", status=ACCT_STATUS_ERROR)
+                wait_until(lambda: "audit-b-peer-closed" in b.accounting_commands(), "B receipt before close", timeout=1)
+                b.disconnect()
+                pending.result()
+            b.respond(accounting="error")
+            assert [peer.accounting_commands().count("audit-b-peer-closed") for peer in peers] == [0, 1, 0]
 
         started = time.monotonic()
         with start_ascii(port, 104) as stalled, ThreadPoolExecutor(max_workers=8) as clients:
@@ -390,14 +400,17 @@ def test_three_mtls_peers_mix_aaa_and_fail_over(
         assert c.receipts()[0].single_connect
         assert {packet.connection for packet in c.receipts()} == {0}
 
-        b.disconnect()
-        wait_until(
-            lambda: "status: PassAdd," in authz(harness, port, "show", "interfaces").stdout
-            and len(b.fingerprints()) == 2,
-            "authorization to reconnect to B",
-            timeout=4,
-        )
-        assert not c.receipts(TAC_PLUS_AUTHOR)
+        if strategy == "ordered-safe-retry":
+            b.disconnect()
+            wait_until(
+                lambda: "status: PassAdd," in authz(harness, port, "show", "interfaces").stdout
+                and len(b.fingerprints()) == 2,
+                "authorization to reconnect after clean idle closure on B",
+                timeout=4,
+            )
+            assert not c.receipts(TAC_PLUS_AUTHOR)
+        else:
+            assert c.receipts(TAC_PLUS_AUTHOR)
         a.respond()
         time.sleep(max(0.0, recovery_due + 0.1 - time.monotonic()))
         before = len(a.receipts(TAC_PLUS_AUTHOR))

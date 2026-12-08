@@ -163,10 +163,20 @@ impl MultiplexedConnection {
             let cleanup = SessionCleanup(Arc::clone(&self.session_manager));
             DriverTask::spawn(async move {
                 let _cleanup = cleanup;
-                runtime
-                    .handle_connection_with_halves(reader, writer, Some(owner))
+                let result = runtime
+                    .handle_connection_with_halves(reader, writer, Some(owner.clone()))
                     .await
-                    .map_err(|error| error.context(ConnectionFailure))
+                    .map_err(|error| error.context(ConnectionFailure));
+                if result.is_err() {
+                    if let Some(connection) = owner.upgrade() {
+                        if let Some((cache, _)) = &connection.cache_eviction {
+                            if let Some(cache) = cache.upgrade() {
+                                cache.record_transport_failure(&connection).await;
+                            }
+                        }
+                    }
+                }
+                result
             })
         });
     }

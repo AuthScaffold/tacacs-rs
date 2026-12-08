@@ -101,7 +101,8 @@ module tacacsrs {
     type enumeration {
       enum deferred-failover {
         description
-          "Record a failed attempt and let the next request select the next server.";
+          "Allow one operation attempt. Return a valid ERROR without retrying
+           or changing preference solely because of that reply.";
       }
       enum ordered-safe-retry {
         description
@@ -577,6 +578,16 @@ module tacacsrs {
            operation, the agent uses the failed server without
            waiting.";
       }
+      leaf upstream-connection-idle-timeout-seconds {
+        type uint32;
+        units "seconds";
+        default 60;
+        description
+          "Retention period for an upstream connection with no active binding
+           and no operation preferring its server. Reuse starts a new idle
+           period after the connection becomes unused again.
+           Zero evicts an unused connection immediately.";
+      }
       leaf max-upstream-packets-per-second {
         type uint32 { range "1..max"; }
         units "packets-per-second";
@@ -611,13 +622,13 @@ module tacacsrs {
       }
       leaf client-api-failover-strategy {
         type failover-strategy;
-        default deferred-failover;
+        default ordered-safe-retry;
         description
           "Failover policy for requests received through the local client API.";
       }
       leaf tacacs-proxy-failover-strategy {
         type failover-strategy;
-        default deferred-failover;
+        default ordered-safe-retry;
         description
           "Failover policy for initial requests received through the TACACS+ proxy.";
       }

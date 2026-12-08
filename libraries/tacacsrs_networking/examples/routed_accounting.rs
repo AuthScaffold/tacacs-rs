@@ -14,7 +14,9 @@ use tacacsrs_networking::{
 use tacacsrs_networking::retry::{
     Attempt, AttemptDisposition, FailoverAttempt, FailoverOutcome, FailoverPlan, run_with_failover,
 };
-use tacacsrs_networking::routed::{Endpoint, OperationKind, RoutedClient};
+use tacacsrs_networking::routed::{
+    Endpoint, NativeConnector, OperationKind, RoutedClient, RoutedRequest,
+};
 use tacacsrs_protocol::accounting::{reply::AccountingReply, request::AccountingRequest};
 use tacacsrs_protocol::enumerations::{
     TacacsAccountingFlags, TacacsAccountingStatus, TacacsAuthenticationMethod,
@@ -25,7 +27,7 @@ use tacacsrs_protocol::packet::{Packet, PacketTrait};
 use tacacsrs_protocol::body::TacacsBodyTrait;
 
 struct AccountingAttempt {
-    client: RoutedClient,
+    request: RoutedRequest<NativeConnector>,
     deadline: RequestDeadline,
     exchange: AccountingExchange,
 }
@@ -38,10 +40,7 @@ impl FailoverAttempt for AccountingAttempt {
     async fn attempt(&mut self, _attempt_index: usize) -> Attempt<Self::Value, Self::Error> {
         let binding = match self
             .deadline
-            .run(
-                self.client
-                    .bind(OperationKind::Accounting, Duration::from_secs(30)),
-            )
+            .run(self.request.bind(Duration::from_secs(30)))
             .await
             .map_err(anyhow::Error::from)
             .and_then(std::convert::identity)
@@ -61,7 +60,7 @@ impl FailoverAttempt for AccountingAttempt {
         }
         match result {
             Ok(reply) if reply.status == TacacsAccountingStatus::TacPlusAcctStatusError => {
-                binding.note_server_failure().await;
+                binding.note_server_error().await;
                 Attempt::Rejected((binding.endpoint().name().to_owned(), reply))
             }
             Ok(reply) => {
@@ -121,7 +120,7 @@ async fn peer(listener: TcpListener, status: TacacsAccountingStatus) -> anyhow::
 async fn accounting(client: RoutedClient) -> anyhow::Result<()> {
     let plan = FailoverPlan::new(client.eligible_count(OperationKind::Accounting));
     let mut attempt = AccountingAttempt {
-        client,
+        request: client.request(OperationKind::Accounting),
         deadline: RequestDeadline::after(Duration::from_secs(2))?,
         exchange: AccountingExchange::new(request())?,
     };

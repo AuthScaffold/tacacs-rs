@@ -22,6 +22,7 @@ struct State<Connection: ?Sized> {
     cleanups: Vec<Arc<DriverTask>>,
     runtime: Option<tokio::runtime::Handle>,
     retirement: Option<Arc<DriverTask>>,
+    eviction: Option<Arc<DriverTask>>,
 }
 
 pub(super) struct EndpointLifecycle<Connector: EndpointConnector> {
@@ -75,6 +76,7 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
                 cleanups: Vec::new(),
                 runtime: None,
                 retirement: None,
+                eviction: None,
             }),
             _payload: crate::PreparationPayload::default(),
         }
@@ -260,6 +262,9 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.closed = true;
+            if let Some(eviction) = &state.eviction {
+                eviction.abort();
+            }
             for setup in &state.setups {
                 setup.abort();
             }
@@ -285,13 +290,22 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
                 record_failure(&mut failure, error);
             }
         }
-        let (cleanups, connections) = {
+        let (mut cleanups, connections) = {
             let state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             (state.cleanups.clone(), state.connections.clone())
         };
+        if let Some(eviction) = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .eviction
+            .take()
+        {
+            cleanups.push(eviction);
+        }
         for task in cleanups {
             if let Err(error) = task.join_until(deadline).await {
                 record_failure(&mut failure, error);
@@ -310,6 +324,36 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         state.setups.retain(|task| !task.is_finished());
         state.cleanups.retain(|task| !task.is_finished());
         failure.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn cancel_eviction(&self) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(task) = &state.eviction {
+            task.abort();
+        }
+    }
+
+    pub(super) fn schedule_eviction(
+        &self,
+        future: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(previous) = state.eviction.take() {
+            previous.abort();
+            state.cleanups.push(previous);
+        }
+        state.cleanups.retain(|task| !task.is_finished());
+        if !state.closed {
+            if let Some(runtime) = &state.runtime {
+                state.eviction = Some(Arc::new(DriverTask::spawn_on(runtime, future)));
+            }
+        }
     }
 
     pub(super) fn retire(self: &Arc<Self>, deadline: RequestDeadline) {

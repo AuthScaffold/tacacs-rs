@@ -158,6 +158,9 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             .collect::<anyhow::Result<Vec<_>>>()?;
         let credential_lifetime = crate::runtime::CredentialLifetime::unbounded();
         let server_set = Arc::new(ServerSet::new(servers, connector));
+        server_set
+            .client
+            .set_idle_timeout(runtime_policy.upstream_connection_idle_timeout())?;
         Ok(Self {
             closed: std::sync::atomic::AtomicBool::new(false),
             shutdown_deadlines: std::sync::OnceLock::new(),

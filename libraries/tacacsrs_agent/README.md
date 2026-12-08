@@ -272,9 +272,11 @@ The agent does not keep duplicate routing or retry state.
 Each ingress path implements `FailoverAttempt` and returns one `Attempt` value for each try.
 The networking executor decides whether another attempt is permitted. Unknown outcomes are never replayed automatically.
 
-One networking bind can try several connections before it selects a server. Each bind tries an eligible endpoint at most once. Later operation attempts can select that endpoint again, including a due recovery trial. The attempt budget does not guarantee distinct endpoint coverage. A new request to the only upstream can use the last-resort pass while its circuit remains open.
+One networking bind can try several connections before it selects a server. A captured `RoutedRequest` retains exclusions across every attempt, including recovery and last-resort selection. A validated `ERROR` excludes that endpoint for the request without changing preference. A completed alternative result commits that operation's preference; an all-error request leaves the preference unchanged. A new request to the only upstream can use the last-resort pass while its circuit remains open.
 
-Bindings report upstream `ERROR` and server timeout through `note_server_failure`. Deadline-aware I/O observations report transport failures. Networking applies the circuit, reconnect, and retirement effects. The proxy conversation adapter owns those observations and the effective upstream I/O deadline. Downstream forwarding owns reply handling and conversation pinning.
+Bindings report validated `ERROR` through `note_server_error`, completed execution through `note_success`, intermediate transport activity through `note_reply`, and operation-scoped timeout through `note_server_failure`. Deadline-aware I/O observations report unexpected transport failures for all supported operations sharing the failed connection. Networking applies routing, recovery, and cache lifetime. The proxy conversation adapter owns those observations and the effective upstream I/O deadline. Downstream forwarding owns reply handling and conversation pinning.
+
+Both local services default to `ordered-safe-retry`. The explicit `deferred-failover` option permits one attempt and returns `ERROR` without promoting an untried alternative. `upstream-connection-idle-timeout-seconds` retains unbound connections that no operation prefers for 60 seconds by default. Zero evicts unused connections immediately. Policy-only publication updates pending idle deadlines without replacing the catalog; removal and shutdown cutoffs take precedence.
 
 Services reach routing and admission through `upstream::OperationRouter`. The
 router binds one `PolicyService` identity at construction. A service therefore
@@ -621,26 +623,20 @@ return protobuf response envelope
 
 ## Failover state chart
 
-Each operation has an independent ordered server catalog. IPC and proxy requests
-share one cursor for each operation. A retryable failure opens the applicable
-server-operation circuit and advances only that operation cursor.
-When no other server is eligible, the operation uses the failed server without waiting for the recovery interval.
-A failure guard that is dropped before its request deadline, for example after a downstream disconnect, does not open a circuit.
-A lost connection that already completed a valid exchange keeps the circuit closed, and the next request reconnects to the same server.
-All operations on one server share its cached connection. An `ERROR` or a timeout keeps that connection open for the other operations. When no operation route has a server active and no session holds its connection, that connection is retired.
+IPC and proxy requests share one preference for each operation. A validated `ERROR` permits a safe attempt on another server without changing preference. Completed execution on an alternative commits that operation's preference and starts recovery scheduling for earlier rejected servers. If every attempt returns `ERROR`, preference stays unchanged. A timeout affects its operation; an unexpected shared transport fault affects every supported operation on the endpoint. Caller cancellation and clean idle peer closure do not penalize the server.
+
+When no healthy alternative is available, a fresh request can use an open-circuit server without waiting for recovery. No request revisits an endpoint it already attempted. A reusable connection enters idle retention only when no operation prefers its endpoint and no binding holds it. Reuse cancels expiry; removal and shutdown retain their independent cutoffs.
 
 ```text
-active operation route
+preferred operation server
         |
-        | retryable failure
+        | validated ERROR
         v
-open server-operation circuit
+try an untried eligible server
         |
-        v
-select next eligible server
+        +-- every attempt returns ERROR --> return error; retain preference
         |
-        +-- no other eligible server --> last-resort use of the failed server
-        |                                  (success closes the circuit)
+        +-- completed result --> commit operation preference
         |
         | recovery interval expires
         v
@@ -648,7 +644,7 @@ one real recovery trial
         |
         +-- success --> restore higher-priority route
         |
-        +-- failure --> reopen circuit
+        +-- ERROR or failure --> retain alternative and recovery schedule
 ```
 
 ## Listener lifecycle and shutdown

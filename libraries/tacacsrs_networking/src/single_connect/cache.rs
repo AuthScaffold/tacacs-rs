@@ -48,11 +48,26 @@ pub(crate) struct SharedConnectionCache {
     generation: AtomicU64,
     /// Set once the client closes; blocks any further publication.
     closed: AtomicBool,
+    transport_failed: AtomicBool,
     /// Connections removed from the slot that still have sessions draining.
     retiring: Mutex<Vec<Arc<MultiplexedConnection>>>,
 }
 
 impl SharedConnectionCache {
+    pub(crate) fn transport_failed(&self) -> bool {
+        self.transport_failed.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn record_transport_failure(&self, failed: &Arc<MultiplexedConnection>) {
+        let slot = self.slot.read().await;
+        if slot
+            .as_ref()
+            .is_none_or(|current| Arc::ptr_eq(current, failed))
+        {
+            self.transport_failed.store(true, Ordering::Release);
+        }
+    }
+
     /// Returns the current epoch so a negotiation can detect later retirements.
     ///
     /// A promotion captures this value when it starts and presents it to
@@ -157,6 +172,7 @@ impl SharedConnectionCache {
             return;
         }
         if let Some(connection) = upgrade() {
+            self.transport_failed.store(false, Ordering::Release);
             *slot = Some(connection);
         }
     }

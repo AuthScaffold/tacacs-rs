@@ -736,6 +736,7 @@ const RECOVERY_LIMIT: Duration = Duration::from_secs(10);
 /// Adds the short recovery interval to a runtime policy.
 fn fast_recovery(mut policy: serde_json::Value) -> serde_json::Value {
     policy["failover-recovery-interval-seconds"] = RECOVERY_INTERVAL_SECONDS.into();
+    policy["upstream-connection-idle-timeout-seconds"] = 1.into();
     policy
 }
 
@@ -1410,7 +1411,7 @@ async fn assert_error_isolated_to_operation(primary: &Upstream, backup: &Upstrea
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn deferred_failover_forwards_an_error_and_moves_only_that_operation() {
+async fn deferred_failover_forwards_an_error_without_committing_a_preference() {
     let (primary, backup, daemon) = start_failover_pair("deferred-failover").await;
     assert_eq!(primary.open_connections(), 1, "operations did not share one connection");
     primary.set_plan(once(Kind::Authorization, Fault::Error));
@@ -1430,19 +1431,14 @@ async fn deferred_failover_forwards_an_error_and_moves_only_that_operation() {
 
     let next = single_request(daemon.port, Kind::Authorization, &format!("{USER_PREFIX}n")).await;
     assert!(succeeded(&next), "the next authorization failed: {next:?}");
-    assert_eq!(backup.received(Kind::Authorization), 1, "authorization did not fail over");
-    assert_eq!(primary.received(Kind::Authorization), 2);
-
-    assert_error_isolated_to_operation(&primary, &backup, daemon.port).await;
+    assert_eq!(backup.received_total(), 0, "an ERROR alone changed the preference");
+    assert_eq!(primary.received(Kind::Authorization), 3);
     daemon.stop().await;
 }
 
-/// Checks that a dropped connection that served valid replies reconnects to the same server.
-///
-/// A lost connection is a transport fault. If the server accepts the next
-/// connection, the operation stays on the preferred server.
+/// Checks that unexpected loss of a proven shared connection moves all operations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dropped_proven_connection_reconnects_to_the_preferred_server() {
+async fn dropped_proven_connection_moves_operations_to_one_backup_connection() {
     let (primary, backup, daemon) = start_failover_pair("deferred-failover").await;
     let accepted = primary.connections_accepted();
     primary.set_plan(once(Kind::Authorization, Fault::Close));
@@ -1453,9 +1449,13 @@ async fn dropped_proven_connection_reconnects_to_the_preferred_server() {
 
     let next = single_request(daemon.port, Kind::Authorization, &format!("{USER_PREFIX}n")).await;
     assert!(succeeded(&next), "the next authorization failed: {next:?}");
-    assert_eq!(primary.connections_accepted(), accepted + 1, "authorization did not reconnect");
-    assert_eq!(backup.received_total(), 0, "a transport fault moved traffic to the backup");
-    assert_eq!(backup.connections_accepted(), 0);
+    for kind in [Kind::Authentication, Kind::Accounting] {
+        assert!(succeeded(&single_request(daemon.port, kind, "after-disconnect").await));
+        assert_eq!(backup.received(kind), 1);
+    }
+    assert_eq!(primary.connections_accepted(), accepted);
+    assert_eq!(backup.received_total(), 3);
+    assert_eq!(backup.connections_accepted(), 1);
     daemon.stop().await;
 }
 

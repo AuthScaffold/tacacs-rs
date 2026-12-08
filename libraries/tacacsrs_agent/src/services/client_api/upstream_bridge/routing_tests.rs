@@ -1232,12 +1232,14 @@ async fn ordered_retry_request_deadline_expiry_does_not_open_healthy_backup_circ
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(first_task.await.unwrap().is_err());
 
-    // Backup's circuit must still be closed (not blamed for caller's exhausted budget),
-    // so the next request routes to backup rather than skipping to tertiary.
+    // No alternative completed execution, so the primary remains preferred.
+    // The healthy backup must remain eligible after another explicit error.
     let second_task = tokio::spawn({
         let bridge = bridge.clone();
         async move { bridge.execute_accounting_request(accounting()).await }
     });
+    primary_entered.notified().await;
+    primary_release.notify_one();
     backup_entered.notified().await;
     backup_release.notify_one();
     let second = second_task.await.unwrap().unwrap();
@@ -1352,15 +1354,27 @@ async fn stalled_first_attempt_after_admission_delay_opens_circuit_while_retry_i
         )
         .unwrap(),
     );
-    let bridge2 = UpstreamBridge::new(manager2);
+    let bridge2 = UpstreamBridge::new(manager2.clone());
     let retry_err = bridge2
         .execute_accounting_request(accounting())
         .await
         .unwrap_err();
     assert_eq!(retry_err.facts.category(), tacacsrs_protocol::failure::FailureCategory::Deadline);
 
-    // Backup took 2s before caller's 6s total budget expired (< 5s server timeout),
-    // and can finish its 3s reply on a fresh 6s request because its circuit stayed closed!
+    // Neither attempt completed execution. A fresh request starts at the primary
+    // and can reach the healthy backup when its total budget covers both attempts.
+    let limits10 = limits6
+        .with_request_timeout(Duration::from_secs(10))
+        .unwrap();
+    manager2.reload_runtime_policy(
+        RuntimePolicy::new(
+            FailoverStrategy::OrderedSafeRetry,
+            FailoverStrategy::OrderedSafeRetry,
+            OperationPolicies::new(limits10, limits10, limits10),
+            Duration::from_secs(60),
+        )
+        .unwrap(),
+    );
     let recovered = bridge2
         .execute_accounting_request(accounting())
         .await

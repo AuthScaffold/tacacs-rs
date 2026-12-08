@@ -1,12 +1,13 @@
 //! Captured endpoint bindings and generation-fenced upstream outcome reports.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::{Endpoint, EndpointConnector, NativeConnector, OperationKind, RoutedClient};
 use super::catalog::CachedConnection;
 use super::circuit::RecoveryPermit;
 use super::client::FailureKind;
+use super::request::{AttemptState, RejectedEndpoint};
 
 /// Classification of an exchange error returned inside [`BoundEndpoint::run_exchange_deadlines`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,8 +52,10 @@ pub(super) enum RecoveryClaim {
 
 struct BindingReport {
     reported: AtomicBool,
+    completed: AtomicBool,
     revision: AtomicU64,
     recovery: Option<RecoveryClaim>,
+    request: Arc<Mutex<AttemptState>>,
 }
 
 impl BindingReport {
@@ -94,10 +97,9 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
 
     /// Records an upstream I/O failure now.
     ///
-    /// The failure detaches the shared connection. If the connection completed
-    /// a valid exchange and the deadline has not expired, the next binding
-    /// reconnects to the same endpoint. Otherwise, the failure also opens the
-    /// circuit for this operation.
+    /// A transport failure detaches the shared connection and opens the
+    /// endpoint's circuits for every supported operation. An elapsed server
+    /// deadline opens only this operation's circuit.
     pub fn fail(mut self) {
         self.armed = false;
         let kind = if self.deadline.check().is_err() {
@@ -160,6 +162,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         cached: CachedConnection<Connector::Connection>,
         recovery: Option<RecoveryClaim>,
         revision: u64,
+        request: Arc<Mutex<AttemptState>>,
     ) -> Self {
         Self {
             client,
@@ -168,8 +171,10 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             cached,
             report: Arc::new(BindingReport {
                 reported: AtomicBool::new(false),
+                completed: AtomicBool::new(false),
                 revision: AtomicU64::new(revision),
                 recovery,
+                request,
             }),
         }
     }
@@ -299,11 +304,12 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         self.cached.generation
     }
 
-    /// Records an upstream `ERROR` or a server timeout.
+    /// Records a server timeout or another operation-scoped execution failure.
     ///
     /// The failure opens the circuit for this endpoint and operation, and
     /// advances its active route. Other operations retain the shared
-    /// connection. Report transport errors through [`FailureObservation::fail`].
+    /// connection. Report validated `ERROR` through [`Self::note_server_error`]
+    /// and transport errors through [`FailureObservation::fail`].
     ///
     /// Invalidation completes without yielding. The endpoint lifecycle owns
     /// retirement, which cannot extend the request deadline.
@@ -330,19 +336,63 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         }
     }
 
+    /// Records a validated request-level `ERROR` without changing the route.
+    ///
+    /// Another attempt of this request can use an untried endpoint. Only a
+    /// completed result on an alternative commits a new operation preference.
+    #[allow(clippy::unused_async, reason = "Outcome reporting never yields.")]
+    pub async fn note_server_error(&self) {
+        if self.report.reported.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.note_reply();
+        self.report.fail_recovery();
+        self.report
+            .request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rejected
+            .push(RejectedEndpoint {
+                index: self.index,
+                generation: self.cached.generation,
+                revision: self.report.revision.load(Ordering::Acquire),
+            });
+    }
+
+    /// Records valid transport activity without completing request execution.
+    pub fn note_reply(&self) {
+        let slot = &self.client.catalog.endpoints[self.index];
+        let cache = slot
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache
+            .as_ref()
+            .is_some_and(|cached| cached.generation == self.cached.generation)
+        {
+            slot.proven_generation
+                .store(self.cached.generation, Ordering::Release);
+        }
+    }
+
     /// Records a valid exchange on this connection.
     ///
-    /// A later I/O failure reconnects to the same endpoint. A success on a
-    /// recovery trial or last-resort binding also closes the circuit. If this
-    /// endpoint becomes active, the client retires unused alternatives.
+    /// A success on a recovery trial or last-resort binding closes its circuit.
+    /// Completed fallback execution commits the operation preference when its
+    /// captured route revision remains current. Unused alternatives enter idle retention.
     #[allow(
         clippy::unused_async,
         reason = "Retain the async reporting API while committing success state without yielding."
     )]
     pub async fn note_success(&self) {
+        if self.report.reported.load(Ordering::Acquire)
+            || self.report.completed.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
         let slot = &self.client.catalog.endpoints[self.index];
         let circuit = &slot.operation(self.operation).circuit;
-        let closed = {
+        {
             let cache = slot
                 .connection
                 .lock()
@@ -356,18 +406,27 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             }
             slot.proven_generation
                 .store(self.cached.generation, Ordering::Release);
-            match &self.report.recovery {
-                None => false,
-                Some(RecoveryClaim::Trial(permit)) => permit.succeed(),
-                Some(RecoveryClaim::LastResort(revision)) => circuit.close_if_unchanged(*revision),
-            }
-        };
-        if closed {
-            self.report
-                .revision
-                .store(circuit.revision(), Ordering::Release);
-            self.client.promote_recovered(self.index, self.operation);
         }
+        self.client.complete_request(
+            self.index,
+            self.operation,
+            self.cached.generation,
+            &self.report.request,
+            || {
+                let closed = match &self.report.recovery {
+                    None => false,
+                    Some(RecoveryClaim::Trial(permit)) => permit.succeed(),
+                    Some(RecoveryClaim::LastResort(revision)) => {
+                        circuit.close_if_unchanged(*revision)
+                    }
+                };
+                if closed {
+                    self.report
+                        .revision
+                        .store(circuit.revision(), Ordering::Release);
+                }
+            },
+        );
     }
 }
 

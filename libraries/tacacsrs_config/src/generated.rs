@@ -1269,7 +1269,8 @@ pub mod tacacsrs {
     /// Failover behavior for a local TACACS+ service.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FailoverStrategy {
-        /// Record a failed attempt and let the next request select the next server.
+        /// Allow one operation attempt. Return a valid ERROR without retrying
+        /// or changing preference solely because of that reply.
         DeferredFailover,
         /// Try the next eligible server during the current request when replay is safe.
         OrderedSafeRetry,
@@ -1896,12 +1897,13 @@ pub mod tacacsrs {
     fn default_runtime_policy_credential_refresh_interval_seconds() -> u32 { 60 }
     fn default_runtime_policy_source_stale_timeout_seconds() -> u32 { 300 }
     fn default_runtime_policy_failover_recovery_interval_seconds() -> u32 { 30 }
+    fn default_runtime_policy_upstream_connection_idle_timeout_seconds() -> u32 { 60 }
     fn default_runtime_policy_max_upstream_packets_per_second() -> u32 { 512 }
     fn default_runtime_policy_max_packet_body_length() -> u32 { 65536 }
     fn default_runtime_policy_max_proxy_sessions_per_connection() -> u16 { 64 }
     fn default_runtime_policy_proxy_frame_read_timeout_seconds() -> u32 { 15 }
-    fn default_runtime_policy_client_api_failover_strategy() -> FailoverStrategy { FailoverStrategy::DeferredFailover }
-    fn default_runtime_policy_tacacs_proxy_failover_strategy() -> FailoverStrategy { FailoverStrategy::DeferredFailover }
+    fn default_runtime_policy_client_api_failover_strategy() -> FailoverStrategy { FailoverStrategy::OrderedSafeRetry }
+    fn default_runtime_policy_tacacs_proxy_failover_strategy() -> FailoverStrategy { FailoverStrategy::OrderedSafeRetry }
     fn default_runtime_policy_connect_preflight() -> ConnectPreflight { ConnectPreflight::Disabled }
 
     /// Failover and admission controls for local client API and proxy services.
@@ -1948,6 +1950,13 @@ pub mod tacacsrs {
         #[serde(rename = "failover-recovery-interval-seconds")]
         #[serde(default = "default_runtime_policy_failover_recovery_interval_seconds")]
         pub failover_recovery_interval_seconds: u32,
+        /// Retention period for an upstream connection with no active binding
+        /// and no operation preferring its server. Reuse starts a new idle
+        /// period after the connection becomes unused again.
+        /// Zero evicts an unused connection immediately.
+        #[serde(rename = "upstream-connection-idle-timeout-seconds")]
+        #[serde(default = "default_runtime_policy_upstream_connection_idle_timeout_seconds")]
+        pub upstream_connection_idle_timeout_seconds: u32,
         /// Maximum steady upstream request packet rate across all operations,
         /// with a one-second burst capacity.
         #[serde(rename = "max-upstream-packets-per-second")]
@@ -2005,6 +2014,7 @@ pub mod tacacsrs {
                 credential_refresh_interval_seconds: default_runtime_policy_credential_refresh_interval_seconds(),
                 source_stale_timeout_seconds: default_runtime_policy_source_stale_timeout_seconds(),
                 failover_recovery_interval_seconds: default_runtime_policy_failover_recovery_interval_seconds(),
+                upstream_connection_idle_timeout_seconds: default_runtime_policy_upstream_connection_idle_timeout_seconds(),
                 max_upstream_packets_per_second: default_runtime_policy_max_upstream_packets_per_second(),
                 max_packet_body_length: default_runtime_policy_max_packet_body_length(),
                 max_proxy_sessions_per_connection: default_runtime_policy_max_proxy_sessions_per_connection(),

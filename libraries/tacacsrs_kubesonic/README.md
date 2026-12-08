@@ -147,12 +147,13 @@ Each canonical policy path maps to `TACACSD_POLICY_<PATH>`. Replace hyphens and 
 | `TACACSD_POLICY_CREDENTIAL_STALE_TIMEOUT_SECONDS` | `300` |
 | `TACACSD_POLICY_CREDENTIAL_REFRESH_INTERVAL_SECONDS` | `60` |
 | `TACACSD_POLICY_FAILOVER_RECOVERY_INTERVAL_SECONDS` | `30` |
+| `TACACSD_POLICY_UPSTREAM_CONNECTION_IDLE_TIMEOUT_SECONDS` | `60` |
 | `TACACSD_POLICY_MAX_UPSTREAM_PACKETS_PER_SECOND` | `512` |
 | `TACACSD_POLICY_MAX_PACKET_BODY_LENGTH` | `65536` |
 | `TACACSD_POLICY_MAX_PROXY_SESSIONS_PER_CONNECTION` | `64` |
 | `TACACSD_POLICY_PROXY_FRAME_READ_TIMEOUT_SECONDS` | `15` |
-| `TACACSD_POLICY_CLIENT_API_FAILOVER_STRATEGY` | `deferred-failover` |
-| `TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY` | `deferred-failover` |
+| `TACACSD_POLICY_CLIENT_API_FAILOVER_STRATEGY` | `ordered-safe-retry` |
+| `TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY` | `ordered-safe-retry` |
 | `TACACSD_POLICY_CONNECT_PREFLIGHT` | `disabled` |
 | `TACACSD_POLICY_CANDIDATE_PREPARATION_TIMEOUT_SECONDS` | `30` |
 | `TACACSD_POLICY_CANDIDATE_PREPARATION_MAX_RESOLUTION_REQUESTS` | `256` |
@@ -168,7 +169,11 @@ The `TACACSD_POLICY_AUTHENTICATION_`, `TACACSD_POLICY_AUTHORIZATION_`, and `TACA
 | `MAX_IN_FLIGHT_REQUESTS` | `64` | `64` | `64` |
 | `MAX_PACKETS_PER_SECOND` | `128` | `256` | `512` |
 
-Limits must be positive. Body length cannot exceed the protocol maximum. Failover strategy accepts `deferred-failover` or `ordered-safe-retry`. Connect preflight accepts `disabled` or `accounting-watchdog`. Canonical validators and generated types own defaults and ranges.
+Request limits must be positive. Body length cannot exceed the protocol maximum. Both services default to `ordered-safe-retry`; `deferred-failover` permits one attempt. A validated `ERROR` permits safe retry without closing the reusable upstream connection. Completed execution on an alternative changes that operation's preference; an all-error request leaves preference unchanged. A denial remains final, and unknown outcomes and challenged authentication sessions are not replayed.
+
+`TACACSD_POLICY_UPSTREAM_CONNECTION_IDLE_TIMEOUT_SECONDS` accepts unsigned 32-bit seconds, including zero for immediate unused eviction. Its default is 60 seconds. A connection is unused when it has no active bindings and no operation prefers its server. Reuse cancels expiry, and a fresh unused period begins on release. Preferred connections remain cached. Unexpected transport failures affect all operations sharing the endpoint; timeouts remain operation-scoped. See [connection reuse and failover](../../docs/agent.md#connection-reuse) for recovery and retirement details.
+
+Connect preflight accepts `disabled` or `accounting-watchdog`. Canonical validators and generated types own defaults and ranges.
 
 ## Empty lists and recovery
 

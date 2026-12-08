@@ -42,6 +42,7 @@ pub(crate) struct RoutingLease<
     budget: ExecutionBudget,
     initial_turn: ActiveTurn,
     prompt_idle_timeout: Duration,
+    pub(super) request: tacacsrs_networking::routed::RoutedRequest<Connector>,
 }
 
 impl<Connector: EndpointConnector> RoutingLease<Connector> {
@@ -60,6 +61,7 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         );
         let initial_turn = budget.start_turn_at(captured_at);
         let prompt_idle_timeout = runtime.runtime_policy.authentication_prompt_idle_timeout();
+        let request = runtime.server_set.client.request(operation);
         Self {
             runtime,
             operation,
@@ -67,6 +69,7 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
             budget,
             initial_turn,
             prompt_idle_timeout,
+            request,
         }
     }
 
@@ -248,6 +251,14 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
     /// Records failure for this binding's connection generation and operation.
     pub(crate) async fn note_server_failure(&self) {
         self.binding.note_server_failure().await;
+    }
+
+    pub(crate) async fn note_server_error(&self) {
+        self.binding.note_server_error().await;
+    }
+
+    pub(crate) fn note_reply(&self) {
+        self.binding.note_reply();
     }
 
     /// Completes this binding's recovery trial after a successful request.

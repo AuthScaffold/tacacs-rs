@@ -145,7 +145,7 @@ where
             .and_then(std::convert::identity);
         match response {
             Ok(response) if Operation::is_server_error(&response) => {
-                bound_server.note_server_failure().await;
+                bound_server.note_server_error().await;
                 Attempt::Rejected(response)
             }
             Ok(response) => {

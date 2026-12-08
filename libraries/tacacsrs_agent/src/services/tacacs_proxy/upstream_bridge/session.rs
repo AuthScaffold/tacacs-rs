@@ -281,7 +281,7 @@ where
 
         match self.state.on_reply(&reply) {
             Ok(outcome @ ProxyReplyOutcome::TerminalError) => {
-                conversation.note_server_failure().await;
+                conversation.note_server_error().await;
                 Attempt::Rejected((
                     conversation,
                     reply,
@@ -292,7 +292,11 @@ where
                 ))
             }
             Ok(outcome) => {
-                conversation.note_success().await;
+                if outcome == ProxyReplyOutcome::TerminalDecision {
+                    conversation.note_success().await;
+                } else {
+                    conversation.note_reply();
+                }
                 Attempt::Accepted((
                     conversation,
                     reply,
@@ -662,7 +666,7 @@ where
                 if continuation.is_abort {
                     channel.pending = None;
                     match conversation.send_abort(upstream_packet).await {
-                        Ok(()) => conversation.note_success().await,
+                        Ok(()) => conversation.note_reply(),
                         Err(error) => {
                             log::warn!(
                                 "Failed to forward TACACS+ authentication CONTINUE abort upstream: {:#}",
@@ -707,13 +711,14 @@ where
                         match outcome {
                             ProxyReplyOutcome::TerminalError => {
                                 if !idle_window.upstream_may_have_expired() {
-                                    conversation.note_server_failure().await;
+                                    conversation.note_server_error().await;
                                 }
                             }
-                            ProxyReplyOutcome::TerminalDecision
-                            | ProxyReplyOutcome::Challenge
-                            | ProxyReplyOutcome::Unsupported(_) => {
+                            ProxyReplyOutcome::TerminalDecision => {
                                 conversation.note_success().await;
+                            }
+                            ProxyReplyOutcome::Challenge | ProxyReplyOutcome::Unsupported(_) => {
+                                conversation.note_reply();
                             }
                         }
                         outcome

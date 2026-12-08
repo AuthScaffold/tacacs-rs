@@ -29,6 +29,10 @@ pub(super) trait ProxyConversation: Send + Sync {
     fn set_deadlines(&mut self, _caller: RequestDeadline, _server: RequestDeadline) {}
     async fn note_success(&self) {}
     async fn note_server_failure(&self) {}
+    async fn note_server_error(&self) {
+        self.note_server_failure().await;
+    }
+    fn note_reply(&self) {}
 }
 
 /// Supplies captured routing, admission, and conversations.
@@ -246,5 +250,13 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
 
     async fn note_server_failure(&self) {
         self.bound_server.note_server_failure().await;
+    }
+
+    async fn note_server_error(&self) {
+        self.bound_server.note_server_error().await;
+    }
+
+    fn note_reply(&self) {
+        self.bound_server.note_reply();
     }
 }

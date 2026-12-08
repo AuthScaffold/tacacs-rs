@@ -34,6 +34,11 @@ pub trait EndpointConnector: Send + Sync + 'static {
     /// Retires cached sessions while allowing existing sessions to finish.
     async fn retire(&self, connection: &Self::Connection);
 
+    /// Reports an unexpected transport failure that prevents connection reuse.
+    fn connection_failed(&self, _connection: &Self::Connection) -> bool {
+        false
+    }
+
     /// Permanently rejects new work on this connection owner.
     fn close(&self, connection: &Self::Connection);
 
@@ -99,11 +104,17 @@ impl EndpointConnector for NativeConnector {
             Some(verifier) => endpoint.with_revocation_verifier(Arc::clone(verifier)),
             None => endpoint,
         };
-        TacacsClient::connect_prepared(endpoint).await.map(Arc::new)
+        TacacsClient::connect_prepared(endpoint)
+            .await
+            .map(|client| Arc::new(client.with_routed_failover()))
     }
 
     async fn retire(&self, connection: &Self::Connection) {
         connection.stop_accepting_new_sessions().await;
+    }
+
+    fn connection_failed(&self, connection: &Self::Connection) -> bool {
+        connection.transport_failed()
     }
 
     fn close(&self, connection: &Self::Connection) {

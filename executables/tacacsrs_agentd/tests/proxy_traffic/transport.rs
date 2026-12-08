@@ -196,6 +196,47 @@ fn config_options(servers: &[TacacsPlusServer]) -> Options {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_request_errors_reuse_both_mutual_tls_connections() {
+    let primary = Upstream::start_tls(SingleConnect::Accept, mtls_context()).await;
+    let backup = Upstream::start_tls(SingleConnect::Accept, mtls_context()).await;
+    primary.set_plan(Arc::new(|_| Fault::Error));
+    backup.set_plan(Arc::new(|_| Fault::Error));
+    let daemon = Daemon::start(
+        primary.address(),
+        config_options(&[
+            mtls_server(primary.address()),
+            mtls_server(backup.address()),
+        ]),
+    )
+    .await;
+    for index in 0..12 {
+        let reply =
+            single_request(daemon.port, Kind::Authorization, &format!("tls-fallback-{index}"))
+                .await;
+        assert!(
+            matches!(
+                reply,
+                Outcome::Reply {
+                    status: Status::Error,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+    }
+    assert_eq!(primary.received(Kind::Authorization), 12);
+    assert_eq!(backup.received(Kind::Authorization), 12);
+    assert_eq!(primary.connections_accepted(), 1);
+    assert_eq!(backup.connections_accepted(), 1);
+    assert_eq!(primary.handshake_failures() + backup.handshake_failures(), 0);
+    daemon.stop().await;
+    wait_until("both warm TLS connections to close at shutdown", || {
+        primary.open_connections() + backup.open_connections() == 0
+    })
+    .await;
+}
+
 /// Returns `Options` with a request deadline of `seconds` for every operation.
 fn deadline_options(seconds: u64, strategy: &str, servers: &[TacacsPlusServer]) -> Options {
     Options {
@@ -836,10 +877,9 @@ async fn ipc_requests_are_bounded_under_upstream_faults() {
 
 /// Checks IPC failover for both strategies.
 ///
-/// With deferred failover, the caller receives the upstream `ERROR` and the
-/// next request of that operation uses the backup server. With ordered safe
-/// retry, the request that received the `ERROR` is replayed on the backup
-/// server. In both cases the other operations keep the preferred server.
+/// Deferred failover returns `ERROR` without a preference change. Ordered safe
+/// retry promotes the backup after completed execution. Other operations keep
+/// their preferred server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipc_error_fails_over_only_that_operation() {
     for strategy in ["deferred-failover", "ordered-safe-retry"] {
@@ -870,17 +910,22 @@ async fn ipc_error_fails_over_only_that_operation() {
         );
         let (reply, _) = timed_ipc(&client, Kind::Authorization, &user).await;
         assert!(matches!(&reply.outcome, Ok(outcome) if succeeded(outcome)));
-        let backup_port = backup.address().port().to_string();
+        let expected_port = if strategy == "deferred-failover" {
+            primary.address().port()
+        } else {
+            backup.address().port()
+        }
+        .to_string();
         assert!(
             reply
                 .server
                 .as_deref()
-                .is_some_and(|server| server.contains(&backup_port)),
-            "{strategy}: authorization did not move to the backup: {:?}",
+                .is_some_and(|server| server.contains(&expected_port)),
+            "{strategy}: unexpected authorization preference: {:?}",
             reply.server
         );
         let expected_backup = if strategy == "deferred-failover" {
-            1
+            0
         } else {
             2
         };

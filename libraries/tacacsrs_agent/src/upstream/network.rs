@@ -57,6 +57,9 @@ impl tacacsrs_networking::routed::EndpointConnector for NetworkUpstreamConnector
     async fn retire(&self, connection: &Self::Connection) {
         connection.stop_accepting_new_sessions().await;
     }
+    fn connection_failed(&self, connection: &Self::Connection) -> bool {
+        connection.connection.transport_failed()
+    }
     fn close(&self, connection: &Self::Connection) {
         connection.close();
     }
@@ -90,7 +93,9 @@ impl tacacsrs_networking::routed::EndpointConnector for NetworkUpstreamConnector
             .revocation
             .attach(endpoint.with_connection_guard(self.proxy_loop_guard.clone()))
             .with_context(|| format!("Refused a new connection to {address}"))?;
-        let connection = TacacsClient::connect_prepared(endpoint).await?;
+        let connection = TacacsClient::connect_prepared(endpoint)
+            .await?
+            .with_routed_failover();
 
         Ok(Arc::new(TacacsUpstreamConnection {
             server_address: address,

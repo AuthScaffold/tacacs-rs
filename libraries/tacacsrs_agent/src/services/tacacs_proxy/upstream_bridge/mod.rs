@@ -3348,9 +3348,7 @@ mod tests {
                     2,
                     TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
                         | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
-                    authentication_reply_body(
-                        TacacsAuthenticationStatus::TacPlusAuthenStatusError,
-                    ),
+                    authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusError),
                 ),
             )
             .await;
@@ -3396,7 +3394,7 @@ mod tests {
             assert!(tacacsrs_protocol::proxy_session::is_validated_error_reply(&expired).unwrap());
             proxy.await.unwrap().unwrap();
 
-            // Backup's circuit must remain closed and active; tertiary was never contacted.
+            // A challenge is not completed execution, so the primary remains preferred.
             assert_eq!(
                 provider
                     .capture_request(OperationKind::Authentication)
@@ -3404,8 +3402,8 @@ mod tests {
                     .await
                     .unwrap()
                     .index,
-                1,
-                "caller budget exhaustion after prior server retry and prompt wait must not open backup's circuit"
+                0,
+                "caller budget exhaustion must not commit an unfinished fallback"
             );
             let tertiary_accept = tertiary.accept();
             tokio::pin!(tertiary_accept);
@@ -3702,7 +3700,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn earlier_endpoint_delay_does_not_suppress_backup_continuation_error_circuit() {
+    async fn continuation_error_after_fallback_does_not_commit_a_preference() {
         use crate::EnabledServices;
         use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
         use crate::upstream::NetworkUpstreamConnector;
@@ -3830,8 +3828,8 @@ mod tests {
                     .await
                     .unwrap()
                     .index,
-                2,
-                "earlier failed endpoint delay must not suppress a genuine backup continuation ERROR"
+                0,
+                "a later ERROR must not promote an unfinished fallback or skip the primary"
             );
         })
         .await

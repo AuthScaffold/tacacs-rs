@@ -301,6 +301,7 @@ An omitted field uses its generated YANG default. This example enables same-requ
         "source-stale-timeout-seconds": 300,
         "credential-stale-timeout-seconds": 300,
         "failover-recovery-interval-seconds": 30,
+        "upstream-connection-idle-timeout-seconds": 60,
         "max-upstream-packets-per-second": 512,
         "max-packet-body-length": 65536,
         "max-proxy-sessions-per-connection": 64,
@@ -331,7 +332,7 @@ An omitted field uses its generated YANG default. This example enables same-requ
 }
 ```
 
-This replaces the old flat policy JSON format. Wrap existing fields in `tacacsrs:runtime-policy` before upgrading. The default document is `{"tacacsrs:runtime-policy":{}}`; a bare `{}` is no longer accepted. Unknown fields, trailing JSON, zero intervals, zero packet rates, zero body or session limits, and operation body limits that exceed `max-packet-body-length` are rejected. Recovery seconds, packet rates, body lengths, and in-flight request limits are unsigned 32-bit values; `max-proxy-sessions-per-connection` is an unsigned 16-bit value. An omitted operation or field uses the corresponding YANG default, including authentication's smaller body and packet-rate limits. `max-packet-body-length` (default: 65536) bounds raw frame allocations on downstream proxy connections and upstream server replies, and updates apply at runtime.
+The default document is `{"tacacsrs:runtime-policy":{}}`. The module-qualified container is required. Unknown fields, trailing JSON, zero recovery or request intervals, zero packet rates, zero body or session limits, and operation body limits that exceed `max-packet-body-length` are rejected. `upstream-connection-idle-timeout-seconds` accepts zero for immediate unused-connection eviction. Recovery seconds, idle retention seconds, packet rates, body lengths, and in-flight request limits are unsigned 32-bit values; `max-proxy-sessions-per-connection` is an unsigned 16-bit value. An omitted operation or field uses the corresponding YANG default, including authentication's smaller body and packet-rate limits. `max-packet-body-length` (default: 65536) bounds raw frame allocations on downstream proxy connections and upstream server replies, and updates apply at runtime.
 
 The resource is defined by the [project YANG augmentation](../libraries/tacacsrs_config/yang/modules/tacacsrs@2026-11-25.yang) under `ietf-system:system`. It is a sibling of the upstream `tacacs-plus` resource, not a field inside the server list. The policy file remains an independently watched resource. Policy and server changes use the shared runtime-generation publication boundary.
 
@@ -661,7 +662,11 @@ TACACS+ has no general in-band request to drain a single-connect connection. Cle
 
 ## Connection reuse
 
-When an upstream server confirms single-connect support, the daemon maintains the connection and multiplexes TACACS+ sessions over it. This avoids TCP/TLS handshake overhead for every request. If the transport closes, active sessions fail and a later request negotiates a new connection. If the server denies single-connect during initial negotiation, the daemon uses dedicated connections instead.
+When an upstream server confirms single-connect support, the daemon maintains one connection to that server and multiplexes TACACS+ sessions over it. Authentication, authorization, and accounting share the connection. A valid request-level `ERROR` ends its session without closing this reusable connection. If the server denies single-connect during negotiation, or dedicated mode is configured, each session uses its own connection and closes it on completion.
+
+`upstream-connection-idle-timeout-seconds` controls the warm connection cache. Its default is 60 seconds. A connection becomes unused when no operation prefers its server and no session or binding still holds it. The daemon keeps an unused connection available for that period, then retires it without waiting for another request. Zero evicts an unused connection immediately. A preferred connection remains cached even when it carries no traffic.
+
+Reuse cancels pending eviction. A fresh idle period begins when the connection becomes unused again. A live policy update recalculates pending deadlines from the original unused-since instant. Configuration removal, credential retirement, and shutdown deadlines take precedence over idle retention. The cache holds at most one client per configured endpoint; idle retention does not create additional connections to an endpoint.
 
 ## Failover behavior
 
@@ -669,47 +674,51 @@ Each operation (authentication, authorization, or accounting) has its own active
 
 ### State transitions
 
-A closed circuit lets a server receive new sessions. A failed connection attempt, an upstream `ERROR`, or a timeout during an upstream exchange opens the circuit for that operation only. If the failed server was active, the operation's route advances one position. After an `ERROR` or a timeout, the shared connection stays open, because the other operations can still be healthy on that server. A downstream disconnect alone leaves the circuit unchanged.
+A validated `ERROR` means the server did not complete the request. The daemon excludes that server from further attempts of this request and, when replay is safe, tries the next eligible server. Selecting an alternative does not itself change the preferred server. If the alternative completes execution with a non-`ERROR` result, that server becomes preferred for the operation. Earlier servers that returned `ERROR` become eligible for periodic recovery trials. Other operations retain their preferences.
 
-A lost connection or a truncated reply is a transport fault. The routed client discards the shared connection for all operations. If the connection already completed a valid exchange for any operation, the circuit stays closed. The next session of each operation reconnects to the same server, and the operations share the new connection. The session that was in progress on the lost connection fails. The circuit opens only if the reconnect fails, the server times out, or the server returns `ERROR`. A transport fault on a connection that has not completed a valid exchange opens the circuit, so a server that accepts connections and then drops them cannot keep traffic. This rule also applies when another session has already replaced the failed connection. The late report does not close the replacement connection. It opens the circuit for its operation unless the failed connection or a newer connection to the same server has completed a valid exchange.
+If every attempted server returns `ERROR`, the daemon returns the final valid error and leaves the original preference unchanged. The downstream client can then apply its configured local credential fallback policy. The daemon does not perform local credential validation or turn an error into permission.
 
-For each new binding, the routed client tries each eligible server at most once across three passes:
+A server timeout opens the circuit and advances the preference for the affected operation only. An unexpected shared transport failure, such as a reset or a truncated packet, invalidates the connection and opens the endpoint's circuits for every supported operation. Affected operations move away from that endpoint even if its connection completed earlier requests. Concurrent requests share connection establishment on the alternative. An old-generation failure report cannot invalidate a replacement connection.
+
+A clean peer closure between packets while no session is active is normal idle closure. The daemon reconnects on demand without changing server preferences. Planned cache eviction and downstream disconnects also do not count as upstream failures. Caller cancellation does not open a circuit merely because the request ended.
+
+Selection excludes endpoints already attempted by the current request and uses three passes:
 
 1. **Recovery trial.** In configuration order, the client tries open circuits whose `failover-recovery-interval-seconds` has elapsed (default: 30 seconds). Each circuit allows one recovery trial at a time.
-2. **Healthy servers.** The client tries closed circuits from the active position and wraps to the start of the route. The first server that connects becomes active.
+2. **Healthy servers.** The client tries closed circuits from the preferred position and wraps to the start of the route.
 3. **Last resort.** If neither pass found a connection, the client tries the remaining open circuits from the active position, without waiting for recovery.
 
-A connection failure in any pass opens that server's circuit or keeps it open, and selection continues within the same call. If another server connects and answers in time, the downstream client receives its reply. Concurrent callers share a connection attempt for the same server, whatever their operations. After a successful exchange on a recovery trial or last-resort binding, the circuit closes. That server becomes active if it comes before the active server in configuration order, or if the active server's circuit is open.
+A connection failure in any pass opens that server's circuits and selection continues. After completed execution on a recovery trial or last-resort binding, the operation's circuit closes. A recovered earlier server becomes preferred again. Recovering a lower-priority alternative does not displace a healthy earlier preferred server.
 
-Each operation attempt makes a new binding. A later binding can revisit an endpoint, including a due recovery trial. The attempt budget does not guarantee one attempt per endpoint. With one upstream, later requests can use that upstream through the last-resort pass without a recovery delay.
+The recovery interval defaults to 30 seconds. Recovery uses real requests rather than background login probes. A fresh request can use an open-circuit server through the last-resort pass when no healthy server is available, without waiting for the interval. An endpoint that already returned `ERROR` is never retried within that same request.
 
 ### Connection sharing and retirement
 
-An operation that moves to a server with an open connection uses that connection. It does not open a second one. The routed client retires a server's connection when no operation's route has that server active and no session holds the connection. A retired connection refuses new sessions and closes after its active sessions finish.
+An operation that selects a server with an open connection reuses that connection. When the server becomes unused, the warm-cache retention period starts. A retired connection refuses new sessions and closes after active sessions finish.
 
 For example, the configuration lists A, then B:
 
-- **Authorization receives `ERROR` on A.** Authorization moves to B and opens one connection to B. Authentication and accounting keep using the connection to A.
-- **Accounting then receives `ERROR` on A.** Accounting moves to B and uses the existing connection to B.
-- **A recovers.** A recovery trial for authorization succeeds on A's existing connection, and authorization returns to A. Accounting returns after its own trial. When no operation uses B and its last session ends, the connection to B closes.
-- **A shuts down.** Each operation finds out separately, when its next session fails to reach A. Each one then moves to B, and all three share one connection to B. B receives one connection from each proxy.
+- **A returns `ERROR`, and B completes authorization.** Authorization prefers B. Authentication and accounting continue to prefer A. Both servers' connections remain reusable.
+- **A and B both return `ERROR`.** The request ends with an error and does not change the authorization preference. Further fallback requests reuse both connections while the cache retains them.
+- **A recovers.** A completed authorization recovery trial restores A as preferred. If no operation prefers B and no session holds B's connection, the daemon starts B's idle retention period.
+- **A loses its shared transport unexpectedly.** Every supported operation's circuit on A opens. Requests select alternatives, sharing the connection to B. Unknown outcomes from sessions on the lost transport are not replayed.
 
 ### Failover strategies
 
-Under [RFC 8907 section 4.4](https://www.rfc-editor.org/rfc/rfc8907#section-4.4), an `ERROR` status means the server did not finish the request. The client must treat the server as unreachable and can try a backup. A denial is a completed decision and leaves the route unchanged.
+Under [RFC 8907 section 4.4](https://www.rfc-editor.org/rfc/rfc8907#section-4.4), an `ERROR` status means the server did not finish the request. The client must treat the attempt as unsuccessful and can try a backup. A denial is completed execution: it ends retries and can establish a successful fallback server as preferred, but remains a denial.
 
-The `tacacs-proxy-failover-strategy` policy controls how the proxy handles the first packet of a session:
+The `client-api-failover-strategy` and `tacacs-proxy-failover-strategy` policies control typed requests and the first packet of a raw proxy session, respectively:
 
-- `deferred-failover` (default) allows one first-packet attempt. The proxy forwards a valid upstream `ERROR`. The next session uses the updated route.
-- `ordered-safe-retry` retries on the next eligible server after a valid first-packet `ERROR` or a failure to open an upstream conversation. The attempt budget equals the number of eligible servers. If the last attempt returns a valid `ERROR`, the proxy forwards it.
+- `ordered-safe-retry` (default) tries an untried eligible server after a valid `ERROR` or a failure before transmission. The attempt budget equals the number of eligible servers. If the final attempt returns a valid `ERROR`, the service returns it.
+- `deferred-failover` allows one operation attempt. A valid `ERROR` is returned without trying an alternative or changing preference solely because of that reply. Transport failures and server timeouts still update routing state.
 
 The proxy validates each downstream request body, minor version, privilege bound, accounting flag combination, and argument syntax before upstream admission or transmission. If local request validation fails before transmission, the proxy returns a generic local `ERROR` when sequence space allows and ends the session without opening an upstream conversation, retrying, or reporting an upstream failure. The proxy also validates the complete body of an upstream `ERROR` before forwarding it or considering a retry. A reply body that fails validation leaves the outcome unknown, just as when the request times out after transmission or the reply is lost. The proxy stops the exchange because replay can duplicate accounting records or affect audit or lockout state.
 
-After an authentication challenge, the session stays on the server that sent the challenge. While the session waits for a client `CONTINUE` packet, `authentication/prompt-idle-timeout-seconds` (default: 120 seconds) bounds the prompt wait and pauses the active `request-timeout-seconds` budget. If the prompt wait expires without client input, the proxy closes the session without opening the upstream server's circuit. Under either strategy, the proxy forwards a valid later `ERROR`, and an upstream `ERROR` returned at the prompt-idle boundary does not open the server's circuit. If the proxy has no usable upstream reply to forward, it sends a local `ERROR`. An upstream failure ends only the affected session. Other sessions can continue on the same downstream connection.
+After an authentication challenge, the session stays on the server that sent the challenge. A challenge does not commit a fallback preference; a terminal non-`ERROR` result does. While the session waits for a client `CONTINUE` packet, `authentication/prompt-idle-timeout-seconds` (default: 120 seconds) bounds the prompt wait and pauses the active `request-timeout-seconds` budget. If the prompt wait expires without client input, the proxy closes the session without opening the upstream server's circuit. Under either strategy, the proxy forwards a valid later `ERROR` without replay or preference promotion. If the proxy has no usable upstream reply to forward, it sends a local `ERROR`. Other sessions can continue on the same downstream connection.
 
-For a connection-related `ERROR` in single-connect mode, section 4.4 says that the client must not start new sessions on that connection, and must close it after its active sessions finish. The proxy applies this rule per operation. It stops new sessions of the failed operation on that server, and keeps the shared connection open for the other operations. This is a deliberate trade-off. An `ERROR` often comes from one request type or one request's content, and closing the connection would move every operation to the backup at once. If the server is down for every operation, each operation fails over when its own sessions fail. When a retired connection closes and the connector takes more than one second to initiate retirement, the routed client forces closure. Sessions that have already started to drain have no separate one-second cutoff.
+Section 4.4 generally recommends leaving a negotiated single-connect connection open after session completion. For an `ERROR` caused by connection issues, it requires refusing new sessions and closing after active sessions finish. The status alone does not identify that cause. The daemon treats a validated request-level `ERROR` separately from observed transport and protocol faults; it does not infer a cause from server message text. When the connector takes more than one second to initiate retirement, the routed client forces closure. Sessions already draining have no separate one-second cutoff.
 
-[RFC 8907 section 3.6](https://www.rfc-editor.org/rfc/rfc8907#section-3.6) also calls for `ERROR` for an unsupported or unrecognized option. The status alone cannot distinguish this case from a server fault. One such request can therefore move its operation to a backup.
+[RFC 8907 section 3.6](https://www.rfc-editor.org/rfc/rfc8907#section-3.6) also calls for `ERROR` for an unsupported or unrecognized option. Such a validated reply permits a safe attempt on another server while preserving the original connection.
 
 ### Preferred server recovery
 

@@ -44,6 +44,68 @@ const AUTHENTICATION_RESTART: u8 = TacacsAuthenticationStatus::TacPlusAuthenStat
 // No TACACS+ reply type defines this status value.
 const UNKNOWN_STATUS: u8 = 0x7f;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_errors_reuse_warm_connections_and_idle_backups_close_without_traffic() {
+    let primary = Upstream::start(SingleConnect::Accept).await;
+    let backup = Upstream::start(SingleConnect::Accept).await;
+    primary.set_plan(Arc::new(|_| Fault::Error));
+    backup.set_plan(Arc::new(|_| Fault::Error));
+    let daemon = Daemon::start(
+        primary.address(),
+        Options {
+            backup_servers: vec![backup.address()],
+            policy: serde_json::json!({
+                "upstream-connection-idle-timeout-seconds": 2,
+                "failover-recovery-interval-seconds": 1,
+            }),
+            ..Options::default()
+        },
+    )
+    .await;
+
+    for index in 0..12 {
+        let reply =
+            single_request(daemon.port, Kind::Authorization, &format!("warm-{index}")).await;
+        assert!(
+            matches!(
+                reply,
+                Outcome::Reply {
+                    status: Status::Error,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+    }
+    assert_eq!(primary.received(Kind::Authorization), 12);
+    assert_eq!(backup.received(Kind::Authorization), 12);
+    assert_eq!(primary.connections_accepted(), 1);
+    assert_eq!(backup.connections_accepted(), 1);
+    wait_until("unused error-only backup to close without further requests", || {
+        backup.open_connections() == 0
+    })
+    .await;
+    assert_eq!(primary.open_connections(), 1);
+
+    backup.set_plan(upstream::healthy());
+    assert!(succeeded(&single_request(daemon.port, Kind::Authorization, "promote-backup").await));
+    let primary_before = primary.received(Kind::Authorization);
+    assert!(succeeded(&single_request(daemon.port, Kind::Authorization, "use-backup").await));
+    assert_eq!(primary.received(Kind::Authorization), primary_before);
+    assert_eq!(backup.connections_accepted(), 2);
+
+    primary.set_plan(upstream::healthy());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(succeeded(&single_request(daemon.port, Kind::Authorization, "recover-primary").await));
+    assert_eq!(primary.received(Kind::Authorization), primary_before + 1);
+    assert_eq!(primary.connections_accepted(), 1);
+    wait_until("recovered backup connection to expire without traffic", || {
+        backup.open_connections() == 0
+    })
+    .await;
+    daemon.stop().await;
+}
+
 fn request_packet(session_id: u32, seq_no: u8, body: Vec<u8>) -> anyhow::Result<Packet> {
     request_packet_with_minor(
         session_id,
@@ -566,6 +628,7 @@ async fn configuration_reload_under_traffic_moves_servers_without_loss() {
                 "authentication": { "request-timeout-seconds": 5 },
                 "authorization": { "request-timeout-seconds": 5 },
                 "accounting": { "request-timeout-seconds": 5 },
+                "upstream-connection-idle-timeout-seconds": 1,
             }),
             config: Some(server_config(&[first.address()])),
             ..Options::default()
