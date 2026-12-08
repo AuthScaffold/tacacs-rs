@@ -138,15 +138,17 @@ async fn native_delayed_session_outcomes_cannot_mutate_a_reconnected_transport()
     assert!(matches!(result, Outcome::Transport(_)));
     let old_epoch = old_error
         .attempt()
-        .transport_origin()
+        .observed_transport()
         .unwrap()
+        .origin
         .shared_epoch()
         .unwrap();
     assert_eq!(
         old_timeout
             .attempt()
-            .transport_origin()
+            .observed_transport()
             .unwrap()
+            .origin
             .shared_epoch(),
         Some(old_epoch)
     );

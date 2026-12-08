@@ -221,8 +221,8 @@ impl UpstreamConnection for TacacsUpstreamConnection {
 }
 
 impl EndpointAttempt for TacacsUpstreamAttempt {
-    fn transport_origin(&self) -> Option<tacacsrs_networking::TransportOrigin> {
-        self.connection.transport_origin()
+    fn observed_transport(&self) -> Option<tacacsrs_networking::ObservedTransport> {
+        self.connection.observed_transport()
     }
 }
 

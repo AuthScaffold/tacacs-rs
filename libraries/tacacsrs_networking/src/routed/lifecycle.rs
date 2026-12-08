@@ -602,8 +602,11 @@ mod tests {
     struct CleanupAttempt;
 
     impl crate::routed::EndpointAttempt for CleanupAttempt {
-        fn transport_origin(&self) -> Option<crate::TransportOrigin> {
-            Some(crate::TransportOrigin::fixed(Some(0)))
+        fn observed_transport(&self) -> Option<crate::ObservedTransport> {
+            Some(crate::ObservedTransport {
+                origin: crate::TransportOrigin::fixed(Some(0)),
+                phase: crate::TransportPhase::Connected,
+            })
         }
     }
 

@@ -18,8 +18,11 @@ struct ConcreteFactory;
 struct FixedAttempt;
 
 impl EndpointAttempt for FixedAttempt {
-    fn transport_origin(&self) -> Option<tacacsrs_networking::TransportOrigin> {
-        Some(tacacsrs_networking::TransportOrigin::fixed(Some(0)))
+    fn observed_transport(&self) -> Option<tacacsrs_networking::ObservedTransport> {
+        Some(tacacsrs_networking::ObservedTransport {
+            origin: tacacsrs_networking::TransportOrigin::fixed(Some(0)),
+            phase: tacacsrs_networking::TransportPhase::Connected,
+        })
     }
 }
 

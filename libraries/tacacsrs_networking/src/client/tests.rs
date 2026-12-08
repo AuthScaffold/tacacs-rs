@@ -2277,3 +2277,37 @@ async fn clean_idle_peer_close_on_shared_connection_records_zero_read_errors() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn transport_failure_is_recorded_before_sessions_observe_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TacacsClient::connect_prepared(PreparedEndpoint::new(
+        listener.local_addr().unwrap().try_into().unwrap(),
+        crate::PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default(),
+    ))
+    .await
+    .unwrap()
+    .with_routed_failover();
+    let mut conversation = client.open_conversation().await.unwrap();
+    let (peer, _) = listener.accept().await.unwrap();
+    let session_id = conversation.session_id().unwrap();
+
+    // A held cache lock must not delay the failure marker past session wakeup.
+    let cache_lock = client.shared_connection.lock_for_test().await;
+    drop(peer);
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        conversation.round_trip(test_packet(session_id, 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG)),
+    )
+    .await
+    .expect("the closed transport must fail the exchange");
+    assert!(result.is_err());
+    assert!(
+        client.transport_failure_origin().is_some(),
+        "the failure marker must be visible to every caller that observed the failure"
+    );
+    drop(cache_lock);
+}

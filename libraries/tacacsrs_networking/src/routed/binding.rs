@@ -58,18 +58,35 @@ struct BindingReport<Attempt: EndpointAttempt + ?Sized> {
 impl<Attempt: EndpointAttempt + ?Sized> BindingReport<Attempt> {
     fn fail_recovery(&self) {
         if let Some(permit) = &self.recovery {
-            if let Some(origin) = self.attempt.transport_origin() {
-                let _current = origin.with_current(|| permit.fail());
+            if let Some(observed) = self.attempt.observed_transport() {
+                let _current = observed.origin.with_current(|| permit.fail());
             }
         }
     }
 
     fn origin(&self) -> Option<crate::TransportOrigin> {
-        let origin = self.attempt.transport_origin();
+        let origin = self
+            .attempt
+            .observed_transport()
+            .map(|observed| observed.origin);
         if origin.is_none() {
             log::debug!("Ignoring a routed outcome without an observed session or started transport attempt");
         }
         origin
+    }
+
+    /// Classifies an elapsed server deadline by the attempt's transport phase.
+    ///
+    /// Expiry during TCP or TLS setup means the endpoint did not accept a
+    /// connection in time, so it starts the endpoint-wide reconnect backoff.
+    /// Expiry on an established session affects only this operation.
+    fn server_timeout_kind(&self) -> FailureKind {
+        match self.attempt.observed_transport() {
+            Some(observed) if observed.phase == crate::TransportPhase::Connecting => {
+                FailureKind::Transport
+            }
+            _ => FailureKind::Server,
+        }
     }
 }
 
@@ -78,7 +95,8 @@ impl<Attempt: EndpointAttempt + ?Sized> BindingReport<Attempt> {
 /// Call [`Self::disarm`] after a valid reply or a local validation failure.
 /// Call [`Self::fail`] after an upstream I/O failure.
 ///
-/// Dropping an armed observation after its deadline records a server timeout.
+/// Dropping an armed observation after its deadline records a server timeout,
+/// or a transport failure when the attempt was still setting up its transport.
 /// Dropping it before its deadline records nothing, because caller cancellation
 /// does not prove that the server failed. Arm it only during upstream I/O.
 ///
@@ -106,11 +124,13 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
     ///
     /// A transport failure detaches the shared connection and opens the
     /// endpoint's circuits for every supported operation. An elapsed server
-    /// deadline initially affects this operation; aggregate failures can retire the generation.
+    /// deadline during transport setup is a transport failure. On an
+    /// established session it initially affects this operation, and aggregate
+    /// failures can retire the generation.
     pub fn fail(mut self) {
         self.armed = false;
         let kind = if self.deadline.check().is_err() {
-            FailureKind::Server
+            self.report.server_timeout_kind()
         } else {
             FailureKind::Transport
         };
@@ -149,7 +169,7 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
 impl<Connector: EndpointConnector> Drop for FailureObservation<Connector> {
     fn drop(&mut self) {
         if self.armed && self.deadline.check().is_err() {
-            self.record_failure(FailureKind::Server);
+            self.record_failure(self.report.server_timeout_kind());
         }
     }
 }
@@ -215,7 +235,9 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     ///
     /// Execution cancels at the earlier of `caller_deadline` and `server_deadline`,
     /// while a server timeout failure is recorded only when `server_deadline`
-    /// came first (or tied with `caller_deadline`) and elapsed. Caller-first
+    /// came first (or tied with `caller_deadline`) and elapsed. That failure is
+    /// a transport failure when the attempt was still opening its TCP or TLS
+    /// transport, and an operation timeout otherwise. Caller-first
     /// cancellation — including timeout errors returned by an exchange that
     /// enforces `exec_deadline` itself, or late polling after both deadlines —
     /// disarms failure reporting while preserving upstream transport/protocol
@@ -258,7 +280,8 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                         ExchangeFailure::TimedOut
                             if !caller_first && exec_deadline.check().is_err() =>
                         {
-                            observation.fail_with_kind(FailureKind::Server);
+                            let kind = self.report.server_timeout_kind();
+                            observation.fail_with_kind(kind);
                         }
                         ExchangeFailure::TimedOut | ExchangeFailure::Upstream if caller_first => {
                             observation.fail_with_kind(FailureKind::Transport);

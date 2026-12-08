@@ -190,7 +190,7 @@ impl TacacsClient {
     ) -> anyhow::Result<ClientSession> {
         if !self.endpoint.single_connection() {
             if let Some(observation) = observation {
-                observation.session(crate::TransportOrigin::fixed(None))?;
+                observation.connecting_dedicated()?;
             }
             return Ok(ClientSession::dedicated(
                 self.create_fresh_dedicated_session(deadline).await?,
@@ -216,7 +216,7 @@ impl TacacsClient {
             match self.single_connection_state() {
                 SingleConnectionState::NotSupported => {
                     if let Some(observation) = observation {
-                        observation.session(crate::TransportOrigin::fixed(None))?;
+                        observation.connecting_dedicated()?;
                     }
                     return Ok(ClientSession::dedicated(
                         self.create_fresh_dedicated_session(deadline).await?,
@@ -298,7 +298,21 @@ impl TacacsClient {
                 }
             }
 
-            let origin = self.shared_connection.begin_transport();
+            let origin = if self.report_transport_failure {
+                match self.shared_connection.begin_transport_unless_failed() {
+                    Ok(origin) => origin,
+                    Err(failed) => {
+                        if let Some(observation) = observation {
+                            observation.transport(failed)?;
+                        }
+                        anyhow::bail!(
+                            "The shared TACACS+ transport failed; routed selection must choose another endpoint"
+                        );
+                    }
+                }
+            } else {
+                self.shared_connection.begin_transport()
+            };
             attempt.origin.set(origin.clone()).map_err(|_| {
                 anyhow::anyhow!("A connection attempt already has a transport origin")
             })?;
@@ -534,6 +548,25 @@ mod tests {
         let (_replacement_peer, _) = listener.accept().await.unwrap();
         drop(replacement);
         drop(first);
+    }
+
+    #[test]
+    fn recorded_failure_blocks_replacement_transport_until_superseded() {
+        let cache = crate::single_connect::SharedConnectionCache::default();
+        let failed = cache.begin_transport();
+        cache.record_transport_failure(&failed);
+
+        let blocked = cache
+            .begin_transport_unless_failed()
+            .expect_err("a recorded failure of the current transport must block a replacement");
+        assert!(blocked.same_source(&failed));
+
+        let _superseded = cache.begin_transport();
+        cache.record_transport_failure(&failed);
+        assert!(
+            cache.begin_transport_unless_failed().is_ok(),
+            "a failure fenced out by a newer transport must not block setup"
+        );
     }
 
     #[tokio::test]

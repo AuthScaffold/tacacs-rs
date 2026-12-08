@@ -84,20 +84,35 @@ impl SharedConnectionCache {
         matches!(still_recorded, Some(true)).then_some(origin)
     }
 
-    pub(crate) async fn record_transport_failure(&self, failed: &Arc<MultiplexedConnection>) {
-        let slot = self.slot.read().await;
-        if slot
-            .as_ref()
-            .is_none_or(|current| Arc::ptr_eq(current, failed))
-        {
-            let origin = failed.transport_origin();
-            let _recorded = origin.with_current(|| {
-                *self
-                    .transport_failure
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(origin.clone());
-            });
-        }
+    /// Records that the transport identified by `origin` failed.
+    ///
+    /// The driver calls this before it disables sessions or wakes waiters, so
+    /// any caller that observes the failure also observes this marker. The
+    /// record is skipped when a replacement transport has already started,
+    /// because the epoch fence then rejects the stale origin.
+    pub(crate) fn record_transport_failure(&self, origin: &crate::TransportOrigin) {
+        let _recorded = origin.with_current(|| {
+            *self
+                .transport_failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(origin.clone());
+        });
+    }
+
+    /// Starts a replacement transport unless the current transport has a recorded failure.
+    ///
+    /// The failure check and the epoch advance are atomic with
+    /// [`Self::record_transport_failure`]. A caller that passed an earlier
+    /// failure check therefore cannot start a replacement that hides a
+    /// failure recorded in the meantime.
+    ///
+    /// # Errors
+    /// Returns the recorded failure's origin when the current transport failed.
+    pub(crate) fn begin_transport_unless_failed(
+        &self,
+    ) -> Result<crate::TransportOrigin, crate::TransportOrigin> {
+        self.transport_epoch
+            .advance_unless_failed(|| self.transport_failure_origin())
     }
 
     /// Returns the current epoch so a negotiation can detect later retirements.

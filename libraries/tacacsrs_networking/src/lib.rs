@@ -91,5 +91,5 @@ pub use establish::{ConnectOptions, ConnectPreflight, PreparedTransport};
 pub use exchange_error::{FixedExchangeError, TransmissionState};
 pub use connection::failure::ConnectionFailure;
 pub use session::{ClientConversation, InvalidConversationRequest};
-pub use transport_observation::{TransportEpoch, TransportOrigin};
+pub use transport_observation::{ObservedTransport, TransportEpoch, TransportOrigin, TransportPhase};
 pub(crate) use transport_observation::TransportObservation;

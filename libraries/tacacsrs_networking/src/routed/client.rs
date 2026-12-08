@@ -533,10 +533,12 @@ mod tests {
         refused_host: std::sync::Mutex<Option<String>>,
         transport_epoch: std::sync::atomic::AtomicU64,
         transport_source: crate::TransportEpoch,
+        connecting: std::sync::atomic::AtomicBool,
     }
 
     struct ControlledAttempt {
         origin: crate::TransportOrigin,
+        phase: crate::TransportPhase,
     }
 
     impl ControlledConnector {
@@ -547,8 +549,11 @@ mod tests {
     }
 
     impl super::super::EndpointAttempt for ControlledAttempt {
-        fn transport_origin(&self) -> Option<crate::TransportOrigin> {
-            Some(self.origin.clone())
+        fn observed_transport(&self) -> Option<crate::ObservedTransport> {
+            Some(crate::ObservedTransport {
+                origin: self.origin.clone(),
+                phase: self.phase,
+            })
         }
     }
 
@@ -593,7 +598,12 @@ mod tests {
         fn start_attempt(&self, _connection: &Arc<usize>) -> Arc<Self::Attempt> {
             let origin = self.transport_source.current_origin();
             origin.confirm_shared();
-            Arc::new(ControlledAttempt { origin })
+            let phase = if self.connecting.load(Ordering::Acquire) {
+                crate::TransportPhase::Connecting
+            } else {
+                crate::TransportPhase::Connected
+            };
+            Arc::new(ControlledAttempt { origin, phase })
         }
 
         fn close(&self, _connection: &usize) {}
@@ -2808,6 +2818,46 @@ mod tests {
 
         let next = client.bind(auth, HOLD).await.unwrap();
         assert_eq!(next.endpoint().name(), "secondary");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_deadline_during_transport_setup_is_a_connection_failure() {
+        use crate::routed::classify_anyhow_exchange_error;
+
+        let client = controlled_client(ControlledConnector {
+            connecting: std::sync::atomic::AtomicBool::new(true),
+            ..ControlledConnector::default()
+        });
+        let op = OperationKind::Authorization;
+        let setup = client.bind(op, HOLD).await.unwrap();
+        let caller_deadline = crate::RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let server_deadline = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+        let result = setup
+            .run_exchange_deadlines(
+                caller_deadline,
+                server_deadline,
+                classify_anyhow_exchange_error,
+                |_| async { std::future::pending::<anyhow::Result<()>>().await },
+            )
+            .await;
+        assert!(result.is_err());
+        drop(setup);
+        tokio::task::yield_now().await;
+
+        let slot = &client.catalog.endpoints[0];
+        for operation in OperationKind::ALL {
+            assert!(
+                slot.operation(operation).circuit.is_open(),
+                "setup expiry must open every operation's circuit, not only {operation:?}"
+            );
+        }
+        assert_eq!(client.connector.retired.load(Ordering::Acquire), 1);
+        let diagnostics = client.endpoint_diagnostics(HOLD).next().unwrap();
+        assert_eq!(
+            diagnostics.reconnect.blocked_by,
+            Some(super::super::ReconnectBlockReason::ConnectionBackoff),
+            "setup expiry must start the endpoint-wide reconnect backoff"
+        );
     }
 
     #[tokio::test(start_paused = true)]

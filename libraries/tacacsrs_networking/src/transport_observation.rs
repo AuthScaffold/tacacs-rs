@@ -45,6 +45,38 @@ impl TransportEpoch {
             current: Some(Arc::clone(&self.current)),
         }
     }
+
+    /// Starts a new transport attempt unless `recorded` names a failure of the current one.
+    ///
+    /// The check and the advance share the epoch lock, so a failure recorded
+    /// through [`TransportOrigin::with_current`] cannot be overtaken by a
+    /// replacement that a concurrent caller starts. `recorded` runs under the
+    /// epoch lock and must not lock this tracker again.
+    pub(crate) fn advance_unless_failed(
+        &self,
+        recorded: impl FnOnce() -> Option<TransportOrigin>,
+    ) -> Result<TransportOrigin, TransportOrigin> {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(failed) = recorded().filter(|failed| {
+            failed.epoch == Some(current.epoch)
+                && failed
+                    .current
+                    .as_ref()
+                    .is_some_and(|tracker| Arc::ptr_eq(tracker, &self.current))
+        }) {
+            return Err(failed);
+        }
+        current.epoch = current.epoch.wrapping_add(1);
+        current.shared = Arc::default();
+        Ok(TransportOrigin {
+            epoch: Some(current.epoch),
+            shared: Some(Arc::clone(&current.shared)),
+            current: Some(Arc::clone(&self.current)),
+        })
+    }
 }
 
 /// Immutable originating transport identity, independent of the client's current socket.
@@ -116,6 +148,24 @@ enum Observation {
     Session(TransportOrigin),
 }
 
+/// Progress of one routed exchange toward a usable transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportPhase {
+    /// The exchange is opening or waiting for a new TCP or TLS transport.
+    Connecting,
+    /// The exchange holds a session, or waits on an established transport.
+    Connected,
+}
+
+/// Transport identity and progress captured for one routed exchange.
+#[derive(Debug, Clone)]
+pub struct ObservedTransport {
+    /// The originating transport identity used to fence outcome reports.
+    pub origin: TransportOrigin,
+    /// Whether the exchange was still setting up its transport.
+    pub phase: TransportPhase,
+}
+
 /// Captures the session, connection attempt, or failed transport for one routed exchange.
 ///
 /// Setup waiters share an attempt stamp. A created session seals its origin
@@ -126,17 +176,25 @@ pub(crate) struct TransportObservation {
 }
 
 impl TransportObservation {
-    /// Returns the captured transport origin, when observed.
+    /// Returns the captured transport origin and phase, when observed.
     #[must_use]
-    pub(crate) fn origin(&self) -> Option<TransportOrigin> {
+    pub(crate) fn observed(&self) -> Option<ObservedTransport> {
         match &*self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             Observation::Unbound => None,
-            Observation::Pending(origin) => origin.get().cloned(),
-            Observation::Transport(origin) | Observation::Session(origin) => Some(origin.clone()),
+            Observation::Pending(origin) => origin.get().cloned().map(|origin| ObservedTransport {
+                origin,
+                phase: TransportPhase::Connecting,
+            }),
+            Observation::Transport(origin) | Observation::Session(origin) => {
+                Some(ObservedTransport {
+                    origin: origin.clone(),
+                    phase: TransportPhase::Connected,
+                })
+            }
         }
     }
 
@@ -151,6 +209,13 @@ impl TransportObservation {
         );
         *state = Observation::Pending(origin);
         Ok(())
+    }
+
+    /// Records that a dedicated transport is being opened for this exchange.
+    ///
+    /// Dedicated sessions do not share a transport, so the origin carries no epoch.
+    pub(crate) fn connecting_dedicated(&self) -> anyhow::Result<()> {
+        self.pending(Arc::new(OnceLock::from(TransportOrigin::fixed(None))))
     }
 
     pub(crate) fn transport(&self, origin: TransportOrigin) -> anyhow::Result<()> {

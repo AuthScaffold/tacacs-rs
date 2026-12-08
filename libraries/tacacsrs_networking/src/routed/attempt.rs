@@ -4,16 +4,21 @@ use std::sync::Arc;
 
 use tacacsrs_protocol::exchange::FixedExchange;
 
-use crate::{ClientConversation, FixedExchangeError, RequestDeadline, TacacsClient, TransportOrigin};
+use crate::{ClientConversation, FixedExchangeError, ObservedTransport, RequestDeadline, TacacsClient};
 
 /// A routed attempt that identifies its session, setup, or failed transport.
 ///
 /// The origin may be absent until transport setup actually starts. Implementations
 /// must retain the originating identity after an internal reconnect. Each binding
 /// creates a separate attempt for its exchange.
+///
+/// The phase decides how an elapsed server deadline is recorded. Expiry while
+/// the attempt opens a TCP or TLS transport is a connection failure for the
+/// whole endpoint. Expiry after the attempt holds a session is an operation
+/// timeout.
 pub trait EndpointAttempt: Send + Sync + 'static {
-    /// Returns the captured session, started attempt, or recorded transport-failure origin.
-    fn transport_origin(&self) -> Option<TransportOrigin>;
+    /// Returns the captured session, started attempt, or recorded transport-failure origin and its phase.
+    fn observed_transport(&self) -> Option<ObservedTransport>;
 }
 
 /// A native client attempt whose sessions capture their transport origin.
@@ -58,7 +63,7 @@ impl NativeAttempt {
 }
 
 impl EndpointAttempt for NativeAttempt {
-    fn transport_origin(&self) -> Option<TransportOrigin> {
-        self.observation.origin()
+    fn observed_transport(&self) -> Option<ObservedTransport> {
+        self.observation.observed()
     }
 }

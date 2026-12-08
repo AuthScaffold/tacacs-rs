@@ -168,26 +168,25 @@ impl MultiplexedConnection {
             let cleanup = SessionCleanup(Arc::clone(&self.session_manager));
             DriverTask::spawn(async move {
                 let _cleanup = cleanup;
-                let result = runtime
-                    .handle_connection_with_halves(reader, writer, Some(owner.clone()))
+                runtime
+                    .handle_connection_with_halves(reader, writer, Some(owner))
                     .await
-                    .map_err(|error| error.context(ConnectionFailure));
-                if result.is_err() {
-                    if let Some(connection) = owner.upgrade() {
-                        if let Some((cache, _)) = &connection.cache_eviction {
-                            if let Some(cache) = cache.upgrade() {
-                                cache.record_transport_failure(&connection).await;
-                            }
-                        }
-                    }
-                }
-                result
+                    .map_err(|error| error.context(ConnectionFailure))
             })
         });
     }
 
     pub(crate) fn transport_origin(&self) -> crate::TransportOrigin {
         self.transport_origin.clone()
+    }
+
+    /// Publishes this connection's transport failure to its client's cache.
+    fn record_transport_failure(&self) {
+        if let Some((cache, _)) = &self.cache_eviction {
+            if let Some(cache) = cache.upgrade() {
+                cache.record_transport_failure(&self.transport_origin);
+            }
+        }
     }
 
     async fn evict_from_cache(self: &Arc<Self>) {
@@ -311,6 +310,7 @@ impl ConnectionRuntime {
             }
         };
 
+        let failed_owner = owner.clone();
         let read_future = async {
             match self.read_handler(reader, owner).await {
                 Ok(()) => Ok(()),
@@ -327,6 +327,14 @@ impl ConnectionRuntime {
 
         let result = tokio::try_join!(write_future, read_future);
 
+        // Publish the failure before any waiter can observe it. A waiter that
+        // reacts first could otherwise start a replacement transport and
+        // fence this failure out as stale.
+        if result.is_err() {
+            if let Some(connection) = failed_owner.as_ref().and_then(std::sync::Weak::upgrade) {
+                connection.record_transport_failure();
+            }
+        }
         self.session_manager.disable_new_sessions();
         self.session_manager
             .close_all_sessions_with_error(result.as_ref().err());
