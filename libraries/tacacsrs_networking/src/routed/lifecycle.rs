@@ -103,6 +103,20 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         Ok(())
     }
 
+    pub(super) fn retirement_snapshot(
+        &self,
+        now: tokio::time::Instant,
+    ) -> (bool, Option<std::time::Duration>) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remaining = state
+            .cutoff
+            .map(|deadline| deadline.expires_at().saturating_duration_since(now));
+        (state.closed || remaining.is_some_and(|time| time.is_zero()), remaining)
+    }
+
     pub(super) async fn connect(
         self: &Arc<Self>,
         endpoint: PreparedEndpoint,

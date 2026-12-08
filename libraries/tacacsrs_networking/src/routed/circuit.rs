@@ -19,7 +19,29 @@ pub(super) struct OperationCircuit {
     changed: tokio::sync::Notify,
 }
 
+pub(super) struct CircuitSnapshot {
+    pub(super) revision: u64,
+    pub(super) on_hold: bool,
+    pub(super) trial_in_progress: bool,
+    pub(super) recovery_eligible_in: Option<Duration>,
+}
+
 impl OperationCircuit {
+    pub(super) fn snapshot(&self, now: Instant, interval: Duration) -> CircuitSnapshot {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CircuitSnapshot {
+            revision: state.revision,
+            on_hold: state.opened_at.is_some(),
+            trial_in_progress: state.recovery_trial_active,
+            recovery_eligible_in: state
+                .opened_at
+                .map(|at| interval.saturating_sub(now.saturating_duration_since(at))),
+        }
+    }
+
     pub(super) async fn wait_for_trial(&self) {
         loop {
             let changed = self.changed.notified();

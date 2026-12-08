@@ -4,6 +4,7 @@ use serde::Serialize;
 use tacacsrs_networking::{ConnectionDetails, DiagnosticsSnapshot, OperationStatistics};
 
 use super::{counter64, timestamp};
+use super::routing::{ConnectionPolicyDiagnostics, RoutingStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -76,14 +77,6 @@ impl From<OperationStatistics> for OperationCounters {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct RoutingStatus {
-    pub operation: &'static str,
-    pub eligible: bool,
-    pub on_hold: bool,
-}
-
 /// Measured endpoint diagnostics. Missing native details are not synthesized as zeros.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -101,6 +94,8 @@ pub struct ServerDiagnostics {
     pub client_certificate_sha256: Option<String>,
     pub state: &'static str,
     pub routing: Vec<RoutingStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_policy: Option<ConnectionPolicyDiagnostics>,
     #[serde(serialize_with = "counter64")]
     pub connecting: u64,
     #[serde(serialize_with = "counter64")]
@@ -211,6 +206,7 @@ impl ServerDiagnostics {
                 "disconnected"
             },
             routing,
+            connection_policy: None,
             connecting: value.connecting,
             connected: value.connected,
             expected_replies: value.expected_replies,
@@ -269,6 +265,13 @@ impl ServerDiagnostics {
     #[must_use]
     pub fn with_client_certificate_sha256(mut self, fingerprint: Option<String>) -> Self {
         self.client_certificate_sha256 = fingerprint;
+        self
+    }
+
+    /// Adds the networking owner's measured cache and reconnect policy.
+    #[must_use]
+    pub fn with_connection_policy(mut self, value: ConnectionPolicyDiagnostics) -> Self {
+        self.connection_policy = Some(value);
         self
     }
 }

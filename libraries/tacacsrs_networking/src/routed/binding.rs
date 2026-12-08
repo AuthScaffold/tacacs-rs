@@ -417,9 +417,13 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             }
             slot.proven_generation
                 .store(self.cached.generation, Ordering::Release);
+            self.client.record_completed(
+                self.index,
+                self.operation,
+                self.cached.generation,
+                &self.cached.connection,
+            );
         }
-        self.client
-            .record_completed(self.index, self.cached.generation, &self.cached.connection);
         self.client.complete_request(
             self.index,
             self.operation,

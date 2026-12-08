@@ -196,9 +196,34 @@ module: ietf-system-tacacs-plus
        |  |  |  +--ro trs:tls-cipher?       string
        |  |  |  +--ro trs:fips-enabled?     boolean
        |  |  +--ro trs:routing* [operation]
-       |  |  |  +--ro trs:operation    enumeration
-       |  |  |  +--ro trs:eligible?    boolean
-       |  |  |  +--ro trs:on-hold?     boolean
+       |  |  |  +--ro trs:operation                                   enumeration
+       |  |  |  +--ro trs:eligible?                                   boolean
+       |  |  |  +--ro trs:on-hold?                                    boolean
+       |  |  |  +--ro trs:preferred?                                  boolean
+       |  |  |  +--ro trs:circuit-revision?                           uint64
+       |  |  |  +--ro trs:recovery-trial-in-progress?                 boolean
+       |  |  |  +--ro trs:recovery-eligible-in-milliseconds?          uint64
+       |  |  |  +--ro trs:recent-failure?                             enumeration
+       |  |  |  +--ro trs:recent-failure-age-milliseconds?            uint64
+       |  |  |  +--ro trs:failure-evidence-expires-in-milliseconds?   uint64
+       |  |  +--ro trs:connection-policy!
+       |  |  |  +--ro trs:observed-at?                              yang:date-and-time
+       |  |  |  +--ro trs:generation?                               uint64
+       |  |  |  +--ro trs:shared-transport-epoch?                   uint64
+       |  |  |  +--ro trs:cache-state?                              enumeration
+       |  |  |  +--ro trs:bindings?                                 uint64
+       |  |  |  +--ro trs:cold-reconnect-allowed?                   boolean
+       |  |  |  +--ro trs:cold-reconnect-blocked-by?                enumeration
+       |  |  |  +--ro trs:reconnect-eligible-in-milliseconds?       uint64
+       |  |  |  +--ro trs:refresh-required?                         boolean
+       |  |  |  +--ro trs:replacement-eligible-in-milliseconds?     uint64
+       |  |  |  +--ro trs:idle-evict-in-milliseconds?               uint64
+       |  |  |  +--ro trs:retirement-cutoff-in-milliseconds?        uint64
+       |  |  |  +--ro trs:last-retired-generation?                  uint64
+       |  |  |  +--ro trs:last-retirement-reason?                   enumeration
+       |  |  |  +--ro trs:last-retirement-age-milliseconds?         uint64
+       |  |  |  +--ro trs:last-completed-operation?                 enumeration
+       |  |  |  +--ro trs:last-completed-result-age-milliseconds?   uint64
        |  |  +--ro trs:handshake-attempts?                yang:counter64
        |  |  +--ro trs:handshake-successes?               yang:counter64
        |  |  +--ro trs:handshake-failures?                yang:counter64

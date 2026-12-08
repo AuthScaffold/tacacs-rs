@@ -129,6 +129,8 @@ The following counters are most useful when you debug a server:
 - `tls-revoked-certificates`, `revocation-evidence-waits`, `revocation-unverified-accepts`, and `revocation-pinned-skips` show the effect of CRL checks.
 - `connection-successes` compared with the connection attempts shows whether connections fail before they complete transport setup and TLS verification.
 
+For a server that is connected but not receiving an operation, inspect that operation's `preferred`, `on-hold`, and `recovery-trial-in-progress` values. For a disconnected server, inspect `connection-policy/cold-reconnect-blocked-by` and `reconnect-eligible-in-milliseconds`. These report eligibility rather than a scheduled reconnect. `connection-backoff` follows an actual failed attempt, while `refresh-cooldown` limits replacements after aggregate failure. The last retirement reason and recent per-operation failure evidence explain why the shared generation was removed. Use the same command repeatedly to observe countdowns; reading does not renew them or initiate a connection.
+
 ## Troubleshooting by symptom
 
 Each subsection names an observable sign, the likely cause, and the checks that confirm it. Other chapters contain troubleshooting for specific deployments. See [session wrapper troubleshooting](session-wrapper.md#troubleshooting), the [SONiC operational commands](sonic.md#operational-commands), and the [legacy client rollback](legacy-clients.md#rollback).

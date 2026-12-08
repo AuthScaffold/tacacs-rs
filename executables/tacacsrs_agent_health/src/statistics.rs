@@ -76,6 +76,7 @@ pub(crate) fn render(json: &str, format: OutputFormat) -> anyhow::Result<String>
         row(&mut output, "Client certificate SHA-256", &diagnostics["client-certificate-sha256"])?;
         row(&mut output, "Source address", &diagnostics["source-address"])?;
         row(&mut output, "Routing instance", &diagnostics["routing-instance"])?;
+        policy_text(&mut output, &diagnostics["connection-policy"])?;
         row(&mut output, "Counter epoch", &server["tacacsrs:counter-epoch"])?;
         row(&mut output, "Counters started", &server["statistics"]["discontinuity-time"])?;
         for (key, title) in [
@@ -156,11 +157,27 @@ pub(crate) fn render(json: &str, format: OutputFormat) -> anyhow::Result<String>
             for route in routes {
                 writeln!(
                     output,
-                    "  Routing {}: eligible={} on-hold={}",
+                    "  Routing {}: eligible={} on-hold={} preferred={} trial-in-progress={}",
                     scalar(&route["operation"]),
                     scalar(&route["eligible"]),
-                    scalar(&route["on-hold"])
+                    scalar(&route["on-hold"]),
+                    scalar(&route["preferred"]),
+                    scalar(&route["recovery-trial-in-progress"])
                 )?;
+                for (field, title) in [
+                    ("circuit-revision", "Circuit revision"),
+                    ("recovery-eligible-in-milliseconds", "Recovery eligible in (ms)"),
+                    ("recent-failure", "Recent failure"),
+                    ("recent-failure-age-milliseconds", "Recent failure age (ms)"),
+                    (
+                        "failure-evidence-expires-in-milliseconds",
+                        "Failure evidence expires in (ms)",
+                    ),
+                ] {
+                    if !route[field].is_null() {
+                        row(&mut output, &format!("  {title}"), &route[field])?;
+                    }
+                }
             }
         }
         if let Some(connections) = diagnostics["connection"].as_array() {
@@ -193,6 +210,37 @@ pub(crate) fn render(json: &str, format: OutputFormat) -> anyhow::Result<String>
     Ok(output)
 }
 
+fn policy_text(output: &mut String, policy: &Value) -> std::fmt::Result {
+    if !policy.is_object() {
+        return writeln!(output, "  Connection policy: unavailable");
+    }
+    writeln!(output, "  Connection policy (eligibility, not a scheduled reconnect):")?;
+    for (field, title) in [
+        ("observed-at", "Observed at"),
+        ("generation", "Client generation"),
+        ("shared-transport-epoch", "Shared transport epoch"),
+        ("cache-state", "Cache state"),
+        ("bindings", "Captured bindings"),
+        ("cold-reconnect-allowed", "Cold reconnect allowed"),
+        ("cold-reconnect-blocked-by", "Cold reconnect blocked by"),
+        ("reconnect-eligible-in-milliseconds", "Reconnect eligible in (ms)"),
+        ("refresh-required", "Aggregate refresh required"),
+        ("replacement-eligible-in-milliseconds", "Replacement eligible in (ms)"),
+        ("idle-evict-in-milliseconds", "Idle eviction in (ms)"),
+        ("retirement-cutoff-in-milliseconds", "Retirement cutoff in (ms)"),
+        ("last-retired-generation", "Last retired generation"),
+        ("last-retirement-reason", "Last retirement reason"),
+        ("last-retirement-age-milliseconds", "Last retirement age (ms)"),
+        ("last-completed-operation", "Last completed operation"),
+        ("last-completed-result-age-milliseconds", "Last completed result age (ms)"),
+    ] {
+        if !policy[field].is_null() {
+            row(output, &format!("  {title}"), &policy[field])?;
+        }
+    }
+    Ok(())
+}
+
 fn connection_text(output: &mut String, label: &str, connection: &Value) -> std::fmt::Result {
     writeln!(output, "  {label} {}:", scalar(&connection["connection-id"]))?;
     for key in [
@@ -219,11 +267,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn operational_situation_is_visible_in_text_and_preserved_in_json() {
+        let value = serde_json::json!({"ietf-system-tacacs-plus:tacacs-plus":{
+            "tacacsrs:runtime-generation":"12",
+            "server":[{"name":"primary","statistics":{},"tacacsrs:diagnostics":{
+                "connection-policy":{
+                    "generation":"9","cache-state":"absent","bindings":"0",
+                    "cold-reconnect-allowed":false,"cold-reconnect-blocked-by":"connection-backoff",
+                    "reconnect-eligible-in-milliseconds":"2500","refresh-required":true,
+                    "last-retirement-reason":"aggregate-failure","last-completed-operation":"accounting"
+                },
+                "routing":[{"operation":"authorization","eligible":true,"on-hold":true,
+                    "preferred":false,"recovery-trial-in-progress":true,
+                    "recovery-eligible-in-milliseconds":"0","recent-failure":"server-error"}]
+            }}]
+        }});
+        let json = value.to_string();
+        let text = render(&json, OutputFormat::Text).unwrap();
+        assert!(text.contains("eligibility, not a scheduled reconnect"));
+        assert!(text.contains("Cold reconnect blocked by: connection-backoff"));
+        assert!(text.contains("Reconnect eligible in (ms): 2500"));
+        assert!(text.contains("Last retirement reason: aggregate-failure"));
+        assert!(text.contains("Last completed operation: accounting"));
+        assert!(text.contains("preferred=false trial-in-progress=true"));
+        assert!(text.contains("Recovery eligible in (ms): 0"));
+        assert!(!text.contains("Idle eviction in"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&render(&json, OutputFormat::Json).unwrap()).unwrap(),
+            value
+        );
+    }
+
+    #[test]
     fn unknown_values_are_not_zero_and_terminal_controls_are_escaped() {
         let json = r#"{"ietf-system-tacacs-plus:tacacs-plus":{"tacacsrs:runtime-generation":"7","server":[{"name":"server\u001b[31m","statistics":{"messages-sent":"18446744073709551615"}}]}}"#;
         let text = render(json, OutputFormat::Text).unwrap();
         assert!(text.contains("18446744073709551615"));
         assert!(text.contains("Connection state: unknown"));
+        assert!(text.contains("Connection policy: unavailable"));
         assert!(!text.contains('\u{1b}'));
         assert_eq!(
             serde_json::from_str::<Value>(&render(json, OutputFormat::Json).unwrap()).unwrap(),

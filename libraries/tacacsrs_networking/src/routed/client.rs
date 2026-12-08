@@ -23,9 +23,9 @@ struct ConnectFailure {
 /// without changing existing requests. No agent, listener, or schema is required.
 pub struct RoutedClient<Connector: EndpointConnector = NativeConnector> {
     pub(super) catalog: Arc<Catalog<Connector>>,
-    connector: Arc<Connector>,
+    pub(super) connector: Arc<Connector>,
     runtime: Arc<RoutingRuntime<Connector>>,
-    idle_timeout: Arc<Mutex<Duration>>,
+    pub(super) idle_timeout: Arc<Mutex<Duration>>,
     #[cfg(test)]
     drop_checkpoint: Option<Arc<std::sync::Barrier>>,
 }
@@ -192,11 +192,19 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 .iter()
                 .any(|new| Arc::ptr_eq(old, new))
         }) {
-            let cached = slot
-                .connection
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+            let cached = {
+                let mut cache = slot
+                    .connection
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(cached) = cache.as_ref() {
+                    slot.record_retirement(
+                        cached.generation,
+                        super::ConnectionRetirementReason::ConfigurationRemoved,
+                    );
+                }
+                cache.take()
+            };
             if let Some(cached) = cached {
                 self.connector.retire(&cached.connection).await;
             }
@@ -237,6 +245,18 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 .iter()
                 .any(|new| Arc::ptr_eq(old, new))
         }) {
+            {
+                let cache = slot
+                    .connection
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(cached) = cache.as_ref() {
+                    slot.record_retirement(
+                        cached.generation,
+                        super::ConnectionRetirementReason::ConfigurationRemoved,
+                    );
+                }
+            }
             slot.lifecycle.retire(deadline(slot.endpoint.name()));
         }
         for lifecycle in historical.into_iter().filter(|historical| {
@@ -698,6 +718,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                                 failed_generation,
                                 self.connector.shared_transport_epoch(&cached.connection),
                                 operation,
+                                super::OperationFailureKind::ServerTimeout,
                                 OperationKind::ALL.map(|kind| slot.endpoint.supports(kind)),
                                 interval,
                             )
@@ -709,6 +730,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                             failed_generation,
                             request,
                             &mut cache,
+                            super::ConnectionRetirementReason::AggregateFailure,
                         )
                     } else {
                         if slot
@@ -729,6 +751,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         failed_generation,
                         request,
                         &mut cache,
+                        super::ConnectionRetirementReason::TransportFailure,
                     )
                 }
             }
@@ -744,8 +767,12 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         generation: u64,
         request: &Mutex<AttemptState>,
         cache: &mut Option<CachedConnection<Connector::Connection>>,
+        reason: super::ConnectionRetirementReason,
     ) -> Option<Arc<Connector::Connection>> {
         let slot = &self.catalog.endpoints[index];
+        if cache.is_some() {
+            slot.record_retirement(generation, reason);
+        }
         slot.failed_generation.store(generation, Ordering::Release);
         for affected in OperationKind::ALL {
             if slot.endpoint.supports(affected) {
@@ -793,6 +820,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 generation,
                 self.connector.shared_transport_epoch(&cached.connection),
                 operation,
+                super::OperationFailureKind::ServerError,
                 OperationKind::ALL.map(|kind| slot.endpoint.supports(kind)),
                 interval,
             ) {
@@ -800,7 +828,14 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             }
             log::warn!("Retiring the connection to {} after recent failures across all supported operations",
                 slot.endpoint.prepared().address());
-            self.detach_failed_generation(index, operation, generation, request, &mut cache)
+            self.detach_failed_generation(
+                index,
+                operation,
+                generation,
+                request,
+                &mut cache,
+                super::ConnectionRetirementReason::AggregateFailure,
+            )
         };
         if let Some(connection) = detached {
             slot.lifecycle.retire_detached(connection);
@@ -810,12 +845,15 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     pub(super) fn record_completed(
         &self,
         index: usize,
+        operation: OperationKind,
         generation: u64,
         connection: &Connector::Connection,
     ) {
-        self.catalog.endpoints[index]
-            .health
-            .completed(generation, self.connector.shared_transport_epoch(connection));
+        self.catalog.endpoints[index].health.completed(
+            generation,
+            self.connector.shared_transport_epoch(connection),
+            operation,
+        );
     }
 
     fn advance_request_route(
@@ -997,6 +1035,12 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     return Ok(());
                 }
                 *unused = None;
+                if cache.is_some() {
+                    slot.record_retirement(
+                        generation,
+                        super::ConnectionRetirementReason::IdleExpiry,
+                    );
+                }
                 cache.take()
             };
             if let Some(detached) = detached {
@@ -1629,6 +1673,172 @@ mod tests {
     }
 
     const HOLD: Duration = Duration::from_secs(30);
+
+    #[tokio::test(start_paused = true)]
+    async fn diagnostics_sample_reconnect_backoff_without_renewing_or_connecting() {
+        use super::super::{ConnectionCacheState, ConnectionRetirementReason, ReconnectBlockReason};
+        let client = controlled_client(ControlledConnector::default());
+        let initial = client.endpoint_diagnostics(HOLD).next().unwrap();
+        assert_eq!(initial.generation, None);
+        assert_eq!(initial.cache_state, ConnectionCacheState::Absent);
+        assert!(initial.reconnect.allowed);
+        assert_eq!(client.connector.attempts.load(Ordering::Acquire), 0);
+        let bound = client
+            .bind(OperationKind::Authorization, HOLD)
+            .await
+            .unwrap();
+        bound
+            .observe_failure(crate::RequestDeadline::after(Duration::from_secs(60)).unwrap())
+            .fail();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for _ in 0..10 {
+            let snapshot = client.endpoint_diagnostics(HOLD).next().unwrap();
+            assert_eq!(snapshot.generation, Some(1));
+            assert_eq!(snapshot.cache_state, ConnectionCacheState::Draining);
+            assert_eq!(snapshot.bindings, 1);
+            assert_eq!(
+                snapshot.reconnect.blocked_by,
+                Some(ReconnectBlockReason::ConnectionBackoff)
+            );
+            assert_eq!(snapshot.reconnect.eligible_in, Some(Duration::from_secs(25)));
+            assert_eq!(
+                snapshot.last_retirement.unwrap().reason,
+                ConnectionRetirementReason::TransportFailure
+            );
+            assert!(!snapshot.operations[OperationKind::Authorization.index()].trial_in_progress);
+        }
+        assert_eq!(client.connector.attempts.load(Ordering::Acquire), 1);
+        drop(bound);
+        tokio::time::advance(Duration::from_secs(25)).await;
+        let due = client.endpoint_diagnostics(HOLD).next().unwrap();
+        assert!(due.reconnect.allowed);
+        assert_eq!(due.reconnect.eligible_in, Some(Duration::ZERO));
+        assert_eq!(client.connector.attempts.load(Ordering::Acquire), 1);
+        let trial = client
+            .bind(OperationKind::Authorization, HOLD)
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            assert!(
+                client.endpoint_diagnostics(HOLD).next().unwrap().operations
+                    [OperationKind::Authorization.index()]
+                .trial_in_progress
+            );
+        }
+        let waiting = client.bind(OperationKind::Authorization, HOLD);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        trial.note_success().await;
+        assert!(waiting.await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn diagnostics_explain_failure_evidence_completion_and_refresh_cooldown() {
+        use super::super::{ConnectionRetirementReason, OperationFailureKind, ReconnectBlockReason};
+        let client = controlled_client(ControlledConnector::default());
+        client
+            .bind(OperationKind::Authentication, HOLD)
+            .await
+            .unwrap()
+            .note_server_error()
+            .await;
+        let timed = client
+            .bind(OperationKind::Authorization, HOLD)
+            .await
+            .unwrap();
+        drop(timed.observe_failure(crate::RequestDeadline::after(Duration::ZERO).unwrap()));
+        drop(timed);
+        let partial = client.endpoint_diagnostics(HOLD).next().unwrap();
+        assert_eq!(
+            partial.operations[0].recent_failure.unwrap().kind,
+            OperationFailureKind::ServerError
+        );
+        assert_eq!(
+            partial.operations[1].recent_failure.unwrap().kind,
+            OperationFailureKind::ServerTimeout
+        );
+        assert_eq!(partial.operations[2].recent_failure, None);
+        client
+            .bind(OperationKind::Accounting, HOLD)
+            .await
+            .unwrap()
+            .note_success()
+            .await;
+        let cleared = client.endpoint_diagnostics(HOLD).next().unwrap();
+        assert!(cleared
+            .operations
+            .iter()
+            .all(|operation| operation.recent_failure.is_none()));
+        assert_eq!(cleared.last_completed_result.unwrap().operation, OperationKind::Accounting);
+        error_each_operation(&client).await;
+        let aggregate = client.endpoint_diagnostics(HOLD).next().unwrap();
+        assert_eq!(
+            aggregate.last_retirement.unwrap().reason,
+            ConnectionRetirementReason::AggregateFailure
+        );
+        assert!(aggregate
+            .operations
+            .iter()
+            .all(|operation| operation.recent_failure.is_some()));
+        assert!(aggregate.reconnect.allowed);
+        error_each_operation(&client).await;
+        let limited = client.endpoint_diagnostics(HOLD).next().unwrap();
+        assert_eq!(limited.generation, Some(2));
+        assert_eq!(limited.last_retirement.unwrap().generation, 2);
+        assert_eq!(limited.reconnect.blocked_by, Some(ReconnectBlockReason::RefreshCooldown));
+        assert_eq!(limited.reconnect.eligible_in, Some(HOLD));
+        assert_eq!(client.connector.attempts.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn diagnostics_observe_idle_expiry_without_arming_or_postponing_it() {
+        use super::super::{ConnectionCacheState, ConnectionRetirementReason};
+        let client = distinct_pair();
+        let request = client.request(OperationKind::Authorization);
+        request.bind(HOLD).await.unwrap().note_server_error().await;
+        request.bind(HOLD).await.unwrap().note_server_error().await;
+        let warm = client.endpoint_diagnostics(HOLD).nth(1).unwrap();
+        assert_eq!(warm.cache_state, ConnectionCacheState::WarmIdle);
+        assert_eq!(warm.idle_evict_in, Some(Duration::from_secs(60)));
+        tokio::time::advance(Duration::from_micros(59_999_500)).await;
+        for _ in 0..10 {
+            let snapshot = client.endpoint_diagnostics(HOLD).nth(1).unwrap();
+            assert_eq!(snapshot.idle_evict_in, Some(Duration::from_micros(500)));
+            assert!(snapshot
+                .operations
+                .iter()
+                .all(|operation| !operation.preferred));
+        }
+        tokio::time::advance(Duration::from_micros(500)).await;
+        wait_for_retired(&client, 1).await;
+        let expired = client.endpoint_diagnostics(HOLD).nth(1).unwrap();
+        assert_eq!(expired.cache_state, ConnectionCacheState::Absent);
+        assert_eq!(expired.idle_evict_in, None);
+        assert_eq!(expired.last_retirement.unwrap().reason, ConnectionRetirementReason::IdleExpiry);
+        assert_eq!(client.connector.attempts.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn diagnostics_identify_retirement_cutoffs_and_terminal_eligibility() {
+        use super::super::{ConnectionCacheState, ConnectionRetirementReason, ReconnectBlockReason};
+        let client = controlled_client(ControlledConnector::default());
+        let _held = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
+        let replacement = client.with_endpoints(vec![]).await;
+        client.retire_replaced_until(&replacement, crate::RequestDeadline::after(HOLD).unwrap());
+        let retiring = client.endpoint_diagnostics(HOLD).next().unwrap();
+        assert_eq!(retiring.cache_state, ConnectionCacheState::Draining);
+        assert_eq!(retiring.retirement_cutoff_in, Some(HOLD));
+        assert_eq!(
+            retiring.last_retirement.unwrap().reason,
+            ConnectionRetirementReason::ConfigurationRemoved
+        );
+        client.close();
+        let retired = client.endpoint_diagnostics(HOLD).next().unwrap();
+        assert!(!retired.reconnect.allowed);
+        assert_eq!(retired.reconnect.blocked_by, Some(ReconnectBlockReason::EndpointRetired));
+        assert_eq!(retired.reconnect.eligible_in, None);
+        assert_eq!(client.connector.attempts.load(Ordering::Acquire), 1);
+    }
 
     #[tokio::test]
     async fn own_connection_failure_does_not_suppress_completed_fallback() {

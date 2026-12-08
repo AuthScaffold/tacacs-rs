@@ -213,6 +213,7 @@ This crate exposes grouped modules alongside curated crate-root exports:
 - `source` — observation contracts and their backends (`StaticDatastore`, `CliFileDatastore`, and runtime-policy observation)
 - `input` — parsed CLI inputs, PEM/DER normalization, and YANG file loading
 - `validation`, `policy`, `local_services`, `proxy_policy` — validation and resource preparation
+- `statistics` — RFC 7951 operational counters, routing evidence, and cache/reconnect policy projections; these values are never desired configuration
 
 The crate root re-exports the common parsing, enumeration, builder, statistics, and generated types directly. Most callers use those root exports:
 

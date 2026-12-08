@@ -142,6 +142,7 @@ pub(super) struct EndpointSlot<Connector: EndpointConnector> {
     pub(super) bindings: AtomicUsize,
     pub(super) unused_since: StateMutex<Option<tokio::time::Instant>>,
     pub(super) eviction_epoch: AtomicU64,
+    pub(super) last_retirement: StateMutex<Option<super::diagnostics::RetirementRecord>>,
     pub(super) operations: [OperationSlot; 3],
     pub(super) lifecycle: Arc<EndpointLifecycle<Connector>>,
     runtime: Weak<RoutingRuntime<Connector>>,
@@ -165,6 +166,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             bindings: AtomicUsize::new(0),
             unused_since: StateMutex::new(None),
             eviction_epoch: AtomicU64::new(0),
+            last_retirement: StateMutex::new(None),
             lifecycle,
             operations: std::array::from_fn(|_| OperationSlot::default()),
             runtime,
@@ -173,6 +175,24 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
 
     pub(super) fn operation(&self, operation: OperationKind) -> &OperationSlot {
         &self.operations[operation.index()]
+    }
+
+    pub(super) fn record_retirement(
+        &self,
+        generation: u64,
+        reason: super::ConnectionRetirementReason,
+    ) {
+        let mut last = self
+            .last_retirement
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_none_or(|record| record.generation != generation || record.reason != reason) {
+            *last = Some(super::diagnostics::RetirementRecord {
+                generation,
+                reason,
+                at: tokio::time::Instant::now(),
+            });
+        }
     }
 }
 

@@ -68,6 +68,7 @@ mod lifecycle;
 mod operation;
 mod request;
 mod health;
+mod diagnostics;
 
 pub use catalog::Endpoint;
 pub use binding::{
@@ -78,3 +79,8 @@ pub use client::RoutedClient;
 pub use connector::{EndpointConnector, NativeConnector};
 pub use operation::OperationKind;
 pub use request::RoutedRequest;
+pub use diagnostics::{
+    CompletedResultSnapshot, ConnectionCacheState, ConnectionRetirementReason,
+    ConnectionRetirementSnapshot, EndpointRoutingSnapshot, OperationFailureKind,
+    OperationFailureSnapshot, OperationRoutingSnapshot, ReconnectBlockReason, ReconnectSnapshot,
+};

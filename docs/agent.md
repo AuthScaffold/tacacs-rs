@@ -254,9 +254,22 @@ The check applies only to CA-authenticated certificate TLS servers. Exact pinned
 }
 ```
 
-The example omits other zero-valued counters. The actual report includes every supported counter. All 64-bit counters and identities are JSON strings. RPK counters are omitted because raw-public-key authentication is disabled. The file contains server names and statistics, not addresses, credential references, secrets, or command data. It is operational data, not a configuration file. Configuration parsing rejects it.
+The example omits other zero-valued counters and diagnostics. The actual report includes every supported counter, configured server names and addresses, and operational diagnostics. All 64-bit counters, identities, and millisecond durations are JSON strings. RPK counters are omitted because raw-public-key authentication is disabled. Credential references, secret material, command data, and packet payloads are excluded. This operational report cannot be loaded as desired configuration.
 
-Counters belong to prepared endpoint identities. Unchanged endpoints retain their epoch across configuration and policy reloads. Replacements receive a new epoch and discontinuity time. Removed endpoints leave the current report. Late events from an old endpoint update only its old counter owner, never the replacement. The report captures one routing generation. Each server snapshot is coherent, but different servers are not sampled at one global instant.
+Counters belong to prepared endpoint identities. Unchanged endpoints retain their epoch across configuration and policy reloads. Replacements receive a new epoch and discontinuity time. Removed endpoints leave the current report. Late events from an old endpoint update only its old counter owner, never the replacement. The report captures one runtime routing generation. Counters come from native counter snapshots; connection-policy observations identify their own sample time and client generation. The report is not one global atomic transaction.
+
+Read the same data through the Client API socket:
+
+```bash
+tacacsrs-agent-health statistics --server primary
+tacacsrs-agent-health statistics --server primary --format json
+```
+
+The `connection-policy` section under each server's `tacacsrs:diagnostics` explains cold reconnect eligibility, the effective blocker and remaining delay, aggregate-refresh requirements, unused-cache expiry, and the latest retirement cause. Routing rows show which server is preferred for each operation, whether a recovery trial is in progress, when scheduled recovery becomes eligible, and which fresh failures contribute to aggregate evidence. The latest completed operation explains when a non-`ERROR` result cleared that evidence.
+
+Countdowns use a monotonic clock and round up to milliseconds; zero means eligible or due. They do not schedule work. Missing values are omitted rather than synthesized as zero. `observed-at` is the wall-clock observation time. `cache-state` describes a cached client owner, which can exist before any physical connection, and the binding count includes draining generations. Actual TCP/TLS state remains in the transport gauges and connection rows.
+
+Statistics queries do not connect upstream, claim recovery admission, renew backoff, postpone eviction, or change health probes. An endpoint in reconnect backoff does not independently withdraw readiness; the configured watchdog and existing readiness rules still apply. The [health-client guide](../executables/tacacsrs_agent_health/README.md#understanding-connection-and-recovery-policy) describes the fields and missing-value behavior.
 
 | Counter | Recorded event |
 | --- | --- |
