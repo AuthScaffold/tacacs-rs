@@ -60,6 +60,11 @@ pub trait FailoverAttempt: Send {
     /// Runs one attempt. `attempt_index` starts at zero and is for log messages.
     async fn attempt(&mut self, attempt_index: usize) -> Attempt<Self::Value, Self::Error>;
 
+    /// Reports whether another endpoint remains before a validated reply is discarded.
+    fn can_retry(&self) -> bool {
+        true
+    }
+
     /// Releases a value that the executor will not return.
     ///
     /// The executor calls this before it retries a [`Attempt::Rejected`] value.
@@ -83,14 +88,16 @@ where
             Attempt::Accepted(value) => return FailoverOutcome::Accepted(value),
             Attempt::Aborted(error) => return FailoverOutcome::Aborted(error),
             Attempt::Rejected(value) => {
-                if plan.retry_after(completed_attempts, AttemptDisposition::ServerError) {
+                if plan.retry_after(completed_attempts, AttemptDisposition::ServerError)
+                    && runner.can_retry()
+                {
                     runner.discard(value).await;
                     continue;
                 }
                 return FailoverOutcome::Rejected(value);
             }
             Attempt::Failed { error, disposition } => {
-                if plan.retry_after(completed_attempts, disposition) {
+                if plan.retry_after(completed_attempts, disposition) && runner.can_retry() {
                     continue;
                 }
                 return FailoverOutcome::Failed(error);
@@ -126,6 +133,10 @@ mod tests {
         type Value = &'static str;
         type Error = &'static str;
 
+        fn can_retry(&self) -> bool {
+            !self.scripted.is_empty()
+        }
+
         async fn attempt(&mut self, attempt_index: usize) -> Attempt<Self::Value, Self::Error> {
             self.attempts += 1;
             assert_eq!(attempt_index, self.attempts - 1);
@@ -135,6 +146,15 @@ mod tests {
         async fn discard(&mut self, value: Self::Value) {
             self.discarded.push(value);
         }
+    }
+
+    #[tokio::test]
+    async fn endpoint_exhaustion_preserves_the_last_validated_rejection() {
+        let mut runner = ScriptedRunner::new(vec![Attempt::Rejected("final server ERROR")]);
+        let outcome = run_with_failover(FailoverPlan::new(3), &mut runner).await;
+        assert!(matches!(outcome, FailoverOutcome::Rejected("final server ERROR")));
+        assert!(runner.discarded.is_empty());
+        assert_eq!(runner.attempts, 1);
     }
 
     #[tokio::test]

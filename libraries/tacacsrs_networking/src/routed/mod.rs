@@ -11,10 +11,10 @@
 //!
 //! Capture a [`RoutedRequest`] for all attempts of one operation. Report a validated
 //! `ERROR` through [`BoundEndpoint::note_server_error`]. The endpoint is excluded
-//! from that request without closing its reusable connection or changing preference.
+//! from that request without retiring a connection for an isolated operation error.
 //! A terminal non-`ERROR` result reported through [`BoundEndpoint::note_success`]
 //! commits the operation's preference and recovery schedule for bypassed servers.
-//! If all attempts return `ERROR`, preference stays unchanged. [`crate::retry`]
+//! An all-error request does not commit a fallback preference. [`crate::retry`]
 //! owns replay safety and the attempt budget.
 //!
 //! Use [`BoundEndpoint::connection`] for typed exchanges or raw conversations.
@@ -24,14 +24,22 @@
 //! validation failure. Call [`FailureObservation::fail`] after an upstream
 //! I/O failure. An I/O failure invalidates the shared connection before the
 //! next bind, opens circuits for the affected endpoint's operations, and schedules
-//! owned retirement. A server timeout affects only its operation. Clean idle
+//! owned retirement. A server timeout initially affects only its operation. Clean idle
 //! closure reconnects on demand without penalizing the endpoint. Use
 //! [`BoundEndpoint::note_reply`] for a valid intermediate authentication reply,
 //! without committing a preference before execution completes. Dropping an armed guard
 //! records a failure only after its deadline expires, so caller cancellation
 //! does not open a circuit. Do not keep it armed during downstream waits.
+//! Fresh errors or server timeouts across every supported operation (at least
+//! two types) retire a shared generation if no completed result intervened.
+//! Optional probes can call [`RoutedRequest::exclude_operation_health`].
+//! Failure evidence is scoped to the physical shared transport epoch.
 //! When every eligible endpoint has an open circuit, [`RoutedClient::bind`]
-//! still tries those endpoints as a last resort. When no operation route prefers
+//! can reuse warm endpoints as a last resort. Scheduled and last-resort trials
+//! share admission. Cold connection failures impose endpoint-wide backoff, and
+//! aggregate failures permit at most one later replacement trial per recovery
+//! interval. No request revisits an endpoint it already attempted.
+//! When no operation route prefers
 //! an endpoint and no binding holds its connection, its unused retention period
 //! starts. [`RoutedClient::set_idle_timeout`] sets that interval, defaulting to
 //! 60 seconds; zero evicts unused entries immediately. Reuse cancels expiry.
@@ -59,6 +67,7 @@ mod connector;
 mod lifecycle;
 mod operation;
 mod request;
+mod health;
 
 pub use catalog::Endpoint;
 pub use binding::{

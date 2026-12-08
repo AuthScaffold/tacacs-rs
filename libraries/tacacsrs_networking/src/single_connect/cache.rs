@@ -49,11 +49,20 @@ pub(crate) struct SharedConnectionCache {
     /// Set once the client closes; blocks any further publication.
     closed: AtomicBool,
     transport_failed: AtomicBool,
+    transport_epoch: AtomicU64,
     /// Connections removed from the slot that still have sessions draining.
     retiring: Mutex<Vec<Arc<MultiplexedConnection>>>,
 }
 
 impl SharedConnectionCache {
+    pub(crate) fn begin_transport(&self) {
+        self.transport_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn transport_epoch(&self) -> u64 {
+        self.transport_epoch.load(Ordering::Acquire)
+    }
+
     pub(crate) fn transport_failed(&self) -> bool {
         self.transport_failed.load(Ordering::Acquire)
     }

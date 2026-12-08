@@ -131,6 +131,7 @@ pub(super) struct EndpointSlot<Connector: EndpointConnector> {
     pub(super) completed_connect_attempts: AtomicU64,
     pub(super) connection_generation: AtomicU64,
     pub(super) failed_generation: AtomicU64,
+    pub(super) health: super::health::EndpointHealth,
     /// The latest connection generation that completed a valid exchange.
     pub(super) proven_generation: AtomicU64,
     /// Bindings that still hold a connection from this slot.
@@ -159,6 +160,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             completed_connect_attempts: AtomicU64::new(0),
             connection_generation: AtomicU64::new(0),
             failed_generation: AtomicU64::new(u64::MAX),
+            health: super::health::EndpointHealth::default(),
             proven_generation: AtomicU64::new(u64::MAX),
             bindings: AtomicUsize::new(0),
             unused_since: StateMutex::new(None),
@@ -277,9 +279,9 @@ impl OperationRoute {
         self.indices.get(active).copied()
     }
 
-    pub(super) fn advance_if_active(&self, failed_index: usize) {
+    pub(super) fn advance_if_active(&self, failed_index: usize) -> Option<(u64, u64)> {
         if self.indices.is_empty() {
-            return;
+            return None;
         }
         let mut active = self
             .active_position
@@ -287,8 +289,11 @@ impl OperationRoute {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.indices[*active] == failed_index {
             *active = (*active + 1) % self.indices.len();
-            self.revision
+            let previous = self
+                .revision
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            return Some((previous, previous.wrapping_add(1)));
         }
+        None
     }
 }

@@ -39,6 +39,14 @@ pub trait EndpointConnector: Send + Sync + 'static {
         false
     }
 
+    /// Identifies the current reusable transport, or excludes dedicated sessions.
+    ///
+    /// Owners that reconnect internally must change this epoch for each transport.
+    /// Return `None` when sessions do not share one transport.
+    fn shared_transport_epoch(&self, _connection: &Self::Connection) -> Option<u64> {
+        Some(0)
+    }
+
     /// Permanently rejects new work on this connection owner.
     fn close(&self, connection: &Self::Connection);
 
@@ -115,6 +123,10 @@ impl EndpointConnector for NativeConnector {
 
     fn connection_failed(&self, connection: &Self::Connection) -> bool {
         connection.transport_failed()
+    }
+
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
+        connection.shared_transport_epoch()
     }
 
     fn close(&self, connection: &Self::Connection) {

@@ -60,6 +60,9 @@ impl tacacsrs_networking::routed::EndpointConnector for NetworkUpstreamConnector
     fn connection_failed(&self, connection: &Self::Connection) -> bool {
         connection.connection.transport_failed()
     }
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
+        connection.connection.shared_transport_epoch()
+    }
     fn close(&self, connection: &Self::Connection) {
         connection.close();
     }

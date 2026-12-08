@@ -16,9 +16,29 @@ struct CircuitState {
 #[derive(Debug, Default)]
 pub(super) struct OperationCircuit {
     state: Mutex<CircuitState>,
+    changed: tokio::sync::Notify,
 }
 
 impl OperationCircuit {
+    pub(super) async fn wait_for_trial(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.trial_active() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    pub(super) fn trial_active(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recovery_trial_active
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.state
             .lock()
@@ -36,6 +56,7 @@ impl OperationCircuit {
         state.opened_at = Some(Instant::now());
         state.recovery_trial_active = false;
         state.revision = state.revision.wrapping_add(1);
+        self.changed.notify_waiters();
     }
 
     /// Returns the current revision, which changes on every open or close.
@@ -60,30 +81,7 @@ impl OperationCircuit {
         state.opened_at = Some(Instant::now());
         state.recovery_trial_active = false;
         state.revision = state.revision.wrapping_add(1);
-        true
-    }
-
-    /// Returns the circuit revision while the circuit is open.
-    pub(super) fn open_revision(&self) -> Option<u64> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.opened_at.map(|_| state.revision)
-    }
-
-    /// Closes the circuit if no other outcome changed it after `revision`.
-    pub(super) fn close_if_unchanged(&self, revision: u64) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.revision != revision || state.opened_at.is_none() {
-            return false;
-        }
-        state.opened_at = None;
-        state.recovery_trial_active = false;
-        state.revision = state.revision.wrapping_add(1);
+        self.changed.notify_waiters();
         true
     }
 
@@ -102,6 +100,7 @@ impl OperationCircuit {
         }
         state.recovery_trial_active = false;
         state.revision = state.revision.wrapping_add(1);
+        self.changed.notify_waiters();
         true
     }
 

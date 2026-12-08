@@ -30,6 +30,7 @@ pub(super) struct EndpointLifecycle<Connector: EndpointConnector> {
     endpoint_identity: Option<Arc<()>>,
     connector: Arc<Connector>,
     state: Mutex<State<Connector::Connection>>,
+    closed: tokio::sync::Notify,
     _payload: crate::PreparationPayload,
 }
 
@@ -78,6 +79,7 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
                 retirement: None,
                 eviction: None,
             }),
+            closed: tokio::sync::Notify::new(),
             _payload: crate::PreparationPayload::default(),
         }
     }
@@ -262,6 +264,7 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.closed = true;
+            self.closed.notify_waiters();
             if let Some(eviction) = &state.eviction {
                 eviction.abort();
             }
@@ -272,6 +275,18 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         };
         for connection in connections {
             self.connector.close(&connection);
+        }
+    }
+
+    pub(super) async fn wait_closed(&self) {
+        loop {
+            let closed = self.closed.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if self.ensure_open().is_err() {
+                return;
+            }
+            closed.await;
         }
     }
 

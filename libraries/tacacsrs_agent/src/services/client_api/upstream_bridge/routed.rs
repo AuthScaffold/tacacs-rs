@@ -47,6 +47,12 @@ pub(super) trait RoutedOperation: Send + Sync + 'static {
 
     /// Prepares the immutable body before admission.
     fn prepare(request: &Self::Request) -> Result<Self::Exchange, UpstreamRequestError>;
+
+    fn contributes_operation_health(
+        _exchange: &Self::Exchange,
+    ) -> Result<bool, UpstreamRequestError> {
+        Ok(true)
+    }
 }
 
 /// One client API request that the failover executor can retry.
@@ -80,6 +86,10 @@ where
 {
     type Value = Operation::Response;
     type Error = ServiceError;
+
+    fn can_retry(&self) -> bool {
+        self.routing.has_untried()
+    }
 
     async fn attempt(&mut self, attempt_index: usize) -> Attempt<Self::Value, Self::Error> {
         let bound_server = match self.routing.bind().await {
@@ -233,6 +243,11 @@ where
         let prepared = prepare();
         check_deadline()?;
         let exchange = prepared.map_err(UpstreamRequestError::into_service_error)?;
+        if !Operation::contributes_operation_health(&exchange)
+            .map_err(UpstreamRequestError::into_service_error)?
+        {
+            routing.exclude_operation_health();
+        }
         let body_length = exchange.request_body().as_bytes().len();
         let _admission_permit = routing.admit(body_length).await.map_err(|error| {
             error

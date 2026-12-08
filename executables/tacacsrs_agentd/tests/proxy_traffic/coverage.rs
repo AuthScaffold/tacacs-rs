@@ -45,6 +45,108 @@ const AUTHENTICATION_RESTART: u8 = TacacsAuthenticationStatus::TacPlusAuthenStat
 const UNKNOWN_STATUS: u8 = 0x7f;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aggregate_failure_refresh_is_bounded_and_a_shutdown_server_obeys_reconnect_backoff() {
+    let upstream = Upstream::start(SingleConnect::Accept).await;
+    let address = upstream.address();
+    upstream.set_plan(Arc::new(|request| match request.kind {
+        Kind::Authentication | Kind::Authorization => Fault::Error,
+        Kind::Accounting => Fault::None,
+    }));
+    let daemon = Daemon::start(
+        address,
+        Options {
+            policy: serde_json::json!({"failover-recovery-interval-seconds": 2}),
+            ..Options::default()
+        },
+    )
+    .await;
+    for _ in 0..3 {
+        for kind in Kind::ALL {
+            let reply = single_request(daemon.port, kind, "local-account").await;
+            assert!(matches!(reply, Outcome::Reply { status, .. }
+                if status == if kind == Kind::Accounting { Status::Success } else { Status::Error }));
+        }
+    }
+    assert_eq!(upstream.connections_accepted(), 1);
+    upstream.set_plan(Arc::new(|_| Fault::Error));
+    for _ in 0..2 {
+        for kind in Kind::ALL {
+            assert!(matches!(
+                single_request(daemon.port, kind, "all-operations-error").await,
+                Outcome::Reply {
+                    status: Status::Error,
+                    ..
+                }
+            ));
+        }
+        wait_until("aggregate-failed connection to drain", || upstream.open_connections() == 0)
+            .await;
+    }
+    assert_eq!(upstream.connections_accepted(), 2);
+    for _ in 0..5 {
+        let _reply = single_request(daemon.port, Kind::Authorization, "cooldown").await;
+    }
+    assert_eq!(upstream.connections_accepted(), 2);
+    drop(upstream);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let failed = single_request(daemon.port, Kind::Accounting, "server-shutdown").await;
+    assert!(!succeeded(&failed));
+    let restarted = Upstream::start_on(SingleConnect::Accept, address).await;
+    let held = single_request(daemon.port, Kind::Accounting, "before-recovery").await;
+    assert!(!succeeded(&held));
+    assert_eq!(restarted.connections_accepted(), 0);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert!(succeeded(&single_request(daemon.port, Kind::Accounting, "recovered").await));
+    assert_eq!(restarted.connections_accepted(), 1);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watchdog_rejections_do_not_complete_the_aggregate_failure_set() {
+    let upstream = Upstream::start(SingleConnect::Accept).await;
+    upstream.set_plan(Arc::new(|_| Fault::Error));
+    let daemon = Daemon::start(
+        upstream.address(),
+        Options {
+            upstream_watchdog_interval_seconds: Some(1),
+            policy: serde_json::json!({"failover-recovery-interval-seconds": 5}),
+            ..Options::default()
+        },
+    )
+    .await;
+    for kind in [Kind::Authentication, Kind::Authorization] {
+        let _reply = single_request(daemon.port, kind, "local-account").await;
+    }
+    wait_until("two optional watchdog rejections", || upstream.received(Kind::Accounting) >= 2)
+        .await;
+    assert_eq!(upstream.connections_accepted(), 1);
+    assert_eq!(upstream.open_connections(), 1);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_validated_error_survives_an_unreachable_preferred_server() {
+    let backup = Upstream::start(SingleConnect::Accept).await;
+    backup.set_plan(Arc::new(|_| Fault::Error));
+    let daemon = Daemon::start(
+        SocketAddr::from(([127, 0, 0, 1], super::unused_port())),
+        Options {
+            backup_servers: vec![backup.address()],
+            ..Options::default()
+        },
+    )
+    .await;
+    let reply = single_request(daemon.port, Kind::Authorization, "last-validated-error").await;
+    assert!(
+        matches!(reply, Outcome::Reply { status: Status::Error, ref server_msg }
+        if server_msg == "last-validated-error"),
+        "{reply:?}"
+    );
+    assert_eq!(backup.received(Kind::Authorization), 1);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_errors_reuse_warm_connections_and_idle_backups_close_without_traffic() {
     let primary = Upstream::start(SingleConnect::Accept).await;
     let backup = Upstream::start(SingleConnect::Accept).await;

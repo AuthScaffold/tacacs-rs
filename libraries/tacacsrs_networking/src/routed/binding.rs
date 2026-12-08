@@ -47,7 +47,7 @@ pub fn classify_anyhow_exchange_error(error: &anyhow::Error) -> ExchangeFailure 
 /// How a binding with an open circuit can close that circuit.
 pub(super) enum RecoveryClaim {
     Trial(RecoveryPermit),
-    LastResort(u64),
+    LastResort(RecoveryPermit),
 }
 
 struct BindingReport {
@@ -60,7 +60,9 @@ struct BindingReport {
 
 impl BindingReport {
     fn fail_recovery(&self) {
-        if let Some(RecoveryClaim::Trial(permit)) = &self.recovery {
+        if let Some(RecoveryClaim::Trial(permit) | RecoveryClaim::LastResort(permit)) =
+            &self.recovery
+        {
             permit.fail();
         }
     }
@@ -99,7 +101,7 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
     ///
     /// A transport failure detaches the shared connection and opens the
     /// endpoint's circuits for every supported operation. An elapsed server
-    /// deadline opens only this operation's circuit.
+    /// deadline initially affects this operation; aggregate failures can retire the generation.
     pub fn fail(mut self) {
         self.armed = false;
         let kind = if self.deadline.check().is_err() {
@@ -125,6 +127,7 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
             self.generation,
             kind,
             self.report.revision.load(Ordering::Acquire),
+            &self.report.request,
         );
         self.report.fail_recovery();
         if let Some(connection) = detached {
@@ -304,11 +307,11 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         self.cached.generation
     }
 
-    /// Records a server timeout or another operation-scoped execution failure.
+    /// Records an operation-scoped execution failure without aggregate evidence.
     ///
     /// The failure opens the circuit for this endpoint and operation, and
     /// advances its active route. Other operations retain the shared
-    /// connection. Report validated `ERROR` through [`Self::note_server_error`]
+    /// connection unless aggregate evidence retires it. Report validated `ERROR` through [`Self::note_server_error`]
     /// and transport errors through [`FailureObservation::fail`].
     ///
     /// Invalidation completes without yielding. The endpoint lifecycle owns
@@ -325,8 +328,9 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             self.index,
             self.operation,
             self.cached.generation,
-            FailureKind::Server,
+            FailureKind::Operation,
             self.report.revision.load(Ordering::Acquire),
+            &self.report.request,
         );
         self.report.fail_recovery();
         if let Some(connection) = detached {
@@ -336,10 +340,11 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         }
     }
 
-    /// Records a validated request-level `ERROR` without changing the route.
+    /// Records a validated request-level `ERROR` and aggregate failure evidence.
     ///
     /// Another attempt of this request can use an untried endpoint. Only a
-    /// completed result on an alternative commits a new operation preference.
+    /// completed result on an alternative commits a fallback preference.
+    /// Fresh failures across every supported operation can retire this generation.
     #[allow(clippy::unused_async, reason = "Outcome reporting never yields.")]
     pub async fn note_server_error(&self) {
         if self.report.reported.swap(true, Ordering::AcqRel) {
@@ -357,6 +362,12 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                 generation: self.cached.generation,
                 revision: self.report.revision.load(Ordering::Acquire),
             });
+        self.client.note_operation_error(
+            self.index,
+            self.operation,
+            self.cached.generation,
+            &self.report.request,
+        );
     }
 
     /// Records valid transport activity without completing request execution.
@@ -407,6 +418,8 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             slot.proven_generation
                 .store(self.cached.generation, Ordering::Release);
         }
+        self.client
+            .record_completed(self.index, self.cached.generation, &self.cached.connection);
         self.client.complete_request(
             self.index,
             self.operation,
@@ -414,10 +427,12 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             &self.report.request,
             || {
                 let closed = match &self.report.recovery {
-                    None => false,
-                    Some(RecoveryClaim::Trial(permit)) => permit.succeed(),
-                    Some(RecoveryClaim::LastResort(revision)) => {
-                        circuit.close_if_unchanged(*revision)
+                    None => {
+                        return !circuit.is_open()
+                            && circuit.revision() == self.report.revision.load(Ordering::Acquire);
+                    }
+                    Some(RecoveryClaim::Trial(permit) | RecoveryClaim::LastResort(permit)) => {
+                        permit.succeed()
                     }
                 };
                 if closed {
@@ -425,6 +440,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                         .revision
                         .store(circuit.revision(), Ordering::Release);
                 }
+                closed
             },
         );
     }

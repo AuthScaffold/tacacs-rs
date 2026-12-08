@@ -73,6 +73,10 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
         deadline: RequestDeadline,
     ) -> Result<Option<AdmissionPermit>, AdmissionError>;
     fn failover_plan(&self, request: &Self::Request) -> FailoverPlan;
+    fn can_retry(&self, _request: &Self::Request) -> bool {
+        true
+    }
+    fn exclude_operation_health(&self, _request: &Self::Request) {}
     fn max_packet_body_length(&self) -> std::num::NonZeroU32;
     fn max_sessions_per_connection(&self) -> usize;
 }
@@ -107,6 +111,14 @@ where
     type Conversation = ManagedProxyConversation<Connector>;
     type Request = RequestRouting<Connector>;
     type Reservation = tacacsrs_networking::admission::AdmissionReservation;
+
+    fn can_retry(&self, request: &Self::Request) -> bool {
+        request.has_untried()
+    }
+
+    fn exclude_operation_health(&self, request: &Self::Request) {
+        request.exclude_operation_health();
+    }
 
     fn reserve(
         &self,

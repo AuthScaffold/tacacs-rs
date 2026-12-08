@@ -7,6 +7,8 @@ use tacacsrs_protocol::operations::{
 use tacacsrs_protocol::failure::ServiceError;
 use tacacsrs_protocol::exchange::accounting::AccountingExchange;
 use tacacsrs_protocol::accounting::request::AccountingRequest;
+use tacacsrs_protocol::exchange::FixedExchange;
+use tacacsrs_protocol::enumerations::TacacsAccountingFlags;
 
 use super::UpstreamBridge;
 use super::routed::RoutedOperation;
@@ -40,6 +42,14 @@ impl RoutedOperation for AccountingRoute {
         request
             .exchange()
             .map_err(UpstreamRequestError::invalid_request)
+    }
+
+    fn contributes_operation_health(
+        exchange: &Self::Exchange,
+    ) -> Result<bool, UpstreamRequestError> {
+        let body = AccountingRequest::validate_wire(exchange.request_body().as_bytes())
+            .map_err(UpstreamRequestError::invalid_request)?;
+        Ok(!body.flags.contains(TacacsAccountingFlags::WATCHDOG))
     }
 }
 

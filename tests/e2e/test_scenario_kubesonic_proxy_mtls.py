@@ -461,6 +461,7 @@ def test_proxy_applies_rotated_chain_and_recovers_configdb(kubesonic_lab: KubeSo
         harness.redis.start()
         seed_rows(harness, peers)
         wait_until(lambda: harness.check_health("readiness"), "initial catalog")
+        wait_until(lambda: harness.published_servers() == list(ADDRESSES), "complete initial three-peer catalog")
         audit(port, "before-rotation")
         assert a.fingerprints() == [harness.pki.fingerprint]
         first_generation = wait_until(harness.runtime_generation, "initial runtime generation")

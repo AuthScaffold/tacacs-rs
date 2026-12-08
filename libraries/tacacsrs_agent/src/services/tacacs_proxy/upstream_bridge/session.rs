@@ -210,6 +210,10 @@ where
     );
     type Error = anyhow::Error;
 
+    fn can_retry(&self) -> bool {
+        self.provider.can_retry(self.routing)
+    }
+
     async fn attempt(&mut self, attempt_index: usize) -> Attempt<Self::Value, Self::Error> {
         log::debug!(
             "Sending the first proxy {} packet upstream (attempt {})",
@@ -217,6 +221,27 @@ where
             attempt_index + 1,
         );
         self.state.reset_for_first_packet_retry();
+        if self.operation == OperationKind::Accounting {
+            if let Some(packet) = &self.request {
+                match tacacsrs_protocol::accounting::request::AccountingRequest::validate_wire(
+                    packet.body(),
+                ) {
+                    Ok(record)
+                        if record.flags.contains(
+                            tacacsrs_protocol::enumerations::TacacsAccountingFlags::WATCHDOG,
+                        ) =>
+                    {
+                        self.provider.exclude_operation_health(self.routing);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        return Attempt::Aborted(
+                            error.context("Invalid accounting request before upstream selection"),
+                        )
+                    }
+                }
+            }
+        }
         let caller_deadline = self.initial_turn.deadline();
         let server_budget = ExecutionBudget::new(self.request_timeout, None);
         let server_turn = if attempt_index == 0 {

@@ -37,6 +37,10 @@ impl FailoverAttempt for AccountingAttempt {
     type Value = (String, AccountingReply);
     type Error = anyhow::Error;
 
+    fn can_retry(&self) -> bool {
+        self.request.has_untried()
+    }
+
     async fn attempt(&mut self, _attempt_index: usize) -> Attempt<Self::Value, Self::Error> {
         let binding = match self
             .deadline

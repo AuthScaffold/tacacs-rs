@@ -16,6 +16,8 @@ pub(super) struct AttemptState {
     pub(super) route_revision: u64,
     pub(super) attempted: Vec<usize>,
     pub(super) rejected: Vec<RejectedEndpoint>,
+    pub(super) recovery_interval: Duration,
+    pub(super) operation_health: bool,
 }
 
 /// One operation request, including all its safe retry attempts.
@@ -43,6 +45,8 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
                 route_revision,
                 attempted: Vec::new(),
                 rejected: Vec::new(),
+                recovery_interval: Duration::ZERO,
+                operation_health: true,
             })),
             binding: tokio::sync::Mutex::new(()),
         }
@@ -57,8 +61,55 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
         recovery_interval: Duration,
     ) -> anyhow::Result<BoundEndpoint<Connector>> {
         let _binding = self.binding.lock().await;
-        self.client
-            .bind_attempt(self.operation, recovery_interval, Arc::clone(&self.state))
-            .await
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recovery_interval = recovery_interval;
+        loop {
+            match self
+                .client
+                .bind_attempt(self.operation, recovery_interval, Arc::clone(&self.state))
+                .await
+            {
+                Ok(binding) => return Ok(binding),
+                Err(error) => {
+                    let attempted = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .attempted
+                        .clone();
+                    let Some((circuit, lifecycle)) =
+                        self.client.pending_trial(self.operation, &attempted)
+                    else {
+                        return Err(error);
+                    };
+                    tokio::select! {
+                        () = circuit.wait_for_trial() => {}
+                        () = lifecycle.wait_closed() => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reports whether an unvisited endpoint can be considered for another attempt now.
+    #[must_use]
+    pub fn has_untried(&self) -> bool {
+        let attempted = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attempted
+            .clone();
+        self.client.has_untried(self.operation, &attempted)
+    }
+
+    /// Excludes optional probe rejections from aggregate operation-failure evidence.
+    pub fn exclude_operation_health(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .operation_health = false;
     }
 }

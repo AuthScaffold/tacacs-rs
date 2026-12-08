@@ -46,6 +46,14 @@ pub(crate) struct RoutingLease<
 }
 
 impl<Connector: EndpointConnector> RoutingLease<Connector> {
+    pub(crate) fn has_untried(&self) -> bool {
+        self.request.has_untried()
+    }
+
+    pub(crate) fn exclude_operation_health(&self) {
+        self.request.exclude_operation_health();
+    }
+
     pub(super) fn new(
         runtime: Arc<RuntimeRoutingSnapshot<Connector>>,
         service: PolicyService,

@@ -175,6 +175,8 @@ Request limits must be positive. Body length cannot exceed the protocol maximum.
 
 Connect preflight accepts `disabled` or `accounting-watchdog`. Canonical validators and generated types own defaults and ranges.
 
+Recent errors or genuine server timeouts across every supported operation type can retire a shared connection, provided at least two types fail and no completed result intervenes. Successful accounting prevents AuthN/AuthZ errors for a local account from meeting this condition. Optional watchdog rejections do not count. The recovery interval bounds evidence freshness and replacement frequency. Last resort reuses usable warm connections, shares recovery-trial admission, and respects endpoint-wide backoff after failed connection attempts. See [aggregate failure and reconnect policy](../../docs/agent.md#aggregate-operation-failure).
+
 ## Empty lists and recovery
 
 The default `retain` policy preserves the last successfully published canonical list after a valid empty read. It does not retain a rejected replacement. Retention survives observation reconnects but does not survive process restart. The typed health diagnostic `RetainedAfterClear` identifies this state.

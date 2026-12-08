@@ -45,6 +45,37 @@ struct ScriptedConnection {
     bodies: Mutex<Vec<Vec<u8>>>,
 }
 
+#[tokio::test]
+async fn last_validated_error_survives_a_prior_connection_failure() {
+    let backup = Arc::new(ScriptedConnection {
+        accounting_status: TacacsAccountingStatus::TacPlusAcctStatusError,
+        ..ScriptedConnection::successful("backup:49")
+    });
+    let connector = Arc::new(OperationConnector::new(HashMap::from([(
+        ("backup:49".to_owned(), OperationKind::Accounting),
+        backup,
+    )])));
+    let bridge = bridge_with_policy(connector.clone(), RuntimePolicy::default());
+    let response = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap();
+    assert_eq!(response.status, AccountingResponseStatus::Error);
+    assert_eq!(response.server, "backup:49");
+    assert_eq!(
+        connector
+            .attempts("primary:49", OperationKind::Accounting)
+            .await,
+        1
+    );
+    assert_eq!(
+        connector
+            .attempts("backup:49", OperationKind::Accounting)
+            .await,
+        1
+    );
+}
+
 impl ScriptedConnection {
     fn successful(address: &str) -> Self {
         Self {

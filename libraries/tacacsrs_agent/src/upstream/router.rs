@@ -92,6 +92,14 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
         self.lease.failover_plan()
     }
 
+    pub(crate) fn has_untried(&self) -> bool {
+        self.lease.has_untried()
+    }
+
+    pub(crate) fn exclude_operation_health(&self) {
+        self.lease.exclude_operation_health();
+    }
+
     pub(crate) async fn bind(&self) -> anyhow::Result<BoundServer<Connector>> {
         self.manager.bind_request(&self.lease).await
     }

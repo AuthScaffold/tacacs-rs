@@ -311,6 +311,7 @@ impl TacacsClient {
         transport: BoxedTransport,
         expected: Option<ExpectedResponseHeader>,
     ) -> anyhow::Result<ClientSession> {
+        self.shared_connection.begin_transport();
         let Some(publication) = self.begin_single_connection_negotiation() else {
             return Ok(ClientSession::dedicated(
                 self.create_dedicated_session_with_transport(transport),

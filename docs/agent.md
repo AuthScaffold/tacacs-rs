@@ -676,7 +676,7 @@ Each operation (authentication, authorization, or accounting) has its own active
 
 A validated `ERROR` means the server did not complete the request. The daemon excludes that server from further attempts of this request and, when replay is safe, tries the next eligible server. Selecting an alternative does not itself change the preferred server. If the alternative completes execution with a non-`ERROR` result, that server becomes preferred for the operation. Earlier servers that returned `ERROR` become eligible for periodic recovery trials. Other operations retain their preferences.
 
-If every attempted server returns `ERROR`, the daemon returns the final valid error and leaves the original preference unchanged. The downstream client can then apply its configured local credential fallback policy. The daemon does not perform local credential validation or turn an error into permission.
+If every attempted server returns `ERROR`, the request does not commit a fallback preference. The daemon returns the final valid error when no further candidate is available, including when a single selection pass consumed several endpoints. The downstream client can then apply its configured local credential fallback policy. Endpoint-wide retirement or an independent timeout or transport failure can still advance routing. The daemon does not perform local credential validation or turn an error into permission.
 
 A server timeout opens the circuit and advances the preference for the affected operation only. An unexpected shared transport failure, such as a reset or a truncated packet, invalidates the connection and opens the endpoint's circuits for every supported operation. Affected operations move away from that endpoint even if its connection completed earlier requests. Concurrent requests share connection establishment on the alternative. An old-generation failure report cannot invalidate a replacement connection.
 
@@ -686,11 +686,27 @@ Selection excludes endpoints already attempted by the current request and uses t
 
 1. **Recovery trial.** In configuration order, the client tries open circuits whose `failover-recovery-interval-seconds` has elapsed (default: 30 seconds). Each circuit allows one recovery trial at a time.
 2. **Healthy servers.** The client tries closed circuits from the preferred position and wraps to the start of the route.
-3. **Last resort.** If neither pass found a connection, the client tries the remaining open circuits from the active position, without waiting for recovery.
+3. **Last resort.** If neither pass found a connection, the client considers remaining open circuits from the active position. It can reuse a warm connection before the operation's recovery interval expires, but it does not bypass shared reconnect backoff.
 
 A connection failure in any pass opens that server's circuits and selection continues. After completed execution on a recovery trial or last-resort binding, the operation's circuit closes. A recovered earlier server becomes preferred again. Recovering a lower-priority alternative does not displace a healthy earlier preferred server.
 
-The recovery interval defaults to 30 seconds. Recovery uses real requests rather than background login probes. A fresh request can use an open-circuit server through the last-resort pass when no healthy server is available, without waiting for the interval. An endpoint that already returned `ERROR` is never retried within that same request.
+The recovery interval defaults to 30 seconds. Recovery uses real requests rather than background login probes. Last-resort and scheduled recovery use the same per-operation trial admission. If the only remaining candidate has a trial in progress, a request can wait for that trial within its original deadline; shutdown wakes these waiters. An endpoint that already returned `ERROR` is never retried within that same request. A stale trial result cannot promote a server whose circuit has reopened.
+
+### Aggregate operation failure
+
+The daemon retires a shared connection when every supported operation type has recently returned a validated `ERROR` or reached a genuine server timeout on that transport, with no completed non-`ERROR` result between those failures. At least two distinct supported operation types must fail. Unobserved operations do not count as failed. Evidence expires after the recovery interval and does not carry across connection generations or a clean reconnect to a new transport.
+
+A completed result, including a normal denial, clears the accumulated evidence. For example, AuthN and AuthZ can return `ERROR` for a local account while accounting succeeds; that connection remains reusable. Optional WATCHDOG and preflight rejections, local validation errors, caller expiry, and cancellation do not contribute to aggregate failure.
+
+Aggregate failure removes the connection from the reusable cache and opens the endpoint's operation circuits. Existing sessions drain; new sessions select another server or a later replacement connection. This is a bounded refresh policy based on observed operation failures, not proof that TCP or TLS is broken. It does not replay a request with an unknown outcome.
+
+### Last-resort connections and backoff
+
+Last resort selects a server; it does not inherently require a fresh connection. A usable warm connection is reused even when the affected operation is on hold. After aggregate failure retires a generation, a later request can make one immediate fresh-connection trial if no healthy alternative is available. The same request never revisits an endpoint it already attempted.
+
+Error-driven replacement is limited to one trial per endpoint per recovery interval. If the replacement also fails across all operations, it drains without allowing another immediate replacement. An actual connection failure starts shared reconnect backoff for the endpoint, including when the destination has shut down. Neither last resort nor another operation bypasses that backoff, and requests during the interval do not renew it. Concurrent callers share connection setup.
+
+Once backoff expires, a real request can try the endpoint again. Clean idle peer closure, planned unused-connection eviction, and ordinary cold startup do not themselves impose failure backoff.
 
 ### Connection sharing and retirement
 
@@ -699,7 +715,7 @@ An operation that selects a server with an open connection reuses that connectio
 For example, the configuration lists A, then B:
 
 - **A returns `ERROR`, and B completes authorization.** Authorization prefers B. Authentication and accounting continue to prefer A. Both servers' connections remain reusable.
-- **A and B both return `ERROR`.** The request ends with an error and does not change the authorization preference. Further fallback requests reuse both connections while the cache retains them.
+- **A and B both return authorization `ERROR`.** The request ends with an error and does not change the authorization preference. Further fallback requests reuse both connections while the cache retains them.
 - **A recovers.** A completed authorization recovery trial restores A as preferred. If no operation prefers B and no session holds B's connection, the daemon starts B's idle retention period.
 - **A loses its shared transport unexpectedly.** Every supported operation's circuit on A opens. Requests select alternatives, sharing the connection to B. Unknown outcomes from sessions on the lost transport are not replayed.
 
@@ -733,14 +749,14 @@ The examples describe new proxy sessions. If a slow server answers before both t
 | Eligible servers | Where requests go | What the client sees |
 | --- | --- | --- |
 | One healthy or slow server | Every request uses that server. | The client waits for its reply. |
-| One unhealthy server | The next request tries the same server immediately. Before the recovery interval expires, it uses the last-resort pass. | A refusal produces a local `ERROR`. If the server accepts but never replies, each exchange waits until its timeout or deadline. |
+| One unhealthy server | Last resort can reuse a warm connection while the operation is on hold. A cold reconnect waits for endpoint backoff after an actual connection failure. | A validated `ERROR` can reach local fallback immediately. A timed-out exchange is not replayed. Requests during cold reconnect backoff receive an unavailable or local `ERROR` result without another socket attempt. |
 | Two responsive servers (fast or slow) | The first server stays active while it answers in time. A faster backup does not attract traffic. | The active server determines the response time. |
 | One healthy server and one unhealthy server | If the healthy server is active, it keeps new sessions. If the other server fails first, the healthy server takes over. | A refusal can be invisible to the client. A failure after connection follows the [failover strategy](#failover-strategies). |
 | One slow server and one unhealthy server | The slow server keeps new sessions between recovery trials as long as it answers in time. | The client waits for the slow reply. If that server also times out, both servers now have open circuits. |
 | Three or more servers, some responsive | Selection skips failed servers between recovery trials. The first responsive server on the active route keeps traffic. | The client receives that server’s reply. Only recovery trials revisit failed servers while a healthy route remains available. |
-| Two or more servers, all unhealthy | Each new session tries due recovery trials, then any remaining servers as a last resort. Selection stops at the first connection. | The proxy forwards the final upstream `ERROR`. Without a reply, it sends a local `ERROR`. A session can fail before every server receives a packet. |
+| Two or more servers, all unhealthy | Each new session considers due recovery trials and remaining last-resort candidates, respecting active trials, endpoint backoff, and request exclusions. | The proxy forwards the final eligible upstream `ERROR`. Without a reply, it sends a local `ERROR`. A session can fail before every server receives a packet. |
 
-For example, the configuration lists A, B, then C. A returns `ERROR`, B accepts the request but times out, and C is healthy. Assume that no recovery trial is due yet. With deferred failover, the first session receives A’s `ERROR`, the second receives a local `ERROR` after B’s timeout, and the third uses C. With ordered safe retry, the first session retries on B after A’s `ERROR` and stops at B’s timeout. The next session uses C.
+For example, the configuration lists A, B, then C. A returns `ERROR`, B accepts the request but times out, and C is healthy. Assume that no recovery trial is due yet. With deferred failover, each session receives A's `ERROR`; that reply alone does not move the preference to B. With ordered safe retry, the first session tries B after A's `ERROR` and stops at B's timeout because delivery is uncertain. A later session can try A again, receive its valid `ERROR`, skip B while its operation circuit is on hold, and complete on C. That completed result makes C preferred for the operation.
 
 In both cases, new sessions stay on C between recovery trials. If A’s recovery interval expires during B’s timeout, A can receive a trial before C serves its first request.
 

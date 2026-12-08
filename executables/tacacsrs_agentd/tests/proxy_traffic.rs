@@ -1222,11 +1222,12 @@ async fn sigterm_during_slow_traffic_stops_promptly_without_hung_clients() {
 }
 
 // The regression tests below cover problems that the scenarios above found.
-// They use the default 30-second recovery interval, as production does.
+// They cover reusable connections and bounded reconnect backoff.
 
-/// Checks that a request immediately after one fault succeeds on one server.
+/// Checks that one fault leaves the only server reusable or recoverable after backoff.
 async fn assert_single_fault_is_contained(fault: Fault, kind: Kind) {
     let upstream = Upstream::start(SingleConnect::Accept).await;
+    let cold_failure = fault == Fault::Close;
     let daemon = Daemon::start(
         upstream.address(),
         Options {
@@ -1235,6 +1236,7 @@ async fn assert_single_fault_is_contained(fault: Fault, kind: Kind) {
                 "authentication": { "request-timeout-seconds": 2 },
                 "authorization": { "request-timeout-seconds": 2 },
                 "accounting": { "request-timeout-seconds": 2 },
+                "failover-recovery-interval-seconds": if cold_failure { 1 } else { 30 },
             }),
             ..Options::default()
         },
@@ -1243,6 +1245,10 @@ async fn assert_single_fault_is_contained(fault: Fault, kind: Kind) {
     upstream.set_plan(once(kind, fault));
     let first = single_request(daemon.port, kind, &format!("{USER_PREFIX}first")).await;
     assert!(!succeeded(&first), "the fault was not injected: {first:?}");
+    if cold_failure {
+        assert!(!succeeded(&single_request(daemon.port, kind, "during-reconnect-backoff").await));
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
     let user = format!("{USER_PREFIX}second");
     let second = single_request(daemon.port, kind, &user).await;
     assert!(
@@ -1258,7 +1264,7 @@ async fn upstream_error_reply_does_not_disable_the_only_server() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn upstream_connection_close_does_not_disable_the_only_server() {
+async fn upstream_connection_close_recovers_after_shared_backoff() {
     assert_single_fault_is_contained(Fault::Close, Kind::Authentication).await;
 }
 
