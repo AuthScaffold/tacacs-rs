@@ -53,7 +53,10 @@ async fn peer_close_with_an_active_session_remains_an_error() {
     let (reader, writer) = tokio::io::split(client);
     connection.run_with_halves(reader, writer);
     drop(peer);
-    assert!(session.receive_packet().await.is_err());
+    assert!(session
+        .round_trip(request(session.session_id()))
+        .await
+        .is_err());
     assert!(connection
         .close_and_join(crate::RequestDeadline::after(Duration::from_secs(1)).unwrap())
         .await
@@ -179,7 +182,10 @@ async fn forced_close_joins_driver_and_wakes_active_session() {
         .close_and_join(crate::RequestDeadline::after(Duration::from_secs(1)).unwrap())
         .await
         .unwrap();
-    assert!(session.receive_packet().await.is_err());
+    assert!(session
+        .round_trip(request(session.session_id()))
+        .await
+        .is_err());
     assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
 }
 
@@ -221,14 +227,9 @@ async fn retirement_waits_for_active_session_then_closes_transport() {
 }
 
 #[tokio::test]
-async fn cancelled_fixed_exchange_releases_route_and_allows_retirement() {
+async fn cancelled_exchange_releases_route_and_allows_retirement() {
     let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
-    let session = connection
-        .create_fixed_session(ExpectedResponseHeader::fixed(
-            TacacsType::TacPlusAuthorisation,
-            TacacsMinorVersion::TacacsPlusMinorVerDefault,
-        ))
-        .unwrap();
+    let session = connection.create_session().unwrap();
     let session_id = session.session_id();
     let mut outbound = connection.session_manager.take_receiver().unwrap();
     {
@@ -240,40 +241,13 @@ async fn cancelled_fixed_exchange_releases_route_and_allows_retirement() {
     assert!(matches!(
         connection
             .session_manager
-            .send_message_to_session(reply(session_id))
-            .await,
+            .send_message_to_session(reply(session_id)),
         Err(PacketDispatchError::UnknownSession(_)),
     ));
     connection.disable_new_sessions();
     tokio::time::timeout(Duration::from_secs(1), connection.session_manager.wait_for_close())
         .await
         .expect("a canceled exchange must not prevent retirement");
-}
-
-#[tokio::test]
-async fn routes_out_of_order_replies_by_session_id() {
-    let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
-    let first = connection.create_session().unwrap();
-    let second = connection.create_session().unwrap();
-
-    connection
-        .session_manager
-        .send_message_to_session(reply(second.session_id()))
-        .await
-        .unwrap();
-    connection
-        .session_manager
-        .send_message_to_session(reply(first.session_id()))
-        .await
-        .unwrap();
-
-    let first_reply = first.receive_packet().await.unwrap();
-    let second_reply = second.receive_packet().await.unwrap();
-    assert_eq!(first_reply.header().session_id, first.session_id());
-    assert_eq!(second_reply.header().session_id, second.session_id());
-
-    first.complete();
-    second.complete();
 }
 
 #[tokio::test]
@@ -286,8 +260,7 @@ async fn completed_session_rejects_late_reply() {
 
     let result = connection
         .session_manager
-        .send_message_to_session(reply(session_id))
-        .await;
+        .send_message_to_session(reply(session_id));
     assert!(result.is_err());
 }
 
@@ -304,7 +277,9 @@ async fn unsolicited_reply_flood_is_discarded_without_stalling_other_sessions() 
     let idle_id = idle.session_id();
     let active_id = active.session_id();
 
-    active.send_packet(request(active_id)).await.unwrap();
+    let active_exchange = active.round_trip(request(active_id));
+    tokio::pin!(active_exchange);
+    assert!(futures::poll!(&mut active_exchange).is_pending());
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(1), packet_reader.read_packet(&mut peer))
             .await
@@ -312,19 +287,21 @@ async fn unsolicited_reply_flood_is_discarded_without_stalling_other_sessions() 
         PacketReadResult::Success(_)
     ));
 
-    // Twice the session queue capacity: unsolicited replies must not block
-    // the read loop or reach the idle session.
-    for _ in 0..64 {
+    // More replies than the connection queue holds: unsolicited replies must
+    // not block the read loop or reach the idle session.
+    for _ in 0..128 {
         peer.write_all(&reply(idle_id).to_bytes()).await.unwrap();
     }
     peer.write_all(&reply(active_id).to_bytes()).await.unwrap();
-    let active_reply = tokio::time::timeout(Duration::from_secs(1), active.receive_packet())
+    let active_reply = tokio::time::timeout(Duration::from_secs(1), active_exchange)
         .await
         .expect("an unsolicited flood must not stall another session")
         .unwrap();
     assert_eq!(active_reply.header().session_id, active_id);
 
-    idle.send_packet(request(idle_id)).await.unwrap();
+    let idle_exchange = idle.round_trip(request(idle_id));
+    tokio::pin!(idle_exchange);
+    assert!(futures::poll!(&mut idle_exchange).is_pending());
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(1), packet_reader.read_packet(&mut peer))
             .await
@@ -332,14 +309,11 @@ async fn unsolicited_reply_flood_is_discarded_without_stalling_other_sessions() 
         PacketReadResult::Success(_)
     ));
     peer.write_all(&reply(idle_id).to_bytes()).await.unwrap();
-    let idle_reply = tokio::time::timeout(Duration::from_secs(1), idle.receive_packet())
+    let idle_reply = tokio::time::timeout(Duration::from_secs(1), idle_exchange)
         .await
         .expect("the idle session must stay open after discarded replies")
         .unwrap();
     assert_eq!(idle_reply.header().session_id, idle_id);
-    assert!(tokio::time::timeout(Duration::from_millis(25), idle.receive_packet())
-        .await
-        .is_err());
     assert!(connection.can_create_sessions());
 
     idle.complete();
@@ -347,20 +321,20 @@ async fn unsolicited_reply_flood_is_discarded_without_stalling_other_sessions() 
 }
 
 #[tokio::test]
-async fn routes_out_of_order_fixed_replies_by_session_id() {
+async fn routes_out_of_order_replies_by_session_id() {
     let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
     let first = connection.create_session().unwrap();
     let second = connection.create_session().unwrap();
     let first_receiver = connection
         .session_manager
-        .prepare_fixed_response(
+        .arm_reply(
             first.session_id(),
             ExpectedResponseHeader::for_request(&request(first.session_id())),
         )
         .unwrap();
     let second_receiver = connection
         .session_manager
-        .prepare_fixed_response(
+        .arm_reply(
             second.session_id(),
             ExpectedResponseHeader::for_request(&request(second.session_id())),
         )
@@ -369,12 +343,10 @@ async fn routes_out_of_order_fixed_replies_by_session_id() {
     connection
         .session_manager
         .send_message_to_session(reply(second.session_id()))
-        .await
         .unwrap();
     connection
         .session_manager
         .send_message_to_session(reply(first.session_id()))
-        .await
         .unwrap();
 
     let first_reply = first_receiver.await.unwrap().unwrap();
@@ -387,12 +359,12 @@ async fn routes_out_of_order_fixed_replies_by_session_id() {
 }
 
 #[tokio::test]
-async fn rejects_invalid_fixed_response_metadata() {
+async fn rejects_invalid_reply_metadata() {
     let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
     let session = connection.create_session().unwrap();
     let receiver = connection
         .session_manager
-        .prepare_fixed_response(
+        .arm_reply(
             session.session_id(),
             ExpectedResponseHeader::for_request(&request(session.session_id())),
         )
@@ -401,8 +373,7 @@ async fn rejects_invalid_fixed_response_metadata() {
 
     let dispatch = connection
         .session_manager
-        .send_message_to_session(invalid_reply)
-        .await;
+        .send_message_to_session(invalid_reply);
     assert!(matches!(dispatch, Err(PacketDispatchError::ProtocolViolation { .. })));
     assert!(receiver.await.unwrap().is_err());
 
@@ -411,12 +382,7 @@ async fn rejects_invalid_fixed_response_metadata() {
 
 async fn fixed_channel_error(response: impl FnOnce(&Packet) -> Vec<u8>) -> anyhow::Error {
     let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
-    let session = connection
-        .create_fixed_session(ExpectedResponseHeader::fixed(
-            TacacsType::TacPlusAuthorisation,
-            TacacsMinorVersion::TacacsPlusMinorVerDefault,
-        ))
-        .unwrap();
+    let session = connection.create_session().unwrap();
     let session_id = session.session_id();
     let (client, mut peer) = tokio::io::duplex(256);
     let (reader, writer) = tokio::io::split(client);
@@ -452,18 +418,8 @@ async fn two_fixed_channel_errors(
     response: impl FnOnce(u32, u32) -> Vec<u8>,
 ) -> (anyhow::Error, anyhow::Error) {
     let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
-    let first = connection
-        .create_fixed_session(ExpectedResponseHeader::fixed(
-            TacacsType::TacPlusAuthorisation,
-            TacacsMinorVersion::TacacsPlusMinorVerDefault,
-        ))
-        .unwrap();
-    let second = connection
-        .create_fixed_session(ExpectedResponseHeader::fixed(
-            TacacsType::TacPlusAuthorisation,
-            TacacsMinorVersion::TacacsPlusMinorVerDefault,
-        ))
-        .unwrap();
+    let first = connection.create_session().unwrap();
+    let second = connection.create_session().unwrap();
     let first_id = first.session_id();
     let second_id = second.session_id();
     let (client, mut peer) = tokio::io::duplex(512);
@@ -531,12 +487,7 @@ async fn later_cleartext_response_closes_keyed_connection_and_wakes_pending_sess
     connection.run_with_halves(reader, writer);
     let packet_reader = PacketReader::new(Some(tacacsrs_secrets::SecretBytes::new(key.to_vec())));
 
-    let initial = connection
-        .create_fixed_session(ExpectedResponseHeader::fixed(
-            TacacsType::TacPlusAuthorisation,
-            TacacsMinorVersion::TacacsPlusMinorVerDefault,
-        ))
-        .unwrap();
+    let initial = connection.create_session().unwrap();
     let initial_id = initial.session_id();
     let initial_task = tokio::spawn(async move { initial.round_trip(request(initial_id)).await });
     assert!(matches!(
@@ -554,18 +505,8 @@ async fn later_cleartext_response_closes_keyed_connection_and_wakes_pending_sess
         .unwrap()
         .unwrap();
 
-    let first = connection
-        .create_fixed_session(ExpectedResponseHeader::fixed(
-            TacacsType::TacPlusAuthorisation,
-            TacacsMinorVersion::TacacsPlusMinorVerDefault,
-        ))
-        .unwrap();
-    let second = connection
-        .create_fixed_session(ExpectedResponseHeader::fixed(
-            TacacsType::TacPlusAuthorisation,
-            TacacsMinorVersion::TacacsPlusMinorVerDefault,
-        ))
-        .unwrap();
+    let first = connection.create_session().unwrap();
+    let second = connection.create_session().unwrap();
     let first_id = first.session_id();
     let second_id = second.session_id();
     let first_task = tokio::spawn(async move { first.round_trip(request(first_id)).await });
@@ -645,18 +586,8 @@ async fn raw_unrouteable_header_failure_marks_all_pending_waiters_as_protocol() 
 #[tokio::test]
 async fn routable_header_violation_does_not_relabel_collateral_waiters() {
     let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
-    let first = connection
-        .create_fixed_session(ExpectedResponseHeader::fixed(
-            TacacsType::TacPlusAuthorisation,
-            TacacsMinorVersion::TacacsPlusMinorVerDefault,
-        ))
-        .unwrap();
-    let second = connection
-        .create_fixed_session(ExpectedResponseHeader::fixed(
-            TacacsType::TacPlusAuthorisation,
-            TacacsMinorVersion::TacacsPlusMinorVerDefault,
-        ))
-        .unwrap();
+    let first = connection.create_session().unwrap();
+    let second = connection.create_session().unwrap();
     let first_id = first.session_id();
     let second_id = second.session_id();
     let (client, mut peer) = tokio::io::duplex(512);
@@ -694,7 +625,7 @@ async fn later_unset_flag_does_not_close_confirmed_connection() {
     let session = connection.create_session().unwrap();
     let receiver = connection
         .session_manager
-        .prepare_fixed_response(
+        .arm_reply(
             session.session_id(),
             ExpectedResponseHeader::for_request(&request(session.session_id())),
         )
@@ -706,7 +637,6 @@ async fn later_unset_flag_does_not_close_confirmed_connection() {
     connection
         .session_manager
         .send_message_to_session(reply(session.session_id()))
-        .await
         .unwrap();
     receiver.await.unwrap().unwrap();
 
@@ -748,13 +678,11 @@ async fn conversation_enforces_multi_round_sequence_progression() {
     connection
         .session_manager
         .send_message_to_session(conversation_packet(session_id, 2))
-        .await
         .unwrap();
     tokio::task::yield_now().await;
     connection
         .session_manager
         .send_message_to_session(conversation_packet(session_id, 4))
-        .await
         .unwrap();
 
     let (first, second) = conversation_task.await.unwrap();
@@ -763,8 +691,7 @@ async fn conversation_enforces_multi_round_sequence_progression() {
     assert!(matches!(
         connection
             .session_manager
-            .send_message_to_session(conversation_packet(session_id, 6))
-            .await,
+            .send_message_to_session(conversation_packet(session_id, 6)),
         Err(PacketDispatchError::UnknownSession(id)) if id == session_id
     ));
 }
@@ -782,19 +709,20 @@ async fn invalid_conversation_reply_completes_session() {
             .await
     });
     tokio::task::yield_now().await;
-    connection
-        .session_manager
-        .send_message_to_session(conversation_packet(session_id, 4))
-        .await
-        .unwrap();
+    assert!(matches!(
+        connection
+            .session_manager
+            .send_message_to_session(conversation_packet(session_id, 4)),
+        Err(PacketDispatchError::ProtocolViolation { .. })
+    ));
 
-    assert!(conversation_task.await.unwrap().is_err());
+    let error = conversation_task.await.unwrap().unwrap_err();
+    assert!(error.is::<ProtocolFailure>(), "unexpected error: {error:#}");
     tokio::task::yield_now().await;
     assert!(matches!(
         connection
             .session_manager
-            .send_message_to_session(conversation_packet(session_id, 2))
-            .await,
+            .send_message_to_session(conversation_packet(session_id, 2)),
         Err(PacketDispatchError::UnknownSession(id)) if id == session_id
     ));
 }
@@ -802,74 +730,43 @@ async fn invalid_conversation_reply_completes_session() {
 #[tokio::test]
 #[ignore = "manual multiplexed routing baseline"]
 async fn shared_session_routing_burst_baseline() {
-    const EXCHANGE_COUNT: u32 = 512;
+    const EXCHANGE_COUNT: usize = 512;
 
     let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
+    let mut outbound = connection.session_manager.take_receiver().unwrap();
+    let manager = Arc::clone(&connection.session_manager);
+    let responder = tokio::spawn(async move {
+        let mut requests = Vec::with_capacity(EXCHANGE_COUNT);
+        while requests.len() < EXCHANGE_COUNT {
+            requests.push(outbound.recv().await.unwrap());
+        }
+        for request in requests.iter().rev() {
+            manager
+                .send_message_to_session(reply(request.header().session_id))
+                .unwrap();
+        }
+    });
     let started = Instant::now();
-    let mut sessions = Vec::with_capacity(usize::try_from(EXCHANGE_COUNT).unwrap());
+    let sessions: Vec<_> = (0..EXCHANGE_COUNT)
+        .map(|_| connection.create_session().unwrap())
+        .collect();
 
-    for _ in 0..EXCHANGE_COUNT {
-        sessions.push(connection.create_session().unwrap());
-    }
-    for session in sessions.iter().rev() {
-        connection
-            .session_manager
-            .send_message_to_session(reply(session.session_id()))
-            .await
-            .unwrap();
-    }
-    for session in sessions {
-        session.receive_packet().await.unwrap();
-        session.complete();
-    }
+    futures::future::join_all(
+        sessions
+            .iter()
+            .map(|session| session.round_trip(request(session.session_id()))),
+    )
+    .await
+    .into_iter()
+    .for_each(|result| {
+        result.unwrap();
+    });
+    responder.await.unwrap();
+    drop(sessions);
 
     let elapsed = started.elapsed();
     eprintln!(
         "shared routing baseline: {EXCHANGE_COUNT} exchanges in {elapsed:?} ({:.0} exchanges/s)",
-        f64::from(EXCHANGE_COUNT) / elapsed.as_secs_f64(),
+        f64::from(u32::try_from(EXCHANGE_COUNT).unwrap()) / elapsed.as_secs_f64(),
     );
-}
-
-#[tokio::test]
-#[ignore = "manual direct fixed routing baseline"]
-async fn direct_fixed_routing_burst_baseline() {
-    const EXCHANGE_COUNT: u32 = 512;
-
-    let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
-    let mut outbound = connection.session_manager.take_receiver().unwrap();
-    let drain_task = tokio::spawn(async move { while outbound.recv().await.is_some() {} });
-    let started = Instant::now();
-    let mut sessions = Vec::with_capacity(usize::try_from(EXCHANGE_COUNT).unwrap());
-
-    for _ in 0..EXCHANGE_COUNT {
-        sessions.push(
-            connection
-                .create_fixed_session(ExpectedResponseHeader::fixed(
-                    TacacsType::TacPlusAuthorisation,
-                    TacacsMinorVersion::TacacsPlusMinorVerDefault,
-                ))
-                .unwrap(),
-        );
-    }
-    for session in sessions.iter().rev() {
-        connection
-            .session_manager
-            .send_message_to_session(reply(session.session_id()))
-            .await
-            .unwrap();
-    }
-    for session in sessions {
-        session
-            .round_trip(request(session.session_id()))
-            .await
-            .unwrap();
-        session.complete();
-    }
-
-    let elapsed = started.elapsed();
-    eprintln!(
-        "direct fixed routing baseline: {EXCHANGE_COUNT} exchanges in {elapsed:?} ({:.0} exchanges/s)",
-        f64::from(EXCHANGE_COUNT) / elapsed.as_secs_f64(),
-    );
-    drain_task.abort();
 }

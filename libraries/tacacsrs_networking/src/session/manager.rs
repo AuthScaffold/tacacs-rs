@@ -11,7 +11,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use crate::exchange_error::{copy_protocol_failure, protocol_failure};
 use crate::single_connect::SingleConnectionState;
 
-use super::{DuplexChannel, ReservedSessionId, SessionIdAllocator, SharedFixedSession, SharedSession};
+use super::{ReservedSessionId, SessionIdAllocator, SharedSession};
 
 /// Outbound packet queue depth for one multiplexed connection.
 ///
@@ -19,87 +19,54 @@ use super::{DuplexChannel, ReservedSessionId, SessionIdAllocator, SharedFixedSes
 /// queue reflects real admission pressure instead of an unrelated bound.
 const CONNECTION_QUEUE_CAPACITY: usize = 64;
 
-/// Inbound packet queue depth for one session.
-///
-/// Dispatch admits only a reply to an outstanding request, so a lock-step
-/// session holds at most one queued reply. The read loop never waits for this
-/// queue: a full queue closes the session instead of stalling the connection.
-const SESSION_QUEUE_CAPACITY: usize = 32;
+/// The reply side of one outstanding request.
+type ReplySender = oneshot::Sender<anyhow::Result<Packet>>;
+
+/// The receiving side of one armed reply slot.
+pub(crate) type ReplyReceiver = oneshot::Receiver<anyhow::Result<Packet>>;
 
 #[derive(Debug)]
-struct ActiveSessionEntry {
-    route: ActiveSessionRoute,
+struct SessionRoute {
+    /// The slot for the reply to the one outstanding request, if any.
+    pending: Option<PendingReply>,
+    /// Whether the session has received at least one reply.
+    answered: bool,
     _reservation: ReservedSessionId,
 }
 
-#[derive(Debug)]
-enum ActiveSessionRoute {
-    Conversation {
-        sender: mpsc::Sender<Packet>,
-        expected_reply: Option<ExpectedResponseHeader>,
-        completed_round_trip: bool,
-    },
-    Fixed {
-        sender: Option<oneshot::Sender<anyhow::Result<Packet>>>,
-        expected: ExpectedResponseHeader,
-    },
-}
-
-pub(crate) enum PreparedDispatch {
-    Conversation {
-        session_id: u32,
-        sender: mpsc::Sender<Packet>,
-        packet: Packet,
-    },
-    Fixed {
-        sender: oneshot::Sender<anyhow::Result<Packet>>,
-        packet: Packet,
-    },
-}
-
-impl PreparedDispatch {
-    /// Hands the packet to its session without waiting.
-    ///
-    /// The connection read loop serves every session on the connection, so
-    /// one session that stops reading must not block the others.
-    pub(crate) fn deliver(self, manager: &SessionManager) -> Result<(), PacketDispatchError> {
-        match self {
-            Self::Conversation {
-                session_id,
-                sender,
-                packet,
-            } => {
-                let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
-                log::trace!(
-                    target: "tacacsrs_networking::session::manager::send_message_to_session",
-                    "Found channel for correlation {correlation}. Sending packet to the session"
-                );
-
-                match sender.try_send(packet) {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        manager.remove_session(session_id);
-
-                        log::warn!(
-                            target: "tacacsrs_networking::session::manager::send_message_to_session",
-                            "Failed to send packet to channel for correlation {correlation}: {e}"
-                        );
-
-                        Err(PacketDispatchError::SessionClosed(session_id))
-                    }
-                }
-            }
-            Self::Fixed { sender, packet } => {
-                let session_id = packet.header().session_id;
-                sender
-                    .send(Ok(packet))
-                    .map_err(|_| PacketDispatchError::SessionClosed(session_id))
-            }
-        }
+impl SessionRoute {
+    const fn is_idle(&self) -> bool {
+        self.pending.is_none() && self.answered
     }
 }
 
-/// Header metadata a fixed exchange requires from its single reply.
+#[derive(Debug)]
+struct PendingReply {
+    expected: ExpectedResponseHeader,
+    reply: ReplySender,
+}
+
+/// A validated reply that the read loop hands to its waiting request.
+pub(crate) struct PreparedDispatch {
+    reply: ReplySender,
+    packet: Packet,
+}
+
+impl PreparedDispatch {
+    /// Hands the packet to its waiting request without blocking.
+    ///
+    /// # Errors
+    /// Returns [`PacketDispatchError::SessionClosed`] when the request stopped
+    /// waiting, for example after its caller cancelled it.
+    pub(crate) fn deliver(self) -> Result<(), PacketDispatchError> {
+        let session_id = self.packet.header().session_id;
+        self.reply
+            .send(Ok(self.packet))
+            .map_err(|_| PacketDispatchError::SessionClosed(session_id))
+    }
+}
+
+/// Header metadata that the reply to one request must carry.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExpectedResponseHeader {
     major_version: TacacsMajorVersion,
@@ -109,15 +76,6 @@ pub(crate) struct ExpectedResponseHeader {
 }
 
 impl ExpectedResponseHeader {
-    pub(crate) const fn fixed(tacacs_type: TacacsType, minor_version: TacacsMinorVersion) -> Self {
-        Self {
-            major_version: TacacsMajorVersion::TacacsPlusMajor1,
-            minor_version,
-            tacacs_type,
-            seq_no: 2,
-        }
-    }
-
     pub(crate) fn for_request(packet: &Packet) -> Self {
         let header = packet.header();
         Self {
@@ -157,7 +115,7 @@ impl ExpectedResponseHeader {
 pub(crate) enum PacketDispatchError {
     UnknownSession(u32),
     SessionClosed(u32),
-    /// A conversation reply arrived while the session had no outstanding request.
+    /// A reply arrived while the session had no outstanding request.
     Unsolicited(u32),
     ProtocolViolation {
         session_id: u32,
@@ -193,8 +151,8 @@ impl Error for PacketDispatchError {}
 
 #[derive(Debug)]
 pub(crate) struct SessionManager {
-    duplex_channels: Mutex<HashMap<u32, ActiveSessionEntry>>,
-    sender: tokio::sync::mpsc::Sender<Packet>,
+    routes: Mutex<HashMap<u32, SessionRoute>>,
+    outbound: mpsc::Sender<Packet>,
     receiver: Mutex<Option<tokio::sync::mpsc::Receiver<Packet>>>,
     session_id_allocator: Arc<SessionIdAllocator>,
 
@@ -233,11 +191,11 @@ impl SessionManager {
         initial_state: SingleConnectionState,
         publication: Option<crate::single_connect::FirstReplyPublication>,
     ) -> Self {
-        let (sender, receiver) = mpsc::channel::<Packet>(CONNECTION_QUEUE_CAPACITY);
+        let (outbound, receiver) = mpsc::channel::<Packet>(CONNECTION_QUEUE_CAPACITY);
 
         Self {
-            duplex_channels: HashMap::new().into(),
-            sender,
+            routes: HashMap::new().into(),
+            outbound,
             receiver: Some(receiver).into(),
             session_id_allocator: SessionIdAllocator::new(),
             can_accept_new_sessions: AtomicBool::new(true),
@@ -254,10 +212,8 @@ impl SessionManager {
             .take()
     }
 
-    fn routes(&self) -> std::sync::MutexGuard<'_, HashMap<u32, ActiveSessionEntry>> {
-        self.duplex_channels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn routes(&self) -> std::sync::MutexGuard<'_, HashMap<u32, SessionRoute>> {
+        self.routes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn connection_state(&self) -> std::sync::MutexGuard<'_, SingleConnectionState> {
@@ -277,14 +233,7 @@ impl SessionManager {
     /// Retires an idle connection without racing new session creation.
     pub(crate) fn retire_if_idle(&self) -> bool {
         let mut routes = self.routes();
-        let all_idle = routes.values().all(|entry| match &entry.route {
-            ActiveSessionRoute::Conversation {
-                expected_reply,
-                completed_round_trip,
-                ..
-            } => expected_reply.is_none() && *completed_round_trip,
-            ActiveSessionRoute::Fixed { sender, .. } => sender.is_none(),
-        });
+        let all_idle = routes.values().all(SessionRoute::is_idle);
         if !all_idle {
             return false;
         }
@@ -294,73 +243,46 @@ impl SessionManager {
         true
     }
 
-    fn create_channel(
-        &self,
-        routes: &mut HashMap<u32, ActiveSessionEntry>,
-    ) -> (DuplexChannel, u32) {
-        let reserved_session_id = self.session_id_allocator.reserve_generated();
-        let session_id = reserved_session_id.get();
-
-        // Create the channels after validation.
-        let (session_sender, session_receiver) = mpsc::channel::<Packet>(SESSION_QUEUE_CAPACITY);
-        let duplex_channel = DuplexChannel::new(session_receiver, self.sender.clone());
-
-        // Insert the new session.
+    fn insert_route(&self, routes: &mut HashMap<u32, SessionRoute>) -> u32 {
+        let reservation = self.session_id_allocator.reserve_generated();
+        let session_id = reservation.get();
         routes.insert(
             session_id,
-            ActiveSessionEntry {
-                route: ActiveSessionRoute::Conversation {
-                    sender: session_sender,
-                    expected_reply: None,
-                    completed_round_trip: false,
-                },
-                _reservation: reserved_session_id,
+            SessionRoute {
+                pending: None,
+                answered: false,
+                _reservation: reservation,
             },
         );
-
-        (duplex_channel, session_id)
+        session_id
     }
 
-    pub(crate) fn expect_conversation_reply(
+    /// Arms the reply slot for the next request of one session.
+    ///
+    /// A session has at most one outstanding request, so a session holds at
+    /// most one slot. A slot whose waiter was cancelled can be replaced.
+    ///
+    /// # Errors
+    /// Returns an error if the session has no route or already waits for a reply.
+    pub(crate) fn arm_reply(
         &self,
         session_id: u32,
         expected: ExpectedResponseHeader,
-    ) {
+    ) -> anyhow::Result<ReplyReceiver> {
         let mut routes = self.routes();
-        if let Some(ActiveSessionEntry {
-            route: ActiveSessionRoute::Conversation { expected_reply, .. },
-            ..
-        }) = routes.get_mut(&session_id)
-        {
-            *expected_reply = Some(expected);
-        }
-    }
-
-    /// Replaces a conversation inbox with a one-shot fixed response route.
-    #[cfg(test)]
-    pub(crate) fn prepare_fixed_response(
-        &self,
-        session_id: u32,
-        expected: ExpectedResponseHeader,
-    ) -> anyhow::Result<oneshot::Receiver<anyhow::Result<Packet>>> {
-        let (sender, receiver) = oneshot::channel();
-        let mut routes = self.routes();
-        let entry = routes
+        let route = routes
             .get_mut(&session_id)
             .ok_or_else(|| anyhow::anyhow!("no route for TACACS+ session {session_id:#x}"))?;
-
-        match entry.route {
-            ActiveSessionRoute::Conversation { .. } => {
-                entry.route = ActiveSessionRoute::Fixed {
-                    sender: Some(sender),
-                    expected,
-                };
-                Ok(receiver)
-            }
-            ActiveSessionRoute::Fixed { .. } => {
-                anyhow::bail!("TACACS+ session {session_id:#x} already awaits a fixed response")
-            }
+        if route
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !pending.reply.is_closed())
+        {
+            anyhow::bail!("TACACS+ session {session_id:#x} already waits for a reply");
         }
+        let (reply, receiver) = oneshot::channel();
+        route.pending = Some(PendingReply { expected, reply });
+        Ok(receiver)
     }
 
     pub(crate) fn can_create_sessions(&self) -> bool {
@@ -471,8 +393,7 @@ impl SessionManager {
         // Check session creation and start negotiation in one atomic operation.
         let mut routes = self.routes();
         self.try_begin_session()?;
-
-        let (duplex_channel, session_id) = self.create_channel(&mut routes);
+        let session_id = self.insert_route(&mut routes);
         drop(routes);
 
         let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
@@ -481,41 +402,12 @@ impl SessionManager {
             "Created session with correlation {correlation}"
         );
 
-        Ok(SharedSession::new_with_manager(session_id, duplex_channel, Some(Arc::clone(self))))
-    }
-
-    /// Creates a fixed one-shot route without allocating a per-session mpsc channel.
-    pub(crate) fn create_fixed_session(
-        self: &Arc<Self>,
-        expected: ExpectedResponseHeader,
-    ) -> anyhow::Result<SharedFixedSession> {
-        let mut routes = self.routes();
-        self.try_begin_session()?;
-        let reservation = self.session_id_allocator.reserve_generated();
-        let session_id = reservation.get();
-        let (response_sender, response_receiver) = oneshot::channel();
-        routes.insert(
-            session_id,
-            ActiveSessionEntry {
-                route: ActiveSessionRoute::Fixed {
-                    sender: Some(response_sender),
-                    expected,
-                },
-                _reservation: reservation,
-            },
-        );
-        drop(routes);
-        Ok(SharedFixedSession::new(
-            session_id,
-            self.sender.clone(),
-            response_receiver,
-            Arc::clone(self),
-        ))
+        Ok(SharedSession::new(session_id, self.outbound.clone(), Arc::clone(self)))
     }
 
     pub(crate) fn remove_session(&self, session_id: u32) {
-        let mut duplex_channels = self.routes();
-        if duplex_channels.remove(&session_id).is_some() {
+        let mut routes = self.routes();
+        if routes.remove(&session_id).is_some() {
             let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
             log::trace!(
                 target: "tacacsrs_networking::session::manager::remove_session",
@@ -525,18 +417,18 @@ impl SessionManager {
             // Check whether to signal connection closure. Hold the registry lock
             // during this check. This prevents creation of a session between the
             // empty-registry check and the close signal.
-            if duplex_channels.is_empty() {
+            if routes.is_empty() {
                 let state = *self.connection_state();
                 if state == SingleConnectionState::Negotiating {
                     self.can_accept_new_sessions.store(false, Ordering::Release);
-                    drop(duplex_channels);
+                    drop(routes);
                     drop(self.take_publication());
                     self.close_notify.notify_waiters();
                     return;
                 }
                 let should_close = !self.can_accept_new_sessions.load(Ordering::Acquire)
                     || state == SingleConnectionState::NotSupported;
-                drop(duplex_channels);
+                drop(routes);
 
                 if should_close {
                     log::info!(
@@ -579,27 +471,28 @@ impl SessionManager {
 
     /// Closes all sessions by clearing the session registry.
     ///
-    /// Waiting session receivers get `None` and can stop.
+    /// Waiting requests get an error and can stop.
     pub(crate) fn close_all_sessions(&self) {
         self.close_all_sessions_with_error(None);
     }
 
+    /// Closes all sessions and labels waiting requests with a protocol failure.
+    ///
+    /// Only a connection-wide protocol failure reaches the waiting requests.
+    /// Other errors close the reply slots without a value, so a collateral
+    /// request is not reported as the cause of the failure.
     pub(crate) fn close_all_sessions_with_error(&self, error: Option<&anyhow::Error>) {
-        let mut duplex_channels = self.routes();
-        let session_count = duplex_channels.len();
-        if let Some(error) = error {
-            for entry in duplex_channels.values_mut() {
-                if let ActiveSessionRoute::Fixed { sender, .. } = &mut entry.route {
-                    if let (Some(protocol_error), Some(sender)) =
-                        (copy_protocol_failure(error), sender.take())
-                    {
-                        let _ = sender.send(Err(protocol_error));
-                    }
-                }
+        let mut routes = self.routes();
+        let session_count = routes.len();
+        for route in routes.values_mut() {
+            if let (Some(pending), Some(protocol_error)) =
+                (route.pending.take(), error.and_then(copy_protocol_failure))
+            {
+                let _ = pending.reply.send(Err(protocol_error));
             }
         }
-        duplex_channels.clear();
-        drop(duplex_channels);
+        routes.clear();
+        drop(routes);
 
         log::info!(
             target: "tacacsrs_networking::session::manager::close_all_sessions",
@@ -607,123 +500,75 @@ impl SessionManager {
         );
     }
 
-    pub(crate) fn reject_fixed_response(
+    /// Fails the waiting request of one session and removes its route.
+    ///
+    /// The read loop calls this function when a reply for a known session
+    /// cannot be framed, before the loop ends the connection.
+    pub(crate) fn reject_response(
         &self,
         session_id: u32,
         error: anyhow::Error,
     ) -> PacketDispatchError {
         let message = format!("{error:#}");
-        let sender = {
-            let mut routes = self.routes();
-            match routes.get_mut(&session_id) {
-                Some(ActiveSessionEntry {
-                    route: ActiveSessionRoute::Fixed { sender, .. },
-                    ..
-                }) => sender.take(),
-                Some(ActiveSessionEntry {
-                    route: ActiveSessionRoute::Conversation { .. },
-                    ..
-                }) => {
-                    routes.remove(&session_id);
-                    return PacketDispatchError::ProtocolViolation {
-                        session_id,
-                        message,
-                    };
-                }
-                None => return PacketDispatchError::UnknownSession(session_id),
-            }
+        let Some(route) = self.routes().remove(&session_id) else {
+            return PacketDispatchError::UnknownSession(session_id);
         };
-
-        match sender {
-            Some(sender) => {
-                let _ = sender.send(Err(error));
-                PacketDispatchError::ProtocolViolation {
-                    session_id,
-                    message,
-                }
-            }
-            None => PacketDispatchError::SessionClosed(session_id),
+        if let Some(pending) = route.pending {
+            let _ = pending.reply.send(Err(error));
+        }
+        PacketDispatchError::ProtocolViolation {
+            session_id,
+            message,
         }
     }
 
+    /// Matches a reply to its waiting request and validates its header.
+    ///
+    /// The routes lock is released before the caller delivers the reply.
+    ///
+    /// # Errors
+    /// Returns an error when the session is unknown, has no outstanding
+    /// request, or the reply header does not match the request.
     pub(crate) fn prepare_dispatch(
         &self,
         packet: Packet,
     ) -> Result<PreparedDispatch, PacketDispatchError> {
-        self.prepare_dispatch_inner(packet, true)
-    }
-
-    fn prepare_dispatch_inner(
-        &self,
-        packet: Packet,
-        validate_conversation_header: bool,
-    ) -> Result<PreparedDispatch, PacketDispatchError> {
         let session_id = packet.header().session_id;
         let mut routes = self.routes();
-        match routes.get_mut(&session_id) {
-            Some(ActiveSessionEntry {
-                route:
-                    ActiveSessionRoute::Conversation {
-                        sender,
-                        expected_reply,
-                        completed_round_trip,
-                    },
-                ..
-            }) => {
-                let expected = expected_reply.take();
-                if validate_conversation_header {
-                    let Some(expected) = expected else {
-                        return Err(PacketDispatchError::Unsolicited(session_id));
-                    };
-                    if let Err(error) = expected.validate(&packet) {
-                        let message = format!("{error:#}");
-                        routes.remove(&session_id);
-                        return Err(PacketDispatchError::ProtocolViolation {
-                            session_id,
-                            message,
-                        });
-                    }
-                }
-                *completed_round_trip = true;
-                Ok(PreparedDispatch::Conversation {
-                    session_id,
-                    sender: sender.clone(),
-                    packet,
-                })
-            }
-            Some(ActiveSessionEntry {
-                route: ActiveSessionRoute::Fixed { sender, expected },
-                ..
-            }) => {
-                let sender = sender
-                    .take()
-                    .ok_or(PacketDispatchError::SessionClosed(session_id))?;
-                let expected = *expected;
-                drop(routes);
-
-                if let Err(error) = expected.validate(&packet) {
-                    let message = format!("{error:#}");
-                    let _ = sender.send(Err(error));
-                    return Err(PacketDispatchError::ProtocolViolation {
-                        session_id,
-                        message,
-                    });
-                }
-
-                Ok(PreparedDispatch::Fixed { sender, packet })
-            }
-            None => Err(PacketDispatchError::UnknownSession(session_id)),
+        let route = routes
+            .get_mut(&session_id)
+            .ok_or(PacketDispatchError::UnknownSession(session_id))?;
+        let pending = route
+            .pending
+            .take()
+            .ok_or(PacketDispatchError::Unsolicited(session_id))?;
+        if let Err(error) = pending.expected.validate(&packet) {
+            routes.remove(&session_id);
+            drop(routes);
+            let message = format!("{error:#}");
+            let _ = pending.reply.send(Err(error));
+            return Err(PacketDispatchError::ProtocolViolation {
+                session_id,
+                message,
+            });
         }
+        route.answered = true;
+        Ok(PreparedDispatch {
+            reply: pending.reply,
+            packet,
+        })
     }
 
+    /// Dispatches one reply as the read loop does.
+    ///
     /// # Errors
-    /// Returns an error if the session is not found in the registry.
+    /// Returns the dispatch or delivery error for the reply.
     #[cfg(test)]
-    pub(crate) async fn send_message_to_session(
+    pub(crate) fn send_message_to_session(
         &self,
         packet: Packet,
     ) -> Result<(), PacketDispatchError> {
-        self.prepare_dispatch_inner(packet, false)?.deliver(self)
+        self.prepare_dispatch(packet)?.deliver()
     }
 }
 
@@ -736,20 +581,20 @@ mod tests {
     use tacacsrs_protocol::header::Header;
 
     #[tokio::test]
-    async fn test_create_channel() {
+    async fn test_insert_route() {
         let session_manager = SessionManager::new();
 
-        let (_, session_id) = session_manager.create_channel(&mut session_manager.routes());
+        let session_id = session_manager.insert_route(&mut session_manager.routes());
 
         assert_ne!(session_id, 0);
     }
 
     #[tokio::test]
-    async fn test_create_channel_generates_unique_session_ids() {
+    async fn test_insert_route_generates_unique_session_ids() {
         let session_manager = SessionManager::new();
 
-        let (_, session_id) = session_manager.create_channel(&mut session_manager.routes());
-        let (_, session_id2) = session_manager.create_channel(&mut session_manager.routes());
+        let session_id = session_manager.insert_route(&mut session_manager.routes());
+        let session_id2 = session_manager.insert_route(&mut session_manager.routes());
 
         assert_ne!(session_id, session_id2);
     }
@@ -828,39 +673,61 @@ mod tests {
         assert!(!session_manager.routes().contains_key(&session_id));
     }
 
-    #[tokio::test]
-    async fn test_send_message_to_closed_session_reaps_registry_entry() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        let session = session_manager.create_session().unwrap();
-        let session_id = session.session_id();
-        session_manager.set_single_connection_state(true);
-        session.close_receiver().await;
-
-        let packet = Packet::new(
+    fn accounting_packet(session_id: u32, seq_no: u8) -> Packet {
+        Packet::new(
             Header {
                 major_version: TacacsMajorVersion::TacacsPlusMajor1,
                 minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
                 tacacs_type: TacacsType::TacPlusAccounting,
-                seq_no: 1,
+                seq_no,
                 flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
                 session_id,
                 length: 0,
             },
             Vec::new(),
         )
-        .unwrap();
-        let result = session_manager.send_message_to_session(packet).await;
+        .unwrap()
+    }
 
-        assert!(result.is_err());
+    #[tokio::test]
+    async fn reply_for_cancelled_request_is_dropped_and_session_stays_usable() {
+        let session_manager = Arc::new(SessionManager::new());
+        let session = session_manager.create_session().unwrap();
+        let session_id = session.session_id();
+        let request = accounting_packet(session_id, 1);
 
-        let contains_session = {
-            let channels = session_manager.routes();
-            channels.contains_key(&session_id)
-        };
-        assert!(!contains_session);
+        let cancelled = session_manager
+            .arm_reply(session_id, ExpectedResponseHeader::for_request(&request))
+            .unwrap();
+        drop(cancelled);
+        assert!(matches!(
+            session_manager.send_message_to_session(accounting_packet(session_id, 2)),
+            Err(PacketDispatchError::SessionClosed(id)) if id == session_id
+        ));
+        assert!(session_manager.routes().contains_key(&session_id));
 
-        drop(session);
+        let reply = session_manager
+            .arm_reply(session_id, ExpectedResponseHeader::for_request(&request))
+            .unwrap();
+        session_manager
+            .send_message_to_session(accounting_packet(session_id, 2))
+            .unwrap();
+        assert_eq!(reply.await.unwrap().unwrap().header().seq_no, 2);
+    }
+
+    #[tokio::test]
+    async fn second_outstanding_request_is_rejected() {
+        let session_manager = Arc::new(SessionManager::new());
+        let session = session_manager.create_session().unwrap();
+        let expected =
+            ExpectedResponseHeader::for_request(&accounting_packet(session.session_id(), 1));
+
+        let _waiting = session_manager
+            .arm_reply(session.session_id(), expected)
+            .unwrap();
+        assert!(session_manager
+            .arm_reply(session.session_id(), expected)
+            .is_err());
     }
 
     #[tokio::test]

@@ -87,7 +87,7 @@ impl ClientConversation {
             .validate_request(request.header())
             .map_err(InvalidConversationRequest)?;
         let result = match self.session.as_ref() {
-            Some(session) => session.send_abort_packet(request).await,
+            Some(session) => session.send_abort(request).await,
             None => Err(anyhow::anyhow!("TACACS+ conversation is complete")),
         };
         self.complete().await;
@@ -108,8 +108,7 @@ impl ClientConversation {
             .as_ref()
             .context("TACACS+ conversation is complete")?;
         let _reply_wait = session.awaiting_reply(&request);
-        session.send_packet(request).await?;
-        let response = session.receive_packet().await?;
+        let response = session.round_trip(request).await?;
         if let Err(error) = self.state.validate_response(response.header()) {
             session.reject_malformed_response().await;
             return Err(error);

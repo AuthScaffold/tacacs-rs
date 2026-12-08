@@ -11,7 +11,7 @@ use tacacsrs_protocol::header::Header;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
 use crate::exchange_error::FixedExchangeError;
-use crate::session::{ClientSession, ExpectedResponseHeader};
+use crate::session::ClientSession;
 
 use super::TacacsClient;
 
@@ -48,10 +48,8 @@ impl TacacsClient {
     where
         Exchange: FixedExchange,
     {
-        let expected =
-            ExpectedResponseHeader::fixed(exchange.packet_type(), exchange.minor_version());
         let session = self
-            .create_fixed_session(expected)
+            .create_session()
             .await
             .map_err(FixedExchangeError::not_sent)?;
         let result = execute_on_session(&session, exchange).await;
@@ -102,15 +100,13 @@ impl TacacsClient {
     where
         Exchange: FixedExchange,
     {
-        let expected =
-            ExpectedResponseHeader::fixed(exchange.packet_type(), exchange.minor_version());
         let create = async {
             match observation {
                 Some(observation) => {
-                    self.create_fixed_session_observed_until(expected, deadline, observation)
+                    self.create_session_observed_until(deadline, observation)
                         .await
                 }
-                None => self.create_fixed_session_until(expected, deadline).await,
+                None => self.create_session_until(deadline).await,
             }
         };
         let session = deadline
@@ -162,7 +158,7 @@ where
 
     let _reply_wait = session.awaiting_reply(&request);
     let response = session
-        .fixed_round_trip(request)
+        .round_trip(request)
         .await
         .map_err(FixedExchangeError::outcome_unknown)?;
     let header = response.header();

@@ -416,10 +416,9 @@ async fn receive_request(request_receiver: &mut mpsc::Receiver<Packet>) -> Packe
 async fn run_session_exchange(session: &crate::session::ClientSession) {
     let session_id = session.session_id();
     session
-        .send_packet(test_packet(session_id, 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG))
+        .round_trip(test_packet(session_id, 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG))
         .await
         .unwrap();
-    session.receive_packet().await.unwrap();
 }
 
 async fn run_two_round_authentication_conversation(
@@ -717,16 +716,19 @@ async fn terminal_close_releases_a_parked_dedicated_read_and_rejects_new_work() 
     let client = TacacsClient::connect_prepared(endpoint).await.unwrap();
     let session = client.create_session().await.unwrap();
     let (mut peer, _) = listener.accept().await.unwrap();
-    session
-        .send_packet(test_packet(session.session_id(), 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG))
-        .await
-        .unwrap();
-    assert!(matches!(
-        PacketReader::new(None).read_packet(&mut peer).await,
-        PacketReadResult::Success(_)
+    let read = session.round_trip(test_packet(
+        session.session_id(),
+        1,
+        TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
     ));
-    let read = session.receive_packet();
     tokio::pin!(read);
+    let packet_reader = PacketReader::new(None);
+    tokio::select! {
+        _ = &mut read => panic!("the dedicated read must wait for a reply"),
+        request = packet_reader.read_packet(&mut peer) => {
+            assert!(matches!(request, PacketReadResult::Success(_)));
+        }
+    }
     assert!(futures::poll!(&mut read).is_pending());
     tokio::time::timeout(
         Duration::from_secs(1),
@@ -950,7 +952,14 @@ async fn cancelled_shared_retirement_can_be_retried_without_losing_drivers() {
             .await
             .unwrap();
         assert!(connection.driver_finished());
-        assert!(session.receive_packet().await.is_err());
+        assert!(session
+            .round_trip(test_packet(
+                session.session_id(),
+                1,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
+            ))
+            .await
+            .is_err());
         assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
         assert!(client.shared_connection.retiring_is_empty_for_test());
     }
@@ -1839,7 +1848,7 @@ async fn stale_negotiation_attempt_uses_dedicated_stream_after_not_supported() {
     client.update_single_connection_state(SingleConnectionState::NotSupported);
 
     let session = client
-        .create_single_connect_negotiation_session(None, None)
+        .create_single_connect_negotiation_session(None)
         .await
         .unwrap();
     run_session_exchange(&session).await;
@@ -1895,10 +1904,10 @@ async fn concurrent_sessions_wait_for_first_reply_and_fan_out_to_dedicated_when_
     assert_eq!(counters.snapshot().connection_opens, 1);
 
     let first_id = first_session.session_id();
-    first_session
-        .send_packet(test_packet(first_id, 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG))
-        .await
-        .unwrap();
+    let first_exchange =
+        first_session.round_trip(test_packet(first_id, 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG));
+    tokio::pin!(first_exchange);
+    assert!(futures::poll!(&mut first_exchange).is_pending());
 
     let second_client = std::sync::Arc::clone(&client);
     let mut second_create = Box::pin(second_client.create_session());
@@ -1913,7 +1922,7 @@ async fn concurrent_sessions_wait_for_first_reply_and_fan_out_to_dedicated_when_
     );
 
     release_first_reply_tx.send(()).unwrap();
-    first_session.receive_packet().await.unwrap();
+    first_exchange.await.unwrap();
 
     let second_session = tokio::time::timeout(Duration::from_secs(1), second_create)
         .await

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use tokio::sync::Notify;
 
 use crate::connection::MultiplexedConnection;
-use crate::session::{ClientConversation, ClientSession, DedicatedSession, ExpectedResponseHeader};
+use crate::session::{ClientConversation, ClientSession, DedicatedSession};
 use crate::single_connect::{FirstReplyPublication, SingleConnectionState};
 use crate::transport::{BoxedTransport, Transport};
 
@@ -136,45 +136,32 @@ impl TacacsClient {
     /// - If the initial probe fails or is cancelled before a valid first reply
     ///   arrives, negotiation resets to `Initial` and the next caller probes.
     pub(super) async fn create_session(&self) -> anyhow::Result<ClientSession> {
-        self.create_session_for(None, None, None).await
+        self.create_session_for(None, None).await
     }
 
-    pub(super) async fn create_fixed_session(
+    pub(super) async fn create_session_until(
         &self,
-        expected: ExpectedResponseHeader,
-    ) -> anyhow::Result<ClientSession> {
-        self.create_session_for(Some(expected), None, None).await
-    }
-
-    pub(super) async fn create_fixed_session_until(
-        &self,
-        expected: ExpectedResponseHeader,
         deadline: crate::RequestDeadline,
     ) -> anyhow::Result<ClientSession> {
-        self.create_session_for(Some(expected), Some(deadline), None)
-            .await
+        self.create_session_for(Some(deadline), None).await
     }
 
-    pub(super) async fn create_fixed_session_observed_until(
+    pub(super) async fn create_session_observed_until(
         &self,
-        expected: ExpectedResponseHeader,
         deadline: crate::RequestDeadline,
         observation: &crate::TransportObservation,
     ) -> anyhow::Result<ClientSession> {
-        self.create_session_for(Some(expected), Some(deadline), Some(observation))
+        self.create_session_for(Some(deadline), Some(observation))
             .await
     }
 
     async fn create_session_for(
         &self,
-        expected: Option<ExpectedResponseHeader>,
         deadline: Option<crate::RequestDeadline>,
         observation: Option<&crate::TransportObservation>,
     ) -> anyhow::Result<ClientSession> {
         self.lifecycle.ensure_open()?;
-        let session = self
-            .create_open_session(expected, deadline, observation)
-            .await?;
+        let session = self.create_open_session(deadline, observation).await?;
         if let Some(observation) = observation {
             observation.session(session.transport_origin())?;
         }
@@ -184,7 +171,6 @@ impl TacacsClient {
 
     async fn create_open_session(
         &self,
-        expected: Option<ExpectedResponseHeader>,
         deadline: Option<crate::RequestDeadline>,
         observation: Option<&crate::TransportObservation>,
     ) -> anyhow::Result<ClientSession> {
@@ -223,7 +209,7 @@ impl TacacsClient {
                     ));
                 }
                 SingleConnectionState::Supported => {
-                    if let Some(session) = self.try_create_shared_session(expected).await {
+                    if let Some(session) = self.try_create_shared_session().await {
                         return Ok(session);
                     }
                 }
@@ -292,7 +278,7 @@ impl TacacsClient {
             }
 
             if self.single_connection_state() == SingleConnectionState::Supported {
-                if let Some(session) = self.try_create_shared_session(expected).await {
+                if let Some(session) = self.try_create_shared_session().await {
                     guard.complete_ready();
                     return Ok(session);
                 }
@@ -335,8 +321,7 @@ impl TacacsClient {
                 }
             };
 
-            let session =
-                self.start_negotiating_session_with_transport(transport, expected, origin)?;
+            let session = self.start_negotiating_session_with_transport(transport, origin)?;
             guard.complete_ready();
             return Ok(session);
         }
@@ -360,7 +345,7 @@ impl TacacsClient {
         &self,
         observation: &crate::TransportObservation,
     ) -> anyhow::Result<ClientConversation> {
-        self.create_session_for(None, None, Some(observation))
+        self.create_session_for(None, Some(observation))
             .await
             .map(ClientConversation::new)
     }
@@ -368,7 +353,6 @@ impl TacacsClient {
     #[cfg(test)]
     pub(super) async fn create_single_connect_negotiation_session(
         &self,
-        expected: Option<ExpectedResponseHeader>,
         deadline: Option<crate::RequestDeadline>,
     ) -> anyhow::Result<ClientSession> {
         let transport = self
@@ -377,7 +361,6 @@ impl TacacsClient {
             .await?;
         self.start_negotiating_session_with_transport(
             transport,
-            expected,
             self.shared_connection.begin_transport(),
         )
     }
@@ -385,7 +368,6 @@ impl TacacsClient {
     fn start_negotiating_session_with_transport(
         &self,
         transport: BoxedTransport,
-        expected: Option<ExpectedResponseHeader>,
         origin: crate::TransportOrigin,
     ) -> anyhow::Result<ClientSession> {
         let Some(publication) = self.begin_single_connection_negotiation() else {
@@ -404,12 +386,7 @@ impl TacacsClient {
             Arc::downgrade(&self.single_connection_state),
             origin,
         ));
-        let session = match expected {
-            Some(expected) => connection
-                .create_fixed_session(expected)
-                .map(ClientSession::shared_fixed)?,
-            None => connection.create_session().map(ClientSession::shared)?,
-        };
+        let session = connection.create_session().map(ClientSession::shared)?;
         let (reader, writer) = transport.split();
         connection.run_with_halves(reader, writer);
         Ok(session)
@@ -446,10 +423,7 @@ impl TacacsClient {
         }
     }
 
-    async fn try_create_shared_session(
-        &self,
-        expected: Option<ExpectedResponseHeader>,
-    ) -> Option<ClientSession> {
+    async fn try_create_shared_session(&self) -> Option<ClientSession> {
         let connection = self.shared_connection.current().await?;
 
         if !connection.can_create_sessions() {
@@ -457,12 +431,7 @@ impl TacacsClient {
             return None;
         }
 
-        let session = match expected {
-            Some(expected) => connection
-                .create_fixed_session(expected)
-                .map(ClientSession::shared_fixed),
-            None => connection.create_session().map(ClientSession::shared),
-        };
+        let session = connection.create_session().map(ClientSession::shared);
 
         match session {
             Ok(session) => Some(session),

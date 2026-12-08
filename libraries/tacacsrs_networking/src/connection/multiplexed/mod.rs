@@ -31,9 +31,7 @@ use crate::exchange_error::protocol_failure;
 mod write_loop;
 
 use crate::single_connect::{SingleConnectFlag, SingleConnectionState};
-use crate::session::{
-    ExpectedResponseHeader, PacketDispatchError, SessionManager, SharedFixedSession, SharedSession,
-};
+use crate::session::{PacketDispatchError, SessionManager, SharedSession};
 
 use self::write_loop::run_write_loop;
 
@@ -196,23 +194,6 @@ impl MultiplexedConnection {
                     .evict_if_same(self, || state.update(SingleConnectionState::Initial))
                     .await;
             }
-        }
-    }
-
-    pub(crate) async fn abort_malformed(self: &Arc<Self>) {
-        self.session_manager.disable_new_sessions();
-        drop(self.session_manager.take_publication());
-        if let Some(counters) = self.runtime.packet_writer.counters() {
-            counters.disconnect_reason(crate::DisconnectReason::MalformedPacket);
-        }
-        self.evict_from_cache().await;
-        if let Some(driver) = self.driver.get() {
-            let _ = driver
-                .join_until(
-                    crate::RequestDeadline::after(std::time::Duration::ZERO)
-                        .expect("zero duration fits instant"),
-                )
-                .await;
         }
     }
 
@@ -437,7 +418,7 @@ impl ConnectionRuntime {
                     )));
                     return Err(self
                         .session_manager
-                        .reject_fixed_response(session_id, error)
+                        .reject_response(session_id, error)
                         .into());
                 }
                 PacketReadResult::UnencryptedPacket { session_id } => {
@@ -449,7 +430,7 @@ impl ConnectionRuntime {
                     ));
                     return Err(self
                         .session_manager
-                        .reject_fixed_response(session_id, error)
+                        .reject_response(session_id, error)
                         .into());
                 }
                 PacketReadResult::BodyReadError { session_id, error } => {
@@ -483,7 +464,7 @@ impl ConnectionRuntime {
                                 .await;
                         }
                     }
-                    if dispatch.deliver(&self.session_manager).is_err() {
+                    if dispatch.deliver().is_err() {
                         log::debug!(
                             target: "tacacsrs_networking::connection::multiplexed::read_handler",
                             "Ignoring response for a session that is no longer active"
@@ -529,15 +510,6 @@ impl MultiplexedConnection {
 
     pub(crate) fn create_session(self: &Arc<Self>) -> anyhow::Result<SharedSession> {
         let mut session = self.session_manager.create_session()?;
-        session.connection_owner = Some(Arc::clone(self));
-        Ok(session)
-    }
-
-    pub(crate) fn create_fixed_session(
-        self: &Arc<Self>,
-        expected: ExpectedResponseHeader,
-    ) -> anyhow::Result<SharedFixedSession> {
-        let mut session = self.session_manager.create_fixed_session(expected)?;
         session.connection_owner = Some(Arc::clone(self));
         Ok(session)
     }

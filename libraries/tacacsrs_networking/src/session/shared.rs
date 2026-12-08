@@ -1,69 +1,67 @@
+//! Sessions that borrow a route on a multiplexed TACACS+ connection.
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use anyhow::Context;
 use tacacsrs_protocol::packet::Packet;
+use tokio::sync::mpsc;
 
-use super::{DuplexChannel, SessionManager};
+use super::{ExpectedResponseHeader, SessionManager};
 
+/// One TACACS+ session on a shared connection.
+///
+/// The session sends requests through the connection writer queue. Each
+/// [`round_trip`](Self::round_trip) arms a one-shot reply slot in the
+/// [`SessionManager`] before it sends the request, so the connection read loop
+/// can hand the matching reply over without waiting for this session.
 pub(crate) struct SharedSession {
     pub(crate) connection_owner: Option<Arc<crate::connection::MultiplexedConnection>>,
     id: u32,
-    duplex_channel: DuplexChannel,
-
+    outbound: mpsc::Sender<Packet>,
     complete: AtomicBool,
-    manager: Option<Arc<SessionManager>>,
+    manager: Arc<SessionManager>,
 }
 
 impl SharedSession {
-    pub(crate) fn new_with_manager(
-        session_id: u32,
-        duplex_channel: DuplexChannel,
-        manager: Option<Arc<SessionManager>>,
+    pub(crate) fn new(
+        id: u32,
+        outbound: mpsc::Sender<Packet>,
+        manager: Arc<SessionManager>,
     ) -> Self {
         Self {
             connection_owner: None,
-            id: session_id,
-            duplex_channel,
+            id,
+            outbound,
             complete: AtomicBool::new(false),
             manager,
         }
-    }
-
-    fn mark_complete(&self) -> bool {
-        !self.complete.swap(true, Ordering::AcqRel)
     }
 
     pub(crate) const fn session_id(&self) -> u32 {
         self.id
     }
 
-    pub(crate) fn complete(&self) {
-        if !self.mark_complete() {
-            return;
-        }
-
-        // Tell the session manager to remove this session from the registry.
-        if let Some(mgr) = &self.manager {
-            mgr.remove_session(self.id);
-        }
-    }
-
-    pub(crate) async fn send_packet(&self, packet: Packet) -> anyhow::Result<()> {
-        if let Some(manager) = &self.manager {
-            manager.expect_conversation_reply(
-                self.id,
-                super::ExpectedResponseHeader::for_request(&packet),
-            );
-        }
-        self.duplex_channel.send_packet(packet).await
-    }
-
-    pub(crate) async fn send_abort_packet(&self, packet: Packet) -> anyhow::Result<()> {
-        self.duplex_channel.send_packet(packet).await
-    }
-
-    pub(crate) async fn receive_packet(&self) -> anyhow::Result<Packet> {
-        let result = self.duplex_channel.receive_packet().await;
+    /// Sends one request and waits for its reply.
+    ///
+    /// The reply header must carry the request version and type and the next
+    /// sequence number. If the request fails, the call waits for the connection
+    /// driver to finish, so the caller observes the recorded connection failure.
+    ///
+    /// # Errors
+    /// Returns an error if another request is outstanding, the connection
+    /// writer is closed, the connection closes first, or the reply is invalid.
+    pub(crate) async fn round_trip(&self, packet: Packet) -> anyhow::Result<Packet> {
+        let reply = self
+            .manager
+            .arm_reply(self.id, ExpectedResponseHeader::for_request(&packet))?;
+        self.outbound
+            .send(packet)
+            .await
+            .context("multiplexed TACACS+ writer is closed")?;
+        let result = reply.await.unwrap_or_else(|_| {
+            Err(anyhow::anyhow!("multiplexed TACACS+ connection closed before the reply arrived"))
+        });
         if result.is_err() {
             if let Some(connection) = &self.connection_owner {
                 connection.wait_driver_finished().await;
@@ -72,26 +70,30 @@ impl SharedSession {
         result
     }
 
-    pub(crate) async fn reject_malformed_response(&self) {
-        if let Some(connection) = &self.connection_owner {
-            connection.abort_malformed().await;
-        }
+    /// Sends a request that has no reply, such as an authentication abort.
+    ///
+    /// # Errors
+    /// Returns an error if the connection writer is closed.
+    pub(crate) async fn send_abort(&self, packet: Packet) -> anyhow::Result<()> {
+        self.outbound
+            .send(packet)
+            .await
+            .context("multiplexed TACACS+ writer is closed")
     }
 
-    #[cfg(test)]
-    pub(crate) async fn close_receiver(&self) {
-        self.duplex_channel.close_receiver().await;
+    fn mark_complete(&self) -> bool {
+        !self.complete.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn complete(&self) {
+        if self.mark_complete() {
+            self.manager.remove_session(self.id);
+        }
     }
 }
 
 impl Drop for SharedSession {
     fn drop(&mut self) {
-        if !self.mark_complete() {
-            return;
-        }
-
-        if let Some(manager) = &self.manager {
-            manager.remove_session(self.id);
-        }
+        self.complete();
     }
 }
