@@ -1,6 +1,6 @@
 # Reviewing TACACS-rs with Mantis
 
-Start with the KubeSONiC path from the native SONiC clients to the three mTLS upstreams. The [architecture](architecture.md) maps the code owners and request flow. The [production threat model](threat-model.md) identifies deployment assumptions and trust boundaries. The [proxy contracts](proxy-contracts.md) follow the request lifecycle. The [shared contracts](contracts.md) link the common guarantees to source and tests.
+Start with the KubeSONiC path from the native SONiC clients to the three mTLS upstreams. The [architecture](architecture.md) maps the code owners and request flow. The [production threat model](threat-model.md) identifies deployment assumptions and trust boundaries. The [proxy contracts](proxy-contracts.md) follow the request lifecycle. The [shared contracts](contracts.md) link the common guarantees to source and tests. The [routing contracts](routing-contracts.md) cover upstream server selection, failover attempts, and warm connection retention.
 
 Mantis discovers those Markdown files directly during repository documentation discovery. Use the documents to choose what to examine. Verify each claim against the selected revision and its tests before using the claim as review evidence.
 
@@ -11,6 +11,7 @@ architecture
 threat-model
 contracts
 proxy-contracts
+routing-contracts
 ```
 
 ## Set up the review

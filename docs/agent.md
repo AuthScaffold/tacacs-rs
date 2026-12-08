@@ -773,6 +773,45 @@ For example, the configuration lists A, B, then C. A returns `ERROR`, B accepts 
 
 In both cases, new sessions stay on C between recovery trials. If A’s recovery interval expires during B’s timeout, A can receive a trial before C serves its first request.
 
+### Diagnosing failover and connection reuse
+
+Routing problems usually show up as traffic on an unexpected server, too many upstream connections, or a server that the agent does not try again. Each of these symptoms maps to a small set of fields in the `connection-policy` section of `tacacsrs-agent-health statistics --server NAME`. The command reads a snapshot. It never connects, claims a recovery trial, renews a timer, or changes readiness, so you can run it repeatedly during an incident and watch the countdowns. The [health client README](../executables/tacacsrs_agent_health/README.md#understanding-connection-and-recovery-policy) defines every field, and the [upstream routing design](design/upstream-routing.md) explains the state machines behind them.
+
+Start from the operation that behaves unexpectedly and follow the questions in this flowchart. Each answer names the fields that confirm the cause.
+
+```mermaid
+flowchart TD
+    start(["Operation uses an unexpected server<br/>or fails"]) --> pref{"Which server shows<br/>preferred = true<br/>for the operation?"}
+    pref -- "the expected server" --> cache{"cache-state on<br/>the expected server?"}
+    pref -- "another server" --> hold{"on-hold on the<br/>expected server?"}
+    hold -- "true" --> due["Waiting for recovery:<br/>read recovery-eligible-in-milliseconds<br/>and recovery-trial-in-progress"]
+    hold -- "false" --> moved["Unexpected if it persists: compare<br/>circuit-revision between samples and<br/>collect tacacsrs_networking debug logs"]
+    cache -- "absent or draining" --> cold{"cold-reconnect-allowed?"}
+    cache -- "preferred, bound,<br/>or warm-idle" --> evidence["Connection is usable: read<br/>recent-failure for ERROR or<br/>timeout evidence on the operation"]
+    cold -- "false" --> blocked{"cold-reconnect-blocked-by"}
+    cold -- "true" --> next["The next real request<br/>opens a connection"]
+    blocked -- "connection-backoff" --> backoff["An actual connection failed:<br/>check reachability and TLS counters,<br/>wait reconnect-eligible-in-milliseconds"]
+    blocked -- "refresh-cooldown" --> cooldown["Aggregate failure used the one<br/>immediate replacement: check<br/>last-retirement-reason and<br/>replacement-eligible-in-milliseconds"]
+    blocked -- "endpoint-retired" --> retired["Configuration removed the server<br/>or the agent is shutting down"]
+```
+
+The following table lists the symptoms that operators report most often, the cause that the routing model predicts, and the fields that confirm the cause.
+
+| Symptom | Likely cause | Fields that confirm it |
+| --- | --- | --- |
+| Authentication goes to the backup while authorization and accounting stay on the primary. | The backup completed an authentication request after the primary returned `ERROR` or timed out. Routes move per operation. | Authentication `preferred` on the backup, and `on-hold` with `recovery-eligible-in-milliseconds` on the primary. |
+| Every request for one account returns `ERROR` from all servers, and preferences do not change. | The servers direct the client to local fallback. No completion occurred, so no route moved. | `recent-failure` = `server-error` on each server, `cache-state` remains `preferred` or `warm-idle`, and `preferred` is unchanged. |
+| A server keeps receiving occasional requests while it is unhealthy. | Recovery trials use real requests, one per operation per recovery interval. | `recovery-trial-in-progress`, and `recovery-eligible-in-milliseconds` returning to the full interval after each failed trial. |
+| Some user requests are delayed or fail at random while a server is unhealthy. | A real request acted as one or more recovery trials. Each trial can add a connection timeout or a server timeout, and an unknown outcome is not replayed. See [the cost of a recovery trial](design/upstream-routing.md#cost-of-a-recovery-trial). | `recovery-trial-in-progress` on the unhealthy server, and "recovery connection to ... failed" warnings. Increase `failover-recovery-interval-seconds` to make trials less frequent. |
+| A server connection was closed although the server answers. | Every supported operation returned `ERROR` or timed out on that connection without a completed result between the failures. | `last-retirement-reason` = `aggregate-failure`, `refresh-required`, and `replacement-eligible-in-milliseconds`. |
+| A server is not contacted again after an outage. | Reconnect backoff after an actual connection failure, or refresh cooldown after a failed replacement. | `cold-reconnect-blocked-by` and `reconnect-eligible-in-milliseconds`. The value reports eligibility; a real request must still arrive. |
+| A last-resort request does not reach an open-circuit server. | Last resort can bypass the operation recovery interval, but it cannot bypass a cold reconnect backoff or aggregate refresh cooldown. It also cannot claim an operation circuit while another recovery or last-resort trial is active. | Check `cache-state`, `cold-reconnect-blocked-by`, `reconnect-eligible-in-milliseconds`, `replacement-eligible-in-milliseconds`, and that operation's `recovery-trial-in-progress`. If the endpoint has a usable warm connection, cold reconnect timers do not block reuse. |
+| The agent keeps a connection to a server that no operation prefers. | Warm retention keeps an unused connection for `upstream-connection-idle-timeout-seconds`. | `cache-state` = `warm-idle` and `idle-evict-in-milliseconds`, or `bound` with `bindings` above zero. |
+| Connections to a server are opened and closed repeatedly. | The idle timeout is shorter than the gap between fallback requests, or repeated aggregate failures replace the connection. | `last-retirement-reason` = `idle-expiry` or `aggregate-failure`, and the generation increasing between samples. |
+| A connection is reported as draining for a long time. | Existing sessions are finishing after retirement, or a reload cutoff has not expired yet. | `cache-state` = `draining`, `bindings`, and `retirement-cutoff-in-milliseconds`. |
+
+Log messages complement these fields. Aggregate retirement logs "Retiring the connection to ... after recent failures across all supported operations" at the warning level. With debug logging for the `tacacsrs_networking` target, "Using ... for ... although its circuit is open because no other server is available" marks a last-resort attempt, "Retiring the unused upstream connection to ..." marks idle eviction, and "Deferring the shared reconnect to ... until recovery is due" means that reconnect backoff or refresh cooldown skipped the endpoint.
+
 ## Health and probes
 Alongside standard `grpc.health.v1.Health`, the Client API Unix domain socket serves the read-only `AgentHealth.Details` RPC (from `tacacsrs_agent_health.proto`) and `Diagnostics.Statistics` RPC (from `tacacsrs_agent.proto`) with no additional network listener.
 
