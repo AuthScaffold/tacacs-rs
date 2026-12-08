@@ -11,11 +11,12 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+use self::client_turn::{ClientTurnSender, client_turn};
 use self::error::ProxyConnectionError;
 use self::error_reply::local_error_reply;
 use self::packet_io::{DownstreamReader, write_downstream_packet};
 use self::conversation::{ProxyConversationProvider, UpstreamConversationProvider};
-use self::session::{SessionPacket, SessionReply, run_proxy_session};
+use self::session::{SessionChannel, SessionPacket, SessionReply, run_proxy_session};
 #[cfg(test)]
 use self::conversation::ProxyConversation;
 #[cfg(test)]
@@ -27,20 +28,12 @@ use crate::upstream::UpstreamAttempt;
 use tacacsrs_networking::routed::EndpointConnector;
 
 mod error;
+mod client_turn;
 mod conversation;
 mod error_reply;
 mod packet_io;
 mod session;
 mod session_mapping;
-
-/// Per-session handoff channel depth between the connection read loop and session task.
-///
-/// Under RFC 8907, each TACACS+ session is lock-step request/response: a
-/// compliant client sends at most one active request packet plus an optional
-/// abort packet before awaiting the server reply. A small fixed bound absorbs
-/// task scheduling slack without exposing an unnecessary configuration knob,
-/// while closing connections that flood unsolicited packets on one session ID.
-const SESSION_QUEUE_CAPACITY: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DownstreamConnectionMode {
@@ -131,7 +124,7 @@ where
     tokio::pin!(writer_task);
     let mut writer_finished = false;
     let mut mode = DownstreamConnectionMode::Negotiating;
-    let mut session_senders = HashMap::<u32, mpsc::Sender<SessionPacket>>::new();
+    let mut session_turns = HashMap::<u32, ClientTurnSender>::new();
     let mut session_tasks = JoinSet::new();
 
     let mut result = loop {
@@ -146,7 +139,7 @@ where
                 let Some(session_result) = session_result else { continue };
                 match session_result {
                     Ok((session_id, Ok(()))) => {
-                        session_senders.remove(&session_id);
+                        session_turns.remove(&session_id);
                         if matches!(mode, DownstreamConnectionMode::Dedicated(_)) {
                             break Ok(());
                         }
@@ -154,7 +147,7 @@ where
                     Ok((session_id, Err(ProxyConnectionError::Upstream(error)))) => {
                         // One failed session must not end the other sessions
                         // that share a single-connect connection.
-                        session_senders.remove(&session_id);
+                        session_turns.remove(&session_id);
                         let correlation =
                             tacacsrs_protocol::header::wire_correlation(session_id);
                         log::warn!(
@@ -165,7 +158,7 @@ where
                         }
                     }
                     Ok((session_id, Err(error))) => {
-                        session_senders.remove(&session_id);
+                        session_turns.remove(&session_id);
                         break Err(error);
                     }
                     Err(error) => {
@@ -216,10 +209,10 @@ where
                     DownstreamConnectionMode::Dedicated(_) | DownstreamConnectionMode::SingleConnect => {}
                 }
 
-                if let Some(sender) = session_senders.get(&session_id) {
-                    if sender.try_send(packet).is_err() {
+                if let Some(turn) = session_turns.get(&session_id) {
+                    if let Err(error) = turn.deliver(packet) {
                         break Err(ProxyConnectionError::Downstream(anyhow::anyhow!(
-                            "Downstream TACACS+ session {session_id:#x} has a full or closed packet queue",
+                            "Downstream TACACS+ session {session_id:#x} {error}",
                         )));
                     }
                     continue;
@@ -228,7 +221,7 @@ where
                 let operation = crate::upstream::OperationKind::try_from(packet.packet.header().tacacs_type)
                     .expect("each packet type maps to an operation");
                 let routing = provider.capture_request(operation);
-                if session_senders.len() >= provider.max_sessions_per_connection() {
+                if session_turns.len() >= provider.max_sessions_per_connection() {
                     if let Err(error) = queue_local_error_reply(
                         &reply_sender,
                         &packet,
@@ -256,12 +249,8 @@ where
                         continue;
                     }
                 };
-                let (session_sender, session_receiver) = mpsc::channel(SESSION_QUEUE_CAPACITY);
-                session_sender
-                    .send(packet)
-                    .await
-                    .expect("the new session receiver must be active");
-                session_senders.insert(session_id, session_sender);
+                let (turn_sender, turn_receiver) = client_turn();
+                session_turns.insert(session_id, turn_sender);
                 let provider = Arc::clone(&provider);
                 let reply_sender = reply_sender.clone();
                 session_tasks.spawn(async move {
@@ -271,8 +260,8 @@ where
                         provider.as_ref(),
                         routing,
                         reservation,
-                        session_receiver,
-                        reply_sender,
+                        packet,
+                        SessionChannel::new(turn_receiver, reply_sender),
                     )
                     .await;
                     (session_id, result)
@@ -282,7 +271,7 @@ where
     };
 
     session_tasks.shutdown().await;
-    drop(session_senders);
+    drop(session_turns);
     drop(reply_sender);
     if result.is_ok() && !writer_finished {
         result = writer_task.await;
@@ -1057,6 +1046,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn packet_sent_out_of_turn_closes_the_client_connection() {
+        let provider =
+            Arc::new(FakeConversationProvider::new(vec![
+                FakeProxySession::new(100, vec![]).with_reply_delay(Duration::from_secs(20))
+            ]));
+        let (mut peer, stream) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(proxy_multiplexed_connection(
+            stream,
+            Duration::from_secs(30),
+            None,
+            provider,
+        ));
+        for sequence in [1, 3] {
+            write_packet(
+                &mut peer,
+                &test_packet_with_sequence(
+                    TacacsType::TacPlusAccounting,
+                    1,
+                    sequence,
+                    TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                    vec![1],
+                ),
+            )
+            .await;
+        }
+        let result = tokio::time::timeout(Duration::from_secs(1), proxy)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(ProxyConnectionError::Downstream(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn stalled_downstream_write_stops_at_the_request_deadline() {
         let (writer, _peer) = tokio::io::duplex(1);
         let (sender, receiver) = mpsc::channel(1);
@@ -1092,10 +1114,15 @@ mod tests {
         provider.admission = tacacsrs_networking::admission::AdmissionPool::new(1);
         let routing = provider.capture_request(OperationKind::Accounting);
         let reservation = provider.reserve(&routing, 1).unwrap();
-        let (packets, receiver) = mpsc::channel(1);
+        let (_turn, turn_receiver) = client_turn();
         let (replies, mut delivered) = mpsc::channel(1);
-        packets
-            .send(SessionPacket {
+        let session = run_proxy_session(
+            1,
+            Duration::from_secs(30),
+            &provider,
+            routing,
+            reservation,
+            SessionPacket {
                 packet: test_packet_with_sequence(
                     TacacsType::TacPlusAccounting,
                     1,
@@ -1105,17 +1132,8 @@ mod tests {
                 ),
                 reply_obfuscation: packet_io::DownstreamObfuscation::Unobfuscated,
                 advertise_single_connect: false,
-            })
-            .await
-            .unwrap();
-        let session = run_proxy_session(
-            1,
-            Duration::from_secs(30),
-            &provider,
-            routing,
-            reservation,
-            receiver,
-            replies,
+            },
+            SessionChannel::new(turn_receiver, replies),
         );
         tokio::pin!(session);
         std::future::poll_fn(|context| {
@@ -4091,21 +4109,8 @@ mod tests {
         let expired_routing = provider.capture_request(OperationKind::Authentication);
         let expired_reservation = provider.reserve(&expired_routing, 5).unwrap();
         tokio::time::advance(Duration::from_millis(1100)).await;
-        let (tx1, rx1) = tokio::sync::mpsc::channel(4);
+        let (_turn1, turn_receiver1) = client_turn();
         let (out_tx1, mut out_rx1) = tokio::sync::mpsc::channel(4);
-        tx1.send(SessionPacket {
-            packet: test_packet_with_sequence(
-                TacacsType::TacPlusAuthentication,
-                1,
-                1,
-                TacacsFlags::empty(),
-                b"start".to_vec(),
-            ),
-            reply_obfuscation: DownstreamObfuscation::Unobfuscated,
-            advertise_single_connect: false,
-        })
-        .await
-        .unwrap();
         let immediate = tokio::time::Instant::now();
         run_proxy_session(
             1,
@@ -4113,8 +4118,18 @@ mod tests {
             provider.as_ref(),
             expired_routing,
             expired_reservation,
-            rx1,
-            out_tx1,
+            SessionPacket {
+                packet: test_packet_with_sequence(
+                    TacacsType::TacPlusAuthentication,
+                    1,
+                    1,
+                    TacacsFlags::empty(),
+                    b"start".to_vec(),
+                ),
+                reply_obfuscation: DownstreamObfuscation::Unobfuscated,
+                advertise_single_connect: false,
+            },
+            SessionChannel::new(turn_receiver1, out_tx1),
         )
         .await
         .unwrap();
@@ -4132,21 +4147,8 @@ mod tests {
         let delayed_reservation = provider.reserve(&delayed_routing, 5).unwrap();
         tokio::time::advance(Duration::from_millis(600)).await;
 
-        let (tx2, rx2) = tokio::sync::mpsc::channel(4);
+        let (turn2, turn_receiver2) = client_turn();
         let (out_tx2, mut out_rx2) = tokio::sync::mpsc::channel(4);
-        tx2.send(SessionPacket {
-            packet: test_packet_with_sequence(
-                TacacsType::TacPlusAuthentication,
-                2,
-                1,
-                TacacsFlags::empty(),
-                b"start".to_vec(),
-            ),
-            reply_obfuscation: DownstreamObfuscation::Unobfuscated,
-            advertise_single_connect: false,
-        })
-        .await
-        .unwrap();
         let session_task = tokio::spawn({
             let provider = Arc::clone(&provider);
             async move {
@@ -4156,8 +4158,18 @@ mod tests {
                     provider.as_ref(),
                     delayed_routing,
                     delayed_reservation,
-                    rx2,
-                    out_tx2,
+                    SessionPacket {
+                        packet: test_packet_with_sequence(
+                            TacacsType::TacPlusAuthentication,
+                            2,
+                            1,
+                            TacacsFlags::empty(),
+                            b"start".to_vec(),
+                        ),
+                        reply_obfuscation: DownstreamObfuscation::Unobfuscated,
+                        advertise_single_connect: false,
+                    },
+                    SessionChannel::new(turn_receiver2, out_tx2),
                 )
                 .await
             }
@@ -4175,19 +4187,19 @@ mod tests {
         // Pause 2s at prompt (does not consume ExecutionBudget).
         tokio::time::advance(Duration::from_secs(2)).await;
         let cont_started = tokio::time::Instant::now();
-        tx2.send(SessionPacket {
-            packet: test_packet_with_sequence(
-                TacacsType::TacPlusAuthentication,
-                2,
-                3,
-                TacacsFlags::empty(),
-                b"password".to_vec(),
-            ),
-            reply_obfuscation: DownstreamObfuscation::Unobfuscated,
-            advertise_single_connect: false,
-        })
-        .await
-        .unwrap();
+        turn2
+            .deliver(SessionPacket {
+                packet: test_packet_with_sequence(
+                    TacacsType::TacPlusAuthentication,
+                    2,
+                    3,
+                    TacacsFlags::empty(),
+                    b"password".to_vec(),
+                ),
+                reply_obfuscation: DownstreamObfuscation::Unobfuscated,
+                advertise_single_connect: false,
+            })
+            .unwrap();
         let mut timeout_reply = out_rx2.recv().await.expect("timeout ERROR reply");
         assert_eq!(
             cont_started.elapsed(),

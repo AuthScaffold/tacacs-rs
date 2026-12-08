@@ -21,6 +21,7 @@ use tacacsrs_protocol::proxy_session::{ProxyReplyOutcome, ProxySessionState};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use super::client_turn::ClientTurnReceiver;
 use super::conversation::{ProxyConversation, ProxyConversationProvider};
 use super::error::ProxyConnectionError;
 use super::error_reply::local_error_reply;
@@ -64,9 +65,9 @@ impl PromptIdleWindow {
     async fn recv_continue(
         &self,
         downstream_session_id: u32,
-        packets: &mut mpsc::Receiver<SessionPacket>,
+        turn: &mut ClientTurnReceiver,
     ) -> Option<SessionPacket> {
-        match tokio::time::timeout(self.timeout, packets.recv()).await {
+        match tokio::time::timeout(self.timeout, turn.next()).await {
             Ok(packet) => packet,
             Err(_) => {
                 let correlation =
@@ -88,8 +89,8 @@ impl PromptIdleWindow {
 }
 
 /// Downstream I/O channel and pending-reply tracker for one proxy session.
-struct SessionChannel {
-    packets: mpsc::Receiver<SessionPacket>,
+pub(super) struct SessionChannel {
+    turn: ClientTurnReceiver,
     replies: mpsc::Sender<SessionReply>,
     pending: Option<PendingRequest>,
 }
@@ -101,6 +102,15 @@ struct PendingRequest {
 }
 
 impl SessionChannel {
+    /// Creates the downstream side of a session from its client turn and the connection reply queue.
+    pub(super) const fn new(turn: ClientTurnReceiver, replies: mpsc::Sender<SessionReply>) -> Self {
+        Self {
+            turn,
+            replies,
+            pending: None,
+        }
+    }
+
     fn mark_pending(&mut self, packet: &SessionPacket) {
         self.pending = Some(PendingRequest {
             header: packet.packet.header().clone(),
@@ -109,15 +119,23 @@ impl SessionChannel {
         });
     }
 
+    /// Queues an upstream reply for the client.
+    ///
+    /// If `outcome` asks the client for more input, the next client turn opens
+    /// before the reply is queued.
     async fn deliver_upstream_reply(
         &mut self,
         obfuscation: packet_io::DownstreamObfuscation,
         advertise_single_connect: bool,
         reply: Packet,
+        outcome: ProxyReplyOutcome,
         downstream_session_id: u32,
         deadline: RequestDeadline,
     ) -> Result<(), ProxyConnectionError> {
         self.pending = None;
+        if matches!(outcome, ProxyReplyOutcome::Challenge) {
+            self.turn.open();
+        }
         send_proxy_reply(
             &self.replies,
             obfuscation,
@@ -357,22 +375,18 @@ pub(super) async fn run_proxy_session<Provider>(
     provider: &Provider,
     routing: Provider::Request,
     reservation: Provider::Reservation,
-    packets: mpsc::Receiver<SessionPacket>,
-    replies: mpsc::Sender<SessionReply>,
+    first_request: SessionPacket,
+    mut channel: SessionChannel,
 ) -> Result<(), ProxyConnectionError>
 where
     Provider: ProxyConversationProvider,
 {
-    let mut channel = SessionChannel {
-        packets,
-        replies,
-        pending: None,
-    };
     let result = run_captured_proxy_session(
         downstream_session_id,
         provider,
         routing,
         reservation,
+        first_request,
         &mut channel,
     )
     .await;
@@ -408,6 +422,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
     provider: &Provider,
     routing: Provider::Request,
     reservation: Provider::Reservation,
+    first_request: SessionPacket,
     channel: &mut SessionChannel,
 ) -> Result<(), ProxyConnectionError> {
     let mut budget = provider.budget(&routing);
@@ -416,9 +431,6 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
     let deadline = initial_turn.deadline();
     let initial = deadline
         .run(async {
-            let Some(first_request) = channel.packets.recv().await else {
-                return Ok(None);
-            };
             let operation = OperationKind::try_from(first_request.packet.header().tacacs_type)
                 .expect("each TACACS+ packet type maps to an operation");
             let mut state = match ProxySessionState::start(&first_request.packet) {
@@ -527,6 +539,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                     reply_obfuscation,
                     advertise_single_connect,
                     first_reply,
+                    reply_outcome,
                     downstream_session_id,
                     deadline,
                 )
@@ -627,7 +640,7 @@ where
     })?;
 
     while let Some(request) = idle_window
-        .recv_continue(downstream_session_id, &mut channel.packets)
+        .recv_continue(downstream_session_id, &mut channel.turn)
         .await
     {
         let resumed_at = Instant::now();
@@ -765,6 +778,7 @@ where
                         reply_obfuscation,
                         advertise_single_connect,
                         reply_packet,
+                        outcome,
                         downstream_session_id,
                         deadline,
                     )
