@@ -280,8 +280,8 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
     }
 
     /// Records failure for this binding's connection generation and operation.
-    pub(crate) async fn note_server_failure(&self) {
-        self.binding.note_server_failure().await;
+    pub(crate) async fn note_operation_failure(&self) {
+        self.binding.note_operation_failure().await;
     }
 
     pub(crate) async fn note_server_error(&self) {

@@ -62,6 +62,8 @@ pub struct OperationCounters {
     #[serde(serialize_with = "counter64")]
     pub errors: u64,
     #[serde(serialize_with = "counter64")]
+    pub invalid_replies: u64,
+    #[serde(serialize_with = "counter64")]
     pub consecutive_failures: u64,
 }
 
@@ -72,6 +74,7 @@ impl From<OperationStatistics> for OperationCounters {
             passed: value.passed,
             denied: value.denied,
             errors: value.errors,
+            invalid_replies: value.invalid_replies,
             consecutive_failures: value.consecutive_failures,
         }
     }

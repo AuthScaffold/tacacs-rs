@@ -7,14 +7,10 @@ use tacacsrs_protocol::exchange::FixedExchange;
 use tacacsrs_networking::routed::EndpointConnector;
 use tacacsrs_protocol::failure::{DeliveryState, FailureCategory, FailureFacts, FailurePhase};
 use tacacsrs_protocol::failure::ServiceError;
-use tacacsrs_networking::retry::{
-    Attempt, AttemptDisposition, FailoverAttempt, FailoverOutcome, run_with_failover,
-};
+use tacacsrs_networking::retry::{Attempt, FailoverAttempt, FailoverOutcome, run_with_failover};
 
 use super::UpstreamBridge;
-use crate::upstream::{
-    AttemptFailureKind, OperationKind, RequestRouting, UpstreamAttempt, UpstreamRequestError,
-};
+use crate::upstream::{OperationKind, RequestRouting, UpstreamAttempt, UpstreamRequestError};
 
 /// Operation-specific hooks used by the client API upstream bridge.
 ///
@@ -137,17 +133,7 @@ where
             .run_exchange_deadlines(
                 deadline,
                 server_deadline,
-                |error: &UpstreamRequestError| {
-                    if error.kind() == AttemptFailureKind::InvalidRequest {
-                        tacacsrs_networking::routed::ExchangeFailure::LocalRejection
-                    } else if error.is_response_validation_failure() {
-                        tacacsrs_networking::routed::ExchangeFailure::ResponseValidation
-                    } else if error.is_timeout() {
-                        tacacsrs_networking::routed::ExchangeFailure::TimedOut
-                    } else {
-                        tacacsrs_networking::routed::ExchangeFailure::Upstream
-                    }
-                },
+                UpstreamRequestError::exchange_failure,
                 |attempt_deadline| {
                     Operation::send(bound_server.attempt(), self.exchange, attempt_deadline)
                 },
@@ -164,36 +150,27 @@ where
                 bound_server.note_success().await;
                 Attempt::Accepted(response)
             }
-            Err(error) if error.kind() == AttemptFailureKind::InvalidRequest => Attempt::Aborted(
-                self.with_attempt_context(
-                    error
-                        .into_service_error()
-                        .with_server(bound_server.attempt().server_address()),
-                    attempt_index,
-                ),
-            ),
             Err(error) => {
-                log::warn!(
-                    "{} request failed on {}: {error:#}",
-                    Operation::DISPLAY_NAME,
-                    bound_server.attempt().server_address(),
-                );
-                let disposition = match error.kind() {
-                    AttemptFailureKind::NotSent => AttemptDisposition::NotSent,
-                    AttemptFailureKind::OutcomeUnknown => AttemptDisposition::OutcomeUnknown,
-                    AttemptFailureKind::InvalidRequest => {
-                        unreachable!("invalid requests return before failure recording")
-                    }
-                };
+                let disposition = error.disposition();
+                if disposition.is_some() {
+                    log::warn!(
+                        "{} request failed on {}: {error:#}",
+                        Operation::DISPLAY_NAME,
+                        bound_server.attempt().server_address(),
+                    );
+                }
                 let service_error = self.with_attempt_context(
                     error
                         .into_service_error()
                         .with_server(bound_server.attempt().server_address()),
                     attempt_index,
                 );
-                Attempt::Failed {
-                    error: service_error,
-                    disposition,
+                match disposition {
+                    Some(disposition) => Attempt::Failed {
+                        error: service_error,
+                        disposition,
+                    },
+                    None => Attempt::Aborted(service_error),
                 }
             }
         }

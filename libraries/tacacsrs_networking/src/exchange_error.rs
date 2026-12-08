@@ -47,6 +47,11 @@ pub enum TransmissionState {
     NotSent,
     /// The request was submitted, but no valid reply established its outcome.
     OutcomeUnknown,
+    /// The server returned a correctly framed reply that failed operation validation.
+    ///
+    /// The reply proves delivery, but not the result of the request, so a
+    /// replay can still duplicate its side effects.
+    InvalidReply,
 }
 
 /// Fixed-exchange error with conservative transmission state.
@@ -54,7 +59,6 @@ pub enum TransmissionState {
 pub struct FixedExchangeError {
     state: TransmissionState,
     source: anyhow::Error,
-    response_validation: bool,
 }
 
 impl FixedExchangeError {
@@ -62,7 +66,6 @@ impl FixedExchangeError {
         Self {
             state: TransmissionState::NotSent,
             source: source.into(),
-            response_validation: false,
         }
     }
 
@@ -70,7 +73,6 @@ impl FixedExchangeError {
         Self {
             state: TransmissionState::OutcomeUnknown,
             source: source.into(),
-            response_validation: false,
         }
     }
 
@@ -78,17 +80,11 @@ impl FixedExchangeError {
         Self::outcome_unknown(protocol_failure(source))
     }
 
-    pub(crate) fn response_validation_failure(source: impl Into<anyhow::Error>) -> Self {
+    pub(crate) fn invalid_reply(source: impl Into<anyhow::Error>) -> Self {
         Self {
-            response_validation: true,
-            ..Self::protocol_outcome_unknown(source)
+            state: TransmissionState::InvalidReply,
+            source: protocol_failure(source),
         }
-    }
-
-    /// Returns whether a correctly framed response failed operation-level validation.
-    #[must_use]
-    pub const fn is_response_validation_failure(&self) -> bool {
-        self.response_validation
     }
 
     /// Returns the conservative transmission state.
@@ -109,6 +105,18 @@ impl FixedExchangeError {
     #[must_use]
     pub fn is_timeout(&self) -> bool {
         crate::routed::is_anyhow_timeout(&self.source)
+    }
+
+    /// Classifies this error for routed failure reporting.
+    #[must_use]
+    pub fn exchange_failure(&self) -> crate::routed::ExchangeFailure {
+        if self.state == TransmissionState::InvalidReply {
+            crate::routed::ExchangeFailure::InvalidReply
+        } else if self.is_timeout() {
+            crate::routed::ExchangeFailure::TimedOut
+        } else {
+            crate::routed::ExchangeFailure::Upstream
+        }
     }
 
     /// Converts this classified error to its detailed error chain.

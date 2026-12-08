@@ -1,5 +1,6 @@
 //! Internal client session transport facade.
 
+use tacacsrs_protocol::enumerations::TacacsType;
 use tacacsrs_protocol::packet::Packet;
 
 use super::{DedicatedSession, SharedSession};
@@ -107,13 +108,29 @@ impl ClientSession {
         }
     }
 
-    /// Handles a reply that the caller could not accept.
+    /// Records and handles a reply that the caller could not accept.
     ///
-    /// A shared connection keeps running: the read loop already rejected any
-    /// reply header that did not match the armed request, so a body that does
-    /// not decode affects only this request. A dedicated connection closes
-    /// because no other component validates its stream.
-    pub(crate) async fn reject_malformed_response(&self) {
+    /// The server statistics count one invalid reply for `operation`. A shared
+    /// connection keeps running: the read loop already rejected any reply
+    /// header that did not match the armed request, so a body that does not
+    /// decode affects only this request. A dedicated connection closes because
+    /// no other component validates its stream.
+    pub(crate) async fn reject_reply(&self, operation: TacacsType) {
+        if let Some(counters) = &self.counters {
+            counters.invalid_reply(operation);
+        }
+        if let ClientSessionInner::Dedicated(session) = &self.inner {
+            session.reject_malformed_response().await;
+        }
+    }
+
+    /// Closes a dedicated connection after a reply header that does not match the request.
+    ///
+    /// A header mismatch is a framing fault, not an invalid reply. The
+    /// statistics count it in `malformed-disconnects` and leave
+    /// `invalid-replies` unchanged. A shared connection's read loop already
+    /// checks every reply header, so it has nothing more to do here.
+    pub(crate) async fn reject_reply_header(&self) {
         if let ClientSessionInner::Dedicated(session) = &self.inner {
             session.reject_malformed_response().await;
         }

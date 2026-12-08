@@ -259,18 +259,21 @@ module: ietf-system-tacacs-plus
        |  |  |  +--ro trs:passed?                 yang:counter64
        |  |  |  +--ro trs:denied?                 yang:counter64
        |  |  |  +--ro trs:errors?                 yang:counter64
+       |  |  |  +--ro trs:invalid-replies?        yang:counter64
        |  |  |  +--ro trs:consecutive-failures?   uint64
        |  |  +--ro trs:authorization
        |  |  |  +--ro trs:requests?               yang:counter64
        |  |  |  +--ro trs:passed?                 yang:counter64
        |  |  |  +--ro trs:denied?                 yang:counter64
        |  |  |  +--ro trs:errors?                 yang:counter64
+       |  |  |  +--ro trs:invalid-replies?        yang:counter64
        |  |  |  +--ro trs:consecutive-failures?   uint64
        |  |  +--ro trs:accounting
        |  |  |  +--ro trs:requests?               yang:counter64
        |  |  |  +--ro trs:passed?                 yang:counter64
        |  |  |  +--ro trs:denied?                 yang:counter64
        |  |  |  +--ro trs:errors?                 yang:counter64
+       |  |  |  +--ro trs:invalid-replies?        yang:counter64
        |  |  |  +--ro trs:consecutive-failures?   uint64
        |  |  +--ro trs:unsupported*                       string
        |  +--ro trs:counter-epoch?             uint64

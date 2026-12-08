@@ -637,7 +637,7 @@ Proxy mode preserves TACACS+ packet bodies while managing session routing:
 - Different sessions can receive replies out of request order. One downstream writer serializes the resulting packets onto the TCP stream.
 - Each session accepts one client packet per turn, and the connection reply queue is bounded to apply backpressure. A packet sent out of turn closes the connection.
 - A new downstream connection captures `proxy-frame-read-timeout-seconds` (default: 15 seconds) as its read timeout, tolerating scheduler preemption between client header and body writes while keeping upstream server timeouts independent. While the connection has an active session, the idle timeout does not apply before another frame starts. Once a frame starts, the timeout bounds completion of the header and body. See the [proxy framing contract](spec/proxy-contracts.md#px-002-bound-the-read-from-idle-socket-to-complete-frame).
-- Packet bodies are forwarded unchanged. The proxy rewrites only session IDs and the locally advertised single-connect flag.
+- Valid packet bodies are forwarded unchanged. The proxy rewrites only session IDs and the locally advertised single-connect flag. The proxy validates every client request and every server reply before it forwards the packet, as [message validation](#message-validation) describes.
 - The proxy advertises single-connect support based on its own downstream multiplexer.
 - The downstream client and proxy negotiate single-connect mode in the first request and reply. Later packets on a negotiated single-connect stream can omit the flag without ending connection reuse.
 - When the first packet on a downstream connection omits `TAC_PLUS_SINGLE_CONNECT_FLAG`, the proxy accepts only that session ID on the connection. The proxy closes the socket immediately after it delivers the session's terminal reply.
@@ -672,6 +672,56 @@ This replaces the previous implicit local-row override and missing-secret fallba
 If the proxy returns an `ERROR`, only the affected downstream session ends. Other sessions can continue on the same downstream connection. The [failover strategies](#failover-strategies) determine whether the proxy retries the request or returns an `ERROR` to the client.
 
 TACACS+ has no general in-band request to drain a single-connect connection. Clearing the single-connect flag after negotiation has no effect. A server can reject new sessions with `ERROR` until active sessions finish, then close the TCP connection. A downstream client can also close its connection. If it closes at a packet boundary, the daemon logs a normal disconnect at the info level.
+
+## Message validation
+
+The agent validates each TACACS+ message in both directions. A client request must be valid before the agent sends it to a server, and a server reply must be valid before the agent forwards it to the client or uses its result. Both the [raw TACACS+ proxy](#raw-tacacs-proxy) and the typed client API apply these checks. The typed client API serves IPC requests and `tacon` direct mode. The checks come from RFC 8907 and the `ProxySessionState` and `FixedExchange` code in `tacacsrs-protocol`.
+
+### Framing and header checks
+
+Every packet must have a complete 12-byte header and a body of the declared length. The proxy also applies the downstream obfuscation policy to each client header, as [raw TACACS+ proxy](#raw-tacacs-proxy) describes. If a frame is unreadable or violates the connection's obfuscation policy, the agent closes that connection. On an upstream connection, the endpoint records `malformed-disconnects` and reports a transport failure.
+
+After the frame is complete, the agent checks the header against the conversation. A client request must use major version 1. The first request of a session must use sequence number 1, and a later authentication `CONTINUE` must use the next odd sequence number. A server reply must keep the session ID, packet type, and major and minor versions of the request, and it must use the next even sequence number. The minor version that each message type requires is in the tables that follow.
+
+RFC 8907 Section 3.7 requires usernames to follow the UsernameCasePreserved profile from RFC 8265 and other text fields to contain printable US-ASCII bytes. The current wire codecs instead check that text fields are valid UTF-8; they do not enforce the username profile or the printable-ASCII restriction. The UTF-8 checks below describe current implementation behavior, not full RFC text-string validation.
+
+### Client to server
+
+The following table lists the checks on each client request. The proxy checks the packet that the client sends. The typed client API checks the request when it builds the packet, so an invalid request never opens a session.
+
+| Message | Raw proxy checks | Typed client API checks |
+| --- | --- | --- |
+| Authentication `START` | Exact body length, and known action, privilege level, authentication type, and service. The current codec requires text fields to be valid UTF-8. The authentication type must be set, and the `SENDAUTH` action is rejected. An authentication exchange using the ASCII authentication type requires minor version 0 and permits challenges. PAP, CHAP, MS-CHAP, and MS-CHAPv2 require minor version 1, the `LOGIN` action, and a user name. CHAP data needs at least 18 bytes, and MS-CHAP data needs at least 50 bytes. | Only PAP login is available. It uses minor version 1 and requires a user name, a privilege level from 0 to 15, and fields within the codec length limits. |
+| Authentication `CONTINUE` | Accepted only in an authentication exchange using the ASCII authentication type after a `GETDATA`, `GETUSER`, or `GETPASS` reply. Requires minor version 0, the expected sequence number, an exact body length, known flags, and a user message that is valid UTF-8. An abort flag ends the session after the agent forwards the abort. | Not used. PAP performs one request/reply exchange. |
+| Authorization `REQUEST` | Minor version 0, exact body length, and known authentication method, privilege level, type, and service. The current codec requires text fields to be valid UTF-8. The request needs at least one argument, and each argument must use `name=value` or `name*value` with a nonempty name. | The same argument syntax, the `service` and `cmd` argument rules, and fields within the codec length limits. |
+| Accounting `REQUEST` | Minor version 0, exact body length, known flags and fields, and text that is valid UTF-8. At least one record flag must be set. `START` and `STOP` cannot be combined, and `STOP` and `WATCHDOG` cannot be combined. Each argument must use `name=value` or `name*value`. | The same body and flag checks. |
+
+If a proxied request fails these checks, the proxy returns a local `ERROR` reply to the client and ends that session. The proxy does not send the invalid packet upstream, and the failure does not change routing state. For an invalid `START` or `REQUEST`, the proxy does not open an upstream session. For an invalid `CONTINUE`, the proxy ends the existing upstream conversation. A request out of turn closes the client connection instead. If a typed request fails, the agent returns an invalid-request `ServiceError`, and `tacon` reports the error locally.
+
+### Server to client
+
+The following table lists the checks on each server reply. Both paths check the exact body length, a known status, and that text fields are valid UTF-8.
+
+| Message | Raw proxy checks | Typed client API checks |
+| --- | --- | --- |
+| Authentication `REPLY` | Known reply flags. `GETDATA`, `GETUSER`, and `GETPASS` are valid only in an authentication exchange using the ASCII authentication type. A challenge is invalid in a single-exchange authentication flow, such as PAP. `PASS`, `FAIL`, `ERROR`, `RESTART`, and `FOLLOW` end the session. | Known reply flags. Only `PASS`, `FAIL`, and `ERROR` are valid replies to PAP. Any other status is invalid. |
+| Authorization `RESPONSE` | Each returned argument must use `name=value` or `name*value` with a nonempty name. | The same argument checks. The operation layer then decides whether the returned arguments permit the command. |
+| Accounting `REPLY` | No checks beyond the common checks. | No checks beyond the common checks. |
+
+Here, a single-exchange authentication flow describes an authentication mechanism that completes with one request and one reply; it does not describe whether the upstream TCP connection uses single-connect. A challenge is invalid for PAP in either connection mode. If the proxy has canceled or closed a session because the downstream client stopped waiting, a later reply with no live session route is discarded. The proxy does not validate or count that late reply as an invalid reply.
+
+A valid `ERROR` reply is a server rejection. The agent can try another server for the same request, as [failover behavior](#failover-behavior) describes. Any other valid reply is the result of the request.
+
+### Invalid server replies
+
+A reply that fails these checks proves that the server received the request, but the reply does not show the result. The agent therefore treats the result as unknown. It never sends the request to another server, because a second attempt could repeat an accounting record or count twice toward an account lockout. The proxy returns a local `ERROR` reply to the client in place of the invalid reply. The typed client API returns a `ServiceError` whose delivery outcome is unknown.
+
+Statistics and routing depend on where the check fails:
+
+- A reply whose header matches the request but whose body fails validation is an invalid reply. The agent counts it in the `invalid-replies` statistic for the reply's operation, and the reply also counts as a consecutive failure. Only that operation's circuit on the server opens. Later requests for the operation use the next server, and the other operations keep their routes. A shared single-connect connection stays open for other sessions. A dedicated connection carries only the failed session, so the agent closes it and also counts it in `malformed-disconnects`.
+- A reply header that does not match the request, such as a wrong session ID, sequence number, type, or version, is a framing fault and a transport failure. The agent counts it in `malformed-disconnects`, not in `invalid-replies`. It opens the circuits of every operation on the server, and the agent retires the connection and starts reconnect backoff.
+
+Repeated `invalid-replies` on one server usually mean that the server and the agent disagree about the protocol, for example a vendor extension or a server defect. The [upstream routing design](design/upstream-routing.md#outcome-classification) lists the full effect of each outcome.
 
 ## Connection reuse
 

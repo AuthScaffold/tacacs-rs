@@ -1043,7 +1043,7 @@ mod tests {
             .bind(OperationKind::Accounting, Duration::from_secs(30))
             .await
             .unwrap();
-        first.note_server_failure().await;
+        first.note_operation_failure().await;
         assert!(circuit());
 
         let last_resort = client
@@ -1069,7 +1069,7 @@ mod tests {
             .bind(OperationKind::Accounting, Duration::ZERO)
             .await
             .unwrap();
-        first.note_server_failure().await;
+        first.note_operation_failure().await;
         let challenge = client
             .bind(OperationKind::Accounting, Duration::ZERO)
             .await
@@ -1095,12 +1095,12 @@ mod tests {
             .bind(OperationKind::Accounting, Duration::from_secs(30))
             .await
             .unwrap();
-        first.note_server_failure().await;
+        first.note_operation_failure().await;
         let stale = client
             .bind(OperationKind::Accounting, Duration::from_secs(30))
             .await
             .unwrap();
-        stale.note_server_failure().await;
+        stale.note_operation_failure().await;
         let current = client
             .bind(OperationKind::Accounting, Duration::from_secs(30))
             .await
@@ -1136,7 +1136,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(primary.endpoint().name(), "primary");
-        primary.note_server_failure().await;
+        primary.note_operation_failure().await;
         for _ in 0..3 {
             let next = client
                 .bind(OperationKind::Accounting, Duration::from_secs(30))
@@ -1382,7 +1382,7 @@ mod tests {
         let client = distinct_pair();
         let operation = OperationKind::Authorization;
         let initial = client.bind(operation, HOLD).await.unwrap();
-        initial.note_server_failure().await;
+        initial.note_operation_failure().await;
         let backup = client.bind(operation, HOLD).await.unwrap();
         backup.note_success().await;
         let trial = client.bind(operation, Duration::ZERO).await.unwrap();
@@ -1404,7 +1404,7 @@ mod tests {
             .bind(operation, HOLD)
             .await
             .unwrap()
-            .note_server_failure()
+            .note_operation_failure()
             .await;
         let trial = client.bind(operation, Duration::ZERO).await.unwrap();
         let pending = client.bind(operation, HOLD);
@@ -1422,7 +1422,7 @@ mod tests {
             .bind(operation, HOLD)
             .await
             .unwrap()
-            .note_server_failure()
+            .note_operation_failure()
             .await;
         let _trial = client.bind(operation, Duration::ZERO).await.unwrap();
         let pending = client.bind(operation, HOLD);
@@ -1580,7 +1580,7 @@ mod tests {
             .bind(OperationKind::Accounting, HOLD)
             .await
             .unwrap()
-            .note_server_failure()
+            .note_operation_failure()
             .await;
         assert!(client.catalog.endpoints[0].state().connection.is_some());
         let probe = client.request(OperationKind::Accounting);
@@ -1828,7 +1828,7 @@ mod tests {
             .await
             .unwrap();
         let accounting = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
-        authorization.note_server_failure().await;
+        authorization.note_operation_failure().await;
 
         let moved = client
             .bind(OperationKind::Authorization, HOLD)
@@ -1839,7 +1839,7 @@ mod tests {
         assert_eq!(stayed.endpoint().name(), "primary");
         assert!(Arc::ptr_eq(stayed.cached_connection(), accounting.cached_connection()));
 
-        stayed.note_server_failure().await;
+        stayed.note_operation_failure().await;
         let joined = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
         assert_eq!(joined.endpoint().name(), "secondary");
         assert!(Arc::ptr_eq(joined.cached_connection(), moved.cached_connection()));
@@ -2007,7 +2007,7 @@ mod tests {
             .observe_failure(crate::RequestDeadline::after(Duration::from_secs(60)).unwrap())
             .fail();
         // The proxy also reports the same attempt as failed. The first report wins.
-        first.note_server_failure().await;
+        first.note_operation_failure().await;
 
         assert!(client.catalog.endpoints[0]
             .operation(operation)
@@ -2051,7 +2051,7 @@ mod tests {
         client.set_idle_timeout(Duration::ZERO).unwrap();
         let operation = OperationKind::Accounting;
         let primary = client.bind(operation, HOLD).await.unwrap();
-        primary.note_server_failure().await;
+        primary.note_operation_failure().await;
         let backup = client.bind(operation, HOLD).await.unwrap();
         assert_eq!(backup.endpoint().name(), "secondary");
         backup.note_success().await;
@@ -2126,9 +2126,9 @@ mod tests {
         client.set_idle_timeout(Duration::ZERO).unwrap();
         let operation = OperationKind::Accounting;
         let primary = client.bind(operation, HOLD).await.unwrap();
-        primary.note_server_failure().await;
+        primary.note_operation_failure().await;
         let backup = client.bind(operation, HOLD).await.unwrap();
-        backup.note_server_failure().await;
+        backup.note_operation_failure().await;
         // Both circuits are open. The primary recovers through its trial first.
         let primary_trial = client.bind(operation, Duration::ZERO).await.unwrap();
         assert_eq!(primary_trial.endpoint().name(), "primary");
@@ -2733,7 +2733,7 @@ mod tests {
             .bind(OperationKind::Accounting, Duration::ZERO)
             .await
             .unwrap();
-        old_request.note_server_failure().await;
+        old_request.note_operation_failure().await;
         let current = replacement
             .bind(OperationKind::Accounting, Duration::ZERO)
             .await
@@ -2808,16 +2808,16 @@ mod tests {
 
         // Pass 1 (due recovery trial): once primary's circuit is open, excluding index 0
         // skips primary even after recovery_interval elapses, leaving its permit for the next request.
-        reconnect.note_server_failure().await;
+        reconnect.note_operation_failure().await;
         tokio::time::advance(HOLD).await;
         let retry_after_interval = client.bind_excluding(operation, HOLD, &[0]).await.unwrap();
         assert_eq!(retry_after_interval.endpoint().name(), "secondary");
         let later_request = client.bind(operation, HOLD).await.unwrap();
         assert_eq!(later_request.endpoint().name(), "primary");
-        later_request.note_server_failure().await;
+        later_request.note_operation_failure().await;
 
         // Pass 3 (last resort): when both circuits are open, unexcluded endpoints are preferred first.
-        retry_after_interval.note_server_failure().await;
+        retry_after_interval.note_operation_failure().await;
         let last_resort = client.bind_excluding(operation, HOLD, &[1]).await.unwrap();
         assert_eq!(last_resort.endpoint().name(), "primary");
     }
@@ -2830,7 +2830,7 @@ mod tests {
         let deadline = || crate::RequestDeadline::after(Duration::from_secs(60)).unwrap();
 
         let initial = client.bind(auth, HOLD).await.unwrap();
-        initial.note_server_failure().await;
+        initial.note_operation_failure().await;
         tokio::time::advance(HOLD).await;
 
         // Authentication starts a recovery trial on primary while Accounting
@@ -2845,7 +2845,7 @@ mod tests {
 
         // The recovery trial fails with a server ERROR on the older generation.
         // Drop must not leave opened_at expired for the next Authentication request.
-        trial.note_server_failure().await;
+        trial.note_operation_failure().await;
         drop(trial);
 
         let next = client.bind(auth, HOLD).await.unwrap();
@@ -2897,7 +2897,7 @@ mod tests {
         use std::future::Future;
         use std::task::Poll;
 
-        use crate::routed::{ExchangeFailure, classify_anyhow_exchange_error};
+        use crate::routed::classify_anyhow_exchange_error;
 
         let client = distinct_pair();
         let op = OperationKind::Accounting;
@@ -2913,13 +2913,7 @@ mod tests {
                 .run_exchange_deadlines(
                     caller_deadline,
                     server_deadline,
-                    |error: &crate::FixedExchangeError| {
-                        if error.is_timeout() {
-                            ExchangeFailure::TimedOut
-                        } else {
-                            ExchangeFailure::Upstream
-                        }
-                    },
+                    crate::FixedExchangeError::exchange_failure,
                     |exec_deadline| async move {
                         let Err(elapsed) = exec_deadline
                             .run(tokio::time::sleep(Duration::from_secs(10)))

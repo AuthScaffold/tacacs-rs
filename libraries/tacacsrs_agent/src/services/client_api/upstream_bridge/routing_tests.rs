@@ -178,7 +178,7 @@ impl crate::upstream::UpstreamAttempt for ScriptedConnection {
             )));
         }
         if self.fail_accounting_protocol.swap(false, Ordering::AcqRel) {
-            return Err(UpstreamRequestError::protocol_error(anyhow::anyhow!(
+            return Err(UpstreamRequestError::invalid_reply(anyhow::anyhow!(
                 "injected accounting reply validation failure"
             )));
         }

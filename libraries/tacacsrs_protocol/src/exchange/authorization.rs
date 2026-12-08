@@ -62,7 +62,11 @@ impl FixedExchange for AuthorizationExchange {
     }
 
     fn decode_reply(&self, body: &[u8]) -> anyhow::Result<Self::Reply> {
-        AuthorizationReply::from_bytes(body)
+        let reply = AuthorizationReply::from_bytes(body)?;
+        for argument in &reply.args {
+            crate::operations::AuthorizationArg::validate_wire(argument)?;
+        }
+        Ok(reply)
     }
 }
 
@@ -100,6 +104,13 @@ mod tests {
         .to_bytes()?;
         let reply = exchange.decode_reply(&body)?;
         assert_eq!(reply.status, TacacsAuthorizationStatus::TacPlusPassAdd);
+
+        let malformed_argument = AuthorizationReply {
+            args: vec!["missing-separator".to_owned()],
+            ..reply
+        }
+        .to_bytes()?;
+        assert!(exchange.decode_reply(&malformed_argument).is_err());
         Ok(())
     }
 

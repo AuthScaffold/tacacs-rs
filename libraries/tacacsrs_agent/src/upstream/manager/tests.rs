@@ -600,7 +600,7 @@ async fn operation_failure_does_not_move_other_operation_cursors() {
         .bind_server_for_operation(OperationKind::Authentication)
         .await
         .expect("primary authentication route");
-    authentication.note_server_failure().await;
+    authentication.note_operation_failure().await;
 
     let authorization = state
         .bind_server_for_operation(OperationKind::Authorization)
@@ -1136,7 +1136,7 @@ async fn binding_outcomes_outlive_router_and_manager() {
     let router = OperationRouter::new(manager.clone(), PolicyService::ClientApi);
     let request = router.capture_request(OperationKind::Authentication);
     let initial = request.bind().await.unwrap();
-    initial.note_server_failure().await;
+    initial.note_operation_failure().await;
     tokio::time::advance(Duration::from_secs(5)).await;
     let recovery_request = router.capture_request(OperationKind::Authentication);
     let recovery = recovery_request.bind().await.unwrap();
@@ -1155,7 +1155,7 @@ async fn binding_outcomes_outlive_router_and_manager() {
         .await
         .unwrap();
     assert_eq!(restored.attempt().server_address(), primary.address);
-    recovery.note_server_failure().await;
+    recovery.note_operation_failure().await;
     let fallback = client
         .bind(OperationKind::Authentication, Duration::from_secs(5))
         .await
@@ -1190,7 +1190,7 @@ async fn real_request_recovers_a_higher_priority_operation_route() {
         .bind_server_for_operation(OperationKind::Authentication)
         .await
         .expect("initial primary route");
-    initial.note_server_failure().await;
+    initial.note_operation_failure().await;
     let fallback = state
         .bind_server_for_operation(OperationKind::Authentication)
         .await
@@ -1247,7 +1247,7 @@ async fn stale_failure_does_not_invalidate_a_recovered_connection() {
         .bind_server_for_operation(OperationKind::Authentication)
         .await
         .expect("initial binding");
-    stale_binding.note_server_failure().await;
+    stale_binding.note_operation_failure().await;
     tokio::time::advance(Duration::from_secs(5)).await;
     let recovered = state
         .bind_server_for_operation(OperationKind::Authentication)
@@ -1255,7 +1255,7 @@ async fn stale_failure_does_not_invalidate_a_recovered_connection() {
         .expect("recovered binding");
     recovered.note_success().await;
 
-    stale_binding.note_server_failure().await;
+    stale_binding.note_operation_failure().await;
     let current = state
         .bind_server_for_operation(OperationKind::Authentication)
         .await

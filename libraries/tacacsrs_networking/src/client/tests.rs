@@ -1100,8 +1100,8 @@ async fn dedicated_fixed_exchange_marks_valid_wrong_type_and_minor_as_protocol()
         };
         assert_eq!(error.transmission_state(), crate::TransmissionState::OutcomeUnknown);
         assert_eq!(error.known_category(), Some(FailureCategory::Protocol));
-        assert!(!error.is_response_validation_failure());
         assert_malformed_exchange_diagnostics(&snapshot);
+        assert_eq!(snapshot.diagnostics.accounting.invalid_replies, 0);
     }
 }
 
@@ -1150,17 +1150,34 @@ async fn malformed_fixed_reply_bodies_and_pap_getpass_are_protocol_failures() {
     )
     .await;
 
-    for (result, snapshot) in [
-        (malformed_accounting.0.map(|_| ()), malformed_accounting.1),
-        (malformed_authorization.0.map(|_| ()), malformed_authorization.1),
-        (malformed_authentication.0.map(|_| ()), malformed_authentication.1),
-        (nonterminal_pap.0.map(|_| ()), nonterminal_pap.1),
+    for (result, snapshot, operation) in [
+        (
+            malformed_accounting.0.map(|_| ()),
+            malformed_accounting.1.clone(),
+            malformed_accounting.1.diagnostics.accounting,
+        ),
+        (
+            malformed_authorization.0.map(|_| ()),
+            malformed_authorization.1.clone(),
+            malformed_authorization.1.diagnostics.authorization,
+        ),
+        (
+            malformed_authentication.0.map(|_| ()),
+            malformed_authentication.1.clone(),
+            malformed_authentication.1.diagnostics.authentication,
+        ),
+        (
+            nonterminal_pap.0.map(|_| ()),
+            nonterminal_pap.1.clone(),
+            nonterminal_pap.1.diagnostics.authentication,
+        ),
     ] {
         let error = result.unwrap_err();
-        assert_eq!(error.transmission_state(), crate::TransmissionState::OutcomeUnknown);
+        assert_eq!(error.transmission_state(), crate::TransmissionState::InvalidReply);
         assert_eq!(error.known_category(), Some(FailureCategory::Protocol));
-        assert!(error.is_response_validation_failure());
         assert_malformed_exchange_diagnostics(&snapshot);
+        assert_eq!(operation.invalid_replies, 1);
+        assert_eq!(operation.consecutive_failures, 1);
     }
 }
 
@@ -1208,9 +1225,15 @@ async fn malformed_reply_body_preserves_confirmed_shared_connection() {
 
     client.execute_classified(&exchange).await.unwrap();
     let error = client.execute_classified(&exchange).await.unwrap_err();
-    assert!(error.is_response_validation_failure());
+    assert_eq!(error.transmission_state(), crate::TransmissionState::InvalidReply);
+    let accounting = counters.snapshot().diagnostics.accounting;
+    assert_eq!(accounting.invalid_replies, 1);
+    assert_eq!(accounting.consecutive_failures, 1);
     client.execute_classified(&exchange).await.unwrap();
-    assert_eq!(counters.snapshot().connection_opens, 1);
+    let snapshot = counters.snapshot();
+    assert_eq!(snapshot.connection_opens, 1);
+    assert_eq!(snapshot.diagnostics.accounting.passed, 2);
+    assert_eq!(snapshot.diagnostics.accounting.consecutive_failures, 0);
     release.send(()).unwrap();
     peer.await.unwrap();
 }
@@ -1303,7 +1326,7 @@ async fn invalid_single_connect_first_reply_is_not_promoted() {
     .unwrap()
     .unwrap_err();
     assert_eq!(error.known_category(), Some(FailureCategory::Protocol));
-    assert!(!error.is_response_validation_failure());
+    assert_eq!(error.transmission_state(), crate::TransmissionState::OutcomeUnknown);
     tokio::time::timeout(Duration::from_secs(1), server_task)
         .await
         .unwrap()
@@ -1337,6 +1360,47 @@ async fn valid_interactive_conversation_promotes_after_terminal_reply() {
     assert!(cached);
     assert_eq!(snapshot.diagnostics.malformed_disconnects, 0);
     assert_eq!(snapshot.sessions, 1);
+}
+
+#[tokio::test]
+async fn rejected_conversation_reply_counts_one_invalid_reply() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let PacketReadResult::Success(request) =
+            PacketReader::new(None).read_packet(&mut stream).await
+        else {
+            panic!("the request must decode");
+        };
+        let mut header = request.header().clone();
+        header.seq_no += 1;
+        header.length = 1;
+        stream
+            .write_all(&Packet::new(header, vec![0]).unwrap().to_bytes())
+            .await
+            .unwrap();
+    });
+    let mut endpoint = server_template();
+    endpoint.address = address.try_into().unwrap();
+    endpoint.single_connection = false;
+    let counters = endpoint.counters();
+    let client = TacacsClient::connect_prepared(endpoint).await.unwrap();
+    let mut conversation = client.open_conversation().await.unwrap();
+    let session_id = conversation.session_id().unwrap();
+    let reply = conversation
+        .round_trip(authentication_request(session_id, 1))
+        .await
+        .expect("the header is valid, so the conversation returns the reply");
+
+    conversation.reject_reply(&reply).await;
+
+    server_task.await.unwrap();
+    let snapshot = counters.snapshot();
+    assert_eq!(snapshot.diagnostics.authentication.invalid_replies, 1);
+    assert_eq!(snapshot.diagnostics.authentication.consecutive_failures, 1);
+    assert_eq!(snapshot.diagnostics.authorization.invalid_replies, 0);
+    assert_eq!(snapshot.sessions, 0);
 }
 
 #[tokio::test]

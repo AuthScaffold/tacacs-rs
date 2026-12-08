@@ -8,8 +8,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 use tacacsrs_networking::{
-    ConnectOptions, PacketReader, PacketReadResult, PreparedEndpoint, RequestDeadline,
-    TransmissionState,
+    ConnectOptions, FixedExchangeError, PacketReader, PacketReadResult, PreparedEndpoint,
+    RequestDeadline,
 };
 use tacacsrs_networking::retry::{
     Attempt, AttemptDisposition, FailoverAttempt, FailoverOutcome, FailoverPlan, run_with_failover,
@@ -52,16 +52,27 @@ impl FailoverAttempt for AccountingAttempt {
             Ok(binding) => binding,
             Err(error) => return Attempt::Aborted(error),
         };
-        let mut observation = binding.observe_failure(self.deadline);
-        let result = binding
-            .attempt()
-            .execute_classified_until(&self.exchange, self.deadline)
-            .await;
-        if result.is_ok() {
-            observation.disarm();
-        } else {
-            observation.fail();
-        }
+        let result = match binding
+            .run_exchange_deadlines(
+                self.deadline,
+                self.deadline,
+                FixedExchangeError::exchange_failure,
+                |deadline| {
+                    binding
+                        .attempt()
+                        .execute_classified_until(&self.exchange, deadline)
+                },
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(elapsed) => {
+                return Attempt::Failed {
+                    error: elapsed.into(),
+                    disposition: AttemptDisposition::OutcomeUnknown,
+                };
+            }
+        };
         match result {
             Ok(reply) if reply.status == TacacsAccountingStatus::TacPlusAcctStatusError => {
                 binding.note_server_error().await;
@@ -71,16 +82,10 @@ impl FailoverAttempt for AccountingAttempt {
                 binding.note_success().await;
                 Attempt::Accepted((binding.endpoint().name().to_owned(), reply))
             }
-            Err(error) => {
-                let disposition = match error.transmission_state() {
-                    TransmissionState::NotSent => AttemptDisposition::NotSent,
-                    TransmissionState::OutcomeUnknown => AttemptDisposition::OutcomeUnknown,
-                };
-                Attempt::Failed {
-                    error: error.into_error(),
-                    disposition,
-                }
-            }
+            Err(error) => Attempt::Failed {
+                disposition: error.transmission_state().into(),
+                error: error.into_error(),
+            },
         }
     }
 }

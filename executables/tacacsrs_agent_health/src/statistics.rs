@@ -131,6 +131,7 @@ pub(crate) fn render(json: &str, format: OutputFormat) -> anyhow::Result<String>
                 "passed",
                 "denied",
                 "errors",
+                "invalid-replies",
                 "consecutive-failures",
             ] {
                 row(&mut output, &format!("  {field}"), &diagnostics[operation][field])?;

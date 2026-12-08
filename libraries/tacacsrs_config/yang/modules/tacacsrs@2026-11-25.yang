@@ -169,7 +169,8 @@ module tacacsrs {
     leaf passed { type yang:counter64; description "Validated terminal success replies."; }
     leaf denied { type yang:counter64; description "Validated authentication failures or authorization denials."; }
     leaf errors { type yang:counter64; description "Other validated terminal replies."; }
-    leaf consecutive-failures { type uint64; description "Consecutive terminal non-success replies; success resets this gauge."; }
+    leaf invalid-replies { type yang:counter64; description "Replies whose header matched the outstanding request but whose body, status, or arguments failed validation. The request fails without replay. A mismatched reply header counts as a malformed disconnect instead."; }
+    leaf consecutive-failures { type uint64; description "Consecutive non-success outcomes, including invalid replies; success resets this gauge."; }
   }
 
   augment "/sys:system/sys-tcs-plus:tacacs-plus/sys-tcs-plus:server/sys-tcs-plus:statistics" {

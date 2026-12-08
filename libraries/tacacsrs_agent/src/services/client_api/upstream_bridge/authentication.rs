@@ -29,7 +29,7 @@ impl RoutedOperation for PapAuthenticationRoute {
     ) -> Result<Self::Response, UpstreamRequestError> {
         let reply = attempt.authenticate_pap(exchange, deadline).await?;
         PapAuthenticationOperationResponse::from_reply(attempt.server_address(), reply)
-            .map_err(UpstreamRequestError::outcome_unknown)
+            .map_err(UpstreamRequestError::invalid_reply)
     }
 
     fn is_server_error(response: &Self::Response) -> bool {

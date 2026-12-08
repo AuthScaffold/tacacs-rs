@@ -94,6 +94,20 @@ impl ClientConversation {
         result
     }
 
+    /// Rejects a reply that the caller could not accept and completes the conversation.
+    ///
+    /// Use this method when [`round_trip`](Self::round_trip) returned a reply
+    /// whose body or status fails the caller's validation. The server
+    /// statistics count one invalid reply for the reply's operation. A
+    /// dedicated connection closes, and a shared connection stays available to
+    /// other sessions.
+    pub async fn reject_reply(&mut self, reply: &Packet) {
+        if let Some(session) = self.session.as_ref() {
+            session.reject_reply(reply.header().tacacs_type).await;
+        }
+        self.complete().await;
+    }
+
     /// Completes the conversation and releases its session route.
     pub async fn complete(&mut self) {
         if let Some(session) = self.session.take() {
@@ -110,7 +124,7 @@ impl ClientConversation {
         let _reply_wait = session.awaiting_reply(&request);
         let response = session.round_trip(request).await?;
         if let Err(error) = self.state.validate_response(response.header()) {
-            session.reject_malformed_response().await;
+            session.reject_reply_header().await;
             return Err(error);
         }
         session.record_terminal_reply(&response);

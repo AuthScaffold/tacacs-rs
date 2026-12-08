@@ -29,7 +29,7 @@ use tacacsrs_protocol::enumerations::{
     TacacsMinorVersion, TacacsType,
 };
 use tacacsrs_protocol::header::Header;
-use tacacsrs_protocol::packet::{Packet, PacketTrait};
+use tacacsrs_protocol::packet::Packet;
 
 use super::upstream::{self, Fault, Kind, Plan, SingleConnect, Upstream};
 use super::{
@@ -546,15 +546,19 @@ async fn follow_and_restart_replies_are_forwarded_unchanged() {
     daemon.stop().await;
 }
 
-/// Checks that an unknown status reaches the client and does not disable the only server.
+/// Checks that an unknown status becomes a local `ERROR` and does not disable the only server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unknown_reply_status_is_forwarded_and_the_only_server_stays_usable() {
+async fn unknown_reply_status_is_rejected_and_the_only_server_stays_usable() {
     let upstream = Upstream::start(SingleConnect::Accept).await;
     let daemon = Daemon::start(upstream.address(), Options::default()).await;
     upstream.set_plan(once(Kind::Authentication, Fault::Status(UNKNOWN_STATUS)));
     let user = format!("{USER_PREFIX}unknown");
     let reply = raw_authentication(daemon.port, &user).await.unwrap();
-    assert_eq!(reply.body().first().copied(), Some(UNKNOWN_STATUS));
+    assert_eq!(
+        AuthenticationReply::status_from_packet(&reply),
+        Some(TacacsAuthenticationStatus::TacPlusAuthenStatusError as u8),
+        "the proxy must replace an invalid reply with a local ERROR"
+    );
     for kind in [Kind::Authorization, Kind::Accounting] {
         upstream.set_plan(once(kind, Fault::Status(UNKNOWN_STATUS)));
         let failed = single_request(daemon.port, kind, &format!("{USER_PREFIX}unknown")).await;

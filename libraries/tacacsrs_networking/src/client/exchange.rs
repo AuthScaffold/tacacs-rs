@@ -169,7 +169,7 @@ where
         || header.major_version != TacacsMajorVersion::TacacsPlusMajor1
         || header.minor_version != minor_version
     {
-        session.reject_malformed_response().await;
+        session.reject_reply_header().await;
         return Err(FixedExchangeError::protocol_outcome_unknown(anyhow::anyhow!(
             "unexpected fixed TACACS+ response header: session_id={:#x}, seq_no={}, type={}, version={:?}.{:?}; expected session_id={:#x}, seq_no={}, type={}, version={:?}.{:?}",
             header.session_id,
@@ -188,8 +188,8 @@ where
     let reply = match exchange.decode_reply(response.body()) {
         Ok(reply) => reply,
         Err(error) => {
-            session.reject_malformed_response().await;
-            return Err(FixedExchangeError::response_validation_failure(error));
+            session.reject_reply(packet_type).await;
+            return Err(FixedExchangeError::invalid_reply(error));
         }
     };
     session.record_terminal_reply(&response);

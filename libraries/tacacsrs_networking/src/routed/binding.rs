@@ -16,8 +16,8 @@ use super::request::{AttemptState, RejectedEndpoint};
 pub enum ExchangeFailure {
     /// Local validation rejected the request before upstream transmission.
     LocalRejection,
-    /// A validly framed reply failed operation-level protocol validation.
-    ResponseValidation,
+    /// A correctly framed reply failed operation-level protocol validation.
+    InvalidReply,
     /// The exchange enforced its execution deadline or timer and timed out.
     TimedOut,
     /// Upstream transport or protocol I/O failed.
@@ -311,7 +311,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                     Ok(_) => observation.disarm(),
                     Err(error) => match classify_error(error) {
                         ExchangeFailure::LocalRejection => observation.disarm(),
-                        ExchangeFailure::ResponseValidation => {
+                        ExchangeFailure::InvalidReply => {
                             observation.fail_with_kind(FailureKind::Operation);
                         }
                         ExchangeFailure::TimedOut
@@ -389,10 +389,14 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
 
     /// Records an operation-scoped execution failure without aggregate evidence.
     ///
-    /// The failure opens the circuit for this endpoint and operation, and
-    /// advances its active route. Other operations retain the shared
-    /// connection unless aggregate evidence retires it. Report validated `ERROR` through [`Self::note_server_error`]
-    /// and transport errors through [`FailureObservation::fail`].
+    /// Use this report when the server answers with a correctly framed reply
+    /// that fails validation or that the caller cannot use. It records the
+    /// same failure as [`ExchangeFailure::InvalidReply`] from
+    /// [`Self::run_exchange_deadlines`]. The failure opens the circuit for this
+    /// endpoint and operation, and advances its active route. Other operations
+    /// retain the shared connection unless aggregate evidence retires it.
+    /// Report validated `ERROR` through [`Self::note_server_error`] and
+    /// transport errors through [`FailureObservation::fail`].
     ///
     /// Invalidation completes without yielding. The endpoint lifecycle owns
     /// retirement, which cannot extend the request deadline.
@@ -400,7 +404,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         clippy::unused_async,
         reason = "Retain the async reporting API while committing failure state without yielding."
     )]
-    pub async fn note_server_failure(&self) {
+    pub async fn note_operation_failure(&self) {
         if self.report.reported.swap(true, Ordering::AcqRel) {
             return;
         }

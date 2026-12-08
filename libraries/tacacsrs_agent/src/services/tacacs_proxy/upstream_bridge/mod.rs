@@ -425,19 +425,21 @@ where
                     )
                 })?;
 
-        let action = tacacsrs_protocol::proxy_session::classify_proxy_reply_status(&upstream_reply);
+        let action = tacacsrs_protocol::proxy_session::classify_reply_packet(&upstream_reply);
         let downstream_reply = rewrite_session_id(upstream_reply, downstream_session_id);
         write_downstream_packet(writer, stream, downstream_reply, downstream_reply_obfuscation)
             .await?;
 
         match action {
-            tacacsrs_protocol::proxy_session::ProxyReplyOutcome::Challenge => {}
-            tacacsrs_protocol::proxy_session::ProxyReplyOutcome::TerminalDecision
-            | tacacsrs_protocol::proxy_session::ProxyReplyOutcome::TerminalError => {
+            Some(tacacsrs_protocol::proxy_session::ReplyClassification::Challenge) => {}
+            Some(
+                tacacsrs_protocol::proxy_session::ReplyClassification::TerminalDecision
+                | tacacsrs_protocol::proxy_session::ReplyClassification::TerminalError,
+            ) => {
                 return Ok(());
             }
-            tacacsrs_protocol::proxy_session::ProxyReplyOutcome::Unsupported(status) => {
-                log::warn!("Closing the TACACS+ proxy session because reply status {status} is not supported");
+            None => {
+                log::warn!("Closing the TACACS+ proxy session because the reply is invalid");
                 return Ok(());
             }
         }
@@ -480,6 +482,7 @@ mod tests {
         stall_complete: bool,
         completions: Option<Arc<AtomicUsize>>,
         intermediate_replies: Option<Arc<AtomicUsize>>,
+        rejected_replies: Option<Arc<AtomicUsize>>,
     }
 
     impl FakeProxySession {
@@ -494,6 +497,7 @@ mod tests {
                 stall_complete: false,
                 completions: None,
                 intermediate_replies: None,
+                rejected_replies: None,
             }
         }
 
@@ -520,6 +524,11 @@ mod tests {
 
         fn with_intermediate_reply_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
             self.intermediate_replies = Some(counter);
+            self
+        }
+
+        fn with_rejected_reply_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
+            self.rejected_replies = Some(counter);
             self
         }
 
@@ -569,6 +578,13 @@ mod tests {
             if let Some(counter) = &self.intermediate_replies {
                 counter.fetch_add(1, Ordering::AcqRel);
             }
+        }
+
+        async fn reject_reply(&mut self, _reply: &Packet) {
+            if let Some(counter) = &self.rejected_replies {
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+            self.complete().await;
         }
     }
 
@@ -1966,6 +1982,57 @@ mod tests {
         );
         assert_eq!(provider.opened(), 2);
         proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn malformed_non_error_reply_is_rejected_locally_without_replay() {
+        let first_upstream_id = 0x3333_4444;
+        let mut truncated_pass =
+            authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusPass);
+        truncated_pass.pop();
+        let mut trailing_success =
+            accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusSuccess);
+        trailing_success.push(0);
+        for (packet_type, body) in [
+            (TacacsType::TacPlusAuthentication, truncated_pass),
+            (TacacsType::TacPlusAccounting, trailing_success),
+        ] {
+            let downstream_id = 0x1111_2222;
+            let rejected = Arc::new(AtomicUsize::new(0));
+            let provider = Arc::new(FakeConversationProvider::ordered(vec![
+                FakeProxySession::new(
+                    first_upstream_id,
+                    vec![test_packet(packet_type, first_upstream_id, body)],
+                )
+                .with_rejected_reply_counter(Arc::clone(&rejected)),
+                FakeProxySession::new(0x5555_6666, Vec::new()),
+            ]));
+            let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
+            let proxy_task = tokio::spawn(proxy_multiplexed_connection(
+                proxy_stream,
+                Duration::from_secs(1),
+                None,
+                Arc::clone(&provider),
+            ));
+
+            write_packet(
+                &mut client_stream,
+                &test_packet_with_sequence(
+                    packet_type,
+                    downstream_id,
+                    1,
+                    TacacsFlags::empty(),
+                    b"request".to_vec(),
+                ),
+            )
+            .await;
+
+            let reply = read_packet(&mut client_stream).await;
+            assert!(tacacsrs_protocol::proxy_session::is_validated_error_reply(&reply).unwrap());
+            assert_eq!(rejected.load(Ordering::Acquire), 1);
+            assert_eq!(provider.opened(), 1, "an invalid reply must not be replayed");
+            proxy_task.abort();
+        }
     }
 
     #[tokio::test]

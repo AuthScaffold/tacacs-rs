@@ -17,7 +17,7 @@ use tacacsrs_networking::{
 };
 use tacacsrs_protocol::header::Header;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
-use tacacsrs_protocol::proxy_session::{ProxyReplyOutcome, ProxySessionState};
+use tacacsrs_protocol::proxy_session::{ProxySessionState, ReplyClassification};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -128,12 +128,12 @@ impl SessionChannel {
         obfuscation: packet_io::DownstreamObfuscation,
         advertise_single_connect: bool,
         reply: Packet,
-        outcome: ProxyReplyOutcome,
+        outcome: ReplyClassification,
         downstream_session_id: u32,
         deadline: RequestDeadline,
     ) -> Result<(), ProxyConnectionError> {
         self.pending = None;
-        if matches!(outcome, ProxyReplyOutcome::Challenge) {
+        if matches!(outcome, ReplyClassification::Challenge) {
             self.turn.open();
         }
         send_proxy_reply(
@@ -221,7 +221,7 @@ where
     type Value = (
         Provider::Conversation,
         Packet,
-        ProxyReplyOutcome,
+        ReplyClassification,
         ExecutionBudget,
         tacacsrs_networking::ActiveTurn,
         Instant,
@@ -283,7 +283,7 @@ where
         };
 
         let Some(upstream_session_id) = conversation.session_id() else {
-            conversation.note_server_failure().await;
+            conversation.note_operation_failure().await;
             complete_conversation(&mut conversation, caller_deadline, server_deadline).await;
             return Attempt::Failed {
                 error: anyhow::anyhow!(
@@ -323,7 +323,7 @@ where
         };
 
         match self.state.on_reply(&reply) {
-            Ok(outcome @ ProxyReplyOutcome::TerminalError) => {
+            Ok(outcome @ ReplyClassification::TerminalError) => {
                 conversation.note_server_error().await;
                 Attempt::Rejected((
                     conversation,
@@ -335,7 +335,7 @@ where
                 ))
             }
             Ok(outcome) => {
-                if outcome == ProxyReplyOutcome::TerminalDecision {
+                if outcome == ReplyClassification::TerminalDecision {
                     conversation.note_success().await;
                 }
                 Attempt::Accepted((
@@ -348,7 +348,7 @@ where
                 ))
             }
             Err(error) => {
-                conversation.note_server_failure().await;
+                conversation.reject_reply(&reply).await;
                 complete_conversation(&mut conversation, caller_deadline, server_deadline).await;
                 Attempt::Failed {
                     error,
@@ -534,7 +534,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                     }
                 };
 
-            if reply_outcome == ProxyReplyOutcome::Challenge {
+            if reply_outcome == ReplyClassification::Challenge {
                 conversation.note_intermediate_reply().await;
             }
             channel
@@ -577,23 +577,13 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
     server_budget.finish_turn_at(server_turn, paused_at);
 
     match reply_outcome {
-        ProxyReplyOutcome::TerminalDecision | ProxyReplyOutcome::TerminalError => {
+        ReplyClassification::TerminalDecision | ReplyClassification::TerminalError => {
             drop(admission_permit);
             let cleanup_server = server_budget.start_turn().deadline();
             complete_conversation(&mut conversation, deadline, cleanup_server).await;
             Ok(())
         }
-        ProxyReplyOutcome::Unsupported(status) => {
-            drop(admission_permit);
-            let _noted = deadline.run(conversation.note_server_failure()).await;
-            let cleanup_server = server_budget.start_turn().deadline();
-            complete_conversation(&mut conversation, deadline, cleanup_server).await;
-            log::warn!(
-                "Closing the TACACS+ proxy session because reply status {status} is not supported"
-            );
-            Ok(())
-        }
-        ProxyReplyOutcome::Challenge => {
+        ReplyClassification::Challenge => {
             drop(admission_permit);
             let idle_window =
                 PromptIdleWindow::new(provider.prompt_idle_timeout(&routing), turn_sent_at);
@@ -745,23 +735,22 @@ where
                 let outcome = match state.on_reply(&reply_packet) {
                     Ok(outcome) => {
                         match outcome {
-                            ProxyReplyOutcome::TerminalError => {
+                            ReplyClassification::TerminalError => {
                                 if !idle_window.upstream_may_have_expired() {
                                     conversation.note_server_error().await;
                                 }
                             }
-                            ProxyReplyOutcome::TerminalDecision => {
+                            ReplyClassification::TerminalDecision => {
                                 conversation.note_success().await;
                             }
-                            ProxyReplyOutcome::Challenge => {
+                            ReplyClassification::Challenge => {
                                 conversation.note_intermediate_reply().await;
                             }
-                            ProxyReplyOutcome::Unsupported(_) => {}
                         }
                         outcome
                     }
                     Err(error) => {
-                        conversation.note_server_failure().await;
+                        conversation.reject_reply(&reply_packet).await;
                         log::warn!("A continuing TACACS+ proxy reply was invalid: {error:#}");
                         deadline
                             .check()
@@ -792,18 +781,11 @@ where
                 drop(continuation_permit);
 
                 match outcome {
-                    ProxyReplyOutcome::Challenge => {
+                    ReplyClassification::Challenge => {
                         idle_window.turn_sent_at = current_turn_sent_at;
                         Ok(true)
                     }
-                    ProxyReplyOutcome::TerminalDecision | ProxyReplyOutcome::TerminalError => {
-                        Ok(false)
-                    }
-                    ProxyReplyOutcome::Unsupported(status) => {
-                        conversation.note_server_failure().await;
-                        log::warn!(
-                            "Closing the TACACS+ proxy session because reply status {status} is not supported"
-                        );
+                    ReplyClassification::TerminalDecision | ReplyClassification::TerminalError => {
                         Ok(false)
                     }
                 }

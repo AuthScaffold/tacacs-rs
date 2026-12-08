@@ -90,8 +90,10 @@ Reading these fields does not start a connection, acquire a recovery trial, rene
     not the difference between sent and received packet totals.
 - AAA counters count per-server attempts and validated terminal responses.
     Authentication challenges are not terminal responses. Denials do not become
-    transport failures or trigger a different retry policy. Consecutive failure
-    counts use local completion order and reset on a successful terminal reply.
+    transport failures or trigger a different retry policy. `invalid-replies`
+    counts replies that failed message validation; the agent never resends
+    those requests. Consecutive failure counts include invalid replies, use
+    local completion order, and reset on a successful terminal reply.
 - Active connections have separate IDs and negotiated TLS metadata. At most
     32 active detail rows are retained per server; `connections-omitted` reports
     additional active transports. Aggregate connection gauges remain complete.
@@ -141,7 +143,7 @@ operator metadata. Text output escapes control characters in returned strings.
 | Preference, recovery trials, reconnect backoff, and aggregate failure evidence | Read-only generation-scoped networking policy snapshots |
 | Local warm-cache retention and retirement cause | Owned cache deadlines and recorded generation retirement initiation |
 | Single-connect, family, last attempt | Configured policy, first reply, observed peer address, setup timestamp |
-| Authentication/authorization failure streaks | Validated terminal replies in local completion order |
+| Authentication/authorization failure streaks and invalid replies | Validated terminal replies and rejected invalid replies in local completion order |
 | TLS version, cipher, client certificate SHA-256, and successful handshakes | Prepared DER client certificate digest and native established streams before transport erasure |
 | TLS errors, revoked certificates and untrusted issuers | Structured native verification results and error codes |
 | Reset reasons and packets since reset | First observed connection close cause and endpoint event counters |

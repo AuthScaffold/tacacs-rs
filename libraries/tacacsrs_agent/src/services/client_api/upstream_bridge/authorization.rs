@@ -29,7 +29,7 @@ impl RoutedOperation for AuthorizationRoute {
     ) -> Result<Self::Response, UpstreamRequestError> {
         let reply = attempt.send_authorization(exchange, deadline).await?;
         AuthorizationOperationResponse::from_reply(attempt.server_address(), reply)
-            .map_err(UpstreamRequestError::protocol_error)
+            .map_err(UpstreamRequestError::invalid_reply)
     }
 
     fn is_server_error(response: &Self::Response) -> bool {
