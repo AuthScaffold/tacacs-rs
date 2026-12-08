@@ -483,11 +483,7 @@ impl ConnectionRuntime {
                                 .await;
                         }
                     }
-                    if let Err(
-                        PacketDispatchError::UnknownSession(_)
-                        | PacketDispatchError::SessionClosed(_),
-                    ) = dispatch.deliver(&self.session_manager).await
-                    {
+                    if dispatch.deliver(&self.session_manager).is_err() {
                         log::debug!(
                             target: "tacacsrs_networking::connection::multiplexed::read_handler",
                             "Ignoring response for a session that is no longer active"
@@ -500,6 +496,12 @@ impl ConnectionRuntime {
                     log::debug!(
                         target: "tacacsrs_networking::connection::multiplexed::read_handler",
                         "Ignoring response for a session that is no longer active"
+                    );
+                }
+                Err(error @ PacketDispatchError::Unsolicited(_)) => {
+                    log::warn!(
+                        target: "tacacsrs_networking::connection::multiplexed::read_handler",
+                        "Discarded an upstream packet: {error}"
                     );
                 }
                 Err(error @ PacketDispatchError::ProtocolViolation { .. }) => {

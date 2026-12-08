@@ -9,6 +9,7 @@ use clap::Parser;
 mod cli;
 mod components;
 mod local_services;
+mod log_writer;
 mod signals;
 mod source_registry;
 mod profiles;
@@ -23,7 +24,7 @@ use crate::cli::Cli;
 /// an orderly manner when it receives a termination signal.
 fn main() -> anyhow::Result<()> {
     let profile = profiles::select(Cli::parse())?;
-    profile.process.logging.initialize()?;
+    let _log_output = profile.process.logging.initialize()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(profile.process.worker_threads.get())
         .enable_all()

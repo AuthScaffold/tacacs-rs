@@ -20,6 +20,8 @@ The KubeSONiC profile of `tacacsrs-agentd` configures logging differently. It re
 
 A build of `tacacsrs-agentd` with the `console` feature and `RUSTFLAGS="--cfg tokio_unstable"` replaces the logger with the Tokio Console subscriber. Without the `tokio_unstable` flag, the `console` feature prints a notice and uses the standard logger.
 
+`tacacsrs-agentd` never writes log records on a runtime thread. The daemon runs one Tokio worker by default, so a slow stderr consumer, such as a full journal pipe, would otherwise stall every client connection. The logger places each formatted record in a queue of 1024 records, and a dedicated `log-writer` thread writes the queue to standard error. If the queue is full, the logger discards the record. The next record that the thread writes is preceded by `tacacsrs-agentd: dropped N log records because the log queue was full`, so a gap in the log is always visible. On an orderly shutdown, the agent writes every queued record before the process exits. Records logged after that point are discarded.
+
 Secret-bearing types redact their values in debug output, so `debug` and `trace` logs do not contain shared secrets, passwords, or key material from TACACS-rs. Legacy clients behind the proxy have their own debug options, which can log passwords. See [behavioral differences](legacy-clients.md#behavioral-differences).
 
 ## Error reporting surfaces

@@ -292,6 +292,61 @@ async fn completed_session_rejects_late_reply() {
 }
 
 #[tokio::test]
+async fn unsolicited_reply_flood_is_discarded_without_stalling_other_sessions() {
+    let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
+    let (client, mut peer) = tokio::io::duplex(64 * 1024);
+    let (reader, writer) = tokio::io::split(client);
+    connection.run_with_halves(reader, writer);
+    let packet_reader = PacketReader::new(None);
+
+    let idle = connection.create_session().unwrap();
+    let active = connection.create_session().unwrap();
+    let idle_id = idle.session_id();
+    let active_id = active.session_id();
+
+    active.send_packet(request(active_id)).await.unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), packet_reader.read_packet(&mut peer))
+            .await
+            .unwrap(),
+        PacketReadResult::Success(_)
+    ));
+
+    // Twice the session queue capacity: unsolicited replies must not block
+    // the read loop or reach the idle session.
+    for _ in 0..64 {
+        peer.write_all(&reply(idle_id).to_bytes()).await.unwrap();
+    }
+    peer.write_all(&reply(active_id).to_bytes()).await.unwrap();
+    let active_reply = tokio::time::timeout(Duration::from_secs(1), active.receive_packet())
+        .await
+        .expect("an unsolicited flood must not stall another session")
+        .unwrap();
+    assert_eq!(active_reply.header().session_id, active_id);
+
+    idle.send_packet(request(idle_id)).await.unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), packet_reader.read_packet(&mut peer))
+            .await
+            .unwrap(),
+        PacketReadResult::Success(_)
+    ));
+    peer.write_all(&reply(idle_id).to_bytes()).await.unwrap();
+    let idle_reply = tokio::time::timeout(Duration::from_secs(1), idle.receive_packet())
+        .await
+        .expect("the idle session must stay open after discarded replies")
+        .unwrap();
+    assert_eq!(idle_reply.header().session_id, idle_id);
+    assert!(tokio::time::timeout(Duration::from_millis(25), idle.receive_packet())
+        .await
+        .is_err());
+    assert!(connection.can_create_sessions());
+
+    idle.complete();
+    active.complete();
+}
+
+#[tokio::test]
 async fn routes_out_of_order_fixed_replies_by_session_id() {
     let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
     let first = connection.create_session().unwrap();

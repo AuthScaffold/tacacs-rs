@@ -20,6 +20,10 @@ use super::{DuplexChannel, ReservedSessionId, SessionIdAllocator, SharedFixedSes
 const CONNECTION_QUEUE_CAPACITY: usize = 64;
 
 /// Inbound packet queue depth for one session.
+///
+/// Dispatch admits only a reply to an outstanding request, so a lock-step
+/// session holds at most one queued reply. The read loop never waits for this
+/// queue: a full queue closes the session instead of stalling the connection.
 const SESSION_QUEUE_CAPACITY: usize = 32;
 
 #[derive(Debug)]
@@ -54,7 +58,11 @@ pub(crate) enum PreparedDispatch {
 }
 
 impl PreparedDispatch {
-    pub(crate) async fn deliver(self, manager: &SessionManager) -> Result<(), PacketDispatchError> {
+    /// Hands the packet to its session without waiting.
+    ///
+    /// The connection read loop serves every session on the connection, so
+    /// one session that stops reading must not block the others.
+    pub(crate) fn deliver(self, manager: &SessionManager) -> Result<(), PacketDispatchError> {
         match self {
             Self::Conversation {
                 session_id,
@@ -67,7 +75,7 @@ impl PreparedDispatch {
                     "Found channel for correlation {correlation}. Sending packet to the session"
                 );
 
-                match sender.send(packet).await {
+                match sender.try_send(packet) {
                     Ok(()) => Ok(()),
                     Err(e) => {
                         manager.remove_session(session_id);
@@ -149,7 +157,12 @@ impl ExpectedResponseHeader {
 pub(crate) enum PacketDispatchError {
     UnknownSession(u32),
     SessionClosed(u32),
-    ProtocolViolation { session_id: u32, message: String },
+    /// A conversation reply arrived while the session had no outstanding request.
+    Unsolicited(u32),
+    ProtocolViolation {
+        session_id: u32,
+        message: String,
+    },
 }
 
 impl fmt::Display for PacketDispatchError {
@@ -161,6 +174,10 @@ impl fmt::Display for PacketDispatchError {
             Self::SessionClosed(session_id) => {
                 write!(formatter, "route for TACACS+ session {session_id:#x} is closed")
             }
+            Self::Unsolicited(session_id) => write!(
+                formatter,
+                "TACACS+ session {session_id:#x} received a reply without an outstanding request"
+            ),
             Self::ProtocolViolation {
                 session_id,
                 message,
@@ -653,16 +670,18 @@ impl SessionManager {
                     },
                 ..
             }) => {
-                if let Some(expected) = expected_reply.take() {
-                    if validate_conversation_header {
-                        if let Err(error) = expected.validate(&packet) {
-                            let message = format!("{error:#}");
-                            routes.remove(&session_id);
-                            return Err(PacketDispatchError::ProtocolViolation {
-                                session_id,
-                                message,
-                            });
-                        }
+                let expected = expected_reply.take();
+                if validate_conversation_header {
+                    let Some(expected) = expected else {
+                        return Err(PacketDispatchError::Unsolicited(session_id));
+                    };
+                    if let Err(error) = expected.validate(&packet) {
+                        let message = format!("{error:#}");
+                        routes.remove(&session_id);
+                        return Err(PacketDispatchError::ProtocolViolation {
+                            session_id,
+                            message,
+                        });
                     }
                 }
                 *completed_round_trip = true;
@@ -704,9 +723,7 @@ impl SessionManager {
         &self,
         packet: Packet,
     ) -> Result<(), PacketDispatchError> {
-        self.prepare_dispatch_inner(packet, false)?
-            .deliver(self)
-            .await
+        self.prepare_dispatch_inner(packet, false)?.deliver(self)
     }
 }
 
