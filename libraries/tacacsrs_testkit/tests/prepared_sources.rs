@@ -28,7 +28,8 @@ use tacacsrs_credential_resolution::{
     ResolvedCredential, ResolutionError, SecretBytes, SymmetricKeyMaterial,
 };
 use tacacsrs_networking::{
-    PacketReadResult, PacketReader, PacketWriteResult, PacketWriter, PreparedEndpoint, TacacsClient,
+    FrameDecoder, FramePolicy, PacketReadResult, PacketReader, PacketWriteResult, PacketWriter,
+    PreparedEndpoint, TacacsClient,
 };
 use tacacsrs_protocol::accounting::{reply::AccountingReply, request::AccountingRequest};
 use tacacsrs_protocol::enumerations::{
@@ -350,9 +351,13 @@ async fn reply_to_expected_accounting(
     single_connection: bool,
     expected: &AccountingRequest,
 ) -> Result<Vec<u8>> {
-    let PacketReadResult::Success(raw) = PacketReader::new(None).read_packet(stream).await else {
-        bail!("peer expected a complete TACACS+ request");
-    };
+    let raw = FrameDecoder::new(FramePolicy::Raw)
+        .read_frame(stream, || {
+            std::num::NonZeroU32::new(tacacsrs_protocol::constants::TACACS_MAX_BODY_LENGTH).unwrap()
+        })
+        .await?
+        .context("peer expected a complete TACACS+ request")?
+        .packet;
     assert_eq!(
         raw.header()
             .flags

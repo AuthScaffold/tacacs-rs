@@ -41,7 +41,11 @@ The verifier rejects indirect CRLs, unsupported critical entry extensions, and d
 Each fetch uses the local binding and connection guard of the TACACS+ server. The verifier does not fall back to an unbound connection. It rejects these addresses:
 
 - Loopback, link-local (including `169.254.169.254` and `fe80::/10`), unspecified, multicast, and broadcast addresses.
+- Shared, reserved, documentation, and benchmarking addresses, including `100.64.0.0/10`.
+- Known IPv6 translation and tunneling prefixes: IPv4-compatible addresses, `64:ff9b::/96`, `64:ff9b:1::/48`, Teredo, and 6to4. IPv4-mapped addresses use the embedded IPv4 address checks.
 - RFC 1918 and `fc00::/7` addresses, unless `allow_private_addresses` is `true`.
+
+The private-address option permits only RFC 1918 and unique local addresses; it does not bypass the other address checks. Network-specific translation prefixes and routing remain subject to the deployment's egress policy.
 
 `fetch_timeout` limits DNS resolution, the connection, and the complete body. `max_crl_bytes` limits the body size. The verifier does not follow redirects. It accepts DER and PEM CRLs.
 
