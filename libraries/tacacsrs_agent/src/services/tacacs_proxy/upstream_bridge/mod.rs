@@ -479,6 +479,7 @@ mod tests {
         stall_after_replies: bool,
         stall_complete: bool,
         completions: Option<Arc<AtomicUsize>>,
+        intermediate_replies: Option<Arc<AtomicUsize>>,
     }
 
     impl FakeProxySession {
@@ -492,6 +493,7 @@ mod tests {
                 stall_after_replies: false,
                 stall_complete: false,
                 completions: None,
+                intermediate_replies: None,
             }
         }
 
@@ -513,6 +515,11 @@ mod tests {
         /// Counts every `complete` call so a test can observe session cleanup.
         fn with_completion_counter(mut self, completions: Arc<AtomicUsize>) -> Self {
             self.completions = Some(completions);
+            self
+        }
+
+        fn with_intermediate_reply_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
+            self.intermediate_replies = Some(counter);
             self
         }
 
@@ -555,6 +562,12 @@ mod tests {
                 if let Some(completions) = &self.completions {
                     completions.fetch_add(1, Ordering::AcqRel);
                 }
+            }
+        }
+
+        async fn note_intermediate_reply(&self) {
+            if let Some(counter) = &self.intermediate_replies {
+                counter.fetch_add(1, Ordering::AcqRel);
             }
         }
     }
@@ -1806,6 +1819,7 @@ mod tests {
     async fn multiplexed_proxy_preserves_multi_turn_ascii_conversation() {
         let downstream_id = 0x1111_2222;
         let upstream_id = 0x3333_4444;
+        let intermediate_replies = Arc::new(AtomicUsize::new(0));
         let provider = Arc::new(FakeConversationProvider::new(vec![FakeProxySession::new(
             upstream_id,
             vec![
@@ -1821,10 +1835,20 @@ mod tests {
                     upstream_id,
                     4,
                     TacacsFlags::empty(),
+                    authentication_reply_body(
+                        TacacsAuthenticationStatus::TacPlusAuthenStatusGetdata,
+                    ),
+                ),
+                test_packet_with_sequence(
+                    TacacsType::TacPlusAuthentication,
+                    upstream_id,
+                    6,
+                    TacacsFlags::empty(),
                     authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusPass),
                 ),
             ],
-        )]));
+        )
+        .with_intermediate_reply_counter(Arc::clone(&intermediate_replies))]));
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
@@ -1849,6 +1873,7 @@ mod tests {
             AuthenticationReply::status_from_packet(&prompt),
             Some(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass as u8)
         );
+        assert_eq!(intermediate_replies.load(Ordering::Acquire), 1);
 
         write_packet(
             &mut client_stream,
@@ -1861,8 +1886,27 @@ mod tests {
             ),
         )
         .await;
+        let prompt = read_packet(&mut client_stream).await;
+        assert_eq!(prompt.header().seq_no, 4);
+        assert_eq!(
+            AuthenticationReply::status_from_packet(&prompt),
+            Some(TacacsAuthenticationStatus::TacPlusAuthenStatusGetdata as u8)
+        );
+        assert_eq!(intermediate_replies.load(Ordering::Acquire), 2);
+
+        write_packet(
+            &mut client_stream,
+            &test_packet_with_sequence(
+                TacacsType::TacPlusAuthentication,
+                downstream_id,
+                5,
+                TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                b"otp".to_vec(),
+            ),
+        )
+        .await;
         let terminal = read_packet(&mut client_stream).await;
-        assert_eq!(terminal.header().seq_no, 4);
+        assert_eq!(terminal.header().seq_no, 6);
         assert_eq!(
             AuthenticationReply::status_from_packet(&terminal),
             Some(TacacsAuthenticationStatus::TacPlusAuthenStatusPass as u8)

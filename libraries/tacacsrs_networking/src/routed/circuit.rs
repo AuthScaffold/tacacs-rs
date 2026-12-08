@@ -126,6 +126,38 @@ impl OperationCircuit {
         true
     }
 
+    fn release_recovery(&self, revision: u64) -> Option<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.revision != revision || !state.recovery_trial_active {
+            return None;
+        }
+        state.recovery_trial_active = false;
+        state.revision = state.revision.wrapping_add(1);
+        self.changed.notify_waiters();
+        Some(state.revision)
+    }
+
+    fn resolve_released_recovery(&self, revision: u64, succeeded: bool) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.revision != revision || state.recovery_trial_active || state.opened_at.is_none() {
+            return false;
+        }
+        state.opened_at = if succeeded {
+            None
+        } else {
+            Some(Instant::now())
+        };
+        state.revision = state.revision.wrapping_add(1);
+        self.changed.notify_waiters();
+        true
+    }
+
     pub(super) fn try_begin_recovery(
         self: &Arc<Self>,
         recovery_interval: Duration,
@@ -153,12 +185,40 @@ pub(super) struct RecoveryPermit {
 }
 
 impl RecoveryPermit {
+    pub(super) fn release(self) -> Option<ReleasedRecoveryPermit> {
+        let revision = self.circuit.release_recovery(self.revision)?;
+        Some(ReleasedRecoveryPermit {
+            circuit: Arc::clone(&self.circuit),
+            revision,
+        })
+    }
+
     pub(super) fn succeed(&self) -> bool {
         self.circuit.resolve_recovery(self.revision, Some(true))
     }
 
     pub(super) fn fail(&self) {
         self.circuit.resolve_recovery(self.revision, Some(false));
+    }
+}
+
+/// Fenced completion rights after a challenge releases trial admission.
+pub(super) struct ReleasedRecoveryPermit {
+    circuit: Arc<OperationCircuit>,
+    revision: u64,
+}
+
+impl ReleasedRecoveryPermit {
+    pub(super) const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(super) fn succeed(&self) -> bool {
+        self.circuit.resolve_released_recovery(self.revision, true)
+    }
+
+    pub(super) fn fail(&self) {
+        self.circuit.resolve_released_recovery(self.revision, false);
     }
 }
 
@@ -232,5 +292,37 @@ mod tests {
                 .expect("first trial"),
         );
         assert!(circuit.try_begin_recovery(Duration::from_secs(1)).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn released_recovery_trial_allows_another_trial_without_clearing_open_state() {
+        let circuit = Arc::new(OperationCircuit::default());
+        circuit.open();
+        let recovery = circuit.try_begin_recovery(Duration::ZERO).unwrap();
+        let released = recovery.release().expect("the active trial is released");
+
+        assert!(circuit.is_open());
+        assert!(!circuit.trial_active());
+        let next = circuit
+            .try_begin_recovery(Duration::ZERO)
+            .expect("another request can claim the recovery trial");
+        assert!(circuit.trial_active());
+        assert!(!released.succeed(), "an old completion cannot close a new trial");
+        drop(next);
+        assert!(circuit.is_open());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn released_recovery_trial_can_complete_if_no_new_trial_started() {
+        let circuit = Arc::new(OperationCircuit::default());
+        circuit.open();
+        let released = circuit
+            .try_begin_recovery(Duration::ZERO)
+            .unwrap()
+            .release()
+            .expect("the active trial is released");
+
+        assert!(released.succeed());
+        assert!(!circuit.is_open());
     }
 }

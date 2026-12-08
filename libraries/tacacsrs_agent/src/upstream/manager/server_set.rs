@@ -293,6 +293,10 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
         self.binding.note_success().await;
     }
 
+    pub(crate) fn note_intermediate_reply(&self) {
+        self.binding.note_intermediate_reply();
+    }
+
     /// Executes one upstream exchange bounded by `caller_deadline` and `server_deadline`.
     pub(crate) async fn run_exchange_deadlines<Output, Error, Fut>(
         &self,

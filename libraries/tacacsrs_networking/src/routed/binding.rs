@@ -7,7 +7,7 @@ use super::{
     Endpoint, EndpointAttempt, EndpointConnector, NativeConnector, OperationKind, RoutedClient,
 };
 use super::endpoint::CachedConnection;
-use super::circuit::RecoveryPermit;
+use super::circuit::{RecoveryPermit, ReleasedRecoveryPermit};
 use super::outcome::{FailureFence, FailureKind, FailureReport};
 use super::request::{AttemptState, RejectedEndpoint};
 
@@ -52,16 +52,45 @@ struct BindingReport<Attempt: EndpointAttempt + ?Sized> {
     reported: AtomicBool,
     completed: AtomicBool,
     revision: AtomicU64,
-    recovery: Option<RecoveryPermit>,
+    recovery: Mutex<RecoveryState>,
     request: Arc<Mutex<AttemptState>>,
     attempt: Arc<Attempt>,
 }
 
+enum RecoveryState {
+    None,
+    Active(RecoveryPermit),
+    Released(ReleasedRecoveryPermit),
+}
+
 impl<Attempt: EndpointAttempt + ?Sized> BindingReport<Attempt> {
     fn fail_recovery(&self) {
-        if let Some(permit) = &self.recovery {
-            if let Some(observed) = self.attempt.observed_transport() {
-                let _current = observed.origin.with_current(|| permit.fail());
+        if let Some(observed) = self.attempt.observed_transport() {
+            let _current = observed.origin.with_current(|| {
+                match &*self
+                    .recovery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    RecoveryState::None => {}
+                    RecoveryState::Active(permit) => permit.fail(),
+                    RecoveryState::Released(permit) => permit.fail(),
+                }
+            });
+        }
+    }
+
+    fn release_recovery_trial(&self) {
+        let mut recovery = self
+            .recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let RecoveryState::Active(permit) =
+            std::mem::replace(&mut *recovery, RecoveryState::None)
+        {
+            if let Some(released) = permit.release() {
+                self.revision.store(released.revision(), Ordering::Release);
+                *recovery = RecoveryState::Released(released);
             }
         }
     }
@@ -207,7 +236,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                 reported: AtomicBool::new(false),
                 completed: AtomicBool::new(false),
                 revision: AtomicU64::new(revision),
-                recovery,
+                recovery: Mutex::new(recovery.map_or(RecoveryState::None, RecoveryState::Active)),
                 request,
                 attempt,
             }),
@@ -231,6 +260,14 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             deadline,
             armed: true,
         }
+    }
+
+    /// Releases recovery-trial admission after a validated intermediate reply.
+    ///
+    /// The open circuit remains open and the released trial can still commit
+    /// only if no newer recovery attempt changes its state.
+    pub fn note_intermediate_reply(&self) {
+        self.report.release_recovery_trial();
     }
 
     /// Runs one upstream exchange bounded by `caller_deadline` and `server_deadline`.
@@ -274,7 +311,9 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                     Ok(_) => observation.disarm(),
                     Err(error) => match classify_error(error) {
                         ExchangeFailure::LocalRejection => observation.disarm(),
-                        ExchangeFailure::ResponseValidation => observation.disarm(),
+                        ExchangeFailure::ResponseValidation => {
+                            observation.fail_with_kind(FailureKind::Operation);
+                        }
                         ExchangeFailure::TimedOut
                             if caller_first && exec_deadline.check().is_err() =>
                         {
@@ -448,12 +487,18 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             &self.report.request,
             &origin,
             || {
-                let closed = match &self.report.recovery {
-                    None => {
+                let closed = match &*self
+                    .report
+                    .recovery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    RecoveryState::None => {
                         return !circuit.is_open()
                             && circuit.revision() == self.report.revision.load(Ordering::Acquire);
                     }
-                    Some(permit) => permit.succeed(),
+                    RecoveryState::Active(permit) => permit.succeed(),
+                    RecoveryState::Released(permit) => permit.succeed(),
                 };
                 if closed {
                     self.report

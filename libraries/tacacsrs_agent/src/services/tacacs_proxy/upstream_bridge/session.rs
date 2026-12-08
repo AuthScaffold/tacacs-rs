@@ -534,6 +534,9 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                     }
                 };
 
+            if reply_outcome == ProxyReplyOutcome::Challenge {
+                conversation.note_intermediate_reply().await;
+            }
             channel
                 .deliver_upstream_reply(
                     reply_obfuscation,
@@ -750,7 +753,10 @@ where
                             ProxyReplyOutcome::TerminalDecision => {
                                 conversation.note_success().await;
                             }
-                            ProxyReplyOutcome::Challenge | ProxyReplyOutcome::Unsupported(_) => {}
+                            ProxyReplyOutcome::Challenge => {
+                                conversation.note_intermediate_reply().await;
+                            }
+                            ProxyReplyOutcome::Unsupported(_) => {}
                         }
                         outcome
                     }

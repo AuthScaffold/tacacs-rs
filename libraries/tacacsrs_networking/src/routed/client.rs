@@ -1057,6 +1057,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn intermediate_reply_releases_recovery_admission_without_clearing_circuit() {
+        let client = controlled_client(ControlledConnector::default());
+        let circuit = || {
+            client.catalog.endpoints[0]
+                .operation(OperationKind::Accounting)
+                .circuit
+                .is_open()
+        };
+        let first = client
+            .bind(OperationKind::Accounting, Duration::ZERO)
+            .await
+            .unwrap();
+        first.note_server_failure().await;
+        let challenge = client
+            .bind(OperationKind::Accounting, Duration::ZERO)
+            .await
+            .unwrap();
+        challenge.note_intermediate_reply();
+
+        assert!(circuit(), "a challenge does not clear failure evidence");
+        let next = client
+            .bind(OperationKind::Accounting, Duration::ZERO)
+            .await
+            .expect("another request can acquire the released trial");
+        assert!(circuit());
+        challenge.note_success().await;
+        assert!(circuit(), "an old completion cannot resolve a newer trial");
+        next.note_success().await;
+        assert!(!circuit());
+    }
+
+    #[tokio::test]
     async fn last_resort_success_does_not_close_newer_failure() {
         let client = controlled_client(ControlledConnector::default());
         let first = client

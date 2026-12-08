@@ -1138,7 +1138,7 @@ async fn malformed_authorization_reply_is_reported_as_protocol_failure() {
 }
 
 #[tokio::test]
-async fn malformed_accounting_reply_does_not_fail_the_route_or_replay() {
+async fn malformed_accounting_reply_opens_the_operation_circuit_without_replay() {
     let primary = Arc::new(ScriptedConnection {
         fail_accounting_protocol: AtomicBool::new(true),
         ..ScriptedConnection::successful("primary:49")
@@ -1169,9 +1169,15 @@ async fn malformed_accounting_reply_does_not_fail_the_route_or_replay() {
     let response = bridge
         .execute_accounting_request(accounting())
         .await
-        .expect("reply validation failure must not open the primary route circuit");
-    assert_eq!(response.server, "primary:49");
-    assert_eq!(primary.bodies.lock().await.len(), 2);
+        .expect("a healthy backup can serve the next request");
+    assert_eq!(response.server, "backup:49");
+    assert_eq!(primary.bodies.lock().await.len(), 1);
+    assert_eq!(
+        connector
+            .attempts("backup:49", OperationKind::Accounting)
+            .await,
+        1
+    );
 }
 
 #[tokio::test]
