@@ -29,8 +29,11 @@ impl RoutedOperation for AccountingRoute {
         connection: &Connection,
         exchange: &Self::Exchange,
         deadline: tacacsrs_networking::RequestDeadline,
+        observation: &tacacsrs_networking::TransportObservation,
     ) -> Result<Self::Response, UpstreamRequestError> {
-        let reply = connection.send_accounting(exchange, deadline).await?;
+        let reply = connection
+            .send_accounting_observed(exchange, deadline, observation)
+            .await?;
         Ok(AccountingOperationResponse::from_reply(connection.server_address(), reply))
     }
 

@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use super::{BoundEndpoint, EndpointConnector, OperationKind, RoutedClient};
 
+#[derive(Clone)]
 pub(super) struct RejectedEndpoint {
     pub(super) index: usize,
     pub(super) generation: u64,
     pub(super) revision: u64,
+    pub(super) origin: crate::TransportOrigin,
 }
 
 pub(super) struct AttemptState {

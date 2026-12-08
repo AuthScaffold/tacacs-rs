@@ -40,6 +40,7 @@ pub(super) trait RoutedOperation: Send + Sync + 'static {
         connection: &Connection,
         exchange: &Self::Exchange,
         deadline: tacacsrs_networking::RequestDeadline,
+        observation: &tacacsrs_networking::TransportObservation,
     ) -> Result<Self::Response, UpstreamRequestError>;
 
     /// Returns whether a valid response reports an operational server error.
@@ -147,7 +148,12 @@ where
                     }
                 },
                 |attempt_deadline| {
-                    Operation::send(&*bound_server.connection, self.exchange, attempt_deadline)
+                    Operation::send(
+                        &*bound_server.connection,
+                        self.exchange,
+                        attempt_deadline,
+                        bound_server.transport_observation(),
+                    )
                 },
             )
             .await

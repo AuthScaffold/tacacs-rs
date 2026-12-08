@@ -49,18 +49,23 @@ pub(crate) struct SharedConnectionCache {
     /// Set once the client closes; blocks any further publication.
     closed: AtomicBool,
     transport_failed: AtomicBool,
-    transport_epoch: AtomicU64,
+    transport_epoch: crate::TransportEpoch,
+    confirmed_epoch: AtomicU64,
     /// Connections removed from the slot that still have sessions draining.
     retiring: Mutex<Vec<Arc<MultiplexedConnection>>>,
 }
 
 impl SharedConnectionCache {
-    pub(crate) fn begin_transport(&self) {
-        self.transport_epoch.fetch_add(1, Ordering::AcqRel);
+    pub(crate) fn begin_transport(&self) -> crate::TransportOrigin {
+        self.transport_epoch.advance()
+    }
+
+    pub(crate) fn current_transport_origin(&self) -> crate::TransportOrigin {
+        self.transport_epoch.current_origin()
     }
 
     pub(crate) fn transport_epoch(&self) -> u64 {
-        self.transport_epoch.load(Ordering::Acquire)
+        self.confirmed_epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn transport_failed(&self) -> bool {
@@ -73,7 +78,9 @@ impl SharedConnectionCache {
             .as_ref()
             .is_none_or(|current| Arc::ptr_eq(current, failed))
         {
-            self.transport_failed.store(true, Ordering::Release);
+            let _recorded = failed.transport_origin().with_current(|| {
+                self.transport_failed.store(true, Ordering::Release);
+            });
         }
     }
 
@@ -88,6 +95,7 @@ impl SharedConnectionCache {
     /// Permanently blocks publication after the client closes.
     pub(crate) fn mark_closed(&self) {
         self.closed.store(true, Ordering::Release);
+        self.confirmed_epoch.store(0, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.slot.try_write() {
             if let Some(connection) = slot.take() {
@@ -116,6 +124,7 @@ impl SharedConnectionCache {
         let mut slot = self.slot.write().await;
         self.generation.fetch_add(1, Ordering::AcqRel);
         if let Some(connection) = slot.take() {
+            self.confirmed_epoch.store(0, Ordering::Release);
             self.retain_retiring(connection);
         }
     }
@@ -136,6 +145,7 @@ impl SharedConnectionCache {
             .is_some_and(|current| Arc::ptr_eq(current, connection))
         {
             rejected();
+            self.confirmed_epoch.store(0, Ordering::Release);
             if let Some(connection) = slot.take() {
                 self.retain_retiring(connection);
             }
@@ -154,6 +164,7 @@ impl SharedConnectionCache {
             .is_some_and(|current| Arc::ptr_eq(current, connection))
         {
             rejected();
+            self.confirmed_epoch.store(0, Ordering::Release);
             if let Some(connection) = slot.take() {
                 connection.disable_new_sessions();
             }
@@ -181,6 +192,14 @@ impl SharedConnectionCache {
             return;
         }
         if let Some(connection) = upgrade() {
+            connection.transport_origin().confirm_shared();
+            self.confirmed_epoch.store(
+                connection
+                    .transport_origin()
+                    .shared_epoch()
+                    .unwrap_or_default(),
+                Ordering::Release,
+            );
             self.transport_failed.store(false, Ordering::Release);
             *slot = Some(connection);
         }

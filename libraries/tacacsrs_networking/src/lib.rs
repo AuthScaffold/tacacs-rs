@@ -62,6 +62,7 @@ mod session;
 mod single_connect;
 mod transport;
 mod statistics;
+mod transport_observation;
 
 pub use client::TacacsClient;
 pub use statistics::{
@@ -90,3 +91,4 @@ pub use establish::{ConnectOptions, ConnectPreflight, PreparedTransport};
 pub use exchange_error::{FixedExchangeError, TransmissionState};
 pub use connection::failure::ConnectionFailure;
 pub use session::{ClientConversation, InvalidConversationRequest};
+pub use transport_observation::{TransportEpoch, TransportObservation, TransportOrigin};

@@ -52,6 +52,7 @@ pub(crate) struct MultiplexedConnection {
     session_manager: Arc<SessionManager>,
     runtime: Arc<ConnectionRuntime>,
     driver: OnceLock<DriverTask>,
+    transport_origin: crate::TransportOrigin,
     cache_eviction: Option<(
         Weak<crate::single_connect::SharedConnectionCache>,
         Weak<crate::single_connect::NegotiationState>,
@@ -98,15 +99,18 @@ impl MultiplexedConnection {
         publication: crate::single_connect::FirstReplyPublication,
         shared_connection: Weak<crate::single_connect::SharedConnectionCache>,
         negotiation_state: Weak<crate::single_connect::NegotiationState>,
+        transport_origin: crate::TransportOrigin,
     ) -> Self {
-        Self::with_manager(
+        let mut connection = Self::with_manager(
             Arc::new(SessionManager::with_publication(publication)),
             obfuscation_key,
             max_body_length,
             counters,
             true,
             Some((shared_connection, negotiation_state)),
-        )
+        );
+        connection.transport_origin = transport_origin;
+        connection
     }
 
     /// Creates a connection whose single-connect support has already been confirmed.
@@ -148,6 +152,7 @@ impl MultiplexedConnection {
             }),
             session_manager,
             driver: OnceLock::new(),
+            transport_origin: crate::TransportOrigin::fixed(None),
             cache_eviction,
         }
     }
@@ -179,6 +184,10 @@ impl MultiplexedConnection {
                 result
             })
         });
+    }
+
+    pub(crate) fn transport_origin(&self) -> crate::TransportOrigin {
+        self.transport_origin.clone()
     }
 
     async fn evict_from_cache(self: &Arc<Self>) {

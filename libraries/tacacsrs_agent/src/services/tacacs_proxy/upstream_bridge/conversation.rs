@@ -162,7 +162,7 @@ where
                 caller_deadline,
                 attempt_server_deadline,
                 classify_anyhow_exchange_error,
-                |_| connection.open_conversation(),
+                |_| connection.open_conversation_observed(bound_server.transport_observation()),
             )
             .await??;
         Ok(ManagedProxyConversation {

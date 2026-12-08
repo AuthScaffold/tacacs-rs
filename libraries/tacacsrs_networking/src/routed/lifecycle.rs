@@ -214,6 +214,7 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
 
     /// Stops new sessions on a detached connection and lets established sessions finish.
     pub(super) fn retire_detached(&self, connection: Arc<Connector::Connection>) {
+        self.connector.close(&connection);
         let mut state = self
             .state
             .lock()

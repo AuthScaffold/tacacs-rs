@@ -225,7 +225,22 @@ impl EndpointConnector for ServiceConnector {
     }
 
     async fn retire(&self, connection: &Self::Connection) {
-        connection.stop_accepting_new_sessions().await;
+        self.0.retire(connection).await;
+    }
+
+    fn transport_observation(
+        &self,
+        connection: &Self::Connection,
+    ) -> tacacsrs_networking::TransportObservation {
+        self.0.transport_observation(connection)
+    }
+
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
+        self.0.shared_transport_epoch(connection)
+    }
+
+    fn connection_failed(&self, connection: &Self::Connection) -> bool {
+        self.0.connection_failed(connection)
     }
 
     fn close(&self, connection: &Self::Connection) {
@@ -256,6 +271,10 @@ pub(crate) struct BoundServer<
 }
 
 impl<Connector: EndpointConnector> BoundServer<Connector> {
+    pub(crate) fn transport_observation(&self) -> &tacacsrs_networking::TransportObservation {
+        self.binding.transport_observation()
+    }
+
     /// Records failure for this binding's connection generation and operation.
     pub(crate) async fn note_server_failure(&self) {
         self.binding.note_server_failure().await;

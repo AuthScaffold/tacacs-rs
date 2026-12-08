@@ -19,6 +19,20 @@ pub(crate) trait UpstreamConnection: Send + Sync {
     /// Returns the `host:port` address string for this upstream server.
     fn server_address(&self) -> &str;
 
+    fn transport_observation(&self) -> tacacsrs_networking::TransportObservation {
+        tacacsrs_networking::TransportObservation::from_origin(
+            tacacsrs_networking::TransportOrigin::fixed(Some(0)),
+        )
+    }
+
+    fn shared_transport_epoch(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn connection_failed(&self) -> bool {
+        false
+    }
+
     /// Stops this cached connection from accepting new TACACS+ sessions.
     ///
     /// Existing sessions can finish through the networking runtime. The service
@@ -42,6 +56,13 @@ pub(crate) trait UpstreamConnection: Send + Sync {
     /// Returns an error if a new upstream session cannot be created.
     async fn open_conversation(&self) -> anyhow::Result<ClientConversation>;
 
+    async fn open_conversation_observed(
+        &self,
+        _observation: &tacacsrs_networking::TransportObservation,
+    ) -> anyhow::Result<ClientConversation> {
+        self.open_conversation().await
+    }
+
     /// Sends one accounting request and returns the server's reply.
     ///
     /// # Errors
@@ -54,12 +75,30 @@ pub(crate) trait UpstreamConnection: Send + Sync {
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AccountingReply, UpstreamRequestError>;
 
+    async fn send_accounting_observed(
+        &self,
+        exchange: &AccountingExchange,
+        deadline: tacacsrs_networking::RequestDeadline,
+        _observation: &tacacsrs_networking::TransportObservation,
+    ) -> Result<AccountingReply, UpstreamRequestError> {
+        self.send_accounting(exchange, deadline).await
+    }
+
     /// Runs one fixed PAP authentication exchange.
     async fn authenticate_pap(
         &self,
         exchange: &PapAuthenticationExchange,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AuthenticationReply, UpstreamRequestError>;
+
+    async fn authenticate_pap_observed(
+        &self,
+        exchange: &PapAuthenticationExchange,
+        deadline: tacacsrs_networking::RequestDeadline,
+        _observation: &tacacsrs_networking::TransportObservation,
+    ) -> Result<AuthenticationReply, UpstreamRequestError> {
+        self.authenticate_pap(exchange, deadline).await
+    }
 
     /// Sends one authorization request and returns the server's reply.
     ///
@@ -72,6 +111,15 @@ pub(crate) trait UpstreamConnection: Send + Sync {
         exchange: &AuthorizationExchange,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AuthorizationReply, UpstreamRequestError>;
+
+    async fn send_authorization_observed(
+        &self,
+        exchange: &AuthorizationExchange,
+        deadline: tacacsrs_networking::RequestDeadline,
+        _observation: &tacacsrs_networking::TransportObservation,
+    ) -> Result<AuthorizationReply, UpstreamRequestError> {
+        self.send_authorization(exchange, deadline).await
+    }
 }
 
 #[cfg(test)]

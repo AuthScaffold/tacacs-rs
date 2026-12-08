@@ -55,13 +55,20 @@ impl tacacsrs_networking::routed::EndpointConnector for NetworkUpstreamConnector
     type Connection = TacacsUpstreamConnection;
 
     async fn retire(&self, connection: &Self::Connection) {
+        connection.close();
         connection.stop_accepting_new_sessions().await;
     }
+    fn transport_observation(
+        &self,
+        connection: &Self::Connection,
+    ) -> tacacsrs_networking::TransportObservation {
+        connection.transport_observation()
+    }
     fn connection_failed(&self, connection: &Self::Connection) -> bool {
-        connection.connection.transport_failed()
+        connection.connection_failed()
     }
     fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
-        connection.connection.shared_transport_epoch()
+        connection.shared_transport_epoch()
     }
     fn close(&self, connection: &Self::Connection) {
         connection.close();
@@ -128,7 +135,20 @@ impl tacacsrs_networking::routed::EndpointConnector for ErasedNetworkConnector {
     type Connection = dyn UpstreamConnection;
 
     async fn retire(&self, connection: &Self::Connection) {
+        connection.close();
         connection.stop_accepting_new_sessions().await;
+    }
+    fn transport_observation(
+        &self,
+        connection: &Self::Connection,
+    ) -> tacacsrs_networking::TransportObservation {
+        connection.transport_observation()
+    }
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
+        connection.shared_transport_epoch()
+    }
+    fn connection_failed(&self, connection: &Self::Connection) -> bool {
+        connection.connection_failed()
     }
     fn close(&self, connection: &Self::Connection) {
         connection.close();
@@ -154,6 +174,18 @@ impl tacacsrs_networking::routed::EndpointConnector for ErasedNetworkConnector {
 
 #[async_trait]
 impl UpstreamConnection for TacacsUpstreamConnection {
+    fn transport_observation(&self) -> tacacsrs_networking::TransportObservation {
+        tacacsrs_networking::TransportObservation::default()
+    }
+
+    fn shared_transport_epoch(&self) -> Option<u64> {
+        self.connection.shared_transport_epoch()
+    }
+
+    fn connection_failed(&self) -> bool {
+        self.connection.transport_failed()
+    }
+
     fn server_address(&self) -> &str {
         &self.server_address
     }
@@ -185,6 +217,30 @@ impl UpstreamConnection for TacacsUpstreamConnection {
         exchange: &AccountingExchange,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AccountingReply, UpstreamRequestError> {
+        self.send_accounting_observed(
+            exchange,
+            deadline,
+            &tacacsrs_networking::TransportObservation::default(),
+        )
+        .await
+    }
+
+    async fn open_conversation_observed(
+        &self,
+        observation: &tacacsrs_networking::TransportObservation,
+    ) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
+        self.connection
+            .open_conversation_observed(observation)
+            .await
+            .with_context(|| format!("Failed to open a session on {}", self.server_address))
+    }
+
+    async fn send_accounting_observed(
+        &self,
+        exchange: &AccountingExchange,
+        deadline: tacacsrs_networking::RequestDeadline,
+        observation: &tacacsrs_networking::TransportObservation,
+    ) -> Result<AccountingReply, UpstreamRequestError> {
         log_session_start(
             "accounting",
             &self.server_address,
@@ -193,7 +249,7 @@ impl UpstreamConnection for TacacsUpstreamConnection {
 
         let response = self
             .connection
-            .execute_classified_until(exchange, deadline)
+            .execute_classified_observed_until(exchange, deadline, observation)
             .await;
 
         match &response {
@@ -223,8 +279,22 @@ impl UpstreamConnection for TacacsUpstreamConnection {
         exchange: &PapAuthenticationExchange,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AuthenticationReply, UpstreamRequestError> {
+        self.authenticate_pap_observed(
+            exchange,
+            deadline,
+            &tacacsrs_networking::TransportObservation::default(),
+        )
+        .await
+    }
+
+    async fn authenticate_pap_observed(
+        &self,
+        exchange: &PapAuthenticationExchange,
+        deadline: tacacsrs_networking::RequestDeadline,
+        observation: &tacacsrs_networking::TransportObservation,
+    ) -> Result<AuthenticationReply, UpstreamRequestError> {
         self.connection
-            .execute_classified_until(exchange, deadline)
+            .execute_classified_observed_until(exchange, deadline, observation)
             .await
             .map_err(|error| {
                 UpstreamRequestError::from_fixed(
@@ -239,6 +309,20 @@ impl UpstreamConnection for TacacsUpstreamConnection {
         exchange: &AuthorizationExchange,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AuthorizationReply, UpstreamRequestError> {
+        self.send_authorization_observed(
+            exchange,
+            deadline,
+            &tacacsrs_networking::TransportObservation::default(),
+        )
+        .await
+    }
+
+    async fn send_authorization_observed(
+        &self,
+        exchange: &AuthorizationExchange,
+        deadline: tacacsrs_networking::RequestDeadline,
+        observation: &tacacsrs_networking::TransportObservation,
+    ) -> Result<AuthorizationReply, UpstreamRequestError> {
         log_session_start(
             "authorization",
             &self.server_address,
@@ -247,7 +331,7 @@ impl UpstreamConnection for TacacsUpstreamConnection {
 
         let response = self
             .connection
-            .execute_classified_until(exchange, deadline)
+            .execute_classified_observed_until(exchange, deadline, observation)
             .await;
 
         match &response {

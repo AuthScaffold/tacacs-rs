@@ -26,8 +26,11 @@ impl RoutedOperation for AuthorizationRoute {
         connection: &Connection,
         exchange: &Self::Exchange,
         deadline: tacacsrs_networking::RequestDeadline,
+        observation: &tacacsrs_networking::TransportObservation,
     ) -> Result<Self::Response, UpstreamRequestError> {
-        let reply = connection.send_authorization(exchange, deadline).await?;
+        let reply = connection
+            .send_authorization_observed(exchange, deadline, observation)
+            .await?;
         AuthorizationOperationResponse::from_reply(connection.server_address(), reply)
             .map_err(UpstreamRequestError::protocol_error)
     }

@@ -72,10 +72,49 @@ impl TacacsClient {
     where
         Exchange: FixedExchange,
     {
+        self.execute_classified_until_inner(exchange, deadline, None)
+            .await
+    }
+
+    /// Executes one fixed exchange while capturing its immutable transport origin.
+    ///
+    /// # Errors
+    /// Returns classified setup, I/O, deadline, or response validation failures.
+    pub async fn execute_classified_observed_until<Exchange>(
+        &self,
+        exchange: &Exchange,
+        deadline: crate::RequestDeadline,
+        observation: &crate::TransportObservation,
+    ) -> Result<Exchange::Reply, FixedExchangeError>
+    where
+        Exchange: FixedExchange,
+    {
+        self.execute_classified_until_inner(exchange, deadline, Some(observation))
+            .await
+    }
+
+    async fn execute_classified_until_inner<Exchange>(
+        &self,
+        exchange: &Exchange,
+        deadline: crate::RequestDeadline,
+        observation: Option<&crate::TransportObservation>,
+    ) -> Result<Exchange::Reply, FixedExchangeError>
+    where
+        Exchange: FixedExchange,
+    {
         let expected =
             ExpectedResponseHeader::fixed(exchange.packet_type(), exchange.minor_version());
+        let create = async {
+            match observation {
+                Some(observation) => {
+                    self.create_fixed_session_observed_until(expected, deadline, observation)
+                        .await
+                }
+                None => self.create_fixed_session_until(expected, deadline).await,
+            }
+        };
         let session = deadline
-            .run(self.create_fixed_session_until(expected, deadline))
+            .run(create)
             .await
             .map_err(FixedExchangeError::not_sent)?
             .map_err(FixedExchangeError::not_sent)?;

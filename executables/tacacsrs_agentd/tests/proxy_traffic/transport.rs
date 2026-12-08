@@ -50,6 +50,248 @@ const PSK_KEY: &[u8] = b"proxy-traffic-psk-0123456789abcd";
 // A local interface name that no test host has.
 const MISSING_INTERFACE: &str = "tacrs-none0";
 
+fn native_routed_client(address: SocketAddr) -> tacacsrs_networking::routed::RoutedClient {
+    let server = plain_server(address).build();
+    let endpoint = tacacsrs_config::prepare::prepare_endpoint(
+        &server,
+        tacacsrs_config::prepare::PrepareOptions::default(),
+    )
+    .unwrap();
+    tacacsrs_networking::routed::RoutedClient::new(vec![
+        tacacsrs_networking::routed::Endpoint::new(
+            "native",
+            endpoint,
+            tacacsrs_networking::routed::OperationKind::ALL,
+        ),
+    ])
+}
+
+async fn native_bound_operation(
+    binding: &tacacsrs_networking::routed::BoundEndpoint,
+    kind: Kind,
+    user: &str,
+) -> Outcome {
+    super::run_operation_observed(
+        binding.connection(),
+        kind,
+        user,
+        tacacsrs_networking::RequestDeadline::after(OPERATION_LIMIT).unwrap(),
+        binding.transport_observation(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn native_delayed_session_outcomes_cannot_mutate_a_reconnected_transport() {
+    use tacacsrs_networking::routed::{OperationKind, OperationFailureKind};
+
+    let peer = Upstream::start(SingleConnect::Accept).await;
+    let address = peer.address();
+    peer.set_plan(Arc::new(|request| match request.user.as_str() {
+        "old-error" => Fault::Error,
+        "old-timeout" => Fault::Hang,
+        _ => Fault::None,
+    }));
+    let client = native_routed_client(address);
+    let interval = Duration::from_secs(30);
+    let old_error = client
+        .request(OperationKind::Authentication)
+        .bind(interval)
+        .await
+        .unwrap();
+    assert!(matches!(
+        native_bound_operation(&old_error, Kind::Authentication, "old-error").await,
+        Outcome::Reply {
+            status: Status::Error,
+            ..
+        }
+    ));
+    let generation = old_error.connection_generation();
+    let old_success = client
+        .request(OperationKind::Accounting)
+        .bind(interval)
+        .await
+        .unwrap();
+    assert!(matches!(
+        native_bound_operation(&old_success, Kind::Accounting, "old-success").await,
+        Outcome::Reply {
+            status: Status::Success,
+            ..
+        }
+    ));
+
+    let old_timeout = client
+        .request(OperationKind::Authentication)
+        .bind(interval)
+        .await
+        .unwrap();
+    let deadline = tacacsrs_networking::RequestDeadline::after(Duration::from_millis(50)).unwrap();
+    let timeout_report = old_timeout.observe_failure(deadline);
+    let result = super::run_operation_observed(
+        old_timeout.connection(),
+        Kind::Authentication,
+        "old-timeout",
+        deadline,
+        old_timeout.transport_observation(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Outcome::Transport(_)));
+    let old_epoch = old_error
+        .transport_observation()
+        .origin()
+        .unwrap()
+        .shared_epoch()
+        .unwrap();
+    assert_eq!(
+        old_timeout
+            .transport_observation()
+            .origin()
+            .unwrap()
+            .shared_epoch(),
+        Some(old_epoch)
+    );
+    drop(peer);
+    wait_until("native idle EOF", || {
+        old_error
+            .endpoint()
+            .prepared()
+            .counters()
+            .snapshot()
+            .connection_closes
+            > 0
+    })
+    .await;
+    assert!(!old_error.connection().transport_failed(), "idle EOF must retain the cached owner");
+    let peer = Upstream::start_on(SingleConnect::Accept, address).await;
+    peer.set_plan(Arc::new(|_| Fault::Error));
+    for (operation, kind) in [
+        (OperationKind::Authorization, Kind::Authorization),
+        (OperationKind::Accounting, Kind::Accounting),
+    ] {
+        let binding = client.request(operation).bind(interval).await.unwrap();
+        assert_eq!(binding.connection_generation(), generation);
+        assert!(matches!(
+            native_bound_operation(&binding, kind, "new-error").await,
+            Outcome::Reply {
+                status: Status::Error,
+                ..
+            }
+        ));
+        binding.note_server_error().await;
+    }
+    let before = client.endpoint_diagnostics(interval).next().unwrap();
+    assert_ne!(before.shared_transport_epoch, Some(old_epoch));
+    drop(timeout_report);
+    old_success.note_success().await;
+    old_error.note_server_error().await;
+    let after = client.endpoint_diagnostics(interval).next().unwrap();
+    assert_eq!(after.shared_transport_epoch, before.shared_transport_epoch);
+    assert_eq!(after.last_retirement, None);
+    assert_eq!(after.last_completed_result, None);
+    for (before, after) in before.operations.iter().zip(&after.operations) {
+        assert_eq!(after.circuit_revision, before.circuit_revision);
+        assert_eq!(after.on_hold, before.on_hold);
+        assert_eq!(
+            after.recent_failure.map(|failure| failure.kind),
+            before.recent_failure.map(|failure| failure.kind)
+        );
+    }
+    assert_eq!(
+        after
+            .operations
+            .iter()
+            .filter(|operation| operation
+                .recent_failure
+                .is_some_and(|failure| failure.kind == OperationFailureKind::ServerError))
+            .count(),
+        2
+    );
+    let current = client
+        .request(OperationKind::Authentication)
+        .bind(interval)
+        .await
+        .unwrap();
+    assert!(matches!(
+        native_bound_operation(&current, Kind::Authentication, "current-error").await,
+        Outcome::Reply {
+            status: Status::Error,
+            ..
+        }
+    ));
+    current.note_server_error().await;
+    assert_eq!(
+        client
+            .endpoint_diagnostics(interval)
+            .next()
+            .unwrap()
+            .last_retirement
+            .unwrap()
+            .reason,
+        tacacsrs_networking::routed::ConnectionRetirementReason::AggregateFailure
+    );
+}
+
+#[tokio::test]
+async fn native_aggregate_retirement_permanently_fences_a_precaptured_owner() {
+    use tacacsrs_networking::routed::OperationKind;
+
+    let peer = Upstream::start(SingleConnect::Accept).await;
+    peer.set_plan(Arc::new(|_| Fault::Error));
+    let client = native_routed_client(peer.address());
+    let interval = Duration::from_secs(30);
+    let captured = client
+        .request(OperationKind::Authentication)
+        .bind(interval)
+        .await
+        .unwrap();
+    for (operation, kind) in [
+        (OperationKind::Authentication, Kind::Authentication),
+        (OperationKind::Authorization, Kind::Authorization),
+        (OperationKind::Accounting, Kind::Accounting),
+    ] {
+        let binding = client.request(operation).bind(interval).await.unwrap();
+        assert!(matches!(
+            native_bound_operation(&binding, kind, "retire").await,
+            Outcome::Reply {
+                status: Status::Error,
+                ..
+            }
+        ));
+        binding.note_server_error().await;
+    }
+    assert_eq!(peer.connections_accepted(), 1);
+    assert_eq!(peer.received_total(), 3);
+    assert!(matches!(
+        native_bound_operation(&captured, Kind::Authentication, "captured").await,
+        Outcome::Transport(_)
+    ));
+    wait_until("retired native socket closure", || peer.open_connections() == 0).await;
+    assert!(matches!(
+        native_bound_operation(&captured, Kind::Authentication, "captured-after-cleanup").await,
+        Outcome::Transport(_)
+    ));
+    assert_eq!(peer.connections_accepted(), 1);
+    assert_eq!(peer.received_total(), 3);
+    peer.set_plan(upstream::healthy());
+    let replacement = client
+        .request(OperationKind::Authentication)
+        .bind(interval)
+        .await
+        .unwrap();
+    assert_ne!(replacement.connection_generation(), captured.connection_generation());
+    assert!(matches!(
+        native_bound_operation(&replacement, Kind::Authentication, "replacement").await,
+        Outcome::Reply {
+            status: Status::Success,
+            ..
+        }
+    ));
+    replacement.note_success().await;
+    assert_eq!(peer.connections_accepted(), 2);
+}
+
 fn test_pki() -> &'static TestPki {
     static PKI: OnceLock<TestPki> = OnceLock::new();
     PKI.get_or_init(|| TestPki::new().expect("generate ECDSA P-256 test PKI"))

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::{Endpoint, EndpointConnector, NativeConnector, OperationKind, RoutedClient};
 use super::catalog::CachedConnection;
 use super::circuit::RecoveryPermit;
-use super::client::FailureKind;
+use super::client::{FailureKind, FailureReport};
 use super::request::{AttemptState, RejectedEndpoint};
 
 /// Classification of an exchange error returned inside [`BoundEndpoint::run_exchange_deadlines`].
@@ -56,6 +56,7 @@ struct BindingReport {
     revision: AtomicU64,
     recovery: Option<RecoveryClaim>,
     request: Arc<Mutex<AttemptState>>,
+    transport: crate::TransportObservation,
 }
 
 impl BindingReport {
@@ -63,8 +64,18 @@ impl BindingReport {
         if let Some(RecoveryClaim::Trial(permit) | RecoveryClaim::LastResort(permit)) =
             &self.recovery
         {
-            permit.fail();
+            if let Some(origin) = self.transport.origin() {
+                let _current = origin.with_current(|| permit.fail());
+            }
         }
+    }
+
+    fn origin(&self) -> Option<crate::TransportOrigin> {
+        let origin = self.transport.origin();
+        if origin.is_none() {
+            log::debug!("Ignoring a routed outcome without an observed session or started transport attempt");
+        }
+        origin
     }
 }
 
@@ -124,9 +135,12 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
         let detached = self.client.invalidate_failure(
             self.index,
             self.operation,
-            self.generation,
-            kind,
-            self.report.revision.load(Ordering::Acquire),
+            FailureReport {
+                generation: self.generation,
+                kind,
+                revision: self.report.revision.load(Ordering::Acquire),
+                origin: self.report.origin(),
+            },
             &self.report.request,
         );
         self.report.fail_recovery();
@@ -167,6 +181,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         revision: u64,
         request: Arc<Mutex<AttemptState>>,
     ) -> Self {
+        let transport = client.connector.transport_observation(&cached.connection);
         Self {
             client,
             index,
@@ -178,6 +193,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                 revision: AtomicU64::new(revision),
                 recovery,
                 request,
+                transport,
             }),
         }
     }
@@ -301,6 +317,15 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         &self.cached.connection
     }
 
+    /// Returns the origin observation to pass to this binding's upstream exchange.
+    ///
+    /// Reconnecting connectors must capture the actual session or setup attempt
+    /// before reporting replies, failures, or timeouts.
+    #[must_use]
+    pub fn transport_observation(&self) -> &crate::TransportObservation {
+        &self.report.transport
+    }
+
     /// Returns the connection attempt identity for diagnostics.
     #[must_use]
     pub const fn connection_generation(&self) -> u64 {
@@ -327,9 +352,12 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         let detached = self.client.invalidate_failure(
             self.index,
             self.operation,
-            self.cached.generation,
-            FailureKind::Operation,
-            self.report.revision.load(Ordering::Acquire),
+            FailureReport {
+                generation: self.cached.generation,
+                kind: FailureKind::Operation,
+                revision: self.report.revision.load(Ordering::Acquire),
+                origin: self.report.origin(),
+            },
             &self.report.request,
         );
         self.report.fail_recovery();
@@ -350,6 +378,9 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         if self.report.reported.swap(true, Ordering::AcqRel) {
             return;
         }
+        let Some(origin) = self.report.origin() else {
+            return;
+        };
         self.note_reply();
         self.report.fail_recovery();
         self.report
@@ -361,17 +392,22 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                 index: self.index,
                 generation: self.cached.generation,
                 revision: self.report.revision.load(Ordering::Acquire),
+                origin: origin.clone(),
             });
         self.client.note_operation_error(
             self.index,
             self.operation,
             self.cached.generation,
             &self.report.request,
+            &origin,
         );
     }
 
     /// Records valid transport activity without completing request execution.
     pub fn note_reply(&self) {
+        let Some(origin) = self.report.origin() else {
+            return;
+        };
         let slot = &self.client.catalog.endpoints[self.index];
         let cache = slot
             .connection
@@ -381,8 +417,10 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             .as_ref()
             .is_some_and(|cached| cached.generation == self.cached.generation)
         {
-            slot.proven_generation
-                .store(self.cached.generation, Ordering::Release);
+            let _current = origin.with_current(|| {
+                slot.proven_generation
+                    .store(self.cached.generation, Ordering::Release);
+            });
         }
     }
 
@@ -401,6 +439,9 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         {
             return;
         }
+        let Some(origin) = self.report.origin() else {
+            return;
+        };
         let slot = &self.client.catalog.endpoints[self.index];
         let circuit = &slot.operation(self.operation).circuit;
         {
@@ -415,20 +456,28 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             {
                 return;
             }
-            slot.proven_generation
-                .store(self.cached.generation, Ordering::Release);
-            self.client.record_completed(
-                self.index,
-                self.operation,
-                self.cached.generation,
-                &self.cached.connection,
-            );
+            if origin
+                .with_current(|| {
+                    slot.proven_generation
+                        .store(self.cached.generation, Ordering::Release);
+                    self.client.record_completed(
+                        self.index,
+                        self.operation,
+                        self.cached.generation,
+                        &origin,
+                    );
+                })
+                .is_none()
+            {
+                return;
+            }
         }
         self.client.complete_request(
             self.index,
             self.operation,
             self.cached.generation,
             &self.report.request,
+            &origin,
             || {
                 let closed = match &self.report.recovery {
                     None => {

@@ -132,8 +132,9 @@ impl TacacsClient {
     /// Identifies the negotiated shared transport, excluding dedicated sessions.
     #[must_use]
     pub fn shared_transport_epoch(&self) -> Option<u64> {
-        (self.single_connection_state() == SingleConnectionState::Supported)
-            .then(|| self.shared_connection.transport_epoch())
+        let epoch = self.shared_connection.transport_epoch();
+        (self.single_connection_state() == SingleConnectionState::Supported && epoch != 0)
+            .then_some(epoch)
     }
 
     /// Stops the cached shared connection from accepting new sessions.

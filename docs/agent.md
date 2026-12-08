@@ -707,7 +707,7 @@ The recovery interval defaults to 30 seconds. Recovery uses real requests rather
 
 ### Aggregate operation failure
 
-The daemon retires a shared connection when every supported operation type has recently returned a validated `ERROR` or reached a genuine server timeout on that transport, with no completed non-`ERROR` result between those failures. At least two distinct supported operation types must fail. Unobserved operations do not count as failed. Evidence expires after the recovery interval and does not carry across connection generations or a clean reconnect to a new transport.
+The daemon retires a shared connection when every supported operation type has recently returned a validated `ERROR` or reached a genuine server timeout on that transport, with no completed non-`ERROR` result between those failures. At least two distinct supported operation types must fail. Unobserved operations do not count as failed. Evidence expires after the recovery interval and does not carry across connection generations or a clean reconnect to a new transport. Each report retains the originating session or connection-attempt identity. Delayed reports from an earlier transport cannot change the current transport's evidence, recovery state, or routing preference.
 
 A completed result, including a normal denial, clears the accumulated evidence. For example, AuthN and AuthZ can return `ERROR` for a local account while accounting succeeds; that connection remains reusable. Optional WATCHDOG and preflight rejections, local validation errors, caller expiry, and cancellation do not contribute to aggregate failure.
 
@@ -723,7 +723,7 @@ Once backoff expires, a real request can try the endpoint again. Clean idle peer
 
 ### Connection sharing and retirement
 
-An operation that selects a server with an open connection reuses that connection. When the server becomes unused, the warm-cache retention period starts. A retired connection refuses new sessions and closes after active sessions finish.
+An operation that selects a server with an open connection reuses that connection. When the server becomes unused, the warm-cache retention period starts. Retirement immediately and permanently closes the cached client's admission to new sessions, including requests that captured that client before retirement. Existing sessions can finish while the connection drains; a later fresh binding must use a replacement client.
 
 For example, the configuration lists A, then B:
 

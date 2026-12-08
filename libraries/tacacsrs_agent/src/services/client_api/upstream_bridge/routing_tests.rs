@@ -512,8 +512,11 @@ async fn preparation_cannot_renew_the_captured_deadline() {
             connection: &Connection,
             exchange: &AccountingExchange,
             deadline: tacacsrs_networking::RequestDeadline,
+            observation: &tacacsrs_networking::TransportObservation,
         ) -> Result<AccountingReply, UpstreamRequestError> {
-            connection.send_accounting(exchange, deadline).await
+            connection
+                .send_accounting_observed(exchange, deadline, observation)
+                .await
         }
         fn is_server_error(_: &AccountingReply) -> bool {
             false

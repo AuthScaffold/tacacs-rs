@@ -47,6 +47,16 @@ pub trait EndpointConnector: Send + Sync + 'static {
         Some(0)
     }
 
+    /// Creates an outcome observation for one binding.
+    ///
+    /// The default identifies an immutable connector transport. Reconnecting
+    /// owners must return an unbound observation and pass it to session creation.
+    fn transport_observation(&self, connection: &Self::Connection) -> crate::TransportObservation {
+        crate::TransportObservation::from_origin(crate::TransportOrigin::fixed(
+            self.shared_transport_epoch(connection),
+        ))
+    }
+
     /// Permanently rejects new work on this connection owner.
     fn close(&self, connection: &Self::Connection);
 
@@ -118,7 +128,12 @@ impl EndpointConnector for NativeConnector {
     }
 
     async fn retire(&self, connection: &Self::Connection) {
+        connection.close();
         connection.stop_accepting_new_sessions().await;
+    }
+
+    fn transport_observation(&self, _connection: &Self::Connection) -> crate::TransportObservation {
+        crate::TransportObservation::default()
     }
 
     fn connection_failed(&self, connection: &Self::Connection) -> bool {

@@ -664,9 +664,12 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         if let Some(connection) = self.invalidate_failure(
             index,
             operation,
-            failed_generation,
-            FailureKind::Transport,
-            revision,
+            FailureReport {
+                generation: failed_generation,
+                kind: FailureKind::Transport,
+                revision,
+                origin: None,
+            },
             request,
         ) {
             self.catalog.endpoints[index]
@@ -687,11 +690,15 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         &self,
         index: usize,
         operation: OperationKind,
-        failed_generation: u64,
-        kind: FailureKind,
-        revision: u64,
+        failure: FailureReport,
         request: &Mutex<AttemptState>,
     ) -> Option<Arc<Connector::Connection>> {
+        let FailureReport {
+            generation: failed_generation,
+            kind,
+            revision,
+            origin,
+        } = failure;
         let slot = &self.catalog.endpoints[index];
         let (interval, operation_health) = {
             let request = request
@@ -709,14 +716,15 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             {
                 return None;
             }
-            match kind {
+            let apply = |cache: &mut Option<CachedConnection<Connector::Connection>>| match kind {
                 FailureKind::Server | FailureKind::Operation => {
                     let all_failed = kind == FailureKind::Server
                         && operation_health
-                        && cache.as_ref().is_some_and(|cached| {
+                        && cache.is_some()
+                        && origin.as_ref().is_some_and(|origin| {
                             slot.health.operation_failure(
                                 failed_generation,
-                                self.connector.shared_transport_epoch(&cached.connection),
+                                origin.shared_epoch(),
                                 operation,
                                 super::OperationFailureKind::ServerTimeout,
                                 OperationKind::ALL.map(|kind| slot.endpoint.supports(kind)),
@@ -729,7 +737,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                             operation,
                             failed_generation,
                             request,
-                            &mut cache,
+                            cache,
                             super::ConnectionRetirementReason::AggregateFailure,
                         )
                     } else {
@@ -750,9 +758,19 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         operation,
                         failed_generation,
                         request,
-                        &mut cache,
+                        cache,
                         super::ConnectionRetirementReason::TransportFailure,
                     )
+                }
+            };
+            match origin.as_ref() {
+                Some(origin) => origin.with_current(|| apply(&mut cache)).flatten(),
+                None if cache.is_none() => apply(&mut cache),
+                None => {
+                    log::debug!(
+                        "Ignoring an upstream failure without an observed transport origin"
+                    );
+                    None
                 }
             }
         };
@@ -772,6 +790,9 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         let slot = &self.catalog.endpoints[index];
         if cache.is_some() {
             slot.record_retirement(generation, reason);
+            if let Some(cached) = cache.as_ref() {
+                self.connector.close(&cached.connection);
+            }
         }
         slot.failed_generation.store(generation, Ordering::Release);
         for affected in OperationKind::ALL {
@@ -794,6 +815,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         operation: OperationKind,
         generation: u64,
         request: &Mutex<AttemptState>,
+        origin: &crate::TransportOrigin,
     ) {
         let (interval, included) = {
             let request = request
@@ -810,21 +832,22 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 .connection
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(cached) = cache
+            let Some(_cached) = cache
                 .as_ref()
                 .filter(|cached| cached.generation == generation)
             else {
                 return;
             };
+            origin.with_current(|| {
             if !slot.health.operation_failure(
                 generation,
-                self.connector.shared_transport_epoch(&cached.connection),
+                origin.shared_epoch(),
                 operation,
                 super::OperationFailureKind::ServerError,
                 OperationKind::ALL.map(|kind| slot.endpoint.supports(kind)),
                 interval,
             ) {
-                return;
+                return None;
             }
             log::warn!("Retiring the connection to {} after recent failures across all supported operations",
                 slot.endpoint.prepared().address());
@@ -836,6 +859,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 &mut cache,
                 super::ConnectionRetirementReason::AggregateFailure,
             )
+            }).flatten()
         };
         if let Some(connection) = detached {
             slot.lifecycle.retire_detached(connection);
@@ -847,11 +871,11 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         index: usize,
         operation: OperationKind,
         generation: u64,
-        connection: &Connector::Connection,
+        origin: &crate::TransportOrigin,
     ) {
         self.catalog.endpoints[index].health.completed(
             generation,
-            self.connector.shared_transport_epoch(connection),
+            origin.shared_epoch(),
             operation,
         );
     }
@@ -884,6 +908,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         operation: OperationKind,
         generation: u64,
         request: &Mutex<AttemptState>,
+        origin: &crate::TransportOrigin,
         complete_recovery: impl FnOnce() -> bool,
     ) {
         if !Arc::ptr_eq(
@@ -902,45 +927,66 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         else {
             return;
         };
-        let active_index = {
-            let mut active = route
-                .active_position
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let request = request
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if request.route_revision != route.revision.load(Ordering::Acquire) {
-                return;
-            }
-            let slot = &self.catalog.endpoints[index];
-            if slot.connection_generation.load(Ordering::Acquire) != generation
-                || slot.failed_generation.load(Ordering::Acquire) == generation
-            {
-                return;
-            }
-            if !complete_recovery() {
-                return;
-            }
-            for rejected in &request.rejected {
-                let slot = &self.catalog.endpoints[rejected.index];
-                if slot.connection_generation.load(Ordering::Acquire) == rejected.generation {
-                    slot.operation(operation)
-                        .circuit
-                        .open_if_unchanged(rejected.revision);
+        let rejected = request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rejected
+            .clone();
+        let origins = std::iter::once(origin.clone())
+            .chain(rejected.iter().map(|rejected| rejected.origin.clone()))
+            .collect::<Vec<_>>();
+        let active_index =
+            crate::transport_observation::with_current_origins(&origins, |current| {
+                if !current[0] {
+                    return None;
                 }
-            }
-            let current_open = self.catalog.endpoints[route.indices[*active]]
-                .operation(operation)
-                .circuit
-                .is_open();
-            if position < *active || current_open || !request.rejected.is_empty() {
-                if *active != position {
-                    route.revision.fetch_add(1, Ordering::AcqRel);
+                let mut active = route
+                    .active_position
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let request = request
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if request.route_revision != route.revision.load(Ordering::Acquire)
+                    || request.rejected.len() != rejected.len()
+                {
+                    return None;
                 }
-                *active = position;
-            }
-            route.indices[*active]
+                let slot = &self.catalog.endpoints[index];
+                if slot.connection_generation.load(Ordering::Acquire) != generation
+                    || slot.failed_generation.load(Ordering::Acquire) == generation
+                {
+                    return None;
+                }
+                if !complete_recovery() {
+                    return None;
+                }
+                let mut current_rejection = false;
+                for (rejected, current) in rejected.iter().zip(&current[1..]) {
+                    let slot = &self.catalog.endpoints[rejected.index];
+                    if *current
+                        && slot.connection_generation.load(Ordering::Acquire) == rejected.generation
+                    {
+                        current_rejection = true;
+                        slot.operation(operation)
+                            .circuit
+                            .open_if_unchanged(rejected.revision);
+                    }
+                }
+                let current_open = self.catalog.endpoints[route.indices[*active]]
+                    .operation(operation)
+                    .circuit
+                    .is_open();
+                if position < *active || current_open || current_rejection {
+                    if *active != position {
+                        route.revision.fetch_add(1, Ordering::AcqRel);
+                    }
+                    *active = position;
+                }
+                Some(route.indices[*active])
+            });
+        let Some(active_index) = active_index else {
+            return;
         };
         for other in route.indices.iter().filter(|other| **other != active_index) {
             self.retire_if_unused(*other);
@@ -1077,6 +1123,13 @@ fn lease_cached<Connector: EndpointConnector>(
     })
 }
 
+pub(super) struct FailureReport {
+    pub(super) generation: u64,
+    pub(super) kind: FailureKind,
+    pub(super) revision: u64,
+    pub(super) origin: Option<crate::TransportOrigin>,
+}
+
 /// How an upstream failure affects routing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FailureKind {
@@ -1108,6 +1161,7 @@ mod tests {
         fail_first: bool,
         refused_host: std::sync::Mutex<Option<String>>,
         transport_epoch: std::sync::atomic::AtomicU64,
+        transport_source: crate::TransportEpoch,
     }
 
     #[async_trait]
@@ -1141,6 +1195,12 @@ mod tests {
 
         fn shared_transport_epoch(&self, _connection: &usize) -> Option<u64> {
             Some(self.transport_epoch.load(Ordering::Acquire))
+        }
+
+        fn transport_observation(&self, _connection: &usize) -> crate::TransportObservation {
+            let origin = self.transport_source.current_origin();
+            origin.confirm_shared();
+            crate::TransportObservation::from_origin(origin)
         }
 
         fn close(&self, _connection: &usize) {}
@@ -2120,6 +2180,7 @@ mod tests {
             .connector
             .transport_epoch
             .fetch_add(1, Ordering::AcqRel);
+        let _new_transport = client.connector.transport_source.advance();
         client
             .bind(OperationKind::Accounting, HOLD)
             .await
@@ -2201,6 +2262,24 @@ mod tests {
         recovered.note_success().await;
         assert_eq!(client.active_endpoint(operation).await.unwrap().name(), "primary");
         assert_eq!(client.connector.attempts.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_old_transport_cannot_commit_a_later_fallback_preference() {
+        let client = distinct_pair();
+        let operation = OperationKind::Authorization;
+        let request = client.request(operation);
+        let primary = request.bind(HOLD).await.unwrap();
+        primary.note_server_error().await;
+        client
+            .connector
+            .transport_epoch
+            .fetch_add(1, Ordering::AcqRel);
+        let _new_transport = client.connector.transport_source.advance();
+        let backup = request.bind(HOLD).await.unwrap();
+        backup.note_success().await;
+        assert!(!client.circuit_open("primary", operation).unwrap());
+        assert_eq!(client.active_endpoint(operation).await.unwrap().name(), "primary");
     }
 
     #[tokio::test(start_paused = true)]

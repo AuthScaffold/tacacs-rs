@@ -18,6 +18,21 @@ enum ClientSessionInner {
 }
 
 impl ClientSession {
+    pub(crate) fn transport_origin(&self) -> crate::TransportOrigin {
+        match &self.inner {
+            ClientSessionInner::Shared(session) => session
+                .connection_owner
+                .as_ref()
+                .map(|owner| owner.transport_origin()),
+            ClientSessionInner::SharedFixed(session) => session
+                .connection_owner
+                .as_ref()
+                .map(|owner| owner.transport_origin()),
+            ClientSessionInner::Dedicated(_) => None,
+        }
+        .unwrap_or_else(|| crate::TransportOrigin::fixed(None))
+    }
+
     pub(crate) fn shared(session: SharedSession) -> Self {
         Self {
             inner: ClientSessionInner::Shared(session),

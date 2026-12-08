@@ -381,6 +381,45 @@ enum Outcome {
 }
 
 async fn run_operation(client: &TacacsClient, kind: Kind, user: &str) -> anyhow::Result<Outcome> {
+    run_operation_inner(client, kind, user, None).await
+}
+
+async fn run_operation_observed(
+    client: &TacacsClient,
+    kind: Kind,
+    user: &str,
+    deadline: tacacsrs_networking::RequestDeadline,
+    observation: &tacacsrs_networking::TransportObservation,
+) -> anyhow::Result<Outcome> {
+    run_operation_inner(client, kind, user, Some((deadline, observation))).await
+}
+
+async fn execute_traffic_exchange<Exchange: tacacsrs_protocol::exchange::FixedExchange>(
+    client: &TacacsClient,
+    exchange: &Exchange,
+    observed: Option<(
+        tacacsrs_networking::RequestDeadline,
+        &tacacsrs_networking::TransportObservation,
+    )>,
+) -> anyhow::Result<Exchange::Reply> {
+    match observed {
+        Some((deadline, observation)) => client
+            .execute_classified_observed_until(exchange, deadline, observation)
+            .await
+            .map_err(tacacsrs_networking::FixedExchangeError::into_error),
+        None => client.execute(exchange).await,
+    }
+}
+
+async fn run_operation_inner(
+    client: &TacacsClient,
+    kind: Kind,
+    user: &str,
+    observed: Option<(
+        tacacsrs_networking::RequestDeadline,
+        &tacacsrs_networking::TransportObservation,
+    )>,
+) -> anyhow::Result<Outcome> {
     let port = "pts/1".to_owned();
     let remote_address = "192.0.2.1".to_owned();
     let result = match kind {
@@ -392,14 +431,16 @@ async fn run_operation(client: &TacacsClient, kind: Kind, user: &str) -> anyhow:
                 remote_address,
                 privilege_level: PrivilegeLevel::MAX,
             };
-            client.execute(&operation.exchange()?).await.map(|reply| {
-                let status = match reply.status {
-                    TacacsAuthenticationStatus::TacPlusAuthenStatusPass => Status::Success,
-                    TacacsAuthenticationStatus::TacPlusAuthenStatusError => Status::Error,
-                    _ => Status::Fail,
-                };
-                (status, reply.server_msg)
-            })
+            execute_traffic_exchange(client, &operation.exchange()?, observed)
+                .await
+                .map(|reply| {
+                    let status = match reply.status {
+                        TacacsAuthenticationStatus::TacPlusAuthenStatusPass => Status::Success,
+                        TacacsAuthenticationStatus::TacPlusAuthenStatusError => Status::Error,
+                        _ => Status::Fail,
+                    };
+                    (status, reply.server_msg)
+                })
         }
         Kind::Authorization => {
             let operation = AuthorizationOperation::builder(
@@ -412,15 +453,17 @@ async fn run_operation(client: &TacacsClient, kind: Kind, user: &str) -> anyhow:
             .service("shell")
             .command("show")
             .build()?;
-            client.execute(&operation.exchange()?).await.map(|reply| {
-                let status = match reply.status {
-                    TacacsAuthorizationStatus::TacPlusPassAdd
-                    | TacacsAuthorizationStatus::TacPlusPassRepl => Status::Success,
-                    TacacsAuthorizationStatus::TacPlusError => Status::Error,
-                    _ => Status::Fail,
-                };
-                (status, reply.server_msg)
-            })
+            execute_traffic_exchange(client, &operation.exchange()?, observed)
+                .await
+                .map(|reply| {
+                    let status = match reply.status {
+                        TacacsAuthorizationStatus::TacPlusPassAdd
+                        | TacacsAuthorizationStatus::TacPlusPassRepl => Status::Success,
+                        TacacsAuthorizationStatus::TacPlusError => Status::Error,
+                        _ => Status::Fail,
+                    };
+                    (status, reply.server_msg)
+                })
         }
         Kind::Accounting => {
             let operation = AccountingOperation {
@@ -430,14 +473,16 @@ async fn run_operation(client: &TacacsClient, kind: Kind, user: &str) -> anyhow:
                 command: "show".to_owned(),
                 command_arguments: vec!["version".to_owned()],
             };
-            client.execute(&operation.exchange()?).await.map(|reply| {
-                let status = match reply.status {
-                    TacacsAccountingStatus::TacPlusAcctStatusSuccess => Status::Success,
-                    TacacsAccountingStatus::TacPlusAcctStatusError => Status::Error,
-                    _ => Status::Fail,
-                };
-                (status, reply.server_msg)
-            })
+            execute_traffic_exchange(client, &operation.exchange()?, observed)
+                .await
+                .map(|reply| {
+                    let status = match reply.status {
+                        TacacsAccountingStatus::TacPlusAcctStatusSuccess => Status::Success,
+                        TacacsAccountingStatus::TacPlusAcctStatusError => Status::Error,
+                        _ => Status::Fail,
+                    };
+                    (status, reply.server_msg)
+                })
         }
     };
     Ok(match result {
