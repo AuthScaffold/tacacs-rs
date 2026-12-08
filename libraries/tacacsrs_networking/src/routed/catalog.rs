@@ -15,25 +15,22 @@
 //!
 //! [`Endpoint`] identity is an opaque `Arc`: cloning reuses a cache slot across
 //! replacement catalogs, while a fresh identity resets the cached connection and
-//! circuit. The catalog does not own transport lifetime directly; the
-//! [`lifecycle`](super::lifecycle) module owns setup and retirement, and the
+//! circuit. Each endpoint slot owns its cached owner, binding count, idle
+//! eviction state, and aggregate health. The [`lifecycle`](super::lifecycle)
+//! module owns setup and retirement tasks, and the
 //! [`connection`](crate::connection) runtimes own packet I/O.
 //!
 //! The final shared slot unregisters its unused lifecycle. Its weak runtime
 //! reference creates no ownership cycle. Slot payload fields drop before the
 //! lifecycle, whose name drops before its shared payload accounting guard.
 
-use std::sync::{Arc, Mutex as StateMutex, Weak};
-use std::sync::atomic::{AtomicU64, AtomicUsize};
-
-use tokio::sync::Mutex;
+use std::sync::{Arc, Mutex as StateMutex};
 
 use crate::PreparedEndpoint;
 
 use super::OperationKind;
 use super::EndpointConnector;
-use super::lifecycle::{EndpointLifecycle, RoutingRuntime};
-use super::circuit::OperationCircuit;
+use super::endpoint::EndpointSlot;
 
 /// Prepared endpoint identity and explicit operation eligibility.
 ///
@@ -101,109 +98,6 @@ impl Endpoint {
     }
 }
 
-pub(super) struct CachedConnection<Connection: ?Sized> {
-    pub(super) generation: u64,
-    pub(super) connection: Arc<Connection>,
-}
-
-/// Circuit state for one operation on one endpoint.
-pub(super) struct OperationSlot {
-    pub(super) circuit: Arc<OperationCircuit>,
-}
-
-impl Default for OperationSlot {
-    fn default() -> Self {
-        Self {
-            circuit: Arc::new(OperationCircuit::default()),
-        }
-    }
-}
-
-/// One endpoint's shared connection and its per-operation circuits.
-///
-/// All operations that route to this endpoint share one cached connection.
-/// Each operation keeps its own circuit, so an `ERROR` or a timeout for one
-/// operation moves only that operation away from the endpoint.
-pub(super) struct EndpointSlot<Connector: EndpointConnector> {
-    pub(super) endpoint: Endpoint,
-    pub(super) connection: StateMutex<Option<CachedConnection<Connector::Connection>>>,
-    pub(super) connect_lock: Mutex<()>,
-    pub(super) completed_connect_attempts: AtomicU64,
-    pub(super) connection_generation: AtomicU64,
-    pub(super) failed_generation: AtomicU64,
-    pub(super) health: super::health::EndpointHealth,
-    /// The latest connection generation that completed a valid exchange.
-    pub(super) proven_generation: AtomicU64,
-    /// Bindings that still hold a connection from this slot.
-    ///
-    /// Change this count only while holding the `connection` lock, so an
-    /// unused-connection sweep cannot retire a connection that a new binding
-    /// has just received.
-    pub(super) bindings: AtomicUsize,
-    pub(super) unused_since: StateMutex<Option<tokio::time::Instant>>,
-    pub(super) eviction_epoch: AtomicU64,
-    pub(super) last_retirement: StateMutex<Option<super::diagnostics::RetirementRecord>>,
-    pub(super) operations: [OperationSlot; 3],
-    pub(super) lifecycle: Arc<EndpointLifecycle<Connector>>,
-    runtime: Weak<RoutingRuntime<Connector>>,
-}
-
-impl<Connector: EndpointConnector> EndpointSlot<Connector> {
-    pub(super) fn new(
-        endpoint: Endpoint,
-        lifecycle: Arc<EndpointLifecycle<Connector>>,
-        runtime: Weak<RoutingRuntime<Connector>>,
-    ) -> Self {
-        Self {
-            endpoint,
-            connection: StateMutex::new(None),
-            connect_lock: Mutex::new(()),
-            completed_connect_attempts: AtomicU64::new(0),
-            connection_generation: AtomicU64::new(0),
-            failed_generation: AtomicU64::new(u64::MAX),
-            health: super::health::EndpointHealth::default(),
-            proven_generation: AtomicU64::new(u64::MAX),
-            bindings: AtomicUsize::new(0),
-            unused_since: StateMutex::new(None),
-            eviction_epoch: AtomicU64::new(0),
-            last_retirement: StateMutex::new(None),
-            lifecycle,
-            operations: std::array::from_fn(|_| OperationSlot::default()),
-            runtime,
-        }
-    }
-
-    pub(super) fn operation(&self, operation: OperationKind) -> &OperationSlot {
-        &self.operations[operation.index()]
-    }
-
-    pub(super) fn record_retirement(
-        &self,
-        generation: u64,
-        reason: super::ConnectionRetirementReason,
-    ) {
-        let mut last = self
-            .last_retirement
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if last.is_none_or(|record| record.generation != generation || record.reason != reason) {
-            *last = Some(super::diagnostics::RetirementRecord {
-                generation,
-                reason,
-                at: tokio::time::Instant::now(),
-            });
-        }
-    }
-}
-
-impl<Connector: EndpointConnector> Drop for EndpointSlot<Connector> {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.upgrade() {
-            runtime.discard_idle(&self.lifecycle);
-        }
-    }
-}
-
 pub(super) struct Catalog<Connector: EndpointConnector> {
     pub(super) endpoints: Vec<Arc<EndpointSlot<Connector>>>,
     routes: [OperationRoute; 3],
@@ -219,8 +113,10 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
                 .enumerate()
                 .filter_map(|(index, slot)| slot.endpoint.supports(operation).then_some(index))
                 .collect(),
-            active_position: StateMutex::new(0),
-            revision: AtomicU64::new(0),
+            state: StateMutex::new(RouteState {
+                position: 0,
+                revision: 0,
+            }),
         });
         Self {
             endpoints,
@@ -286,33 +182,39 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
 
 pub(super) struct OperationRoute {
     pub(super) indices: Vec<usize>,
-    pub(super) active_position: StateMutex<usize>,
-    pub(super) revision: AtomicU64,
+    state: StateMutex<RouteState>,
+}
+
+pub(super) struct RouteState {
+    pub(super) position: usize,
+    pub(super) revision: u64,
 }
 
 impl OperationRoute {
-    pub(super) fn active_index(&self) -> Option<usize> {
-        let active = *self
-            .active_position
+    pub(super) fn state(&self) -> std::sync::MutexGuard<'_, RouteState> {
+        self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.indices.get(active).copied()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.state().revision
+    }
+
+    pub(super) fn active_index(&self) -> Option<usize> {
+        self.indices.get(self.state().position).copied()
     }
 
     pub(super) fn advance_if_active(&self, failed_index: usize) -> Option<(u64, u64)> {
         if self.indices.is_empty() {
             return None;
         }
-        let mut active = self
-            .active_position
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.indices[*active] == failed_index {
-            *active = (*active + 1) % self.indices.len();
-            let previous = self
-                .revision
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            return Some((previous, previous.wrapping_add(1)));
+        let mut state = self.state();
+        if self.indices[state.position] == failed_index {
+            state.position = (state.position + 1) % self.indices.len();
+            let previous = state.revision;
+            state.revision = previous.wrapping_add(1);
+            return Some((previous, state.revision));
         }
         None
     }

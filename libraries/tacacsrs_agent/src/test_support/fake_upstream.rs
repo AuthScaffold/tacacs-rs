@@ -22,7 +22,7 @@ use tacacsrs_protocol::enumerations::{
 use tacacsrs_protocol::exchange::authentication::PapAuthenticationExchange;
 use tokio::sync::Mutex;
 
-use crate::upstream::{OperationKind, UpstreamConnection, UpstreamRequestError};
+use crate::upstream::{OperationKind, UpstreamAttempt, UpstreamConnection, UpstreamRequestError};
 
 #[derive(Debug)]
 pub(crate) struct FakeConnection {
@@ -33,8 +33,16 @@ pub(crate) struct FakeConnection {
 
 #[async_trait]
 impl UpstreamConnection for FakeConnection {
-    fn server_address(&self) -> &str {
-        &self.address
+    fn start_attempt(self: Arc<Self>) -> Arc<dyn UpstreamAttempt> {
+        self
+    }
+
+    fn shared_transport_epoch(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn transport_failure_origin(&self) -> Option<tacacsrs_networking::TransportOrigin> {
+        None
     }
 
     async fn stop_accepting_new_sessions(&self) {
@@ -51,6 +59,19 @@ impl UpstreamConnection for FakeConnection {
     ) -> anyhow::Result<()> {
         self.close();
         Ok(())
+    }
+}
+
+impl tacacsrs_networking::routed::EndpointAttempt for FakeConnection {
+    fn transport_origin(&self) -> Option<tacacsrs_networking::TransportOrigin> {
+        Some(tacacsrs_networking::TransportOrigin::fixed(Some(0)))
+    }
+}
+
+#[async_trait]
+impl UpstreamAttempt for FakeConnection {
+    fn server_address(&self) -> &str {
+        &self.address
     }
 
     async fn open_conversation(&self) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
@@ -167,6 +188,20 @@ impl FakeConnector {
 #[async_trait]
 impl tacacsrs_networking::routed::EndpointConnector for FakeConnector {
     type Connection = dyn UpstreamConnection;
+    type Attempt = dyn UpstreamAttempt;
+
+    fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+        Arc::clone(connection).start_attempt()
+    }
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
+        connection.shared_transport_epoch()
+    }
+    fn transport_failure_origin(
+        &self,
+        connection: &Self::Connection,
+    ) -> Option<tacacsrs_networking::TransportOrigin> {
+        connection.transport_failure_origin()
+    }
 
     async fn retire(&self, connection: &Self::Connection) {
         connection.stop_accepting_new_sessions().await;

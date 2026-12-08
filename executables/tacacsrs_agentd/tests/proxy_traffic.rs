@@ -381,44 +381,41 @@ enum Outcome {
 }
 
 async fn run_operation(client: &TacacsClient, kind: Kind, user: &str) -> anyhow::Result<Outcome> {
-    run_operation_inner(client, kind, user, None).await
+    run_operation_inner(TrafficTarget::Direct(client), kind, user).await
 }
 
-async fn run_operation_observed(
-    client: &TacacsClient,
+async fn run_routed_operation(
+    attempt: &tacacsrs_networking::routed::NativeAttempt,
     kind: Kind,
     user: &str,
     deadline: tacacsrs_networking::RequestDeadline,
-    observation: &tacacsrs_networking::TransportObservation,
 ) -> anyhow::Result<Outcome> {
-    run_operation_inner(client, kind, user, Some((deadline, observation))).await
+    run_operation_inner(TrafficTarget::Routed(attempt, deadline), kind, user).await
+}
+
+#[derive(Clone, Copy)]
+enum TrafficTarget<'a> {
+    Direct(&'a TacacsClient),
+    Routed(&'a tacacsrs_networking::routed::NativeAttempt, tacacsrs_networking::RequestDeadline),
 }
 
 async fn execute_traffic_exchange<Exchange: tacacsrs_protocol::exchange::FixedExchange>(
-    client: &TacacsClient,
+    target: TrafficTarget<'_>,
     exchange: &Exchange,
-    observed: Option<(
-        tacacsrs_networking::RequestDeadline,
-        &tacacsrs_networking::TransportObservation,
-    )>,
 ) -> anyhow::Result<Exchange::Reply> {
-    match observed {
-        Some((deadline, observation)) => client
-            .execute_classified_observed_until(exchange, deadline, observation)
+    match target {
+        TrafficTarget::Routed(attempt, deadline) => attempt
+            .execute_classified_until(exchange, deadline)
             .await
             .map_err(tacacsrs_networking::FixedExchangeError::into_error),
-        None => client.execute(exchange).await,
+        TrafficTarget::Direct(client) => client.execute(exchange).await,
     }
 }
 
 async fn run_operation_inner(
-    client: &TacacsClient,
+    target: TrafficTarget<'_>,
     kind: Kind,
     user: &str,
-    observed: Option<(
-        tacacsrs_networking::RequestDeadline,
-        &tacacsrs_networking::TransportObservation,
-    )>,
 ) -> anyhow::Result<Outcome> {
     let port = "pts/1".to_owned();
     let remote_address = "192.0.2.1".to_owned();
@@ -431,7 +428,7 @@ async fn run_operation_inner(
                 remote_address,
                 privilege_level: PrivilegeLevel::MAX,
             };
-            execute_traffic_exchange(client, &operation.exchange()?, observed)
+            execute_traffic_exchange(target, &operation.exchange()?)
                 .await
                 .map(|reply| {
                     let status = match reply.status {
@@ -453,7 +450,7 @@ async fn run_operation_inner(
             .service("shell")
             .command("show")
             .build()?;
-            execute_traffic_exchange(client, &operation.exchange()?, observed)
+            execute_traffic_exchange(target, &operation.exchange()?)
                 .await
                 .map(|reply| {
                     let status = match reply.status {
@@ -473,7 +470,7 @@ async fn run_operation_inner(
                 command: "show".to_owned(),
                 command_arguments: vec!["version".to_owned()],
             };
-            execute_traffic_exchange(client, &operation.exchange()?, observed)
+            execute_traffic_exchange(target, &operation.exchange()?)
                 .await
                 .map(|reply| {
                     let status = match reply.status {

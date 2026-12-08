@@ -599,12 +599,33 @@ mod tests {
         joined: AtomicUsize,
     }
 
+    struct CleanupAttempt;
+
+    impl crate::routed::EndpointAttempt for CleanupAttempt {
+        fn transport_origin(&self) -> Option<crate::TransportOrigin> {
+            Some(crate::TransportOrigin::fixed(Some(0)))
+        }
+    }
+
     #[async_trait]
     impl EndpointConnector for CleanupConnector {
         type Connection = ();
+        type Attempt = CleanupAttempt;
 
         async fn connect(&self, _: PreparedEndpoint, _: OperationKind) -> anyhow::Result<Arc<()>> {
             Ok(Arc::new(()))
+        }
+
+        fn start_attempt(&self, _: &Arc<()>) -> Arc<CleanupAttempt> {
+            Arc::new(CleanupAttempt)
+        }
+
+        fn transport_failure_origin(&self, _: &()) -> Option<crate::TransportOrigin> {
+            None
+        }
+
+        fn shared_transport_epoch(&self, _: &()) -> Option<u64> {
+            Some(0)
         }
 
         async fn retire(&self, (): &()) {}

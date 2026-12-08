@@ -199,10 +199,16 @@ impl TacacsClient {
 
         loop {
             self.lifecycle.ensure_open()?;
-            anyhow::ensure!(
-                !self.report_transport_failure || !self.transport_failed(),
-                "The shared TACACS+ transport failed; routed selection must choose another endpoint"
-            );
+            if self.report_transport_failure {
+                if let Some(origin) = self.shared_connection.current_transport_failure_origin() {
+                    if let Some(observation) = observation {
+                        observation.transport(origin)?;
+                    }
+                    anyhow::bail!(
+                        "The shared TACACS+ transport failed; routed selection must choose another endpoint"
+                    );
+                }
+            }
             if let Some(deadline) = deadline {
                 deadline.check()?;
             }
@@ -223,8 +229,7 @@ impl TacacsClient {
                 }
                 SingleConnectionState::Negotiating => {
                     if let Some(observation) = observation {
-                        observation
-                            .connecting(self.shared_connection.current_transport_origin())?;
+                        observation.transport(self.shared_connection.current_transport_origin())?;
                     }
                     self.single_connection_state
                         .wait_while_negotiating(|| self.lifecycle.ensure_open(), deadline)
@@ -337,7 +342,7 @@ impl TacacsClient {
     ///
     /// # Errors
     /// Returns session creation failures or an observation already bound to another transport.
-    pub async fn open_conversation_observed(
+    pub(crate) async fn open_conversation_observed(
         &self,
         observation: &crate::TransportObservation,
     ) -> anyhow::Result<ClientConversation> {
@@ -498,6 +503,38 @@ impl TacacsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stale_transport_failure_does_not_block_a_replacement_session() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TacacsClient::connect_prepared(crate::PreparedEndpoint::new(
+            listener.local_addr().unwrap().try_into().unwrap(),
+            crate::PreparedTransport::Tcp,
+            true,
+            None,
+            crate::ConnectOptions::default(),
+        ))
+        .await
+        .unwrap()
+        .with_routed_failover();
+        let first = client.open_conversation().await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        drop(peer);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while client.transport_failure_origin().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the active transport failure must be recorded");
+        assert!(client.open_conversation().await.is_err());
+
+        let _replacement_origin = client.shared_connection.begin_transport();
+        let replacement = client.open_conversation().await.unwrap();
+        let (_replacement_peer, _) = listener.accept().await.unwrap();
+        drop(replacement);
+        drop(first);
+    }
 
     #[tokio::test]
     async fn stale_shared_rejection_preserves_replacement_and_capability() {

@@ -17,17 +17,18 @@
 //! An all-error request does not commit a fallback preference. [`crate::retry`]
 //! owns replay safety and the attempt budget.
 //!
-//! Use [`BoundEndpoint::connection`] for typed exchanges or raw conversations.
+//! Use [`BoundEndpoint::attempt`] for typed exchanges or raw conversations. Each
+//! attempt captures the session, setup, or detected transport-failure origin
+//! used for outcome reporting.
 //! Report outcomes through the binding, not through a newly published catalog.
 //! Arm [`BoundEndpoint::observe_failure`] only during upstream I/O, with the
 //! deadline that bounds that I/O. Disarm it after a valid reply or local
 //! validation failure. Call [`FailureObservation::fail`] after an upstream
-//! I/O failure. An I/O failure invalidates the shared connection before the
+//! I/O failure. An observed I/O failure invalidates the shared connection before the
 //! next bind, opens circuits for the affected endpoint's operations, and schedules
 //! owned retirement. A server timeout initially affects only its operation. Clean idle
-//! closure reconnects on demand without penalizing the endpoint. Use
-//! [`BoundEndpoint::note_reply`] for a valid intermediate authentication reply,
-//! without committing a preference before execution completes. Dropping an armed guard
+//! closure reconnects on demand without penalizing the endpoint. Intermediate
+//! authentication replies do not commit a preference. Dropping an armed guard
 //! records a failure only after its deadline expires, so caller cancellation
 //! does not open a circuit. Do not keep it armed during downstream waits.
 //! Fresh errors or server timeouts across every supported operation (at least
@@ -60,12 +61,15 @@
 //! `cargo run -p tacacsrs-networking --example routed_accounting`.
 
 mod binding;
+mod attempt;
 mod circuit;
 mod catalog;
 mod client;
 mod connector;
+mod endpoint;
 mod lifecycle;
 mod operation;
+mod outcome;
 mod request;
 mod health;
 mod diagnostics;
@@ -75,6 +79,7 @@ pub use binding::{
     BoundEndpoint, ExchangeFailure, FailureObservation, classify_anyhow_exchange_error,
     is_anyhow_timeout,
 };
+pub use attempt::{EndpointAttempt, NativeAttempt};
 pub use client::RoutedClient;
 pub use connector::{EndpointConnector, NativeConnector};
 pub use operation::OperationKind;

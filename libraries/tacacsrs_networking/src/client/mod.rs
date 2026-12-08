@@ -123,10 +123,12 @@ impl TacacsClient {
         self
     }
 
-    /// Reports whether the shared transport encountered an unexpected failure.
+    /// Returns the origin of the most recently recorded shared-transport failure.
+    ///
+    /// The origin can refer to an earlier transport if this client has reconnected.
     #[must_use]
-    pub fn transport_failed(&self) -> bool {
-        self.shared_connection.transport_failed()
+    pub fn transport_failure_origin(&self) -> Option<crate::TransportOrigin> {
+        self.shared_connection.transport_failure_origin()
     }
 
     /// Identifies the negotiated shared transport, excluding dedicated sessions.

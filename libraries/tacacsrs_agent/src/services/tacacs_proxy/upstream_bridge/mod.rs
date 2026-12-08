@@ -23,7 +23,7 @@ use self::session_mapping::{prepare_upstream_packet, rewrite_session_id};
 use crate::config::{PolicyService, PreparedProxyPolicy};
 use crate::upstream::OperationRouter;
 use crate::upstream::manager::UpstreamManager;
-use crate::upstream::UpstreamConnection;
+use crate::upstream::UpstreamAttempt;
 use tacacsrs_networking::routed::EndpointConnector;
 
 mod error;
@@ -66,7 +66,7 @@ impl<Connector: EndpointConnector> Clone for UpstreamBridge<Connector> {
 
 impl<Connector: EndpointConnector> UpstreamBridge<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     /// Creates a raw proxy bridge for the shared upstream manager.
     pub(super) fn new(upstream_manager: Arc<UpstreamManager<Connector>>) -> Self {
@@ -999,7 +999,7 @@ mod tests {
             assert!(error.is::<InvalidConversationRequest>());
             let next = provider.capture_request(operation).bind().await.unwrap();
             assert_eq!(next.index, original.index);
-            assert!(Arc::ptr_eq(&next.connection, &original.connection));
+            assert_eq!(next.connection_generation(), original.connection_generation());
         }
     }
 

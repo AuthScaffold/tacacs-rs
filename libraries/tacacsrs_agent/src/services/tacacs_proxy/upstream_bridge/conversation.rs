@@ -16,7 +16,7 @@ use tacacsrs_protocol::packet::Packet;
 use crate::upstream::manager::BoundServer;
 use crate::upstream::{
     AdmissionError, AdmissionPermit, OperationKind, OperationRouter, RequestRouting,
-    UpstreamConnection,
+    UpstreamAttempt,
 };
 
 /// One upstream conversation. Implementations bound each round trip.
@@ -32,7 +32,6 @@ pub(super) trait ProxyConversation: Send + Sync {
     async fn note_server_error(&self) {
         self.note_server_failure().await;
     }
-    fn note_reply(&self) {}
 }
 
 /// Supplies captured routing, admission, and conversations.
@@ -106,7 +105,7 @@ pub(super) struct ManagedProxyConversation<
 impl<Connector: EndpointConnector> ProxyConversationProvider
     for UpstreamConversationProvider<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     type Conversation = ManagedProxyConversation<Connector>;
     type Request = RequestRouting<Connector>;
@@ -156,13 +155,12 @@ where
     ) -> anyhow::Result<Self::Conversation> {
         let bound_server = request.bind().await?;
         let attempt_server_deadline = server_deadline.capped(bound_server.timeout_duration());
-        let connection = &bound_server.connection;
         let conversation = bound_server
             .run_exchange_deadlines(
                 caller_deadline,
                 attempt_server_deadline,
                 classify_anyhow_exchange_error,
-                |_| connection.open_conversation_observed(bound_server.transport_observation()),
+                |_| bound_server.attempt().open_conversation(),
             )
             .await??;
         Ok(ManagedProxyConversation {
@@ -266,9 +264,5 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
 
     async fn note_server_error(&self) {
         self.bound_server.note_server_error().await;
-    }
-
-    fn note_reply(&self) {
-        self.bound_server.note_reply();
     }
 }

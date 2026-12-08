@@ -6,7 +6,7 @@ use async_trait::async_trait;
 
 use crate::{PreparedEndpoint, RequestDeadline, TacacsClient};
 
-use super::OperationKind;
+use super::{EndpointAttempt, NativeAttempt, OperationKind};
 
 /// Supplies shared endpoint connections and their retirement behavior.
 ///
@@ -17,6 +17,9 @@ use super::OperationKind;
 pub trait EndpointConnector: Send + Sync + 'static {
     /// Shared connection handle used by the caller's exchange implementation.
     type Connection: Send + Sync + ?Sized + 'static;
+
+    /// Attempt-scoped I/O and its originating transport identity.
+    type Attempt: EndpointAttempt + ?Sized;
 
     /// Establishes a connection from prepared transport inputs.
     ///
@@ -31,31 +34,31 @@ pub trait EndpointConnector: Send + Sync + 'static {
         operation: OperationKind,
     ) -> anyhow::Result<Arc<Self::Connection>>;
 
+    /// Creates one attempt for a binding using the captured connection owner.
+    ///
+    /// The attempt must capture the origin of its own I/O before reporting an
+    /// outcome. It must not infer the origin from a later connection.
+    fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt>;
+
     /// Retires cached sessions while allowing existing sessions to finish.
     async fn retire(&self, connection: &Self::Connection);
 
-    /// Reports an unexpected transport failure that prevents connection reuse.
-    fn connection_failed(&self, _connection: &Self::Connection) -> bool {
-        false
-    }
+    /// Returns the recorded failure's origin, or `None` when no failure is recorded.
+    ///
+    /// Reconnecting owners must retain the origin of the failed transport.
+    /// Sampling the owner's current transport can attribute an old failure to
+    /// a replacement. This method can run while the origin is locked, so it
+    /// must not acquire or advance the origin's tracker.
+    fn transport_failure_origin(
+        &self,
+        connection: &Self::Connection,
+    ) -> Option<crate::TransportOrigin>;
 
     /// Identifies the current reusable transport, or excludes dedicated sessions.
     ///
     /// Owners that reconnect internally must change this epoch for each transport.
     /// Return `None` when sessions do not share one transport.
-    fn shared_transport_epoch(&self, _connection: &Self::Connection) -> Option<u64> {
-        Some(0)
-    }
-
-    /// Creates an outcome observation for one binding.
-    ///
-    /// The default identifies an immutable connector transport. Reconnecting
-    /// owners must return an unbound observation and pass it to session creation.
-    fn transport_observation(&self, connection: &Self::Connection) -> crate::TransportObservation {
-        crate::TransportObservation::from_origin(crate::TransportOrigin::fixed(
-            self.shared_transport_epoch(connection),
-        ))
-    }
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64>;
 
     /// Permanently rejects new work on this connection owner.
     fn close(&self, connection: &Self::Connection);
@@ -112,6 +115,7 @@ impl std::fmt::Debug for NativeConnector {
 #[async_trait]
 impl EndpointConnector for NativeConnector {
     type Connection = TacacsClient;
+    type Attempt = NativeAttempt;
 
     async fn connect(
         &self,
@@ -132,12 +136,15 @@ impl EndpointConnector for NativeConnector {
         connection.stop_accepting_new_sessions().await;
     }
 
-    fn transport_observation(&self, _connection: &Self::Connection) -> crate::TransportObservation {
-        crate::TransportObservation::default()
+    fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+        Arc::new(NativeAttempt::new(Arc::clone(connection)))
     }
 
-    fn connection_failed(&self, connection: &Self::Connection) -> bool {
-        connection.transport_failed()
+    fn transport_failure_origin(
+        &self,
+        connection: &Self::Connection,
+    ) -> Option<crate::TransportOrigin> {
+        connection.transport_failure_origin()
     }
 
     fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {

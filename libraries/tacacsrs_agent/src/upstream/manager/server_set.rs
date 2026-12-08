@@ -215,6 +215,7 @@ pub(crate) struct ServiceConnector(pub(crate) Arc<UpstreamConnector>);
 #[async_trait]
 impl EndpointConnector for ServiceConnector {
     type Connection = dyn UpstreamConnection;
+    type Attempt = dyn crate::upstream::UpstreamAttempt;
 
     async fn connect(
         &self,
@@ -228,19 +229,19 @@ impl EndpointConnector for ServiceConnector {
         self.0.retire(connection).await;
     }
 
-    fn transport_observation(
-        &self,
-        connection: &Self::Connection,
-    ) -> tacacsrs_networking::TransportObservation {
-        self.0.transport_observation(connection)
+    fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+        self.0.start_attempt(connection)
     }
 
     fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
         self.0.shared_transport_epoch(connection)
     }
 
-    fn connection_failed(&self, connection: &Self::Connection) -> bool {
-        self.0.connection_failed(connection)
+    fn transport_failure_origin(
+        &self,
+        connection: &Self::Connection,
+    ) -> Option<tacacsrs_networking::TransportOrigin> {
+        self.0.transport_failure_origin(connection)
     }
 
     fn close(&self, connection: &Self::Connection) {
@@ -266,13 +267,16 @@ pub(crate) struct BoundServer<
     pub(super) binding: BoundEndpoint<Connector>,
     /// Index in the service server list.
     pub(crate) index: usize,
-    /// Server connection for this request.
-    pub(crate) connection: Arc<Connector::Connection>,
 }
 
 impl<Connector: EndpointConnector> BoundServer<Connector> {
-    pub(crate) fn transport_observation(&self) -> &tacacsrs_networking::TransportObservation {
-        self.binding.transport_observation()
+    pub(crate) fn attempt(&self) -> &Connector::Attempt {
+        self.binding.attempt()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connection_generation(&self) -> u64 {
+        self.binding.connection_generation()
     }
 
     /// Records failure for this binding's connection generation and operation.
@@ -282,10 +286,6 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
 
     pub(crate) async fn note_server_error(&self) {
         self.binding.note_server_error().await;
-    }
-
-    pub(crate) fn note_reply(&self) {
-        self.binding.note_reply();
     }
 
     /// Completes this binding's recovery trial after a successful request.

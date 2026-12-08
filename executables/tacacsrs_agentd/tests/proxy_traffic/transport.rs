@@ -71,12 +71,11 @@ async fn native_bound_operation(
     kind: Kind,
     user: &str,
 ) -> Outcome {
-    super::run_operation_observed(
-        binding.connection(),
+    super::run_routed_operation(
+        binding.attempt(),
         kind,
         user,
         tacacsrs_networking::RequestDeadline::after(OPERATION_LIMIT).unwrap(),
-        binding.transport_observation(),
     )
     .await
     .unwrap()
@@ -84,7 +83,7 @@ async fn native_bound_operation(
 
 #[tokio::test]
 async fn native_delayed_session_outcomes_cannot_mutate_a_reconnected_transport() {
-    use tacacsrs_networking::routed::{OperationKind, OperationFailureKind};
+    use tacacsrs_networking::routed::{EndpointAttempt, OperationKind, OperationFailureKind};
 
     let peer = Upstream::start(SingleConnect::Accept).await;
     let address = peer.address();
@@ -128,26 +127,25 @@ async fn native_delayed_session_outcomes_cannot_mutate_a_reconnected_transport()
         .unwrap();
     let deadline = tacacsrs_networking::RequestDeadline::after(Duration::from_millis(50)).unwrap();
     let timeout_report = old_timeout.observe_failure(deadline);
-    let result = super::run_operation_observed(
-        old_timeout.connection(),
+    let result = super::run_routed_operation(
+        old_timeout.attempt(),
         Kind::Authentication,
         "old-timeout",
         deadline,
-        old_timeout.transport_observation(),
     )
     .await
     .unwrap();
     assert!(matches!(result, Outcome::Transport(_)));
     let old_epoch = old_error
-        .transport_observation()
-        .origin()
+        .attempt()
+        .transport_origin()
         .unwrap()
         .shared_epoch()
         .unwrap();
     assert_eq!(
         old_timeout
-            .transport_observation()
-            .origin()
+            .attempt()
+            .transport_origin()
             .unwrap()
             .shared_epoch(),
         Some(old_epoch)
@@ -163,7 +161,9 @@ async fn native_delayed_session_outcomes_cannot_mutate_a_reconnected_transport()
             > 0
     })
     .await;
-    assert!(!old_error.connection().transport_failed(), "idle EOF must retain the cached owner");
+    let idle = client.endpoint_diagnostics(interval).next().unwrap();
+    assert!(idle.last_retirement.is_none(), "idle EOF must retain the cached owner");
+    assert!(idle.reconnect.allowed, "idle EOF must not start reconnect backoff");
     let peer = Upstream::start_on(SingleConnect::Accept, address).await;
     peer.set_plan(Arc::new(|_| Fault::Error));
     for (operation, kind) in [

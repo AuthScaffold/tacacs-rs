@@ -1,3 +1,6 @@
+#[cfg(test)]
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use tacacsrs_protocol::accounting::reply::AccountingReply;
 use tacacsrs_protocol::authentication::reply::AuthenticationReply;
@@ -16,22 +19,10 @@ use super::UpstreamRequestError;
 /// code wraps a [`tacacsrs_networking::TacacsClient`]. Tests use fakes to
 /// simulate failures, servers that permit one session, and connection delays.
 pub(crate) trait UpstreamConnection: Send + Sync {
-    /// Returns the `host:port` address string for this upstream server.
-    fn server_address(&self) -> &str;
-
-    fn transport_observation(&self) -> tacacsrs_networking::TransportObservation {
-        tacacsrs_networking::TransportObservation::from_origin(
-            tacacsrs_networking::TransportOrigin::fixed(Some(0)),
-        )
-    }
-
-    fn shared_transport_epoch(&self) -> Option<u64> {
-        Some(0)
-    }
-
-    fn connection_failed(&self) -> bool {
-        false
-    }
+    #[cfg(test)]
+    fn start_attempt(self: Arc<Self>) -> Arc<dyn UpstreamAttempt>;
+    fn shared_transport_epoch(&self) -> Option<u64>;
+    fn transport_failure_origin(&self) -> Option<tacacsrs_networking::TransportOrigin>;
 
     /// Stops this cached connection from accepting new TACACS+ sessions.
     ///
@@ -45,6 +36,13 @@ pub(crate) trait UpstreamConnection: Send + Sync {
         &self,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> anyhow::Result<()>;
+}
+
+/// Performs one routed attempt with its own transport origin.
+#[async_trait]
+pub(crate) trait UpstreamAttempt: tacacsrs_networking::routed::EndpointAttempt {
+    /// Returns the `host:port` address string for this upstream server.
+    fn server_address(&self) -> &str;
 
     /// Creates a raw TACACS+ packet session against this upstream server.
     ///
@@ -55,13 +53,6 @@ pub(crate) trait UpstreamConnection: Send + Sync {
     ///
     /// Returns an error if a new upstream session cannot be created.
     async fn open_conversation(&self) -> anyhow::Result<ClientConversation>;
-
-    async fn open_conversation_observed(
-        &self,
-        _observation: &tacacsrs_networking::TransportObservation,
-    ) -> anyhow::Result<ClientConversation> {
-        self.open_conversation().await
-    }
 
     /// Sends one accounting request and returns the server's reply.
     ///
@@ -75,30 +66,12 @@ pub(crate) trait UpstreamConnection: Send + Sync {
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AccountingReply, UpstreamRequestError>;
 
-    async fn send_accounting_observed(
-        &self,
-        exchange: &AccountingExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
-        _observation: &tacacsrs_networking::TransportObservation,
-    ) -> Result<AccountingReply, UpstreamRequestError> {
-        self.send_accounting(exchange, deadline).await
-    }
-
     /// Runs one fixed PAP authentication exchange.
     async fn authenticate_pap(
         &self,
         exchange: &PapAuthenticationExchange,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AuthenticationReply, UpstreamRequestError>;
-
-    async fn authenticate_pap_observed(
-        &self,
-        exchange: &PapAuthenticationExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
-        _observation: &tacacsrs_networking::TransportObservation,
-    ) -> Result<AuthenticationReply, UpstreamRequestError> {
-        self.authenticate_pap(exchange, deadline).await
-    }
 
     /// Sends one authorization request and returns the server's reply.
     ///
@@ -111,17 +84,10 @@ pub(crate) trait UpstreamConnection: Send + Sync {
         exchange: &AuthorizationExchange,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AuthorizationReply, UpstreamRequestError>;
-
-    async fn send_authorization_observed(
-        &self,
-        exchange: &AuthorizationExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
-        _observation: &tacacsrs_networking::TransportObservation,
-    ) -> Result<AuthorizationReply, UpstreamRequestError> {
-        self.send_authorization(exchange, deadline).await
-    }
 }
 
 #[cfg(test)]
-pub(crate) type UpstreamConnector =
-    dyn tacacsrs_networking::routed::EndpointConnector<Connection = dyn UpstreamConnection>;
+pub(crate) type UpstreamConnector = dyn tacacsrs_networking::routed::EndpointConnector<
+    Connection = dyn UpstreamConnection,
+    Attempt = dyn UpstreamAttempt,
+>;

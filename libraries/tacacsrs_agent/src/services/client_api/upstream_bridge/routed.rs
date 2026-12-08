@@ -13,7 +13,7 @@ use tacacsrs_networking::retry::{
 
 use super::UpstreamBridge;
 use crate::upstream::{
-    AttemptFailureKind, OperationKind, RequestRouting, UpstreamConnection, UpstreamRequestError,
+    AttemptFailureKind, OperationKind, RequestRouting, UpstreamAttempt, UpstreamRequestError,
 };
 
 /// Operation-specific hooks used by the client API upstream bridge.
@@ -35,12 +35,11 @@ pub(super) trait RoutedOperation: Send + Sync + 'static {
     const DISPLAY_NAME: &'static str;
     /// TACACS+ operation used for routing and circuit isolation.
     const OPERATION: OperationKind;
-    /// Sends the operation through the selected server connection.
-    async fn send<Connection: UpstreamConnection + ?Sized>(
-        connection: &Connection,
+    /// Sends the operation through the selected server attempt.
+    async fn send<Attempt: UpstreamAttempt + ?Sized>(
+        attempt: &Attempt,
         exchange: &Self::Exchange,
         deadline: tacacsrs_networking::RequestDeadline,
-        observation: &tacacsrs_networking::TransportObservation,
     ) -> Result<Self::Response, UpstreamRequestError>;
 
     /// Returns whether a valid response reports an operational server error.
@@ -83,7 +82,7 @@ impl<Operation, Connector: EndpointConnector> FailoverAttempt
     for RoutedAttempt<'_, Operation, Connector>
 where
     Operation: RoutedOperation,
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     type Value = Operation::Response;
     type Error = ServiceError;
@@ -113,7 +112,7 @@ where
         log::debug!(
             "Sending an {} request to {} (server index {}, attempt {})",
             Operation::NAME,
-            bound_server.connection.server_address(),
+            bound_server.attempt().server_address(),
             bound_server.index,
             attempt_index + 1,
         );
@@ -128,7 +127,7 @@ where
                     DeliveryState::NotSent,
                 ),
             )
-            .with_server(bound_server.connection.server_address());
+            .with_server(bound_server.attempt().server_address());
             return Attempt::Aborted(self.with_attempt_context(error, attempt_index));
         }
         let server_deadline = self
@@ -148,12 +147,7 @@ where
                     }
                 },
                 |attempt_deadline| {
-                    Operation::send(
-                        &*bound_server.connection,
-                        self.exchange,
-                        attempt_deadline,
-                        bound_server.transport_observation(),
-                    )
+                    Operation::send(bound_server.attempt(), self.exchange, attempt_deadline)
                 },
             )
             .await
@@ -172,7 +166,7 @@ where
                 self.with_attempt_context(
                     error
                         .into_service_error()
-                        .with_server(bound_server.connection.server_address()),
+                        .with_server(bound_server.attempt().server_address()),
                     attempt_index,
                 ),
             ),
@@ -180,7 +174,7 @@ where
                 log::warn!(
                     "{} request failed on {}: {error:#}",
                     Operation::DISPLAY_NAME,
-                    bound_server.connection.server_address(),
+                    bound_server.attempt().server_address(),
                 );
                 let disposition = match error.kind() {
                     AttemptFailureKind::NotSent => AttemptDisposition::NotSent,
@@ -192,7 +186,7 @@ where
                 let service_error = self.with_attempt_context(
                     error
                         .into_service_error()
-                        .with_server(bound_server.connection.server_address()),
+                        .with_server(bound_server.attempt().server_address()),
                     attempt_index,
                 );
                 Attempt::Failed {
@@ -206,7 +200,7 @@ where
 
 impl<Connector: EndpointConnector> UpstreamBridge<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     /// Runs one client API operation against the selected TACACS+ server.
     ///

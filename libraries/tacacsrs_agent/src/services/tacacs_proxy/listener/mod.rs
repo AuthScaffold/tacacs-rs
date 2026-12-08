@@ -21,7 +21,7 @@ pub(super) async fn serve<Connector: tacacsrs_networking::routed::EndpointConnec
     bound: BindSignal,
 ) -> anyhow::Result<()>
 where
-    Connector::Connection: crate::upstream::UpstreamConnection,
+    Connector::Attempt: crate::upstream::UpstreamAttempt,
 {
     match endpoint {
         ListenerEndpoint::Unix(path) => unix::serve(&path, service, options, shutdown, bound).await,
@@ -48,7 +48,7 @@ async fn accept_loop<Listener, Stream, Connector: tacacsrs_networking::routed::E
 where
     Listener: ProxyListener<Stream>,
     Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    Connector::Connection: crate::upstream::UpstreamConnection,
+    Connector::Attempt: crate::upstream::UpstreamAttempt,
 {
     let mut shutdown = Box::pin(shutdown.wait());
     let mut connections = JoinSet::new();

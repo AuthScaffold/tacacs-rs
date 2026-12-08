@@ -25,6 +25,20 @@ struct BlockingConnector {
 #[async_trait]
 impl tacacsrs_networking::routed::EndpointConnector for BlockingConnector {
     type Connection = dyn crate::upstream::UpstreamConnection;
+    type Attempt = dyn crate::upstream::UpstreamAttempt;
+
+    fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+        Arc::clone(connection).start_attempt()
+    }
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
+        connection.shared_transport_epoch()
+    }
+    fn transport_failure_origin(
+        &self,
+        connection: &Self::Connection,
+    ) -> Option<tacacsrs_networking::TransportOrigin> {
+        connection.transport_failure_origin()
+    }
 
     async fn retire(&self, connection: &Self::Connection) {
         connection.stop_accepting_new_sessions().await;
@@ -300,7 +314,7 @@ async fn failed_preparation_keeps_routes_policy_and_cached_connections() {
     assert!(Arc::ptr_eq(&previous, &state.current_runtime()));
     assert!(connection.usable.load(Ordering::Relaxed));
     let current = state.bind_server_for_new_session().await.unwrap();
-    assert!(Arc::ptr_eq(&bound.connection, &current.connection));
+    assert!(std::ptr::eq(bound.attempt(), current.attempt()));
     assert_eq!(connector.connect_attempts_for("192.0.2.70:49").await, 1);
 
     state.reload_servers(vec![server]).await.unwrap();
@@ -508,7 +522,7 @@ async fn test_server_selection_wraps_to_later_server() {
     );
 
     let bound = state.bind_server_for_new_session().await.unwrap();
-    assert_eq!(bound.connection.server_address(), "server-c:49");
+    assert_eq!(bound.attempt().server_address(), "server-c:49");
 }
 
 #[tokio::test]
@@ -554,7 +568,7 @@ async fn test_connections_open_lazily_in_preference_order() {
     assert_eq!(connector.connect_attempts_for(&third.address).await, 0);
 
     let bound = state.bind_server_for_new_session().await.unwrap();
-    assert_eq!(bound.connection.server_address(), second.address);
+    assert_eq!(bound.attempt().server_address(), second.address);
     assert_eq!(connector.connect_attempts_for(&first.address).await, 1);
     assert_eq!(connector.connect_attempts_for(&second.address).await, 1);
 }
@@ -597,8 +611,8 @@ async fn operation_failure_does_not_move_other_operation_cursors() {
         .await
         .expect("authentication route uses backup");
 
-    assert_eq!(authorization.connection.server_address(), primary.address);
-    assert_eq!(failed_over_authentication.connection.server_address(), backup.address);
+    assert_eq!(authorization.attempt().server_address(), primary.address);
+    assert_eq!(failed_over_authentication.attempt().server_address(), backup.address);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1033,9 +1047,9 @@ async fn captured_request_keeps_policy_while_admission_waits() {
         drop(second);
         let retained_permit = waiting.await.unwrap();
         let retained = state.bind_request(&captured).await.unwrap();
-        assert_eq!(retained.connection.server_address(), "server-a:49");
+        assert_eq!(retained.attempt().server_address(), "server-a:49");
         let replacement = state.bind_request(&current).await.unwrap();
-        assert_eq!(replacement.connection.server_address(), "server-b:49");
+        assert_eq!(replacement.attempt().server_address(), "server-b:49");
         assert!(matches!(current.admit(1).await, Err(AdmissionError::CapacityTimeout { .. })));
         drop(retained_permit);
         current.admit(1).await.unwrap();
@@ -1126,7 +1140,7 @@ async fn binding_outcomes_outlive_router_and_manager() {
     tokio::time::advance(Duration::from_secs(5)).await;
     let recovery_request = router.capture_request(OperationKind::Authentication);
     let recovery = recovery_request.bind().await.unwrap();
-    assert_eq!(recovery.connection.server_address(), primary.address);
+    assert_eq!(recovery.attempt().server_address(), primary.address);
     let owner = Arc::downgrade(&manager);
     drop(initial);
     drop(request);
@@ -1140,13 +1154,13 @@ async fn binding_outcomes_outlive_router_and_manager() {
         .bind(OperationKind::Authentication, Duration::from_secs(5))
         .await
         .unwrap();
-    assert_eq!(restored.connection().server_address(), primary.address);
+    assert_eq!(restored.attempt().server_address(), primary.address);
     recovery.note_server_failure().await;
     let fallback = client
         .bind(OperationKind::Authentication, Duration::from_secs(5))
         .await
         .unwrap();
-    assert_eq!(fallback.connection().server_address(), backup.address);
+    assert_eq!(fallback.attempt().server_address(), backup.address);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1181,7 +1195,7 @@ async fn real_request_recovers_a_higher_priority_operation_route() {
         .bind_server_for_operation(OperationKind::Authentication)
         .await
         .expect("fallback route");
-    assert_eq!(fallback.connection.server_address(), backup.address);
+    assert_eq!(fallback.attempt().server_address(), backup.address);
 
     let captured = state
         .capture_request(crate::config::PolicyService::ClientApi, OperationKind::Authentication);
@@ -1199,16 +1213,16 @@ async fn real_request_recovers_a_higher_priority_operation_route() {
         .bind_server_for_operation(OperationKind::Authentication)
         .await
         .unwrap();
-    assert_eq!(current.connection.server_address(), backup.address);
+    assert_eq!(current.attempt().server_address(), backup.address);
     let recovery = state.bind_request(&captured).await.expect("recovery trial");
-    assert_eq!(recovery.connection.server_address(), primary.address);
+    assert_eq!(recovery.attempt().server_address(), primary.address);
     recovery.note_success().await;
 
     let restored = state
         .bind_server_for_operation(OperationKind::Authentication)
         .await
         .expect("restored primary route");
-    assert_eq!(restored.connection.server_address(), primary.address);
+    assert_eq!(restored.attempt().server_address(), primary.address);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1279,7 +1293,7 @@ async fn reload_preserves_unchanged_cached_connection() {
     );
 
     let initial = state.bind_server_for_new_session().await.unwrap();
-    assert_eq!(initial.connection.server_address(), first.address);
+    assert_eq!(initial.attempt().server_address(), first.address);
     assert_eq!(connector.connect_attempts_for(&first.address).await, 1);
 
     state
@@ -1288,7 +1302,7 @@ async fn reload_preserves_unchanged_cached_connection() {
         .unwrap();
 
     let bound = state.bind_server_for_new_session().await.unwrap();
-    assert_eq!(bound.connection.server_address(), first.address);
+    assert_eq!(bound.attempt().server_address(), first.address);
     assert_eq!(connector.connect_attempts_for(&first.address).await, 1);
     assert_eq!(connector.connect_attempts_for(&second.address).await, 0);
 }
@@ -1320,7 +1334,7 @@ async fn reload_drops_removed_or_modified_cached_connection() {
     );
 
     let initial = state.bind_server_for_new_session().await.unwrap();
-    assert_eq!(initial.connection.server_address(), first.address);
+    assert_eq!(initial.attempt().server_address(), first.address);
     assert_eq!(connector.connect_attempts_for(&first.address).await, 1);
 
     let mut modified = test_server("server-a:49");
@@ -1331,7 +1345,7 @@ async fn reload_drops_removed_or_modified_cached_connection() {
         .unwrap();
 
     let bound = state.bind_server_for_new_session().await.unwrap();
-    assert_eq!(bound.connection.server_address(), second.address);
+    assert_eq!(bound.attempt().server_address(), second.address);
     assert_eq!(connector.connect_attempts_for(&first.address).await, 2);
     assert!(!first.usable.load(Ordering::Relaxed));
 }
@@ -1436,7 +1450,7 @@ async fn test_concurrent_failover_coalesces_connection_attempts() {
         let state = Arc::clone(&state);
         tasks.push(tokio::spawn(async move {
             let bound = state.bind_server_for_new_session().await.unwrap();
-            bound.connection.server_address().to_owned()
+            bound.attempt().server_address().to_owned()
         }));
     }
 
@@ -1460,6 +1474,20 @@ async fn shutdown_suppresses_only_delivered_connection_failures() {
     #[async_trait]
     impl tacacsrs_networking::routed::EndpointConnector for FailingJoinConnector {
         type Connection = dyn crate::upstream::UpstreamConnection;
+        type Attempt = dyn crate::upstream::UpstreamAttempt;
+
+        fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+            Arc::clone(connection).start_attempt()
+        }
+        fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
+            connection.shared_transport_epoch()
+        }
+        fn transport_failure_origin(
+            &self,
+            connection: &Self::Connection,
+        ) -> Option<tacacsrs_networking::TransportOrigin> {
+            connection.transport_failure_origin()
+        }
 
         async fn connect(
             &self,

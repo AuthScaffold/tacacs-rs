@@ -48,7 +48,7 @@ pub(crate) struct SharedConnectionCache {
     generation: AtomicU64,
     /// Set once the client closes; blocks any further publication.
     closed: AtomicBool,
-    transport_failed: AtomicBool,
+    transport_failure: Mutex<Option<crate::TransportOrigin>>,
     transport_epoch: crate::TransportEpoch,
     confirmed_epoch: AtomicU64,
     /// Connections removed from the slot that still have sessions draining.
@@ -68,8 +68,20 @@ impl SharedConnectionCache {
         self.confirmed_epoch.load(Ordering::Acquire)
     }
 
-    pub(crate) fn transport_failed(&self) -> bool {
-        self.transport_failed.load(Ordering::Acquire)
+    pub(crate) fn transport_failure_origin(&self) -> Option<crate::TransportOrigin> {
+        self.transport_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn current_transport_failure_origin(&self) -> Option<crate::TransportOrigin> {
+        let origin = self.transport_failure_origin()?;
+        let still_recorded = origin.with_current(|| {
+            self.transport_failure_origin()
+                .is_some_and(|recorded| recorded.same_source(&origin))
+        });
+        matches!(still_recorded, Some(true)).then_some(origin)
     }
 
     pub(crate) async fn record_transport_failure(&self, failed: &Arc<MultiplexedConnection>) {
@@ -78,8 +90,12 @@ impl SharedConnectionCache {
             .as_ref()
             .is_none_or(|current| Arc::ptr_eq(current, failed))
         {
-            let _recorded = failed.transport_origin().with_current(|| {
-                self.transport_failed.store(true, Ordering::Release);
+            let origin = failed.transport_origin();
+            let _recorded = origin.with_current(|| {
+                *self
+                    .transport_failure
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(origin.clone());
             });
         }
     }
@@ -200,7 +216,10 @@ impl SharedConnectionCache {
                     .unwrap_or_default(),
                 Ordering::Release,
             );
-            self.transport_failed.store(false, Ordering::Release);
+            *self
+                .transport_failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
             *slot = Some(connection);
         }
     }

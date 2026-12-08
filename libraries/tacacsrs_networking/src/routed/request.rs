@@ -1,7 +1,6 @@
 //! Request-scoped endpoint exclusions and provisional routing outcomes.
 
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::{BoundEndpoint, EndpointConnector, OperationKind, RoutedClient};
@@ -35,11 +34,7 @@ pub struct RoutedRequest<Connector: EndpointConnector> {
 
 impl<Connector: EndpointConnector> RoutedRequest<Connector> {
     pub(super) fn new(client: RoutedClient<Connector>, operation: OperationKind) -> Self {
-        let route_revision = client
-            .catalog
-            .route(operation)
-            .revision
-            .load(Ordering::Acquire);
+        let route_revision = client.catalog.route(operation).revision();
         Self {
             client,
             operation,

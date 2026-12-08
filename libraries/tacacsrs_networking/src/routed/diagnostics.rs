@@ -1,6 +1,5 @@
 //! Read-only snapshots of routing policy, cached generations, and recovery eligibility.
 
-use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use tokio::time::Instant;
@@ -193,50 +192,47 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             .iter()
             .enumerate()
             .map(move |(index, slot)| {
-                let cache = slot
-                    .connection
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let state = slot.state();
                 let now = Instant::now();
                 let observed_at = SystemTime::now();
-                let bindings = slot.bindings.load(Ordering::Acquire);
+                let bindings = state.bindings;
                 let timeout = *self
                     .idle_timeout
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let unused = *slot
-                    .unused_since
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let unused = state.unused_since;
                 let (retired, retirement_cutoff_in) = slot.lifecycle.retirement_snapshot(now);
                 let preferred = self.catalog.is_active_anywhere(index);
-                let epoch = cache
+                let epoch = state
+                    .connection
                     .as_ref()
                     .and_then(|cached| self.connector.shared_transport_epoch(&cached.connection));
-                let health = slot.health.snapshot(now, recovery_interval, epoch);
+                let health = state.health.snapshot(now, recovery_interval, epoch);
                 let mut reconnect = health.reconnect;
                 if retired {
                     reconnect.allowed = false;
                     reconnect.blocked_by = Some(ReconnectBlockReason::EndpointRetired);
                     reconnect.eligible_in = None;
                 }
-                let generation = slot.connection_generation.load(Ordering::Acquire);
-                let last_retirement = slot
-                    .last_retirement
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .map(|record| ConnectionRetirementSnapshot {
-                        generation: record.generation,
-                        reason: record.reason,
-                        age: now.saturating_duration_since(record.at),
-                    });
+                let generation = slot.generation();
+                let last_retirement =
+                    state
+                        .last_retirement
+                        .map(|record| ConnectionRetirementSnapshot {
+                            generation: record.generation,
+                            reason: record.reason,
+                            age: now.saturating_duration_since(record.at),
+                        });
                 EndpointRoutingSnapshot {
                     observed_at,
                     generation: (generation != 0).then_some(generation),
                     shared_transport_epoch: epoch,
-                    cache_state: if cache.is_none() && bindings == 0 {
+                    cache_state: if state.connection.is_none() && bindings == 0 {
                         ConnectionCacheState::Absent
-                    } else if retired || retirement_cutoff_in.is_some() || cache.is_none() {
+                    } else if retired
+                        || retirement_cutoff_in.is_some()
+                        || state.connection.is_none()
+                    {
                         ConnectionCacheState::Draining
                     } else if preferred {
                         ConnectionCacheState::Preferred
@@ -246,7 +242,8 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         ConnectionCacheState::WarmIdle
                     },
                     bindings,
-                    idle_evict_in: cache
+                    idle_evict_in: state
+                        .connection
                         .as_ref()
                         .filter(|_| !preferred && bindings == 0)
                         .and(unused)

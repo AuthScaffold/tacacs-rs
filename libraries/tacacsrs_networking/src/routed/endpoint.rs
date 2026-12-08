@@ -1,0 +1,395 @@
+//! Endpoint-owned cache, binding, retirement, and reconnect state.
+
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use super::{ConnectionRetirementReason, Endpoint, EndpointConnector, OperationKind};
+use super::catalog::Catalog;
+use super::circuit::OperationCircuit;
+use super::diagnostics::RetirementRecord;
+use super::health::EndpointHealth;
+use super::lifecycle::{EndpointLifecycle, RoutingRuntime};
+
+pub(super) struct CachedConnection<Connection: ?Sized> {
+    pub(super) generation: u64,
+    pub(super) connection: Arc<Connection>,
+}
+
+pub(super) enum AcquireFailureKind {
+    Establishment,
+    Cached(crate::TransportOrigin),
+}
+
+pub(super) struct AcquireFailure {
+    pub(super) generation: u64,
+    pub(super) source: anyhow::Error,
+    pub(super) kind: AcquireFailureKind,
+}
+
+pub(super) struct EndpointState<Connection: ?Sized> {
+    pub(super) connection: Option<CachedConnection<Connection>>,
+    pub(super) completed_connect_attempts: u64,
+    pub(super) bindings: usize,
+    pub(super) unused_since: Option<Instant>,
+    pub(super) eviction_epoch: u64,
+    pub(super) last_retirement: Option<RetirementRecord>,
+    pub(super) health: EndpointHealth,
+}
+
+impl<Connection: ?Sized> Default for EndpointState<Connection> {
+    fn default() -> Self {
+        Self {
+            connection: None,
+            completed_connect_attempts: 0,
+            bindings: 0,
+            unused_since: None,
+            eviction_epoch: 0,
+            last_retirement: None,
+            health: EndpointHealth::default(),
+        }
+    }
+}
+
+impl<Connection: ?Sized> EndpointState<Connection> {
+    pub(super) fn lease(&mut self) -> Option<CachedConnection<Connection>> {
+        let cached = self.connection.as_ref()?;
+        let lease = CachedConnection {
+            generation: cached.generation,
+            connection: Arc::clone(&cached.connection),
+        };
+        self.bindings += 1;
+        self.cancel_idle();
+        Some(lease)
+    }
+
+    pub(super) fn adopt(
+        &mut self,
+        generation: u64,
+        connection: Arc<Connection>,
+    ) -> CachedConnection<Connection> {
+        self.connection = Some(CachedConnection {
+            generation,
+            connection: Arc::clone(&connection),
+        });
+        self.bindings += 1;
+        self.cancel_idle();
+        CachedConnection {
+            generation,
+            connection,
+        }
+    }
+
+    pub(super) fn release(&mut self) -> bool {
+        self.bindings -= 1;
+        self.bindings == 0
+    }
+
+    pub(super) fn cancel_idle(&mut self) {
+        self.unused_since = None;
+        self.eviction_epoch = self.eviction_epoch.wrapping_add(1);
+    }
+
+    pub(super) fn start_idle(&mut self, reschedule: bool) -> Option<(Instant, u64)> {
+        if self.unused_since.is_some() && !reschedule {
+            return None;
+        }
+        let since = *self.unused_since.get_or_insert_with(Instant::now);
+        self.eviction_epoch = self.eviction_epoch.wrapping_add(1);
+        Some((since, self.eviction_epoch))
+    }
+
+    pub(super) fn record_retirement(
+        &mut self,
+        generation: u64,
+        reason: ConnectionRetirementReason,
+    ) {
+        if self
+            .last_retirement
+            .is_none_or(|record| record.generation != generation || record.reason != reason)
+        {
+            self.last_retirement = Some(RetirementRecord {
+                generation,
+                reason,
+                at: Instant::now(),
+            });
+        }
+    }
+
+    pub(super) fn detach(
+        &mut self,
+        reason: ConnectionRetirementReason,
+    ) -> Option<CachedConnection<Connection>> {
+        let cached = self.connection.take()?;
+        self.record_retirement(cached.generation, reason);
+        self.cancel_idle();
+        Some(cached)
+    }
+}
+
+pub(super) struct OperationSlot {
+    pub(super) circuit: Arc<OperationCircuit>,
+}
+
+impl Default for OperationSlot {
+    fn default() -> Self {
+        Self {
+            circuit: Arc::new(OperationCircuit::default()),
+        }
+    }
+}
+
+/// Shared state for one endpoint across catalog publications.
+pub(super) struct EndpointSlot<Connector: EndpointConnector> {
+    pub(super) endpoint: Endpoint,
+    state: Mutex<EndpointState<Connector::Connection>>,
+    pub(super) connect_lock: tokio::sync::Mutex<()>,
+    // Route commits check these fences without acquiring endpoint locks while
+    // holding several transport-origin locks. All writes hold the state lock.
+    generation: AtomicU64,
+    failed_generation: AtomicU64,
+    pub(super) operations: [OperationSlot; 3],
+    pub(super) lifecycle: Arc<EndpointLifecycle<Connector>>,
+    runtime: Weak<RoutingRuntime<Connector>>,
+}
+
+impl<Connector: EndpointConnector> EndpointSlot<Connector> {
+    pub(super) fn new(
+        endpoint: Endpoint,
+        lifecycle: Arc<EndpointLifecycle<Connector>>,
+        runtime: Weak<RoutingRuntime<Connector>>,
+    ) -> Self {
+        Self {
+            endpoint,
+            state: Mutex::new(EndpointState::default()),
+            connect_lock: tokio::sync::Mutex::new(()),
+            generation: AtomicU64::new(0),
+            failed_generation: AtomicU64::new(u64::MAX),
+            lifecycle,
+            operations: std::array::from_fn(|_| OperationSlot::default()),
+            runtime,
+        }
+    }
+
+    pub(super) fn state(&self) -> MutexGuard<'_, EndpointState<Connector::Connection>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn operation(&self, operation: OperationKind) -> &OperationSlot {
+        &self.operations[operation.index()]
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_current(&self, generation: u64) -> bool {
+        self.generation() == generation
+            && self.failed_generation.load(Ordering::Acquire) != generation
+    }
+
+    pub(super) fn begin_connect(
+        &self,
+        state: &mut EndpointState<Connector::Connection>,
+        interval: Duration,
+    ) -> Option<u64> {
+        let generation = self.generation().wrapping_add(1);
+        if !state.health.begin_connect(generation, interval) {
+            return None;
+        }
+        self.generation.store(generation, Ordering::Release);
+        Some(generation)
+    }
+
+    pub(super) fn detach_failed(
+        &self,
+        state: &mut EndpointState<Connector::Connection>,
+        generation: u64,
+        reason: ConnectionRetirementReason,
+    ) -> Option<CachedConnection<Connector::Connection>> {
+        self.failed_generation.store(generation, Ordering::Release);
+        state.detach(reason)
+    }
+
+    pub(super) fn record_completed(
+        &self,
+        generation: u64,
+        operation: OperationKind,
+        origin: &crate::TransportOrigin,
+    ) -> bool {
+        let mut state = self.state();
+        if !self.is_current(generation)
+            || state
+                .connection
+                .as_ref()
+                .is_none_or(|cached| cached.generation != generation)
+        {
+            return false;
+        }
+        origin
+            .with_current(|| {
+                state
+                    .health
+                    .completed(generation, origin.shared_epoch(), operation)
+            })
+            .is_some()
+    }
+
+    fn lease(
+        &self,
+        connector: &Connector,
+    ) -> Result<Option<CachedConnection<Connector::Connection>>, AcquireFailure> {
+        let mut state = self.state();
+        let Some(cached) = state.connection.as_ref() else {
+            return Ok(None);
+        };
+        if let Some(origin) = connector.transport_failure_origin(&cached.connection) {
+            if origin
+                .with_current(|| {
+                    connector
+                        .transport_failure_origin(&cached.connection)
+                        .is_some_and(|recorded| recorded.same_source(&origin))
+                })
+                .unwrap_or(false)
+            {
+                return Err(AcquireFailure {
+                    generation: cached.generation,
+                    source: anyhow::anyhow!("The cached TACACS+ transport failed"),
+                    kind: AcquireFailureKind::Cached(origin),
+                });
+            }
+        }
+        let lease = state.lease();
+        self.lifecycle.cancel_eviction();
+        Ok(lease)
+    }
+
+    /// Leases the cached owner or serializes one connection attempt.
+    pub(super) async fn acquire(
+        &self,
+        connector: &Connector,
+        operation: OperationKind,
+        recovery_interval: Duration,
+    ) -> Result<Option<CachedConnection<Connector::Connection>>, AcquireFailure> {
+        self.lifecycle
+            .ensure_open()
+            .map_err(|source| AcquireFailure {
+                generation: self.generation(),
+                source,
+                kind: AcquireFailureKind::Establishment,
+            })?;
+        if let Some(cached) = self.lease(connector)? {
+            return Ok(Some(cached));
+        }
+        let previous = self.state().completed_connect_attempts;
+        let _guard = self.connect_lock.lock().await;
+        self.lifecycle
+            .ensure_open()
+            .map_err(|source| AcquireFailure {
+                generation: self.generation(),
+                source,
+                kind: AcquireFailureKind::Establishment,
+            })?;
+        if let Some(cached) = self.lease(connector)? {
+            return Ok(Some(cached));
+        }
+        if self.state().completed_connect_attempts != previous {
+            return Ok(None);
+        }
+        let generation = {
+            let mut state = self.state();
+            let Some(generation) = self.begin_connect(&mut state, recovery_interval) else {
+                log::debug!(
+                    "Deferring the shared reconnect to {} until recovery is due",
+                    self.endpoint.prepared().address()
+                );
+                return Ok(None);
+            };
+            generation
+        };
+        let result = self
+            .lifecycle
+            .connect(self.endpoint.prepared().clone(), operation)
+            .await;
+        let mut state = self.state();
+        state.completed_connect_attempts = state.completed_connect_attempts.wrapping_add(1);
+        let pending = result.map_err(|source| AcquireFailure {
+            generation,
+            source,
+            kind: AcquireFailureKind::Establishment,
+        })?;
+        self.lifecycle
+            .ensure_open()
+            .map_err(|source| AcquireFailure {
+                generation,
+                source,
+                kind: AcquireFailureKind::Establishment,
+            })?;
+        Ok(Some(state.adopt(generation, pending.adopt())))
+    }
+
+    /// Starts or reschedules eviction from the original unused-since instant.
+    pub(super) fn schedule_unused(
+        self: &Arc<Self>,
+        catalog: &Arc<Catalog<Connector>>,
+        idle_timeout: &Mutex<Duration>,
+        reschedule: bool,
+    ) {
+        let mut state = self.state();
+        if state.connection.is_none() || catalog.routes_to(self) || state.bindings != 0 {
+            state.cancel_idle();
+            self.lifecycle.cancel_eviction();
+            return;
+        }
+        let Some((since, epoch)) = state.start_idle(reschedule) else {
+            return;
+        };
+        let timeout = *idle_timeout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let catalog = Arc::downgrade(&catalog.latest_retaining(self));
+        let slot_weak = Arc::downgrade(self);
+        let generation = self.generation();
+        self.lifecycle.schedule_eviction(async move {
+            let deadline = since.checked_add(timeout).ok_or_else(|| {
+                anyhow::anyhow!("The upstream idle deadline exceeds the monotonic clock")
+            })?;
+            tokio::time::sleep_until(deadline).await;
+            let (Some(catalog), Some(slot)) = (catalog.upgrade(), slot_weak.upgrade()) else {
+                return Ok(());
+            };
+            let detached = {
+                let mut state = slot.state();
+                if state.unused_since != Some(since)
+                    || state.eviction_epoch != epoch
+                    || slot.generation() != generation
+                    || state.bindings != 0
+                    || catalog.routes_to(&slot)
+                {
+                    return Ok(());
+                }
+                state.detach(ConnectionRetirementReason::IdleExpiry)
+            };
+            if let Some(detached) = detached {
+                log::info!(
+                    "Retiring the unused upstream connection to {}",
+                    slot.endpoint.prepared().address()
+                );
+                slot.lifecycle.retire_detached(detached.connection);
+            }
+            Ok(())
+        });
+    }
+}
+
+impl<Connector: EndpointConnector> Drop for EndpointSlot<Connector> {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.discard_idle(&self.lifecycle);
+        }
+    }
+}

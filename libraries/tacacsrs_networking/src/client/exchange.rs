@@ -80,7 +80,7 @@ impl TacacsClient {
     ///
     /// # Errors
     /// Returns classified setup, I/O, deadline, or response validation failures.
-    pub async fn execute_classified_observed_until<Exchange>(
+    pub(crate) async fn execute_classified_observed_until<Exchange>(
         &self,
         exchange: &Exchange,
         deadline: crate::RequestDeadline,

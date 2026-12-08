@@ -76,7 +76,6 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 Ok(BoundServer {
                     server: Arc::clone(&runtime.server_set.servers[binding.index()].server),
                     index: binding.index(),
-                    connection: Arc::clone(binding.connection()),
                     binding,
                 })
             }

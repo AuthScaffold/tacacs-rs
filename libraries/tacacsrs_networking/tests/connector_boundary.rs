@@ -6,16 +6,27 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use tacacsrs_networking::{ConnectOptions, PreparedEndpoint, RequestDeadline};
-use tacacsrs_networking::routed::{Endpoint, EndpointConnector, OperationKind, RoutedClient};
+use tacacsrs_networking::routed::{
+    Endpoint, EndpointAttempt, EndpointConnector, OperationKind, RoutedClient,
+};
 
 trait Connection: Send + Sync {}
 impl Connection for () {}
 
 struct ConcreteFactory;
 
+struct FixedAttempt;
+
+impl EndpointAttempt for FixedAttempt {
+    fn transport_origin(&self) -> Option<tacacsrs_networking::TransportOrigin> {
+        Some(tacacsrs_networking::TransportOrigin::fixed(Some(0)))
+    }
+}
+
 #[async_trait]
 impl EndpointConnector for ConcreteFactory {
     type Connection = ();
+    type Attempt = FixedAttempt;
 
     async fn connect(
         &self,
@@ -23,6 +34,15 @@ impl EndpointConnector for ConcreteFactory {
         _operation: OperationKind,
     ) -> anyhow::Result<Arc<()>> {
         Ok(Arc::new(()))
+    }
+    fn start_attempt(&self, _: &Arc<()>) -> Arc<FixedAttempt> {
+        Arc::new(FixedAttempt)
+    }
+    fn transport_failure_origin(&self, _: &()) -> Option<tacacsrs_networking::TransportOrigin> {
+        None
+    }
+    fn shared_transport_epoch(&self, _: &()) -> Option<u64> {
+        Some(0)
     }
     async fn retire(&self, _connection: &()) {}
     fn close(&self, _connection: &()) {}
@@ -40,6 +60,7 @@ struct ErasedFactory;
 #[async_trait]
 impl EndpointConnector for ErasedFactory {
     type Connection = dyn Connection;
+    type Attempt = FixedAttempt;
 
     async fn connect(
         &self,
@@ -47,6 +68,18 @@ impl EndpointConnector for ErasedFactory {
         _operation: OperationKind,
     ) -> anyhow::Result<Arc<Self::Connection>> {
         Ok(Arc::new(()))
+    }
+    fn start_attempt(&self, _: &Arc<Self::Connection>) -> Arc<FixedAttempt> {
+        Arc::new(FixedAttempt)
+    }
+    fn transport_failure_origin(
+        &self,
+        _: &Self::Connection,
+    ) -> Option<tacacsrs_networking::TransportOrigin> {
+        None
+    }
+    fn shared_transport_epoch(&self, _: &Self::Connection) -> Option<u64> {
+        Some(0)
     }
     async fn retire(&self, _connection: &Self::Connection) {}
     fn close(&self, _connection: &Self::Connection) {}
@@ -60,12 +93,13 @@ impl EndpointConnector for ErasedFactory {
 }
 
 struct SharedFactory<Transport: Send + Sync + ?Sized + 'static> {
-    inner: Arc<dyn EndpointConnector<Connection = Transport>>,
+    inner: Arc<dyn EndpointConnector<Connection = Transport, Attempt = FixedAttempt>>,
 }
 
 #[async_trait]
 impl<Transport: Send + Sync + ?Sized + 'static> EndpointConnector for SharedFactory<Transport> {
     type Connection = Transport;
+    type Attempt = FixedAttempt;
 
     async fn connect(
         &self,
@@ -73,6 +107,18 @@ impl<Transport: Send + Sync + ?Sized + 'static> EndpointConnector for SharedFact
         operation: OperationKind,
     ) -> anyhow::Result<Arc<Transport>> {
         self.inner.connect(endpoint, operation).await
+    }
+    fn start_attempt(&self, connection: &Arc<Transport>) -> Arc<FixedAttempt> {
+        self.inner.start_attempt(connection)
+    }
+    fn transport_failure_origin(
+        &self,
+        connection: &Transport,
+    ) -> Option<tacacsrs_networking::TransportOrigin> {
+        self.inner.transport_failure_origin(connection)
+    }
+    fn shared_transport_epoch(&self, connection: &Transport) -> Option<u64> {
+        self.inner.shared_transport_epoch(connection)
     }
     async fn retire(&self, connection: &Transport) {
         self.inner.retire(connection).await;

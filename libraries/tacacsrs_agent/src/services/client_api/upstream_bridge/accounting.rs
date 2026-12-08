@@ -12,7 +12,7 @@ use tacacsrs_protocol::enumerations::TacacsAccountingFlags;
 
 use super::UpstreamBridge;
 use super::routed::RoutedOperation;
-use crate::upstream::{OperationKind, UpstreamConnection, UpstreamRequestError};
+use crate::upstream::{OperationKind, UpstreamAttempt, UpstreamRequestError};
 
 struct AccountingRoute;
 
@@ -25,16 +25,13 @@ impl RoutedOperation for AccountingRoute {
     const NAME: &'static str = "accounting";
     const DISPLAY_NAME: &'static str = "Accounting";
     const OPERATION: OperationKind = OperationKind::Accounting;
-    async fn send<Connection: UpstreamConnection + ?Sized>(
-        connection: &Connection,
+    async fn send<Attempt: UpstreamAttempt + ?Sized>(
+        attempt: &Attempt,
         exchange: &Self::Exchange,
         deadline: tacacsrs_networking::RequestDeadline,
-        observation: &tacacsrs_networking::TransportObservation,
     ) -> Result<Self::Response, UpstreamRequestError> {
-        let reply = connection
-            .send_accounting_observed(exchange, deadline, observation)
-            .await?;
-        Ok(AccountingOperationResponse::from_reply(connection.server_address(), reply))
+        let reply = attempt.send_accounting(exchange, deadline).await?;
+        Ok(AccountingOperationResponse::from_reply(attempt.server_address(), reply))
     }
 
     fn is_server_error(response: &Self::Response) -> bool {
@@ -58,7 +55,7 @@ impl RoutedOperation for AccountingRoute {
 
 impl<Connector: tacacsrs_networking::routed::EndpointConnector> UpstreamBridge<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     /// Runs an accounting record through the normal client API policy.
     pub(crate) async fn execute_accounting_record(

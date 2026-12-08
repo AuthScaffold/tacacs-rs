@@ -3,10 +3,12 @@
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::{Endpoint, EndpointConnector, NativeConnector, OperationKind, RoutedClient};
-use super::catalog::CachedConnection;
+use super::{
+    Endpoint, EndpointAttempt, EndpointConnector, NativeConnector, OperationKind, RoutedClient,
+};
+use super::endpoint::CachedConnection;
 use super::circuit::RecoveryPermit;
-use super::client::{FailureKind, FailureReport};
+use super::outcome::{FailureFence, FailureKind, FailureReport};
 use super::request::{AttemptState, RejectedEndpoint};
 
 /// Classification of an exchange error returned inside [`BoundEndpoint::run_exchange_deadlines`].
@@ -44,34 +46,26 @@ pub fn classify_anyhow_exchange_error(error: &anyhow::Error) -> ExchangeFailure 
     }
 }
 
-/// How a binding with an open circuit can close that circuit.
-pub(super) enum RecoveryClaim {
-    Trial(RecoveryPermit),
-    LastResort(RecoveryPermit),
-}
-
-struct BindingReport {
+struct BindingReport<Attempt: EndpointAttempt + ?Sized> {
     reported: AtomicBool,
     completed: AtomicBool,
     revision: AtomicU64,
-    recovery: Option<RecoveryClaim>,
+    recovery: Option<RecoveryPermit>,
     request: Arc<Mutex<AttemptState>>,
-    transport: crate::TransportObservation,
+    attempt: Arc<Attempt>,
 }
 
-impl BindingReport {
+impl<Attempt: EndpointAttempt + ?Sized> BindingReport<Attempt> {
     fn fail_recovery(&self) {
-        if let Some(RecoveryClaim::Trial(permit) | RecoveryClaim::LastResort(permit)) =
-            &self.recovery
-        {
-            if let Some(origin) = self.transport.origin() {
+        if let Some(permit) = &self.recovery {
+            if let Some(origin) = self.attempt.transport_origin() {
                 let _current = origin.with_current(|| permit.fail());
             }
         }
     }
 
     fn origin(&self) -> Option<crate::TransportOrigin> {
-        let origin = self.transport.origin();
+        let origin = self.attempt.transport_origin();
         if origin.is_none() {
             log::debug!("Ignoring a routed outcome without an observed session or started transport attempt");
         }
@@ -97,7 +91,7 @@ pub struct FailureObservation<Connector: EndpointConnector> {
     index: usize,
     operation: OperationKind,
     generation: u64,
-    report: Arc<BindingReport>,
+    report: Arc<BindingReport<Connector::Attempt>>,
     deadline: crate::RequestDeadline,
     armed: bool,
 }
@@ -139,7 +133,7 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
                 generation: self.generation,
                 kind,
                 revision: self.report.revision.load(Ordering::Acquire),
-                origin: self.report.origin(),
+                fence: FailureFence::Session(self.report.origin()),
             },
             &self.report.request,
         );
@@ -168,7 +162,7 @@ pub struct BoundEndpoint<Connector: EndpointConnector = NativeConnector> {
     index: usize,
     operation: OperationKind,
     cached: CachedConnection<Connector::Connection>,
-    report: Arc<BindingReport>,
+    report: Arc<BindingReport<Connector::Attempt>>,
 }
 
 impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
@@ -177,11 +171,11 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         index: usize,
         operation: OperationKind,
         cached: CachedConnection<Connector::Connection>,
-        recovery: Option<RecoveryClaim>,
+        recovery: Option<RecoveryPermit>,
         revision: u64,
         request: Arc<Mutex<AttemptState>>,
     ) -> Self {
-        let transport = client.connector.transport_observation(&cached.connection);
+        let attempt = client.connector.start_attempt(&cached.connection);
         Self {
             client,
             index,
@@ -193,7 +187,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                 revision: AtomicU64::new(revision),
                 recovery,
                 request,
-                transport,
+                attempt,
             }),
         }
     }
@@ -311,19 +305,15 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         self.index
     }
 
-    /// Borrows the shared connection handle used to execute an exchange.
+    /// Borrows the attempt-scoped handle used to execute an exchange.
     #[must_use]
-    pub fn connection(&self) -> &Arc<Connector::Connection> {
-        &self.cached.connection
+    pub fn attempt(&self) -> &Connector::Attempt {
+        self.report.attempt.as_ref()
     }
 
-    /// Returns the origin observation to pass to this binding's upstream exchange.
-    ///
-    /// Reconnecting connectors must capture the actual session or setup attempt
-    /// before reporting replies, failures, or timeouts.
-    #[must_use]
-    pub fn transport_observation(&self) -> &crate::TransportObservation {
-        &self.report.transport
+    #[cfg(test)]
+    pub(super) fn cached_connection(&self) -> &Arc<Connector::Connection> {
+        &self.cached.connection
     }
 
     /// Returns the connection attempt identity for diagnostics.
@@ -356,7 +346,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                 generation: self.cached.generation,
                 kind: FailureKind::Operation,
                 revision: self.report.revision.load(Ordering::Acquire),
-                origin: self.report.origin(),
+                fence: FailureFence::Session(self.report.origin()),
             },
             &self.report.request,
         );
@@ -381,7 +371,6 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         let Some(origin) = self.report.origin() else {
             return;
         };
-        self.note_reply();
         self.report.fail_recovery();
         self.report
             .request
@@ -401,27 +390,6 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             &self.report.request,
             &origin,
         );
-    }
-
-    /// Records valid transport activity without completing request execution.
-    pub fn note_reply(&self) {
-        let Some(origin) = self.report.origin() else {
-            return;
-        };
-        let slot = &self.client.catalog.endpoints[self.index];
-        let cache = slot
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache
-            .as_ref()
-            .is_some_and(|cached| cached.generation == self.cached.generation)
-        {
-            let _current = origin.with_current(|| {
-                slot.proven_generation
-                    .store(self.cached.generation, Ordering::Release);
-            });
-        }
     }
 
     /// Records a valid exchange on this connection.
@@ -444,33 +412,8 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         };
         let slot = &self.client.catalog.endpoints[self.index];
         let circuit = &slot.operation(self.operation).circuit;
-        {
-            let cache = slot
-                .connection
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.cached.generation != slot.connection_generation.load(Ordering::Acquire)
-                || cache
-                    .as_ref()
-                    .is_none_or(|cached| cached.generation != self.cached.generation)
-            {
-                return;
-            }
-            if origin
-                .with_current(|| {
-                    slot.proven_generation
-                        .store(self.cached.generation, Ordering::Release);
-                    self.client.record_completed(
-                        self.index,
-                        self.operation,
-                        self.cached.generation,
-                        &origin,
-                    );
-                })
-                .is_none()
-            {
-                return;
-            }
+        if !slot.record_completed(self.cached.generation, self.operation, &origin) {
+            return;
         }
         self.client.complete_request(
             self.index,
@@ -484,9 +427,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                         return !circuit.is_open()
                             && circuit.revision() == self.report.revision.load(Ordering::Acquire);
                     }
-                    Some(RecoveryClaim::Trial(permit) | RecoveryClaim::LastResort(permit)) => {
-                        permit.succeed()
-                    }
+                    Some(permit) => permit.succeed(),
                 };
                 if closed {
                     self.report
@@ -502,14 +443,8 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
 impl<Connector: EndpointConnector> Drop for BoundEndpoint<Connector> {
     fn drop(&mut self) {
         let slot = &self.client.catalog.endpoints[self.index];
-        let previous = {
-            let _cache = slot
-                .connection
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slot.bindings.fetch_sub(1, Ordering::AcqRel)
-        };
-        if previous == 1 {
+        let last_binding = slot.state().release();
+        if last_binding {
             self.client.retire_if_unused(self.index);
         }
     }

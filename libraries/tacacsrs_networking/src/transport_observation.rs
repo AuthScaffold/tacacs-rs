@@ -97,7 +97,7 @@ impl TransportOrigin {
         }
     }
 
-    fn same_source(&self, other: &Self) -> bool {
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
         self.epoch == other.epoch
             && match (&self.current, &other.current) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -112,32 +112,23 @@ enum Observation {
     #[default]
     Unbound,
     Pending(Arc<OnceLock<TransportOrigin>>),
-    Connecting(TransportOrigin),
+    Transport(TransportOrigin),
     Session(TransportOrigin),
 }
 
-/// Captures the session or connection attempt used by one routed exchange.
+/// Captures the session, connection attempt, or failed transport for one routed exchange.
 ///
-/// Pass the binding's observation to the observed fixed-exchange or conversation
-/// API. Setup waiters share an attempt stamp; a created session seals its actual
-/// immutable origin before any request is transmitted.
+/// Setup waiters share an attempt stamp. A created session seals its origin
+/// before any request is transmitted.
 #[derive(Debug, Clone, Default)]
-pub struct TransportObservation {
+pub(crate) struct TransportObservation {
     state: Arc<Mutex<Observation>>,
 }
 
 impl TransportObservation {
-    /// Creates an observation for a connector whose transport identity is already fixed.
+    /// Returns the captured transport origin, when observed.
     #[must_use]
-    pub fn from_origin(origin: TransportOrigin) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(Observation::Session(origin))),
-        }
-    }
-
-    /// Returns the captured session or started-attempt origin, when observed.
-    #[must_use]
-    pub fn origin(&self) -> Option<TransportOrigin> {
+    pub(crate) fn origin(&self) -> Option<TransportOrigin> {
         match &*self
             .state
             .lock()
@@ -145,7 +136,7 @@ impl TransportObservation {
         {
             Observation::Unbound => None,
             Observation::Pending(origin) => origin.get().cloned(),
-            Observation::Connecting(origin) | Observation::Session(origin) => Some(origin.clone()),
+            Observation::Transport(origin) | Observation::Session(origin) => Some(origin.clone()),
         }
     }
 
@@ -162,7 +153,7 @@ impl TransportObservation {
         Ok(())
     }
 
-    pub(crate) fn connecting(&self, origin: TransportOrigin) -> anyhow::Result<()> {
+    pub(crate) fn transport(&self, origin: TransportOrigin) -> anyhow::Result<()> {
         let mut state = self
             .state
             .lock()
@@ -171,7 +162,7 @@ impl TransportObservation {
             !matches!(*state, Observation::Session(_)),
             "Transport observation is already bound to a session"
         );
-        *state = Observation::Connecting(origin);
+        *state = Observation::Transport(origin);
         Ok(())
     }
 

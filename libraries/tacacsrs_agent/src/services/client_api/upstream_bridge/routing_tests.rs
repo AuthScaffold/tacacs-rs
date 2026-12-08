@@ -27,7 +27,7 @@ use super::UpstreamBridge;
 use crate::config::{FailoverStrategy, OperationPolicies, PreparedProxyPolicy, RuntimePolicy};
 use crate::runtime::{REQUIRED_SERVER_TYPES, RuntimeHealthPublisher};
 use crate::upstream::manager::UpstreamManager;
-use crate::upstream::{OperationKind, UpstreamConnection, UpstreamRequestError};
+use crate::upstream::{OperationKind, UpstreamAttempt, UpstreamConnection, UpstreamRequestError};
 use crate::EnabledServices;
 
 struct ScriptedConnection {
@@ -97,8 +97,16 @@ impl ScriptedConnection {
 
 #[async_trait]
 impl UpstreamConnection for ScriptedConnection {
-    fn server_address(&self) -> &str {
-        &self.address
+    fn start_attempt(self: Arc<Self>) -> Arc<dyn crate::upstream::UpstreamAttempt> {
+        self
+    }
+
+    fn shared_transport_epoch(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn transport_failure_origin(&self) -> Option<tacacsrs_networking::TransportOrigin> {
+        None
     }
 
     async fn stop_accepting_new_sessions(&self) {}
@@ -110,6 +118,19 @@ impl UpstreamConnection for ScriptedConnection {
         _deadline: tacacsrs_networking::RequestDeadline,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+}
+
+impl tacacsrs_networking::routed::EndpointAttempt for ScriptedConnection {
+    fn transport_origin(&self) -> Option<tacacsrs_networking::TransportOrigin> {
+        Some(tacacsrs_networking::TransportOrigin::fixed(Some(0)))
+    }
+}
+
+#[async_trait]
+impl crate::upstream::UpstreamAttempt for ScriptedConnection {
+    fn server_address(&self) -> &str {
+        &self.address
     }
 
     async fn open_conversation(&self) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
@@ -234,6 +255,20 @@ impl OperationConnector {
 #[async_trait]
 impl tacacsrs_networking::routed::EndpointConnector for OperationConnector {
     type Connection = dyn UpstreamConnection;
+    type Attempt = dyn crate::upstream::UpstreamAttempt;
+
+    fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+        Arc::clone(connection).start_attempt()
+    }
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
+        connection.shared_transport_epoch()
+    }
+    fn transport_failure_origin(
+        &self,
+        connection: &Self::Connection,
+    ) -> Option<tacacsrs_networking::TransportOrigin> {
+        connection.transport_failure_origin()
+    }
 
     async fn retire(&self, connection: &Self::Connection) {
         connection.stop_accepting_new_sessions().await;
@@ -508,15 +543,12 @@ async fn preparation_cannot_renew_the_captured_deadline() {
         const NAME: &'static str = "slow preparation";
         const DISPLAY_NAME: &'static str = "Slow preparation";
         const OPERATION: OperationKind = OperationKind::Accounting;
-        async fn send<Connection: UpstreamConnection + ?Sized>(
-            connection: &Connection,
+        async fn send<Attempt: UpstreamAttempt + ?Sized>(
+            attempt: &Attempt,
             exchange: &AccountingExchange,
             deadline: tacacsrs_networking::RequestDeadline,
-            observation: &tacacsrs_networking::TransportObservation,
         ) -> Result<AccountingReply, UpstreamRequestError> {
-            connection
-                .send_accounting_observed(exchange, deadline, observation)
-                .await
+            attempt.send_accounting(exchange, deadline).await
         }
         fn is_server_error(_: &AccountingReply) -> bool {
             false

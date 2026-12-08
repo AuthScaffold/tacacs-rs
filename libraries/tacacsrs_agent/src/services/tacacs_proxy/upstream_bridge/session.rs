@@ -319,8 +319,6 @@ where
             Ok(outcome) => {
                 if outcome == ProxyReplyOutcome::TerminalDecision {
                     conversation.note_success().await;
-                } else {
-                    conversation.note_reply();
                 }
                 Attempt::Accepted((
                     conversation,
@@ -690,17 +688,14 @@ where
                 let upstream_packet = prepare_upstream_packet(request_packet, upstream_session_id);
                 if continuation.is_abort {
                     channel.pending = None;
-                    match conversation.send_abort(upstream_packet).await {
-                        Ok(()) => conversation.note_reply(),
-                        Err(error) => {
-                            log::warn!(
-                                "Failed to forward TACACS+ authentication CONTINUE abort upstream: {:#}",
-                                error.context("Failed to send TACACS+ abort packet")
-                            );
-                            deadline
-                                .check()
-                                .map_err(|error| ProxyConnectionError::Upstream(error.into()))?;
-                        }
+                    if let Err(error) = conversation.send_abort(upstream_packet).await {
+                        log::warn!(
+                            "Failed to forward TACACS+ authentication CONTINUE abort upstream: {:#}",
+                            error.context("Failed to send TACACS+ abort packet")
+                        );
+                        deadline
+                            .check()
+                            .map_err(|error| ProxyConnectionError::Upstream(error.into()))?;
                     }
                     drop(continuation_permit);
                     return Ok(false);
@@ -742,9 +737,7 @@ where
                             ProxyReplyOutcome::TerminalDecision => {
                                 conversation.note_success().await;
                             }
-                            ProxyReplyOutcome::Challenge | ProxyReplyOutcome::Unsupported(_) => {
-                                conversation.note_reply();
-                            }
+                            ProxyReplyOutcome::Challenge | ProxyReplyOutcome::Unsupported(_) => {}
                         }
                         outcome
                     }

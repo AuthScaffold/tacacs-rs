@@ -31,7 +31,7 @@ use crate::services::tacacs_proxy::{TacacsProxyListener, TacacsProxyService};
 use crate::upstream::NetworkUpstreamConnector;
 #[cfg(test)]
 use crate::upstream::UpstreamConnector;
-use crate::upstream::UpstreamConnection;
+use crate::upstream::UpstreamAttempt;
 use crate::upstream::manager::UpstreamManager;
 #[cfg(test)]
 use crate::upstream::manager::ServiceConnector;
@@ -156,7 +156,7 @@ impl ServiceRuntime<ServiceConnector> {
 
 impl<Connector: EndpointConnector> ServiceRuntime<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     pub(super) fn from_config(
         config: ServiceConfig,
@@ -564,7 +564,7 @@ where
 #[cfg(all(test, unix))]
 impl<Connector: EndpointConnector + 'static> ServiceRuntime<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     /// Builds the injected client API listener(s) for a test service runtime.
     ///

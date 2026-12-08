@@ -54,12 +54,8 @@ impl FailoverAttempt for AccountingAttempt {
         };
         let mut observation = binding.observe_failure(self.deadline);
         let result = binding
-            .connection()
-            .execute_classified_observed_until(
-                &self.exchange,
-                self.deadline,
-                binding.transport_observation(),
-            )
+            .attempt()
+            .execute_classified_until(&self.exchange, self.deadline)
             .await;
         if result.is_ok() {
             observation.disarm();
