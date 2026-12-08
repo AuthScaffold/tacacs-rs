@@ -54,7 +54,7 @@ impl<H: Handler> TacacsAgent for GrpcService<H> {
                 Status::invalid_argument(error.to_string())
             })?;
         let _request_guard = self.request_tracker.start_request();
-        log::debug!("Received an IPC PAP authentication request for user={}", request.user);
+        log::debug!("Received an IPC PAP authentication request for user={:?}", request.user);
 
         let result = match self.handler.authenticate_pap(request).await {
             Ok(response) => proto::PapAuthenticationReply {
@@ -85,15 +85,11 @@ impl<H: Handler> TacacsAgent for GrpcService<H> {
             Status::invalid_argument(error.to_string())
         })?;
         let _request_guard = self.request_tracker.start_request();
-        log::debug!(
-            "Received an IPC accounting request: user={}, cmd={}",
-            request.user,
-            request.command,
-        );
+        log::debug!("Received an IPC accounting request: user={:?}", request.user);
         let result = match self.handler.accounting(request).await {
             Ok(response) => {
                 log::debug!(
-                    "IPC accounting request is complete: server={}, status={:?}",
+                    "IPC accounting request is complete: server={:?}, status={:?}",
                     response.server,
                     response.status,
                 );
@@ -125,16 +121,15 @@ impl<H: Handler> TacacsAgent for GrpcService<H> {
         })?;
         let _request_guard = self.request_tracker.start_request();
         log::debug!(
-            "Received an IPC authorization request: user={}, service={}, cmd={}",
+            "Received an IPC authorization request: user={:?}, service={:?}",
             request.user,
             request.service().unwrap_or("<missing>"),
-            request.command().unwrap_or("<missing>"),
         );
 
         let result = match self.handler.authorization(request).await {
             Ok(response) => {
                 log::debug!(
-                    "IPC authorization request is complete: server={}, status={:?}",
+                    "IPC authorization request is complete: server={:?}, status={:?}",
                     response.server,
                     response.status,
                 );
@@ -155,7 +150,7 @@ impl<H: Handler> TacacsAgent for GrpcService<H> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use tacacsrs_protocol::failure::{
         DeliveryState, FailureCategory, FailureFacts, FailurePhase, ServiceError,
@@ -166,36 +161,18 @@ mod tests {
         PapAuthenticationOperationResponse,
     };
     use tonic::Request;
+    use tacacsrs_secrets::SecretBytes;
 
     use super::{GrpcService, Handler};
     use crate::proto;
     use crate::proto::tacacs_agent_server::TacacsAgent;
     use crate::server::request_tracker::RequestTracker;
 
-    /// A handler that returns one conservative authorization failure.
     struct FailingHandler;
 
-    #[async_trait::async_trait]
-    impl Handler for FailingHandler {
-        async fn authenticate_pap(
-            &self,
-            _request: PapAuthenticationOperation,
-        ) -> Result<PapAuthenticationOperationResponse, ServiceError> {
-            unreachable!("the test only exercises authorization")
-        }
-
-        async fn accounting(
-            &self,
-            _request: AccountingOperation,
-        ) -> Result<AccountingOperationResponse, ServiceError> {
-            unreachable!("the test only exercises authorization")
-        }
-
-        async fn authorization(
-            &self,
-            _request: AuthorizationOperation,
-        ) -> Result<AuthorizationOperationResponse, ServiceError> {
-            Err(ServiceError::new(
+    impl FailingHandler {
+        fn failure() -> ServiceError {
+            ServiceError::new(
                 "Simulated failure",
                 FailureFacts::new(
                     FailureCategory::Internal,
@@ -203,7 +180,114 @@ mod tests {
                     DeliveryState::OutcomeUnknown,
                 ),
             )
-            .with_server("primary:49"))
+            .with_server("primary:49")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Handler for FailingHandler {
+        async fn authenticate_pap(
+            &self,
+            _request: PapAuthenticationOperation,
+        ) -> Result<PapAuthenticationOperationResponse, ServiceError> {
+            Err(Self::failure())
+        }
+
+        async fn accounting(
+            &self,
+            _request: AccountingOperation,
+        ) -> Result<AccountingOperationResponse, ServiceError> {
+            Err(Self::failure())
+        }
+
+        async fn authorization(
+            &self,
+            _request: AuthorizationOperation,
+        ) -> Result<AuthorizationOperationResponse, ServiceError> {
+            Err(Self::failure())
+        }
+    }
+
+    struct CapturedLogs(Mutex<Vec<String>>);
+
+    impl log::Log for CapturedLogs {
+        fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            self.0.lock().unwrap().push(record.args().to_string());
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[tokio::test]
+    async fn request_logs_escape_fields_and_omit_commands_and_passwords() {
+        static LOGS: CapturedLogs = CapturedLogs(Mutex::new(Vec::new()));
+        log::set_logger(&LOGS).unwrap();
+        log::set_max_level(log::LevelFilter::Debug);
+        let service =
+            GrpcService::new(Arc::new(FailingHandler), Arc::new(RequestTracker::default()));
+        let user = "log-injection-user\n\r\x1b[31m\u{2028}forged-entry";
+        let command = "sensitive-command --password=command-secret\nforged-command";
+        let password = "pap-password-sentinel";
+
+        service
+            .authenticate_pap(Request::new(
+                PapAuthenticationOperation {
+                    user: user.to_owned(),
+                    password: SecretBytes::new(password.as_bytes().to_vec()),
+                    port: "tty0".to_owned(),
+                    remote_address: "127.0.0.1".to_owned(),
+                    privilege_level: tacacsrs_protocol::privilege::PrivilegeLevel::MIN,
+                }
+                .into(),
+            ))
+            .await
+            .unwrap();
+        service
+            .accounting(Request::new(
+                AccountingOperation {
+                    user: user.to_owned(),
+                    port: "tty0".to_owned(),
+                    remote_address: "127.0.0.1".to_owned(),
+                    command: command.to_owned(),
+                    command_arguments: Vec::new(),
+                }
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let authorization = AuthorizationOperation::builder(
+            user,
+            0,
+            AuthorizationAuthenticationContext::TacacsAscii,
+        )
+        .service("shell\n\r\x1b[31mforged-service")
+        .command(command)
+        .build()
+        .unwrap();
+        service
+            .authorization(Request::new(authorization.into()))
+            .await
+            .unwrap();
+
+        let logs = LOGS.0.lock().unwrap();
+        for message in logs.iter() {
+            assert!(!message.contains("sensitive-command"));
+            assert!(!message.contains("command-secret"));
+            assert!(!message.contains(password));
+        }
+        let requests: Vec<_> = logs
+            .iter()
+            .filter(|message| message.starts_with("Received an IPC"))
+            .filter(|message| message.contains("log-injection-user"))
+            .collect();
+        assert_eq!(requests.len(), 3);
+        for message in requests {
+            assert!(!message.contains(['\n', '\r', '\x1b', '\u{2028}']));
+            assert!(message.contains("\\n\\r"));
         }
     }
 

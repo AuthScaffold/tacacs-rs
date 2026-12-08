@@ -130,16 +130,26 @@ impl RevocationSettings {
     ///
     /// Returns an error when enforcement is enabled without an allowed
     /// distribution point, when a prefetch URL matches no allowed pattern, when a
-    /// duration or size is zero, or when the cache directory is relative.
+    /// duration or size is outside the YANG policy bounds, or when the cache directory is relative.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             !self.enforcement.requires_verifier() || !self.allowed_distribution_points.is_empty(),
             "Revocation enforcement {} requires at least one allowed distribution point",
             self.enforcement
         );
-        ensure!(!self.soft_fail_grace.is_zero(), "The soft-fail grace period must be positive");
-        ensure!(!self.fetch_timeout.is_zero(), "The CRL fetch timeout must be positive");
-        ensure!(self.max_crl_bytes > 0, "The CRL size limit must be positive");
+        ensure!(
+            (Duration::from_secs(1)..=Duration::from_secs(2_592_000))
+                .contains(&self.soft_fail_grace),
+            "The soft-fail grace period must be between 1 and 2592000 seconds"
+        );
+        ensure!(
+            (Duration::from_secs(1)..=Duration::from_secs(60)).contains(&self.fetch_timeout),
+            "The CRL fetch timeout must be between 1 and 60 seconds"
+        );
+        ensure!(
+            (1024..=67_108_864).contains(&self.max_crl_bytes),
+            "The CRL size limit must be between 1024 and 67108864 bytes"
+        );
         for url in &self.prefetch_distribution_points {
             ensure!(
                 self.allows(url),
@@ -404,6 +414,25 @@ mod tests {
         settings.prefetch_distribution_points =
             vec![DistributionPointUrl::parse("http://other.example.com/a/current.crl").unwrap()];
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn revocation_numeric_bounds_match_yang_policy() {
+        let mut settings = RevocationSettings::default();
+        for seconds in [0, 1, 2_592_000, 2_592_001, u64::MAX] {
+            settings.soft_fail_grace = Duration::from_secs(seconds);
+            assert_eq!(settings.validate().is_ok(), (1..=2_592_000).contains(&seconds));
+        }
+        settings.soft_fail_grace = DEFAULT_SOFT_FAIL_GRACE;
+        for seconds in [0, 1, 60, 61, u64::MAX] {
+            settings.fetch_timeout = Duration::from_secs(seconds);
+            assert_eq!(settings.validate().is_ok(), (1..=60).contains(&seconds));
+        }
+        settings.fetch_timeout = DEFAULT_FETCH_TIMEOUT;
+        for bytes in [0, 1023, 1024, 67_108_864, 67_108_865, u64::MAX] {
+            settings.max_crl_bytes = bytes;
+            assert_eq!(settings.validate().is_ok(), (1024..=67_108_864).contains(&bytes));
+        }
     }
 
     #[tokio::test]

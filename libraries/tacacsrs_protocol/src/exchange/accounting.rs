@@ -16,11 +16,11 @@ impl AccountingExchange {
     /// Creates an accounting exchange from its protocol request body.
     ///
     /// # Errors
-    /// Returns an error for invalid privilege or fields that exceed codec limits.
+    /// Returns an error for invalid record flags, argument syntax, or fields that exceed codec limits.
     pub fn new(request: AccountingRequest) -> anyhow::Result<Self> {
-        Ok(Self {
-            body: PreparedBody::encode(&request)?,
-        })
+        let body = PreparedBody::encode(&request)?;
+        AccountingRequest::validate_wire(body.as_bytes())?.validate_semantics()?;
+        Ok(Self { body })
     }
 }
 
@@ -53,6 +53,54 @@ mod tests {
     };
 
     use super::*;
+
+    fn request(flags: TacacsAccountingFlags, args: &[&str]) -> AccountingRequest {
+        AccountingRequest {
+            flags,
+            authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodNone,
+            priv_lvl: crate::privilege::PrivilegeLevel::MIN,
+            authen_type: TacacsAuthenticationType::TacPlusAuthenTypeNotSet,
+            authen_service: TacacsAuthenticationService::TacPlusAuthenSvcNone,
+            user: "admin".to_owned(),
+            port: "tty0".to_owned(),
+            rem_address: "192.0.2.1".to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn exchange_rejects_invalid_record_flags_and_arguments() {
+        for flags in [
+            TacacsAccountingFlags::empty(),
+            TacacsAccountingFlags::START | TacacsAccountingFlags::STOP,
+            TacacsAccountingFlags::STOP | TacacsAccountingFlags::WATCHDOG,
+            TacacsAccountingFlags::all(),
+        ] {
+            assert!(AccountingExchange::new(request(flags, &["service=shell"])).is_err());
+        }
+        for argument in ["missing-separator", "=empty-name", "*empty-name", ""] {
+            assert!(AccountingExchange::new(request(TacacsAccountingFlags::START, &[argument],))
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn exchange_preserves_supported_record_flags_and_argument_order() {
+        for flags in [
+            TacacsAccountingFlags::START,
+            TacacsAccountingFlags::STOP,
+            TacacsAccountingFlags::WATCHDOG,
+            TacacsAccountingFlags::START | TacacsAccountingFlags::WATCHDOG,
+        ] {
+            let args = ["service=shell", "cmd=", "cmd-arg*first", "cmd-arg=second"];
+            let exchange = AccountingExchange::new(request(flags, &args)).unwrap();
+            let decoded =
+                AccountingRequest::from_bytes(exchange.request_body().as_bytes()).unwrap();
+            assert_eq!(decoded.flags, flags);
+            assert_eq!(decoded.args, args);
+            assert!(AccountingExchange::new(request(flags, &[])).is_ok());
+        }
+    }
 
     #[test]
     fn exchange_encodes_request_and_decodes_reply() -> anyhow::Result<()> {

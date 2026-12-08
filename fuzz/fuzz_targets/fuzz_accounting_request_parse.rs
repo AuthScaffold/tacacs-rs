@@ -3,6 +3,7 @@
 use libfuzzer_sys::fuzz_target;
 use tacacsrs_protocol::accounting::request::AccountingRequest;
 use tacacsrs_protocol::body::TacacsBodyTrait;
+use tacacsrs_protocol::exchange::{FixedExchange, accounting::AccountingExchange};
 
 fuzz_target!(|data: &[u8]| {
     // AccountingRequest::from_bytes must never panic on arbitrary input.
@@ -20,5 +21,8 @@ fuzz_target!(|data: &[u8]| {
                 .expect("reparsed accounting request must serialize"),
             "accounting request round-trip produced different bytes"
         );
+        if let Ok(exchange) = AccountingExchange::new(reparsed) {
+            assert_eq!(exchange.request_body().as_bytes(), serialised);
+        }
     }
 });

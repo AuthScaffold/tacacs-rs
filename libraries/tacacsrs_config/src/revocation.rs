@@ -124,6 +124,10 @@ mod tests {
             r#","tacacsrs:certificate-revocation":{"allowed-distribution-point":["http://**/**"]}"#,
             r#","tacacsrs:certificate-revocation":{"allowed-distribution-point":["http://crl.example.com/**"],"prefetch-distribution-point":["http://other.example.com/a.crl"]}"#,
             r#","tacacsrs:certificate-revocation":{"cache-directory":"relative"}"#,
+            r#","tacacsrs:certificate-revocation":{"soft-fail-grace-seconds":2592001}"#,
+            r#","tacacsrs:certificate-revocation":{"fetch-timeout-seconds":61}"#,
+            r#","tacacsrs:certificate-revocation":{"max-crl-bytes":1023}"#,
+            r#","tacacsrs:certificate-revocation":{"max-crl-bytes":67108865}"#,
         ] {
             assert!(parse(revocation).is_err(), "accepted {revocation}");
         }
