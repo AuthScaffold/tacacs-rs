@@ -9,7 +9,6 @@ pub use diagnostics::{
     ConnectionDetails, DiagnosticsSnapshot, DisconnectReason, OperationStatistics, TlsDetails,
 };
 pub(crate) use diagnostics::{CertificateVerificationCode, ReplyWait, RevocationEvent};
-use diagnostics::authentication_outcome;
 
 /// A coherent snapshot of counters for one prepared endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +26,7 @@ pub struct StatisticsSnapshot {
     pub connection_timeouts: u64,
     pub messages_sent: u64,
     pub messages_received: u64,
+    /// Framing-valid wire `ERROR` replies, even if a typed caller rejects their contents.
     pub errors_received: u64,
     pub sessions: u64,
     pub cert_errors: u64,

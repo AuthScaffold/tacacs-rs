@@ -67,6 +67,17 @@ pub(super) struct ClientTurnSender {
 }
 
 impl ClientTurnSender {
+    /// Checks turn-taking before rejecting a packet whose body cannot be read.
+    pub(super) fn check_open(&self) -> Result<(), TurnError> {
+        match &*self.shared.lock().unwrap_or_else(PoisonError::into_inner) {
+            TurnState::Open(turn) if !turn.is_closed() => Ok(()),
+            TurnState::Closed => Err(TurnError::OutOfTurn),
+            TurnState::Open(_) | TurnState::SessionEnded | TurnState::ReadLoopStopped => {
+                Err(TurnError::SessionEnded)
+            }
+        }
+    }
+
     /// Hands `packet` to the session and closes the turn.
     ///
     /// This call never waits, so one session cannot stall the read loop.
@@ -190,11 +201,14 @@ mod tests {
     #[tokio::test]
     async fn open_turn_accepts_exactly_one_packet() {
         let (sender, mut receiver) = client_turn();
+        assert_eq!(sender.check_open(), Err(TurnError::OutOfTurn));
         assert_eq!(sender.deliver(packet()), Err(TurnError::OutOfTurn));
         let prompt = receiver.prepare();
         assert_eq!(sender.deliver(packet()), Err(TurnError::OutOfTurn));
         prompt.open();
+        assert_eq!(sender.check_open(), Ok(()));
         sender.deliver(packet()).unwrap();
+        assert_eq!(sender.check_open(), Err(TurnError::OutOfTurn));
         assert_eq!(sender.deliver(packet()), Err(TurnError::OutOfTurn));
         assert!(receiver.next().await.is_some());
         assert!(receiver.next().await.is_none());
@@ -206,6 +220,7 @@ mod tests {
         let prompt = receiver.prepare();
         drop(receiver);
         prompt.open();
+        assert_eq!(sender.check_open(), Err(TurnError::SessionEnded));
         assert_eq!(sender.deliver(packet()), Err(TurnError::SessionEnded));
     }
 

@@ -56,6 +56,8 @@ The KubeSONiC raw TCP proxy uses unobfuscated TACACS+ on the local hop. The depl
 
 Use the [raw proxy contracts](proxy-contracts.md) to trace framing, conversation identity, admission, and cleanup. Check where each path applies [conversation validation](contracts.md#ctr-004-conversations-preserve-order-and-identity) and which failure paths change an operation's route or close a shared connection.
 
+The raw proxy intentionally does not enforce ASCII, UTF-8, or AV-pair content rules on variable-length fields. Deployed clients and servers can exchange non-RFC content, and rejecting that content at an intermediate proxy can interrupt authentication, command authorization, or accounting. Policing peer content is outside this proxy's responsibility. Reviews should preserve this interoperability decision while checking exact lengths and counts, fixed protocol fields, session identity, turn-taking, admission, and resource limits. Typed operations still validate content they interpret. Logs and diagnostic consumers must not treat opaque bytes as safe text or expose credentials.
+
 Use the [accounting retry contract](contracts.md#ctr-009-an-uncertain-accounting-outcome-stops-proxy-retry) to distinguish an uncertain delivery from an explicit server response. If the deployed audit dispatcher lists more than one destination, it can send a new request for the same record after a missing reply or error. Confirm the configured destinations and the upstream handling of duplicate records. The proxy's retry behavior does not establish at-most-once delivery across client submissions.
 
 ### Upstream transport and credential use

@@ -1,4 +1,9 @@
 //! Raw proxy body framing without interpreting variable-length field contents.
+//!
+//! Do not decode these payloads as ASCII, UTF-8, or AV pairs. Content checks
+//! introduce an operational failure point between peers that already exchange
+//! non-RFC bytes. Read bounded slices and verify exact framing instead; typed
+//! codecs remain responsible for content they interpret.
 
 use anyhow::Context;
 use num_enum::TryFromPrimitive;

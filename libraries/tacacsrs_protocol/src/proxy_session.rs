@@ -4,6 +4,12 @@
 //! packets, and upstream replies directly over borrowed packet byte
 //! slices without allocating intermediate strings or buffers. Variable-length
 //! field contents remain opaque and are forwarded without text or AV-pair checks.
+//!
+//! This is an intentional interoperability boundary: deployed peers can exchange
+//! non-RFC text. Enforcing ASCII or UTF-8 here can reject working authentication,
+//! authorization, or accounting flows. The proxy does not police that content.
+//! Keep framing, fixed fields, resource limits, and conversation checks strict;
+//! typed operations that interpret payloads retain their own content validation.
 
 use anyhow::{Context, bail, ensure};
 

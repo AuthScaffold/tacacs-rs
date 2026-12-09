@@ -280,11 +280,13 @@ Statistics queries do not connect upstream, claim recovery admission, renew back
 | `connection-aborts` | Forced closure, transport error, or failed/cancelled setup after TCP connects |
 | `messages-sent` | One fully written TACACS+ packet; queued or partial writes do not count |
 | `messages-received` | One complete, decoded packet frame; truncated or invalid frames do not count |
-| `errors-received` | A valid protocol `ERROR` reply, not an ordinary denial |
+| `errors-received` | A framing-valid wire `ERROR` reply, not an ordinary denial; a typed caller can still reject its content |
 | `sessions` | A validated terminal response, once per client session; abandoned or incomplete conversations do not count |
 | `cert-errors` | Establishment failures identified by local certificate or revocation verification |
 
 Single-connect negotiation and configured preflight traffic are included. IPC and proxy operations share the same per-endpoint counters. Counters wrap at 64 bits and are never reset in place. A new epoch marks a counter-lifetime discontinuity, not an ordinary counter wrap. Atomic replacement prevents partial reports but does not make filesystem I/O hard-cancellable. Temporary cleanup is best effort if underlying I/O outlives cancellation.
+
+Wire counters describe received messages; operation outcome counters describe replies accepted by the relevant caller. A typed operation that rejects a framing-valid `ERROR` for invalid text therefore increments `errors-received` and its operation's `invalid-replies`, not its operation's `errors`. Raw proxy outcomes use the validated status without decoding opaque fields, so non-ASCII diagnostics cannot suppress an outcome or prevent a successful reply from clearing `consecutive-failures`.
 
 ### Debugging
 
@@ -681,7 +683,7 @@ The agent validates framing, fixed protocol fields, and conversation state in bo
 
 ### Framing and header checks
 
-Every packet must have a complete 12-byte header and a body of the declared length. Before reading or decoding a downstream body, the proxy checks that the request sequence number is odd and that the header meets the [downstream obfuscation policy](#raw-tacacs-proxy). If either check fails or the frame is unreadable, the proxy closes that client connection without sending a reply. If an otherwise acceptable header declares a body above `max-packet-body-length`, the proxy returns a local `ERROR` when sequence space allows, then closes the connection without allocating or reading that body. The connection closes even in single-connect mode because unread bytes would prevent further framing. On an upstream connection, a malformed frame or mismatched reply header counts as a `malformed-disconnect` and a transport failure.
+Every packet must have a complete 12-byte header and a body of the declared length. Before reading or decoding a downstream body, the proxy checks that the request sequence number is odd and that the header meets the [downstream obfuscation policy](#raw-tacacs-proxy). If either check fails or the frame is unreadable, the proxy closes that client connection without sending a reply. If an otherwise acceptable header declares a body above `max-packet-body-length`, the proxy checks the dedicated connection's session identity and any existing client turn before returning a local `ERROR` when sequence space allows. An out-of-turn or foreign-session header closes the connection without an additional reply. The proxy then closes an oversized connection without allocating or reading that body, even in single-connect mode, because unread bytes would prevent further framing. On an upstream connection, a malformed frame or mismatched reply header counts as a `malformed-disconnect` and a transport failure.
 
 After the frame is complete, the agent checks the header against the conversation. A client request must use major version 1. The first request of a session must use sequence number 1, and a later authentication `CONTINUE` must use the next odd sequence number. A server reply must keep the session ID, packet type, and major and minor versions of the request, and it must use the next even sequence number. The minor version that each message type requires is in the tables that follow.
 

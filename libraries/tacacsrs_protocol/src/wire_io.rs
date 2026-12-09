@@ -1,6 +1,8 @@
 //! Zero-copy slice cursor and exact framing helpers for TACACS+ packet bodies.
 
 pub(crate) fn validate_printable_ascii(bytes: &[u8], field: &str) -> anyhow::Result<()> {
+    // Typed codecs use this rule. Raw proxy framing deliberately bypasses it:
+    // policing peer text can break otherwise working legacy AAA exchanges.
     anyhow::ensure!(
         bytes
             .iter()

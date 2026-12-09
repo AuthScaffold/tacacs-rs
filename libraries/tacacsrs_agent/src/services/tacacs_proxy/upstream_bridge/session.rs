@@ -292,6 +292,8 @@ where
             attempt_index + 1,
         );
         self.state.reset_for_first_packet_retry();
+        // Use the framing-validated flags, not a strict typed body decoder:
+        // WATCHDOG telemetry must not impose text validation on opaque proxy data.
         if self.state.is_accounting_watchdog() {
             self.provider.exclude_operation_health(self.routing);
         }

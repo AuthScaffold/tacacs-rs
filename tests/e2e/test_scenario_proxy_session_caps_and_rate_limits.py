@@ -31,9 +31,9 @@ Scenarios in this module
    500 ms intervals (elapsed time at least ``0.9 s``), while authorization
    traffic uses its own independent token bucket without delay.
 3. ``test_packet_body_length_limit_isolates_offending_connection``: With
-   ``max-packet-body-length = 4096``, sending an 8 KiB frame closes only that
-   offending client socket while a separate open single-connect client continues
-   serving requests normally.
+   ``max-packet-body-length = 4096``, sending an 8 KiB frame receives a local
+   accounting ERROR and closes only that offending client socket while a
+   separate open single-connect client continues serving requests normally.
 4. ``test_live_runtime_policy_reload_updates_open_single_connect_stream``:
    Atomically updating the watched ``--runtime-policy`` file advances
    ``revisions.applied-policy`` in ``tacacsrs-agent-health details`` and raises
@@ -360,7 +360,7 @@ def test_packet_body_length_limit_isolates_offending_connection(
     binaries: Path,
     process_manager: ProcessManager,
 ) -> None:
-    """Closes a client connection that exceeds max-packet-body-length without affecting other clients."""
+    """Returns ERROR and closes an oversized client without affecting other clients."""
     with running_policy_scenario(
         tmp_path,
         socket_dir,
@@ -374,18 +374,22 @@ def test_packet_body_length_limit_isolates_offending_connection(
         },
     ) as harness, harness.open_single_connect_client() as healthy_sock:
         with socket.create_connection(("127.0.0.1", harness.proxy_port), timeout=10.0) as oversized:
+            send_packet(
+                oversized,
+                tacacs_type=TAC_PLUS_ACCT,
+                seq_no=1,
+                session_id=0x6001,
+                body=b"x" * 8192,
+                secret=PROXY_SECRET,
+                single_connect=True,
+            )
+            oversized_reply = read_packet(oversized, secret=PROXY_SECRET)
+            assert oversized_reply.session_id == 0x6001
+            assert oversized_reply.seq_no == 2
+            assert decode_acct_status(oversized_reply)[0] == ACCT_STATUS_ERROR
             try:
-                send_packet(
-                    oversized,
-                    tacacs_type=TAC_PLUS_ACCT,
-                    seq_no=1,
-                    session_id=0x6001,
-                    body=b"x" * 8192,
-                    secret=PROXY_SECRET,
-                    single_connect=True,
-                )
-                oversized_eof = oversized.recv(16)
-            except OSError:
+                oversized_eof = oversized.recv(1)
+            except ConnectionResetError:
                 oversized_eof = b""
             assert oversized_eof == b"", "Oversized frame must close the offending client connection"
 

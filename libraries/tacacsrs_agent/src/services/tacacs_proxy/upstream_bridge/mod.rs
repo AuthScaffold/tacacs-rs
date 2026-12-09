@@ -49,6 +49,19 @@ enum DownstreamConnectionMode {
     SingleConnect,
 }
 
+impl DownstreamConnectionMode {
+    fn validate_session_id(self, session_id: u32) -> Result<(), ProxyConnectionError> {
+        if let Self::Dedicated(expected_id) = self {
+            if session_id != expected_id {
+                return Err(ProxyConnectionError::Downstream(anyhow::anyhow!(
+                    "TACACS+ proxy connection used session ID {session_id:#x} after it started session {expected_id:#x}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Maps raw TACACS+ proxy streams to managed server sessions.
 pub(super) struct UpstreamBridge<
     Connector: EndpointConnector = crate::upstream::NetworkUpstreamConnector,
@@ -195,6 +208,19 @@ where
                             Err(error) => break Err(ProxyConnectionError::Downstream(error)),
                         };
                         log::warn!("Rejected a local proxy request before reading its body: {oversized}");
+                        let session_id = oversized.header.session_id;
+                        if let Err(error) = mode.validate_session_id(session_id) {
+                            break Err(error);
+                        }
+                        // Size rejection cannot bypass session ownership or
+                        // generate a second reply while a client turn is closed.
+                        if let Some(turn) = session_turns.get(&session_id) {
+                            if let Err(error) = turn.check_open() {
+                                break Err(ProxyConnectionError::Downstream(anyhow::anyhow!(
+                                    "Downstream TACACS+ session {session_id:#x} {error}"
+                                )));
+                            }
+                        }
                         let flags = oversized.header.flags;
                         let obfuscation = if flags.contains(
                             tacacsrs_protocol::enumerations::TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
@@ -230,6 +256,9 @@ where
                     reply_obfuscation: received.reply_obfuscation,
                 };
 
+                if let Err(error) = mode.validate_session_id(session_id) {
+                    break Err(error);
+                }
                 match mode {
                     DownstreamConnectionMode::Negotiating => {
                         mode = if packet.advertise_single_connect {
@@ -237,11 +266,6 @@ where
                         } else {
                             DownstreamConnectionMode::Dedicated(session_id)
                         };
-                    }
-                    DownstreamConnectionMode::Dedicated(expected_id) if session_id != expected_id => {
-                        break Err(ProxyConnectionError::Downstream(anyhow::anyhow!(
-                            "TACACS+ proxy connection used session ID {session_id:#x} after it started session {expected_id:#x}"
-                        )));
                     }
                     DownstreamConnectionMode::Dedicated(_) | DownstreamConnectionMode::SingleConnect => {}
                 }
@@ -2378,6 +2402,150 @@ mod tests {
                     .unwrap();
                 assert_eq!(client_stream.read(&mut [0]).await.unwrap(), 0);
                 assert_eq!(provider.opened(), 0, "oversize frames must never try an upstream");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_headers_respect_prompt_session_ownership_and_expiry() {
+        for (single_connect, foreign_session, expired) in [
+            (false, true, false),
+            (false, false, false),
+            (true, false, false),
+            (true, false, true),
+        ] {
+            let completing = Arc::new(tokio::sync::Notify::new());
+            let mut session = FakeProxySession::new(
+                100,
+                vec![test_packet(
+                    TacacsType::TacPlusAuthentication,
+                    100,
+                    authentication_reply_body(
+                        TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass,
+                    ),
+                )],
+            )
+            .with_stalled_complete();
+            session.completing = Some(Arc::clone(&completing));
+            let received = session.received_packets_handle();
+            let provider = Arc::new(FakeConversationProvider::ordered(vec![session]));
+            provider
+                .max_packet_body_length
+                .store(1024, Ordering::Release);
+            let (mut peer, stream) = tokio::io::duplex(4096);
+            let proxy = tokio::spawn(proxy_multiplexed_connection(
+                stream,
+                Duration::from_secs(180),
+                None,
+                Arc::clone(&provider),
+            ));
+            let mut flags = TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG;
+            flags.set(TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG, single_connect);
+            write_packet(
+                &mut peer,
+                &test_packet_with_sequence(
+                    TacacsType::TacPlusAuthentication,
+                    1,
+                    1,
+                    flags,
+                    b"start".to_vec(),
+                ),
+            )
+            .await;
+            let prompt = read_packet(&mut peer).await;
+            assert_eq!(
+                AuthenticationReply::status_from_packet(&prompt),
+                Some(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass as u8),
+            );
+            if expired {
+                tokio::time::advance(Duration::from_secs(120)).await;
+                completing.notified().await;
+            }
+            let mut header = prompt.header().clone();
+            header.seq_no = 3;
+            header.length = 1025;
+            if foreign_session {
+                header.session_id = 2;
+                header
+                    .flags
+                    .insert(TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG);
+            }
+            peer.write_all(&header.to_bytes()).await.unwrap();
+            let should_reply = !foreign_session && !expired;
+            if should_reply {
+                let error = read_packet(&mut peer).await;
+                assert_eq!(error.header().session_id, 1);
+                assert_eq!(error.header().seq_no, 4);
+                assert!(tacacsrs_protocol::proxy_session::is_validated_error_reply(&error).unwrap());
+            }
+            let result = tokio::time::timeout(Duration::from_secs(1), proxy)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.is_ok(), should_reply);
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0, "no additional reply is allowed");
+            assert_eq!(provider.opened(), 1);
+            assert_eq!(received.lock().await.len(), 1, "oversize packets must not reach upstream");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_out_of_turn_headers_never_queue_an_extra_reply() {
+        for single_connect in [false, true] {
+            for terminal_sent in [false, true] {
+                let completing = Arc::new(tokio::sync::Notify::new());
+                let replies = if terminal_sent {
+                    vec![test_packet(
+                        TacacsType::TacPlusAccounting,
+                        100,
+                        accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusSuccess),
+                    )]
+                } else {
+                    Vec::new()
+                };
+                let mut session = FakeProxySession::new(100, replies)
+                    .with_stall_after_replies()
+                    .with_stalled_complete();
+                session.completing = Some(Arc::clone(&completing));
+                let provider = Arc::new(FakeConversationProvider::ordered(vec![session]));
+                provider
+                    .max_packet_body_length
+                    .store(1024, Ordering::Release);
+                let (mut peer, stream) = tokio::io::duplex(4096);
+                let proxy = tokio::spawn(proxy_multiplexed_connection(
+                    stream,
+                    Duration::from_secs(60),
+                    None,
+                    Arc::clone(&provider),
+                ));
+                let mut flags = TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG;
+                flags.set(TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG, single_connect);
+                let request = test_packet_with_sequence(
+                    TacacsType::TacPlusAccounting,
+                    1,
+                    1,
+                    flags,
+                    b"acct".to_vec(),
+                );
+                write_packet(&mut peer, &request).await;
+                if terminal_sent {
+                    let reply = read_packet(&mut peer).await;
+                    assert_eq!(
+                        AccountingReply::status_from_packet(&reply),
+                        Some(TacacsAccountingStatus::TacPlusAcctStatusSuccess as u8),
+                    );
+                    completing.notified().await;
+                }
+                let mut header = request.header().clone();
+                header.length = 1025;
+                peer.write_all(&header.to_bytes()).await.unwrap();
+                let result = tokio::time::timeout(Duration::from_secs(1), proxy)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(result, Err(ProxyConnectionError::Downstream(_))));
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0, "no duplicate sequence-2 reply");
+                assert!(provider.opened() <= 1);
             }
         }
     }
