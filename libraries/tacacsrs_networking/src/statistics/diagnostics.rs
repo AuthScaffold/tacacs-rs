@@ -8,6 +8,9 @@ use std::time::SystemTime;
 use tacacsrs_protocol::enumerations::{
     TacacsType, TacacsAuthenticationStatus, TacacsAuthorizationStatus, TacacsAccountingStatus,
 };
+use tacacsrs_protocol::accounting::reply::AccountingReply;
+use tacacsrs_protocol::authentication::reply::AuthenticationReply;
+use tacacsrs_protocol::authorization::reply::AuthorizationReply;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
 use super::ServerCounters;
@@ -362,30 +365,30 @@ impl ServerCounters {
     }
 
     pub(crate) fn terminal_reply(&self, packet: &Packet) {
+        // The caller validated the reply. Read only its status: strict typed
+        // decoding here would silently drop outcomes for intentionally opaque
+        // proxy text, making telemetry disagree with the forwarded decision.
         let result = match packet.header().tacacs_type {
-            TacacsType::TacPlusAuthentication => crate::statistics::authentication_outcome(packet),
-            TacacsType::TacPlusAuthorisation => {
-                tacacsrs_protocol::authorization::reply::AuthorizationReply::from_bytes(
-                    packet.body(),
-                )
-                .ok()
-                .map(|reply| {
+            TacacsType::TacPlusAuthentication => AuthenticationReply::status_from_packet(packet)
+                .map(|status| {
                     (
-                        matches!(
-                            reply.status,
-                            TacacsAuthorizationStatus::TacPlusPassAdd
-                                | TacacsAuthorizationStatus::TacPlusPassRepl
-                        ),
-                        reply.status == TacacsAuthorizationStatus::TacPlusFail,
+                        status == TacacsAuthenticationStatus::TacPlusAuthenStatusPass as u8,
+                        status == TacacsAuthenticationStatus::TacPlusAuthenStatusFail as u8,
+                    )
+                }),
+            TacacsType::TacPlusAuthorisation => {
+                AuthorizationReply::status_from_packet(packet).map(|status| {
+                    (
+                        status == TacacsAuthorizationStatus::TacPlusPassAdd as u8
+                            || status == TacacsAuthorizationStatus::TacPlusPassRepl as u8,
+                        status == TacacsAuthorizationStatus::TacPlusFail as u8,
                     )
                 })
             }
             TacacsType::TacPlusAccounting => {
-                tacacsrs_protocol::accounting::reply::AccountingReply::from_bytes(packet.body())
-                    .ok()
-                    .map(|reply| {
-                        (reply.status == TacacsAccountingStatus::TacPlusAcctStatusSuccess, false)
-                    })
+                AccountingReply::status_from_packet(packet).map(|status| {
+                    (status == TacacsAccountingStatus::TacPlusAcctStatusSuccess as u8, false)
+                })
             }
         };
         let Some((passed, denied)) = result else {
@@ -585,17 +588,6 @@ impl Drop for ReplyWait {
     }
 }
 
-pub(super) fn authentication_outcome(packet: &Packet) -> Option<(bool, bool)> {
-    tacacsrs_protocol::authentication::reply::AuthenticationReply::from_bytes(packet.body())
-        .ok()
-        .map(|reply| {
-            (
-                reply.status == TacacsAuthenticationStatus::TacPlusAuthenStatusPass,
-                reply.status == TacacsAuthenticationStatus::TacPlusAuthenStatusFail,
-            )
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,6 +654,91 @@ mod tests {
         outcomes.reply(true, false);
         assert_eq!(outcomes.consecutive_failures, 0);
         assert_eq!((outcomes.passed, outcomes.denied, outcomes.errors), (1, 1, 1));
+    }
+
+    #[test]
+    fn opaque_terminal_replies_count_outcomes_and_clear_failure_streaks() {
+        use tacacsrs_protocol::enumerations::{TacacsFlags, TacacsMajorVersion, TacacsMinorVersion};
+        use tacacsrs_protocol::header::Header;
+
+        for (kind, error, denial, passes) in [
+            (
+                TacacsType::TacPlusAuthentication,
+                TacacsAuthenticationStatus::TacPlusAuthenStatusError as u8,
+                TacacsAuthenticationStatus::TacPlusAuthenStatusFail as u8,
+                &[TacacsAuthenticationStatus::TacPlusAuthenStatusPass as u8][..],
+            ),
+            (
+                TacacsType::TacPlusAuthorisation,
+                TacacsAuthorizationStatus::TacPlusError as u8,
+                TacacsAuthorizationStatus::TacPlusFail as u8,
+                &[
+                    TacacsAuthorizationStatus::TacPlusPassAdd as u8,
+                    TacacsAuthorizationStatus::TacPlusPassRepl as u8,
+                ][..],
+            ),
+            (
+                TacacsType::TacPlusAccounting,
+                TacacsAccountingStatus::TacPlusAcctStatusError as u8,
+                TacacsAccountingStatus::TacPlusAcctStatusFollow as u8,
+                &[TacacsAccountingStatus::TacPlusAcctStatusSuccess as u8][..],
+            ),
+        ] {
+            let counters = ServerCounters::default();
+            let snapshot = || {
+                let diagnostics = counters.snapshot().diagnostics;
+                match kind {
+                    TacacsType::TacPlusAuthentication => diagnostics.authentication,
+                    TacacsType::TacPlusAuthorisation => diagnostics.authorization,
+                    TacacsType::TacPlusAccounting => diagnostics.accounting,
+                }
+            };
+            for status in [error, denial].into_iter().chain(passes.iter().copied()) {
+                let mut body = match kind {
+                    TacacsType::TacPlusAuthentication => vec![status, 0, 0, 3, 0, 3],
+                    TacacsType::TacPlusAuthorisation => vec![status, 2, 0, 3, 0, 3, 0, 3],
+                    TacacsType::TacPlusAccounting => vec![0, 3, 0, 3, status],
+                };
+                body.extend_from_slice(b"\xff\r\0\xc3\xa9\n");
+                if kind == TacacsType::TacPlusAuthorisation {
+                    body.extend_from_slice(b"\xff\r\0");
+                }
+                let packet = Packet::new(
+                    Header {
+                        major_version: TacacsMajorVersion::TacacsPlusMajor1,
+                        minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                        tacacs_type: kind,
+                        seq_no: 2,
+                        flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                        session_id: 1,
+                        length: u32::try_from(body.len()).unwrap(),
+                    },
+                    body,
+                )
+                .unwrap();
+                assert!(crate::statistics::reply_classification(&packet)
+                    .unwrap()
+                    .is_terminal());
+                counters.terminal_reply(&packet);
+                if status == denial {
+                    assert_eq!(snapshot().consecutive_failures, 2);
+                }
+            }
+            let stats = snapshot();
+            let is_accounting = kind == TacacsType::TacPlusAccounting;
+            assert_eq!(stats.passed, passes.len() as u64);
+            assert_eq!(stats.denied, u64::from(!is_accounting));
+            assert_eq!(
+                stats.errors,
+                if is_accounting {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert_eq!(stats.consecutive_failures, 0);
+            assert_eq!(stats.invalid_replies, 0);
+        }
     }
 
     #[test]

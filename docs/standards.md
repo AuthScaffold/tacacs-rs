@@ -20,6 +20,8 @@ Support for each part of the protocol is as follows:
 
 The project deviates from RFC 8907 in how it reacts to an `ERROR` status on a single-connect connection. RFC 8907 Section 4.4 tells a client to stop using a single-connect connection after an error. The agent applies this rule to the operation type that received the error, and it keeps the connection open for the other operation types. The [failover strategies](agent.md#failover-strategies) section explains this choice. The agent also cannot distinguish an `ERROR` that RFC 8907 Section 3.6 defines for an unsupported option from other `ERROR` replies.
 
+The raw proxy preserves variable-length field contents without enforcing the RFC's text-encoding or AV-pair syntax rules. It accepts empty argument entries and arbitrary string bytes for interoperability, while retaining framing, fixed protocol-field, and conversation checks. Typed message codecs and operations continue to validate printable US-ASCII and argument syntax. The proxy does not repair malformed lengths or add encoding support to either peer. See [message validation](agent.md#message-validation).
+
 ## TACACS+ over TLS 1.3 (RFC 9887)
 
 RFC 9887 runs TACACS+ inside TLS 1.3 and replaces body obfuscation with TLS. The transport uses OpenSSL and accepts TLS 1.3 only. If an input adapter omits a port, TLS servers use port 300 from RFC 9887 and plain TCP servers use port 49. TLS connections send packets with the unencrypted flag. Strict validation rejects a server that combines TLS with a shared secret unless you set the `allow-tls-with-shared-secret` relaxation.

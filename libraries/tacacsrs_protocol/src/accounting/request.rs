@@ -34,26 +34,28 @@ impl<'a> AccountingRequestWire<'a> {
     }
 
     pub(crate) fn validate_semantics(&self) -> Result<()> {
-        ensure!(
-            !self.flags.is_empty(),
-            "TACACS+ accounting request requires at least one record flag"
-        );
-        ensure!(
-            !(self.flags.contains(TacacsAccountingFlags::START)
-                && self.flags.contains(TacacsAccountingFlags::STOP)),
-            "TACACS+ accounting START and STOP flags are mutually exclusive"
-        );
-        ensure!(
-            !(self.flags.contains(TacacsAccountingFlags::STOP)
-                && self.flags.contains(TacacsAccountingFlags::WATCHDOG)),
-            "TACACS+ accounting STOP and WATCHDOG flags are mutually exclusive"
-        );
+        validate_record_flags(self.flags)?;
         for argument in self.args() {
             AuthorizationArg::validate_wire(argument)
                 .context("invalid TACACS+ accounting argument")?;
         }
         Ok(())
     }
+}
+
+pub(crate) fn validate_record_flags(flags: TacacsAccountingFlags) -> Result<()> {
+    ensure!(!flags.is_empty(), "TACACS+ accounting request requires at least one record flag");
+    ensure!(
+        !(flags.contains(TacacsAccountingFlags::START)
+            && flags.contains(TacacsAccountingFlags::STOP)),
+        "TACACS+ accounting START and STOP flags are mutually exclusive"
+    );
+    ensure!(
+        !(flags.contains(TacacsAccountingFlags::STOP)
+            && flags.contains(TacacsAccountingFlags::WATCHDOG)),
+        "TACACS+ accounting STOP and WATCHDOG flags are mutually exclusive"
+    );
+    Ok(())
 }
 
 // 1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8

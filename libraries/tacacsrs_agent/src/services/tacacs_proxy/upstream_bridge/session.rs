@@ -292,26 +292,10 @@ where
             attempt_index + 1,
         );
         self.state.reset_for_first_packet_retry();
-        if self.operation == OperationKind::Accounting {
-            if let Some(packet) = &self.request {
-                match tacacsrs_protocol::accounting::request::AccountingRequest::validate_wire(
-                    packet.body(),
-                ) {
-                    Ok(record)
-                        if record.flags.contains(
-                            tacacsrs_protocol::enumerations::TacacsAccountingFlags::WATCHDOG,
-                        ) =>
-                    {
-                        self.provider.exclude_operation_health(self.routing);
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        return Attempt::Aborted(
-                            error.context("Invalid accounting request before upstream selection"),
-                        )
-                    }
-                }
-            }
+        // Use the framing-validated flags, not a strict typed body decoder:
+        // WATCHDOG telemetry must not impose text validation on opaque proxy data.
+        if self.state.is_accounting_watchdog() {
+            self.provider.exclude_operation_health(self.routing);
         }
         let caller_deadline = self.initial_turn.deadline();
         let server_budget = ExecutionBudget::new(self.request_timeout, None);

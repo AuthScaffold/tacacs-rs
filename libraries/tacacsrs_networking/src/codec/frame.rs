@@ -51,6 +51,30 @@ pub struct DecodedFrame {
     pub wire_obfuscation: WireObfuscation,
 }
 
+/// A parsed header whose body exceeds the frame allocation limit.
+///
+/// The body has not been read. A caller may use the header to return a local
+/// error, but must then close the connection because its frame remains unread.
+#[derive(Debug)]
+pub struct FrameBodyLengthExceeded {
+    /// Header of the rejected frame.
+    pub header: Header,
+    /// Maximum permitted body length in bytes.
+    pub maximum: u32,
+}
+
+impl std::fmt::Display for FrameBodyLengthExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "TACACS+ packet for session {:#x} declares body length {}, which exceeds the configured maximum of {}",
+            self.header.session_id, self.header.length, self.maximum,
+        )
+    }
+}
+
+impl std::error::Error for FrameBodyLengthExceeded {}
+
 /// Fallible body buffer allocation that never panics on large frames or OOM.
 ///
 /// # Errors
@@ -159,16 +183,15 @@ impl FrameDecoder {
             if self.client_requests_only && header.seq_no.is_multiple_of(2) {
                 bail!("A downstream TACACS+ request must use an odd sequence number");
             }
+            Self::validate_flags(&self.policy, header.flags)?;
             let max_bytes = max_body_length().get();
             if header.length > max_bytes {
-                bail!(
-                    "TACACS+ packet for session {:#x} declares body length {}, which exceeds the configured maximum of {}",
-                    header.session_id,
-                    header.length,
-                    max_bytes,
-                );
+                return Err(FrameBodyLengthExceeded {
+                    header,
+                    maximum: max_bytes,
+                }
+                .into());
             }
-            Self::validate_flags(&self.policy, header.flags)?;
             let body_length = usize::try_from(header.length)
                 .context("TACACS+ packet body length exceeds platform usize")?;
             self.body =
