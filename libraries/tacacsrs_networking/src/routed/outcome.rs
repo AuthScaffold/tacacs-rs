@@ -1,6 +1,8 @@
 //! Generation-fenced routing outcomes and preference commits.
 //!
-//! Failure transitions hold endpoint state before checking the transport origin.
+//! Failure transitions pin publication, then hold endpoint state before checking the
+//! transport origin. They advance the captured routes and, for a retained endpoint,
+//! any affected published route that still prefers it.
 //! Preference commits pin the current catalog, lock origin trackers in address
 //! order, then lock route and request state. They use atomic generation fences
 //! rather than acquiring endpoint state under those locks, which would invert
@@ -8,26 +10,296 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::{EndpointConnector, OperationKind, RoutedClient};
-use super::endpoint::{AcquireFailure, AcquireFailureKind, EndpointState};
-use super::request::AttemptState;
+use crate::transport_observation::SetupTimeout;
+use crate::{RequestDeadline, TransportOrigin};
 
-pub(super) struct FailureReport {
-    pub(super) generation: u64,
-    pub(super) kind: FailureKind,
-    pub(super) revision: u64,
-    pub(super) fence: FailureFence,
+use super::{EndpointAttempt, EndpointConnector, OperationKind, RoutedClient};
+use super::catalog::Catalog;
+use super::circuit::{RecoveryPermit, ReleasedRecoveryPermit};
+use super::endpoint::{AcquireFailure, AcquireFailureKind, CachedConnection, EndpointState};
+use super::request::{AttemptState, RejectedEndpoint};
+
+/// A validated outcome reported by an upstream exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    /// An authentication challenge; the exchange is still in progress.
+    Challenge,
+    /// A terminal non-`ERROR` reply, including a denial.
+    Completed,
+    /// A validated request-level `ERROR`.
+    ServerError,
+    /// Operation-level validation failed without proving a transport fault.
+    OperationFailure,
 }
 
-pub(super) enum FailureFence {
+pub(super) enum ObservedOutcome {
+    Reply(AttemptOutcome),
+    TransportFailure,
+    ServerDeadline(RequestDeadline),
+}
+
+pub(super) struct OutcomeReporter<Connector: EndpointConnector> {
+    pub(super) client: RoutedClient<Connector>,
+    pub(super) index: usize,
+    operation: OperationKind,
+    generation: u64,
+    pub(super) attempt: Arc<Connector::Attempt>,
+    request: Arc<Mutex<AttemptState>>,
+    state: Mutex<Option<ReportState>>,
+}
+
+struct ReportState {
+    revision: u64,
+    recovery: RecoveryState,
+}
+
+enum RecoveryState {
+    None,
+    Active(RecoveryPermit),
+    Released(ReleasedRecoveryPermit),
+}
+
+impl ReportState {
+    fn release_trial(&mut self) {
+        self.recovery = match std::mem::replace(&mut self.recovery, RecoveryState::None) {
+            RecoveryState::Active(permit) => {
+                permit.release().map_or(RecoveryState::None, |released| {
+                    self.revision = released.revision();
+                    RecoveryState::Released(released)
+                })
+            }
+            existing => existing,
+        };
+    }
+
+    fn fail_trial(&self, origin: &TransportOrigin) {
+        let _ = origin.with_current(|| match &self.recovery {
+            RecoveryState::None => {}
+            RecoveryState::Active(permit) => permit.fail(),
+            RecoveryState::Released(permit) => permit.fail(),
+        });
+    }
+}
+
+impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
+    pub(super) fn new(
+        client: RoutedClient<Connector>,
+        index: usize,
+        operation: OperationKind,
+        cached: &CachedConnection<Connector::Connection>,
+        request: Arc<Mutex<AttemptState>>,
+        revision: u64,
+        recovery: Option<RecoveryPermit>,
+    ) -> Self {
+        Self {
+            attempt: client.connector.start_attempt(&cached.connection),
+            client,
+            index,
+            operation,
+            generation: cached.generation,
+            request,
+            state: Mutex::new(Some(ReportState {
+                revision,
+                recovery: recovery.map_or(RecoveryState::None, RecoveryState::Active),
+            })),
+        }
+    }
+
+    pub(super) fn setup_failed(&self) -> bool {
+        self.attempt
+            .observed_transport()
+            .is_some_and(|observed| observed.origin.setup_failed())
+    }
+
+    pub(super) fn report(&self, outcome: ObservedOutcome) {
+        if matches!(outcome, ObservedOutcome::Reply(AttemptOutcome::Challenge)) {
+            if let Some(state) = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+            {
+                state.release_trial();
+            }
+            return;
+        }
+
+        let Some(observed) = self.attempt.observed_transport() else {
+            log::debug!("Ignoring a routed outcome without an observed transport origin");
+            return;
+        };
+        let timeout = match outcome {
+            ObservedOutcome::ServerDeadline(deadline) => observed.origin.setup_timeout_at(deadline),
+            _ => None,
+        };
+        if matches!(timeout, Some(SetupTimeout::Ignored)) {
+            return;
+        }
+        let Some(mut state) = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+
+        let origin = &observed.origin;
+        match outcome {
+            ObservedOutcome::Reply(AttemptOutcome::Challenge) => unreachable!(),
+            ObservedOutcome::Reply(AttemptOutcome::Completed) => self.complete(state, origin),
+            ObservedOutcome::Reply(AttemptOutcome::ServerError) => {
+                state.fail_trial(origin);
+                self.request
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .rejected
+                    .push(RejectedEndpoint {
+                        index: self.index,
+                        generation: self.generation,
+                        revision: state.revision,
+                        origin: origin.clone(),
+                    });
+                self.client.note_operation_error(
+                    self.index,
+                    self.operation,
+                    self.generation,
+                    &self.request,
+                    origin,
+                );
+            }
+            ObservedOutcome::Reply(AttemptOutcome::OperationFailure) => {
+                self.fail(&state, origin, FailureKind::Operation);
+            }
+            ObservedOutcome::TransportFailure => self.fail(&state, origin, FailureKind::Transport),
+            ObservedOutcome::ServerDeadline(deadline) => {
+                let kind = match timeout {
+                    Some(SetupTimeout::Pending) => {
+                        state.release_trial();
+                        self.defer_server_timeout(origin, deadline, state.revision);
+                        return;
+                    }
+                    Some(SetupTimeout::Ignored) => return,
+                    Some(SetupTimeout::Transport) => FailureKind::Transport,
+                    None if observed.was_connecting_at(deadline) => FailureKind::Transport,
+                    Some(SetupTimeout::Operation) | None => FailureKind::Server,
+                };
+                self.fail(&state, origin, kind);
+            }
+        }
+    }
+
+    fn fail(&self, state: &ReportState, origin: &TransportOrigin, kind: FailureKind) {
+        self.client.apply_failure(
+            self.index,
+            self.operation,
+            FailureReport {
+                generation: self.generation,
+                kind,
+                revision: state.revision,
+                fence: FailureFence::Session(origin.clone()),
+            },
+            &self.request,
+        );
+        state.fail_trial(origin);
+    }
+
+    fn complete(&self, state: ReportState, origin: &TransportOrigin) {
+        let slot = &self.client.catalog.endpoints[self.index];
+        let circuit = &slot.operation(self.operation).circuit;
+        let operation_health = self
+            .request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .operation_health;
+        if !slot.record_completed(self.generation, self.operation, origin, operation_health) {
+            return;
+        }
+        self.client.complete_request(
+            self.index,
+            self.operation,
+            self.generation,
+            &self.request,
+            origin,
+            || match &state.recovery {
+                RecoveryState::None => (!circuit.is_open() && circuit.revision() == state.revision)
+                    .then_some(CompletedCircuit::Established),
+                RecoveryState::Active(permit) => {
+                    permit.succeed().then_some(CompletedCircuit::Recovered)
+                }
+                RecoveryState::Released(permit) => {
+                    permit.succeed().then_some(CompletedCircuit::Recovered)
+                }
+            },
+        );
+    }
+
+    fn defer_server_timeout(
+        &self,
+        origin: &TransportOrigin,
+        deadline: RequestDeadline,
+        revision: u64,
+    ) {
+        let request = Arc::downgrade(&self.request);
+        let snapshot = {
+            let request = self
+                .request
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Mutex::new(AttemptState {
+                route_revision: request.route_revision,
+                attempted: Vec::new(),
+                rejected: Vec::new(),
+                recovery_interval: request.recovery_interval,
+                operation_health: request.operation_health,
+            })
+        };
+        let target = self.client.downgrade_endpoint(self.index);
+        let captured_catalog = Arc::downgrade(&self.client.catalog);
+        let (operation, generation) = (self.operation, self.generation);
+        origin.defer_setup_timeout(deadline, move |origin| {
+            target.with_published_endpoint(|client, index| {
+                let request = if captured_catalog.ptr_eq(&Arc::downgrade(&client.catalog)) {
+                    request.upgrade()
+                } else {
+                    None
+                };
+                client.apply_published_failure(
+                    index,
+                    operation,
+                    FailureReport {
+                        generation,
+                        kind: FailureKind::SetupTimeout,
+                        revision,
+                        fence: FailureFence::Session(origin.clone()),
+                    },
+                    request.as_deref().unwrap_or(&snapshot),
+                );
+            });
+        });
+    }
+}
+
+struct FailureReport {
+    generation: u64,
+    kind: FailureKind,
+    revision: u64,
+    fence: FailureFence,
+}
+
+struct FailureEffect<Connection: ?Sized> {
+    detached: Option<Arc<Connection>>,
+}
+
+enum FailureFence {
     Establishment,
     Cached(crate::TransportOrigin),
-    Session(Option<crate::TransportOrigin>),
+    Session(TransportOrigin),
 }
 
 /// How an upstream failure affects routing.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FailureKind {
+enum FailureKind {
     /// An upstream exchange reached its genuine server deadline.
     Server,
     /// Another execution failure affects only the operation's route.
@@ -38,9 +310,39 @@ pub(super) enum FailureKind {
     Transport,
 }
 
-pub(super) enum CompletedCircuit {
+enum CompletedCircuit {
     Established,
     Recovered,
+}
+
+struct OutcomeRoutes<'a, Connector: EndpointConnector> {
+    captured: &'a Catalog<Connector>,
+    index: usize,
+    published: Option<(&'a Catalog<Connector>, usize)>,
+}
+
+impl<Connector: EndpointConnector> OutcomeRoutes<'_, Connector> {
+    fn advance(
+        &self,
+        affected: OperationKind,
+        originating: OperationKind,
+        request: &Mutex<AttemptState>,
+    ) {
+        if let Some((previous, next)) = self.captured.route(affected).advance_if_active(self.index)
+        {
+            if affected == originating {
+                let mut request = request
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if request.route_revision == previous {
+                    request.route_revision = next;
+                }
+            }
+        }
+        if let Some((catalog, index)) = self.published {
+            catalog.route(affected).advance_if_active(index);
+        }
+    }
 }
 
 impl<Connector: EndpointConnector> RoutedClient<Connector> {
@@ -52,7 +354,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         revision: u64,
         request: &Mutex<AttemptState>,
     ) {
-        if let Some(connection) = self.invalidate_failure(
+        self.apply_failure(
             index,
             operation,
             FailureReport {
@@ -65,7 +367,70 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 },
             },
             request,
-        ) {
+        );
+    }
+
+    fn with_outcome_routes<Output>(
+        &self,
+        index: usize,
+        apply: impl FnOnce(OutcomeRoutes<'_, Connector>) -> Output,
+    ) -> Output {
+        self.runtime.with_published_catalog(|published| {
+            let published = published
+                .as_ref()
+                .filter(|catalog| !Arc::ptr_eq(catalog, &self.catalog));
+            let published = published.and_then(|catalog| {
+                let slot = &self.catalog.endpoints[index];
+                catalog
+                    .endpoints
+                    .iter()
+                    .position(|current| Arc::ptr_eq(current, slot))
+                    .map(|index| (catalog.as_ref(), index))
+            });
+            apply(OutcomeRoutes {
+                captured: &self.catalog,
+                index,
+                published,
+            })
+        })
+    }
+
+    fn apply_failure(
+        &self,
+        index: usize,
+        operation: OperationKind,
+        failure: FailureReport,
+        request: &Mutex<AttemptState>,
+    ) {
+        let detached = self.with_outcome_routes(index, |routes| {
+            self.invalidate_failure(&routes, operation, failure, request)
+        });
+        self.finish_failure(index, detached);
+    }
+
+    fn apply_published_failure(
+        &self,
+        index: usize,
+        operation: OperationKind,
+        failure: FailureReport,
+        request: &Mutex<AttemptState>,
+    ) {
+        // Deferred settlement already holds the publication read guard.
+        let routes = OutcomeRoutes {
+            captured: &self.catalog,
+            index,
+            published: None,
+        };
+        let detached = self.invalidate_failure(&routes, operation, failure, request);
+        self.finish_failure(index, detached);
+    }
+
+    fn finish_failure(&self, index: usize, effect: Option<FailureEffect<Connector::Connection>>) {
+        let Some(effect) = effect else {
+            return;
+        };
+        self.retire_if_unused(index);
+        if let Some(connection) = effect.detached {
             self.catalog.endpoints[index]
                 .lifecycle
                 .retire_detached(connection);
@@ -80,20 +445,20 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     ///
     /// The circuit changes only if no other outcome changed it after
     /// `revision`, so a stale report cannot undo a newer recovery.
-    pub(super) fn invalidate_failure(
+    fn invalidate_failure(
         &self,
-        index: usize,
+        routes: &OutcomeRoutes<'_, Connector>,
         operation: OperationKind,
         failure: FailureReport,
         request: &Mutex<AttemptState>,
-    ) -> Option<Arc<Connector::Connection>> {
+    ) -> Option<FailureEffect<Connector::Connection>> {
         let FailureReport {
             generation: failed_generation,
             kind,
             revision,
             fence,
         } = failure;
-        let slot = &self.catalog.endpoints[index];
+        let slot = &self.catalog.endpoints[routes.index];
         let (interval, operation_health) = {
             let request = request
                 .lock()
@@ -138,7 +503,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         });
                     if all_failed {
                         self.detach_failed_generation(
-                            index,
+                            routes,
                             operation,
                             failed_generation,
                             request,
@@ -153,7 +518,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                             circuit.open_if_unchanged(revision)
                         };
                         if opened {
-                            self.advance_request_route(index, operation, request);
+                            routes.advance(operation, operation, request);
                         }
                         None
                     }
@@ -161,7 +526,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 FailureKind::Transport => {
                     state.health.transport_failure(failed_generation, interval);
                     self.detach_failed_generation(
-                        index,
+                        routes,
                         operation,
                         failed_generation,
                         request,
@@ -171,7 +536,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 }
             };
             match &fence {
-                FailureFence::Session(Some(origin)) => origin
+                FailureFence::Session(origin) => origin
                     .with_current(|| apply(&mut state, Some(origin)))
                     .flatten(),
                 FailureFence::Establishment if state.connection.is_none() => {
@@ -192,29 +557,22 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         }
                     })
                     .flatten(),
-                FailureFence::Session(None) => {
-                    log::debug!(
-                        "Ignoring an upstream failure without an observed transport origin"
-                    );
-                    None
-                }
                 FailureFence::Establishment => None,
             }
         };
-        self.retire_if_unused(index);
-        detached
+        Some(FailureEffect { detached })
     }
 
     fn detach_failed_generation(
         &self,
-        index: usize,
+        routes: &OutcomeRoutes<'_, Connector>,
         operation: OperationKind,
         generation: u64,
         request: &Mutex<AttemptState>,
         state: &mut EndpointState<Connector::Connection>,
         reason: super::ConnectionRetirementReason,
     ) -> Option<Arc<Connector::Connection>> {
-        let slot = &self.catalog.endpoints[index];
+        let slot = &self.catalog.endpoints[routes.index];
         if let Some(cached) = state.connection.as_ref() {
             self.connector.close(&cached.connection);
         }
@@ -223,17 +581,13 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             if slot.endpoint.supports(affected) {
                 let circuit = &slot.operation(affected).circuit;
                 circuit.open_if_unchanged(circuit.revision());
-                if affected == operation {
-                    self.advance_request_route(index, affected, request);
-                } else {
-                    let _advanced = self.catalog.route(affected).advance_if_active(index);
-                }
+                routes.advance(affected, operation, request);
             }
         }
         detached.map(|cached| cached.connection)
     }
 
-    pub(super) fn note_operation_error(
+    fn note_operation_error(
         &self,
         index: usize,
         operation: OperationKind,
@@ -251,15 +605,12 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             return;
         }
         let slot = &self.catalog.endpoints[index];
-        let detached = {
+        let detached = self.with_outcome_routes(index, |routes| {
             let mut state = slot.state();
-            let Some(_cached) = state
+            state
                 .connection
                 .as_ref()
-                .filter(|cached| cached.generation == generation)
-            else {
-                return;
-            };
+                .filter(|cached| cached.generation == generation)?;
             origin.with_current(|| {
             if !state.health.operation_failure(
                 generation,
@@ -274,7 +625,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             log::warn!("Retiring the connection to {} after recent failures across all supported operations",
                 slot.endpoint.prepared().address());
             self.detach_failed_generation(
-                index,
+                &routes,
                 operation,
                 generation,
                 request,
@@ -282,25 +633,9 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 super::ConnectionRetirementReason::AggregateFailure,
             )
             }).flatten()
-        };
+        });
         if let Some(connection) = detached {
             slot.lifecycle.retire_detached(connection);
-        }
-    }
-
-    fn advance_request_route(
-        &self,
-        index: usize,
-        operation: OperationKind,
-        request: &Mutex<AttemptState>,
-    ) {
-        if let Some((previous, next)) = self.catalog.route(operation).advance_if_active(index) {
-            let mut request = request
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if request.route_revision == previous {
-                request.route_revision = next;
-            }
         }
     }
 
@@ -308,7 +643,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     ///
     /// Recovery belongs to the retained endpoint, not to a catalog revision.
     /// Request-local rejections apply only to the route the request captured.
-    pub(super) fn complete_request(
+    fn complete_request(
         &self,
         index: usize,
         operation: OperationKind,

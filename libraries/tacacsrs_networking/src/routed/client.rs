@@ -20,7 +20,7 @@ use super::request::{AttemptState, RoutedRequest};
 pub struct RoutedClient<Connector: EndpointConnector = NativeConnector> {
     pub(super) catalog: Arc<Catalog<Connector>>,
     pub(super) connector: Arc<Connector>,
-    runtime: Arc<RoutingRuntime<Connector>>,
+    pub(super) runtime: Arc<RoutingRuntime<Connector>>,
     pub(super) idle_timeout: Arc<Mutex<Duration>>,
     #[cfg(test)]
     drop_checkpoint: Option<Arc<std::sync::Barrier>>,
@@ -47,6 +47,9 @@ impl<Connector: EndpointConnector> WeakRoutedEndpoint<Connector> {
             return;
         };
         runtime.with_published_catalog(|catalog| {
+            let Some(catalog) = catalog else {
+                return;
+            };
             let Some(index) = catalog
                 .endpoints
                 .iter()
@@ -2130,7 +2133,12 @@ mod tests {
             .await
             .unwrap();
         current.note_success().await;
-        current.observe_failure(deadline()).fail();
+        client
+            .bind(OperationKind::Authorization, HOLD)
+            .await
+            .unwrap()
+            .observe_failure(deadline())
+            .fail();
         tokio::time::advance(HOLD).await;
         let replacement = client
             .bind(OperationKind::Authorization, HOLD)
@@ -2170,7 +2178,7 @@ mod tests {
         for operation in OperationKind::ALL {
             let binding = client.bind(operation, HOLD).await.unwrap();
             binding.note_success().await;
-            old.push(binding);
+            old.push(client.bind(operation, HOLD).await.unwrap());
         }
         *client.connector.refused_host.lock().unwrap() = Some("127.0.0.1".to_owned());
         for binding in &old {
@@ -2209,11 +2217,15 @@ mod tests {
             .await
             .unwrap();
         first.note_success().await;
-        first
+        let failing = client
+            .bind(operation, Duration::from_secs(30))
+            .await
+            .unwrap();
+        failing
             .observe_failure(crate::RequestDeadline::after(Duration::from_secs(60)).unwrap())
             .fail();
         // The proxy also reports the same attempt as failed. The first report wins.
-        first.note_operation_failure().await;
+        failing.note_operation_failure().await;
 
         assert!(client.catalog.endpoints[0]
             .operation(operation)
@@ -2226,6 +2238,66 @@ mod tests {
         assert_eq!(next.endpoint().name(), "secondary");
         assert!(!Arc::ptr_eq(next.cached_connection(), first.cached_connection()));
         wait_for_retired(&client, 1).await;
+    }
+
+    #[tokio::test]
+    async fn completion_excludes_late_failure_reports_from_the_same_binding() {
+        use super::super::AttemptOutcome;
+
+        let client = distinct_pair();
+        let operation = OperationKind::Authorization;
+        let request = client.request(operation);
+        let binding = request.bind(HOLD).await.unwrap();
+        let failure = binding.observe_failure(crate::RequestDeadline::after(HOLD).unwrap());
+
+        binding.report_outcome(AttemptOutcome::Completed);
+        failure.fail();
+        binding.report_outcome(AttemptOutcome::ServerError);
+        binding.report_outcome(AttemptOutcome::OperationFailure);
+
+        assert_eq!(client.circuit_open("primary", operation), Some(false));
+        assert_eq!(client.active_endpoint(operation).await.unwrap().name(), "primary");
+        assert!(request.state.lock().unwrap().rejected.is_empty());
+        let next = client.bind(operation, HOLD).await.unwrap();
+        assert!(Arc::ptr_eq(binding.cached_connection(), next.cached_connection()));
+    }
+
+    #[tokio::test]
+    async fn immediate_failures_move_only_affected_published_routes_after_reload() {
+        use super::super::AttemptOutcome;
+
+        let operation = OperationKind::Authorization;
+        for transport_failure in [false, true] {
+            let client = distinct_pair();
+            let attempt = client.bind(operation, HOLD).await.unwrap();
+            let endpoints = client
+                .catalog
+                .endpoints
+                .iter()
+                .map(|slot| slot.endpoint.clone())
+                .collect();
+            let replacement = client.with_endpoints(endpoints).await;
+            client
+                .retire_replaced_until(&replacement, crate::RequestDeadline::after(HOLD).unwrap());
+            assert_eq!(replacement.active_endpoint(operation).await.unwrap().name(), "primary");
+
+            if transport_failure {
+                attempt
+                    .observe_failure(crate::RequestDeadline::after(HOLD).unwrap())
+                    .fail();
+            } else {
+                attempt.report_outcome(AttemptOutcome::OperationFailure);
+            }
+
+            for affected in OperationKind::ALL {
+                let expected = if transport_failure || affected == operation {
+                    "secondary"
+                } else {
+                    "primary"
+                };
+                assert_eq!(replacement.active_endpoint(affected).await.unwrap().name(), expected);
+            }
+        }
     }
 
     #[tokio::test]
@@ -3170,7 +3242,10 @@ mod tests {
         let primary = client.bind(operation, HOLD).await.unwrap();
         assert_eq!(primary.index(), 0);
         primary.note_success().await;
-        primary
+        client
+            .bind(operation, HOLD)
+            .await
+            .unwrap()
             .observe_failure(crate::RequestDeadline::after(Duration::from_secs(60)).unwrap())
             .fail();
         assert!(client.catalog.endpoints[0]
@@ -3213,7 +3288,12 @@ mod tests {
         assert_eq!(trial.endpoint().name(), "primary");
         let acct_binding = client.bind(acct, HOLD).await.unwrap();
         acct_binding.note_success().await;
-        acct_binding.observe_failure(deadline()).fail();
+        client
+            .bind(acct, HOLD)
+            .await
+            .unwrap()
+            .observe_failure(deadline())
+            .fail();
         let reconnected = client.bind(acct, HOLD).await.unwrap();
         assert!(!Arc::ptr_eq(reconnected.cached_connection(), trial.cached_connection()));
 

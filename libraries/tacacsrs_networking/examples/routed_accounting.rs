@@ -15,7 +15,7 @@ use tacacsrs_networking::retry::{
     Attempt, AttemptDisposition, FailoverAttempt, FailoverOutcome, FailoverPlan, run_with_failover,
 };
 use tacacsrs_networking::routed::{
-    Endpoint, NativeConnector, OperationKind, RoutedClient, RoutedRequest,
+    AttemptOutcome, Endpoint, NativeConnector, OperationKind, RoutedClient, RoutedRequest,
 };
 use tacacsrs_protocol::accounting::{reply::AccountingReply, request::AccountingRequest};
 use tacacsrs_protocol::enumerations::{
@@ -80,11 +80,11 @@ impl FailoverAttempt for AccountingAttempt {
         };
         match result {
             Ok(reply) if reply.status == TacacsAccountingStatus::TacPlusAcctStatusError => {
-                binding.note_server_error().await;
+                binding.report_outcome(AttemptOutcome::ServerError);
                 Attempt::Rejected((binding.endpoint().name().to_owned(), reply))
             }
             Ok(reply) => {
-                binding.note_success().await;
+                binding.report_outcome(AttemptOutcome::Completed);
                 Attempt::Accepted((binding.endpoint().name().to_owned(), reply))
             }
             Err(error) => Attempt::Failed {

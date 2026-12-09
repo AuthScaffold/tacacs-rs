@@ -1,18 +1,15 @@
 //! Captured endpoint bindings and generation-fenced upstream outcome reports.
 
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::ExchangeDeadline;
-use crate::transport_observation::{SetupCancelled, SetupTimeout};
+use crate::transport_observation::SetupCancelled;
 
-use super::{
-    Endpoint, EndpointAttempt, EndpointConnector, NativeConnector, OperationKind, RoutedClient,
-};
+use super::{Endpoint, EndpointConnector, NativeConnector, OperationKind, RoutedClient};
 use super::endpoint::CachedConnection;
-use super::circuit::{RecoveryPermit, ReleasedRecoveryPermit};
-use super::outcome::{CompletedCircuit, FailureFence, FailureKind, FailureReport};
-use super::request::{AttemptState, RejectedEndpoint};
+use super::circuit::RecoveryPermit;
+use super::outcome::{AttemptOutcome, ObservedOutcome, OutcomeReporter};
+use super::request::AttemptState;
 
 /// Classification of an exchange error returned inside [`BoundEndpoint::run_exchange_deadlines`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,72 +48,6 @@ pub fn classify_anyhow_exchange_error(error: &anyhow::Error) -> ExchangeFailure 
     }
 }
 
-struct BindingReport<Attempt: EndpointAttempt + ?Sized> {
-    reported: AtomicBool,
-    completed: AtomicBool,
-    revision: AtomicU64,
-    recovery: Mutex<RecoveryState>,
-    request: Arc<Mutex<AttemptState>>,
-    attempt: Arc<Attempt>,
-}
-
-enum RecoveryState {
-    None,
-    Active(RecoveryPermit),
-    Released(ReleasedRecoveryPermit),
-}
-
-impl<Attempt: EndpointAttempt + ?Sized> BindingReport<Attempt> {
-    fn fail_recovery(&self) {
-        if let Some(observed) = self.attempt.observed_transport() {
-            let _current = observed.origin.with_current(|| {
-                match &*self
-                    .recovery
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                {
-                    RecoveryState::None => {}
-                    RecoveryState::Active(permit) => permit.fail(),
-                    RecoveryState::Released(permit) => permit.fail(),
-                }
-            });
-        }
-    }
-
-    fn release_recovery_trial(&self) {
-        let mut recovery = self
-            .recovery
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *recovery = match std::mem::replace(&mut *recovery, RecoveryState::None) {
-            RecoveryState::Active(permit) => {
-                permit.release().map_or(RecoveryState::None, |released| {
-                    self.revision.store(released.revision(), Ordering::Release);
-                    RecoveryState::Released(released)
-                })
-            }
-            existing => existing,
-        };
-    }
-
-    fn origin(&self) -> Option<crate::TransportOrigin> {
-        let origin = self
-            .attempt
-            .observed_transport()
-            .map(|observed| observed.origin);
-        if origin.is_none() {
-            log::debug!("Ignoring a routed outcome without an observed session or started transport attempt");
-        }
-        origin
-    }
-
-    fn setup_failed(&self) -> bool {
-        self.attempt
-            .observed_transport()
-            .is_some_and(|observed| observed.origin.setup_failed())
-    }
-}
-
 /// Reports an upstream attempt that its deadline interrupted.
 ///
 /// Call [`Self::disarm`] after a valid reply or a local validation failure.
@@ -134,11 +65,7 @@ impl<Attempt: EndpointAttempt + ?Sized> BindingReport<Attempt> {
 /// captured connection generation synchronously. The endpoint lifecycle owns
 /// connection retirement.
 pub struct FailureObservation<Connector: EndpointConnector> {
-    client: RoutedClient<Connector>,
-    index: usize,
-    operation: OperationKind,
-    generation: u64,
-    report: Arc<BindingReport<Connector::Attempt>>,
+    report: Arc<OutcomeReporter<Connector>>,
     deadline: crate::RequestDeadline,
     server_authoritative: bool,
     armed: bool,
@@ -160,114 +87,16 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
     pub fn fail(mut self) {
         self.armed = false;
         if self.server_authoritative && self.deadline.check().is_err() {
-            self.record_server_timeout();
+            self.report
+                .report(ObservedOutcome::ServerDeadline(self.deadline));
         } else {
-            self.record_failure(FailureKind::Transport);
+            self.report.report(ObservedOutcome::TransportFailure);
         }
     }
 
-    fn record_server_timeout(&self) {
-        let Some(observed) = self.report.attempt.observed_transport() else {
-            return;
-        };
-        let kind = match observed.origin.setup_timeout_at(self.deadline) {
-            Some(SetupTimeout::Pending) => {
-                self.defer_server_timeout(&observed.origin);
-                return;
-            }
-            Some(SetupTimeout::Ignored) => return,
-            Some(SetupTimeout::Transport) => FailureKind::Transport,
-            None if observed.was_connecting_at(self.deadline) => FailureKind::Transport,
-            Some(SetupTimeout::Operation) | None => FailureKind::Server,
-        };
-        self.record_failure_with_origin(kind, Some(observed.origin));
-    }
-
-    fn defer_server_timeout(&self, origin: &crate::TransportOrigin) {
-        if self.report.reported.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.report.release_recovery_trial();
-        let revision = self.report.revision.load(Ordering::Acquire);
-        let request = Arc::downgrade(&self.report.request);
-        let snapshot = {
-            let request = self
-                .report
-                .request
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Mutex::new(AttemptState {
-                route_revision: request.route_revision,
-                attempted: Vec::new(),
-                rejected: Vec::new(),
-                recovery_interval: request.recovery_interval,
-                operation_health: request.operation_health,
-            })
-        };
-        let target = self.client.downgrade_endpoint(self.index);
-        let captured_catalog = Arc::downgrade(&self.client.catalog);
-        let (operation, generation) = (self.operation, self.generation);
-        origin.defer_setup_timeout(self.deadline, move |origin| {
-            target.with_published_endpoint(|client, index| {
-                let request = if captured_catalog.ptr_eq(&Arc::downgrade(&client.catalog)) {
-                    request.upgrade()
-                } else {
-                    None
-                };
-                let detached = client.invalidate_failure(
-                    index,
-                    operation,
-                    FailureReport {
-                        generation,
-                        kind: FailureKind::SetupTimeout,
-                        revision,
-                        fence: FailureFence::Session(Some(origin.clone())),
-                    },
-                    request.as_deref().unwrap_or(&snapshot),
-                );
-                if let Some(connection) = detached {
-                    client.catalog.endpoints[index]
-                        .lifecycle
-                        .retire_detached(connection);
-                }
-            });
-        });
-    }
-
-    fn fail_with_kind(mut self, kind: FailureKind) {
+    fn report(mut self, outcome: ObservedOutcome) {
         self.armed = false;
-        self.record_failure(kind);
-    }
-
-    fn record_failure(&self, kind: FailureKind) {
-        self.record_failure_with_origin(kind, self.report.origin());
-    }
-
-    fn record_failure_with_origin(
-        &self,
-        kind: FailureKind,
-        origin: Option<crate::TransportOrigin>,
-    ) {
-        if self.report.reported.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let detached = self.client.invalidate_failure(
-            self.index,
-            self.operation,
-            FailureReport {
-                generation: self.generation,
-                kind,
-                revision: self.report.revision.load(Ordering::Acquire),
-                fence: FailureFence::Session(origin),
-            },
-            &self.report.request,
-        );
-        self.report.fail_recovery();
-        if let Some(connection) = detached {
-            self.client.catalog.endpoints[self.index]
-                .lifecycle
-                .retire_detached(connection);
-        }
+        self.report.report(outcome);
     }
 }
 
@@ -277,9 +106,10 @@ impl<Connector: EndpointConnector> Drop for FailureObservation<Connector> {
             return;
         }
         if self.report.setup_failed() {
-            self.record_failure(FailureKind::Transport);
+            self.report.report(ObservedOutcome::TransportFailure);
         } else if self.server_authoritative && self.deadline.check().is_err() {
-            self.record_server_timeout();
+            self.report
+                .report(ObservedOutcome::ServerDeadline(self.deadline));
         }
     }
 }
@@ -288,11 +118,8 @@ impl<Connector: EndpointConnector> Drop for FailureObservation<Connector> {
 ///
 /// The client retains the shared connection while any binding holds it.
 pub struct BoundEndpoint<Connector: EndpointConnector = NativeConnector> {
-    client: RoutedClient<Connector>,
-    index: usize,
-    operation: OperationKind,
     cached: CachedConnection<Connector::Connection>,
-    report: Arc<BindingReport<Connector::Attempt>>,
+    report: Arc<OutcomeReporter<Connector>>,
 }
 
 impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
@@ -305,20 +132,11 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         revision: u64,
         request: Arc<Mutex<AttemptState>>,
     ) -> Self {
-        let attempt = client.connector.start_attempt(&cached.connection);
         Self {
-            client,
-            index,
-            operation,
+            report: Arc::new(OutcomeReporter::new(
+                client, index, operation, &cached, request, revision, recovery,
+            )),
             cached,
-            report: Arc::new(BindingReport {
-                reported: AtomicBool::new(false),
-                completed: AtomicBool::new(false),
-                revision: AtomicU64::new(revision),
-                recovery: Mutex::new(recovery.map_or(RecoveryState::None, RecoveryState::Active)),
-                request,
-                attempt,
-            }),
         }
     }
 
@@ -331,10 +149,6 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         deadline: crate::RequestDeadline,
     ) -> FailureObservation<Connector> {
         FailureObservation {
-            client: self.client.clone(),
-            index: self.index,
-            operation: self.operation,
-            generation: self.cached.generation,
             report: Arc::clone(&self.report),
             deadline,
             server_authoritative: true,
@@ -347,7 +161,12 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     /// The open circuit remains open and the released trial can still commit
     /// only if no newer recovery attempt changes its state.
     pub fn note_intermediate_reply(&self) {
-        self.report.release_recovery_trial();
+        self.report_outcome(AttemptOutcome::Challenge);
+    }
+
+    /// Reports a validated upstream outcome. Only the first terminal report takes effect.
+    pub fn report_outcome(&self, outcome: AttemptOutcome) {
+        self.report.report(ObservedOutcome::Reply(outcome));
     }
 
     /// Runs one upstream exchange bounded by `caller_deadline` and `server_deadline`.
@@ -388,12 +207,13 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             match result {
                 Ok(_) => observation.disarm(),
                 Err(_) if self.report.setup_failed() => {
-                    observation.fail_with_kind(FailureKind::Transport);
+                    observation.report(ObservedOutcome::TransportFailure);
                 }
                 Err(error) => match classify_error(error) {
                     ExchangeFailure::LocalRejection => observation.disarm(),
                     ExchangeFailure::InvalidReply => {
-                        observation.fail_with_kind(FailureKind::Operation);
+                        observation
+                            .report(ObservedOutcome::Reply(AttemptOutcome::OperationFailure));
                     }
                     ExchangeFailure::TimedOut
                         if exec_deadline.deadline().check().is_err()
@@ -431,13 +251,13 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     /// Returns the selected prepared endpoint.
     #[must_use]
     pub fn endpoint(&self) -> &Endpoint {
-        &self.client.catalog.endpoints[self.index].endpoint
+        &self.report.client.catalog.endpoints[self.report.index].endpoint
     }
 
     /// Returns the selected endpoint's catalog position.
     #[must_use]
-    pub const fn index(&self) -> usize {
-        self.index
+    pub fn index(&self) -> usize {
+        self.report.index
     }
 
     /// Borrows the attempt-scoped handle used to execute an exchange.
@@ -475,26 +295,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         reason = "Retain the async reporting API while committing failure state without yielding."
     )]
     pub async fn note_operation_failure(&self) {
-        if self.report.reported.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let detached = self.client.invalidate_failure(
-            self.index,
-            self.operation,
-            FailureReport {
-                generation: self.cached.generation,
-                kind: FailureKind::Operation,
-                revision: self.report.revision.load(Ordering::Acquire),
-                fence: FailureFence::Session(self.report.origin()),
-            },
-            &self.report.request,
-        );
-        self.report.fail_recovery();
-        if let Some(connection) = detached {
-            self.client.catalog.endpoints[self.index]
-                .lifecycle
-                .retire_detached(connection);
-        }
+        self.report_outcome(AttemptOutcome::OperationFailure);
     }
 
     /// Records a validated request-level `ERROR` and aggregate failure evidence.
@@ -504,31 +305,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     /// Fresh failures across every supported operation can retire this generation.
     #[allow(clippy::unused_async, reason = "Outcome reporting never yields.")]
     pub async fn note_server_error(&self) {
-        if self.report.reported.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let Some(origin) = self.report.origin() else {
-            return;
-        };
-        self.report.fail_recovery();
-        self.report
-            .request
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .rejected
-            .push(RejectedEndpoint {
-                index: self.index,
-                generation: self.cached.generation,
-                revision: self.report.revision.load(Ordering::Acquire),
-                origin: origin.clone(),
-            });
-        self.client.note_operation_error(
-            self.index,
-            self.operation,
-            self.cached.generation,
-            &self.report.request,
-            &origin,
-        );
+        self.report_outcome(AttemptOutcome::ServerError);
     }
 
     /// Records a valid exchange on this connection.
@@ -541,64 +318,16 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         reason = "Retain the async reporting API while committing success state without yielding."
     )]
     pub async fn note_success(&self) {
-        if self.report.reported.load(Ordering::Acquire)
-            || self.report.completed.swap(true, Ordering::AcqRel)
-        {
-            return;
-        }
-        let Some(origin) = self.report.origin() else {
-            return;
-        };
-        let slot = &self.client.catalog.endpoints[self.index];
-        let circuit = &slot.operation(self.operation).circuit;
-        let operation_health = self
-            .report
-            .request
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .operation_health;
-        if !slot.record_completed(self.cached.generation, self.operation, &origin, operation_health)
-        {
-            return;
-        }
-        self.client.complete_request(
-            self.index,
-            self.operation,
-            self.cached.generation,
-            &self.report.request,
-            &origin,
-            || {
-                let closed = match &*self
-                    .report
-                    .recovery
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                {
-                    RecoveryState::None => {
-                        return (!circuit.is_open()
-                            && circuit.revision() == self.report.revision.load(Ordering::Acquire))
-                        .then_some(CompletedCircuit::Established);
-                    }
-                    RecoveryState::Active(permit) => permit.succeed(),
-                    RecoveryState::Released(permit) => permit.succeed(),
-                };
-                if closed {
-                    self.report
-                        .revision
-                        .store(circuit.revision(), Ordering::Release);
-                }
-                closed.then_some(CompletedCircuit::Recovered)
-            },
-        );
+        self.report_outcome(AttemptOutcome::Completed);
     }
 }
 
 impl<Connector: EndpointConnector> Drop for BoundEndpoint<Connector> {
     fn drop(&mut self) {
-        let slot = &self.client.catalog.endpoints[self.index];
+        let slot = &self.report.client.catalog.endpoints[self.report.index];
         let last_binding = slot.state().release();
         if last_binding {
-            self.client.retire_if_unused(self.index);
+            self.report.client.retire_if_unused(self.report.index);
         }
     }
 }

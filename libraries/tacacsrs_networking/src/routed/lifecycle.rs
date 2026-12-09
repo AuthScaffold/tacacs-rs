@@ -504,14 +504,15 @@ impl<Connector: EndpointConnector> RoutingRuntime<Connector> {
     }
 
     /// Runs settlement against one publication before another catalog can replace it.
-    pub(super) fn with_published_catalog(&self, apply: impl FnOnce(Arc<Catalog<Connector>>)) {
+    pub(super) fn with_published_catalog<Output>(
+        &self,
+        apply: impl FnOnce(Option<Arc<Catalog<Connector>>>) -> Output,
+    ) -> Output {
         let published = self
             .publication
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(catalog) = published.upgrade() {
-            apply(catalog);
-        }
+        apply(published.upgrade())
     }
 
     pub(super) fn discard_idle(&self, endpoint: &Arc<EndpointLifecycle<Connector>>) {
