@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use async_trait::async_trait;
 use tacacsrs_protocol::exchange::FixedExchange;
-use tacacsrs_networking::routed::EndpointConnector;
+use tacacsrs_networking::routed::{AttemptOutcome, EndpointConnector};
 use tacacsrs_protocol::failure::{DeliveryState, FailureCategory, FailureFacts, FailurePhase};
 use tacacsrs_protocol::failure::ServiceError;
 use tacacsrs_networking::retry::{
@@ -161,11 +161,11 @@ where
                 Attempt::Accepted(response)
             }
             Ok(response) if Operation::is_server_error(&response) => {
-                bound_server.note_server_error().await;
+                bound_server.report_outcome(AttemptOutcome::ServerError);
                 Attempt::Rejected(response)
             }
             Ok(response) => {
-                bound_server.note_success().await;
+                bound_server.report_outcome(AttemptOutcome::Completed);
                 Attempt::Accepted(response)
             }
             Err(error) => {

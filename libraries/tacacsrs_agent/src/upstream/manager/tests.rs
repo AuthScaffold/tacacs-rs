@@ -1155,7 +1155,7 @@ async fn binding_outcomes_outlive_router_and_manager() {
         .await
         .unwrap();
     assert_eq!(restored.attempt().server_address(), primary.address);
-    recovery.note_operation_failure().await;
+    restored.note_operation_failure().await;
     let fallback = client
         .bind(OperationKind::Authentication, Duration::from_secs(5))
         .await

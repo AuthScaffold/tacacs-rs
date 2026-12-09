@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tacacsrs_networking::retry::FailoverPlan;
-use tacacsrs_networking::routed::{EndpointConnector, classify_anyhow_exchange_error};
+use tacacsrs_networking::routed::{AttemptOutcome, EndpointConnector, classify_anyhow_exchange_error};
 use tacacsrs_networking::{ActiveTurn, ClientConversation, ExecutionBudget, RequestDeadline};
 use tacacsrs_protocol::packet::Packet;
 
@@ -27,12 +27,9 @@ pub(super) trait ProxyConversation: Send + Sync {
     async fn send_abort(&mut self, packet: Packet) -> anyhow::Result<()>;
     async fn complete(&mut self);
     fn set_deadlines(&mut self, _caller: RequestDeadline, _server: RequestDeadline) {}
-    async fn note_success(&self) {}
-    async fn note_intermediate_reply(&self) {}
-    async fn note_operation_failure(&self) {}
+    fn report_outcome(&self, _outcome: AttemptOutcome) {}
     /// Records an invalid server reply, fails the operation, and completes the conversation.
     async fn reject_reply(&mut self, _reply: &Packet) {}
-    async fn note_server_error(&self) {}
 }
 
 /// Supplies captured routing, admission, and conversations.
@@ -255,29 +252,17 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
         self.server_deadline = server;
     }
 
-    async fn note_success(&self) {
-        self.bound_server.note_success().await;
-    }
-
-    async fn note_intermediate_reply(&self) {
-        self.bound_server.note_intermediate_reply();
-    }
-
-    async fn note_operation_failure(&self) {
-        self.bound_server.note_operation_failure().await;
+    fn report_outcome(&self, outcome: AttemptOutcome) {
+        self.bound_server.report_outcome(outcome);
     }
 
     async fn reject_reply(&mut self, reply: &Packet) {
-        self.bound_server.note_operation_failure().await;
+        self.report_outcome(AttemptOutcome::OperationFailure);
         let _rejected = self
             .caller_deadline
             .capped(self.bound_server.timeout_duration())
             .run(self.conversation.reject_reply(reply))
             .await;
-    }
-
-    async fn note_server_error(&self) {
-        self.bound_server.note_server_error().await;
     }
 }
 

@@ -7,7 +7,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use tacacsrs_config::{TacacsPlusServer, TacacsPlusServerExt};
-use tacacsrs_networking::routed::{BoundEndpoint, EndpointConnector, ExchangeFailure, RoutedClient};
+use tacacsrs_networking::routed::{
+    AttemptOutcome, BoundEndpoint, EndpointConnector, ExchangeFailure, RoutedClient,
+};
 use tacacsrs_networking::retry::FailoverPlan;
 use tacacsrs_networking::{ActiveTurn, ExecutionBudget, RequestDeadline};
 
@@ -279,22 +281,18 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
         self.binding.connection_generation()
     }
 
-    /// Records failure for this binding's connection generation and operation.
+    pub(crate) fn report_outcome(&self, outcome: AttemptOutcome) {
+        self.binding.report_outcome(outcome);
+    }
+
+    #[cfg(test)]
     pub(crate) async fn note_operation_failure(&self) {
         self.binding.note_operation_failure().await;
     }
 
-    pub(crate) async fn note_server_error(&self) {
-        self.binding.note_server_error().await;
-    }
-
-    /// Completes this binding's recovery trial after a successful request.
+    #[cfg(test)]
     pub(crate) async fn note_success(&self) {
         self.binding.note_success().await;
-    }
-
-    pub(crate) fn note_intermediate_reply(&self) {
-        self.binding.note_intermediate_reply();
     }
 
     /// Executes one upstream exchange bounded by `caller_deadline` and `server_deadline`.

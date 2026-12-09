@@ -79,6 +79,7 @@ pub use binding::{
     BoundEndpoint, ExchangeFailure, FailureObservation, classify_anyhow_exchange_error,
     is_anyhow_timeout,
 };
+pub use outcome::AttemptOutcome;
 pub use attempt::{EndpointAttempt, NativeAttempt};
 pub use client::RoutedClient;
 pub use connector::{EndpointConnector, NativeConnector};
