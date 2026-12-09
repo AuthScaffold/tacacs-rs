@@ -85,14 +85,15 @@ impl<Attempt: EndpointAttempt + ?Sized> BindingReport<Attempt> {
             .recovery
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let RecoveryState::Active(permit) =
-            std::mem::replace(&mut *recovery, RecoveryState::None)
-        {
-            if let Some(released) = permit.release() {
-                self.revision.store(released.revision(), Ordering::Release);
-                *recovery = RecoveryState::Released(released);
+        *recovery = match std::mem::replace(&mut *recovery, RecoveryState::None) {
+            RecoveryState::Active(permit) => {
+                permit.release().map_or(RecoveryState::None, |released| {
+                    self.revision.store(released.revision(), Ordering::Release);
+                    RecoveryState::Released(released)
+                })
             }
-        }
+            existing => existing,
+        };
     }
 
     fn origin(&self) -> Option<crate::TransportOrigin> {

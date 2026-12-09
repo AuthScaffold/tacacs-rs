@@ -215,7 +215,7 @@ Last resort overrides the circuit and nothing else. It has these permissions and
 
 When last resort skips an endpoint, the request drops its trial permit. Dropping the permit releases the trial without restarting the circuit's recovery interval. The debug message "Using ... although its circuit is open because no other server is available" is logged when last resort claims the trial, before acquisition, so the message appears even when backoff or cooldown then skips the endpoint.
 
-If every pass fails but an untried endpoint has a trial in progress, the request waits until that trial resolves or the endpoint closes, and then selects again within its original deadline. Shutdown wakes waiting requests.
+If every pass fails and one or more untried endpoints have a trial in progress, the request waits for any of those trials to end or an endpoint to close. The request then selects again within its original deadline. Shutdown wakes waiting requests. An endpoint that reaches its retirement cutoff no longer counts as a candidate for replay.
 
 ### Cost of a recovery trial
 

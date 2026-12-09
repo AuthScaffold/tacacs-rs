@@ -42,16 +42,8 @@ impl OperationCircuit {
         }
     }
 
-    pub(super) async fn wait_for_trial(&self) {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if !self.trial_active() {
-                return;
-            }
-            changed.await;
-        }
+    pub(super) fn trial_changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
     }
 
     pub(super) fn trial_active(&self) -> bool {

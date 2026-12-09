@@ -320,36 +320,20 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     }
 
     pub(super) fn has_untried(&self, operation: OperationKind, attempted: &[usize]) -> bool {
+        if self.runtime.ensure_open().is_err() {
+            return false;
+        }
         self.catalog.route(operation).indices.iter().any(|index| {
             let slot = &self.catalog.endpoints[*index];
-            if attempted.contains(index) || slot.operation(operation).circuit.trial_active() {
+            if attempted.contains(index)
+                || slot.lifecycle.ensure_open().is_err()
+                || slot.operation(operation).circuit.trial_active()
+            {
                 return false;
             }
             let state = slot.state();
             state.connection.is_some() || state.health.can_connect()
         })
-    }
-
-    pub(super) fn pending_trial(
-        &self,
-        operation: OperationKind,
-        attempted: &[usize],
-    ) -> Option<(Arc<super::circuit::OperationCircuit>, Arc<EndpointLifecycle<Connector>>)> {
-        if self.runtime.ensure_open().is_err() {
-            return None;
-        }
-        self.catalog
-            .route(operation)
-            .indices
-            .iter()
-            .find_map(|index| {
-                let slot = &self.catalog.endpoints[*index];
-                let circuit = &slot.operation(operation).circuit;
-                (!attempted.contains(index)
-                    && circuit.trial_active()
-                    && slot.lifecycle.ensure_open().is_ok())
-                .then(|| (Arc::clone(circuit), Arc::clone(&slot.lifecycle)))
-            })
     }
 
     pub(super) async fn bind_attempt(
@@ -366,7 +350,6 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         }
 
         self.runtime.ensure_open()?;
-        crate::RequestDeadline::after(recovery_interval)?;
         let route = self.catalog.route(operation);
         if route.indices.is_empty() {
             bail!("No configured TACACS+ server supports {}", operation.name());
@@ -394,6 +377,9 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     continue;
                 }
                 let slot = &self.catalog.endpoints[index];
+                if slot.lifecycle.ensure_open().is_err() {
+                    continue;
+                }
                 let circuit = &slot.operation(operation).circuit;
                 let recovery = match pass {
                     SelectionPass::ScheduledRecovery => {
@@ -514,6 +500,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Poll;
 
     use async_trait::async_trait;
     use tokio::sync::Notify;
@@ -1089,6 +1076,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multi_prompt_recovery_restores_the_preferred_server() {
+        let client = distinct_pair();
+        let operation = OperationKind::Authentication;
+        client
+            .bind(operation, HOLD)
+            .await
+            .unwrap()
+            .note_operation_failure()
+            .await;
+        let backup = client.bind(operation, HOLD).await.unwrap();
+        assert_eq!(backup.endpoint().name(), "secondary");
+        backup.note_success().await;
+
+        let trial = client.bind(operation, Duration::ZERO).await.unwrap();
+        assert_eq!(trial.endpoint().name(), "primary");
+        trial.note_intermediate_reply();
+        trial.note_intermediate_reply();
+        assert!(client.circuit_open("primary", operation).unwrap());
+
+        trial.note_success().await;
+        assert!(!client.circuit_open("primary", operation).unwrap());
+        assert_eq!(client.active_endpoint(operation).await.unwrap().name(), "primary");
+    }
+
+    #[tokio::test]
     async fn last_resort_success_does_not_close_newer_failure() {
         let client = controlled_client(ControlledConnector::default());
         let first = client
@@ -1412,6 +1424,87 @@ mod tests {
         assert!(futures::poll!(pending.as_mut()).is_pending());
         trial.note_success().await;
         assert!(pending.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn waiting_request_retries_when_either_recovery_trial_finishes() {
+        let client = distinct_pair();
+        let operation = OperationKind::Authorization;
+        client
+            .bind_excluding(operation, HOLD, &[1])
+            .await
+            .unwrap()
+            .note_operation_failure()
+            .await;
+        client
+            .bind_excluding(operation, HOLD, &[0])
+            .await
+            .unwrap()
+            .note_operation_failure()
+            .await;
+        let _primary_trial = client.bind(operation, Duration::ZERO).await.unwrap();
+        let backup_trial = client.bind(operation, Duration::ZERO).await.unwrap();
+        assert_eq!(backup_trial.endpoint().name(), "secondary");
+
+        let waiting = client.bind(operation, HOLD);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        backup_trial.note_success().await;
+        let Poll::Ready(Ok(binding)) = futures::poll!(waiting.as_mut()) else {
+            panic!("the second trial made an endpoint usable");
+        };
+        assert_eq!(binding.endpoint().name(), "secondary");
+    }
+
+    #[tokio::test]
+    async fn bind_retries_when_a_trial_finishes_during_selection() {
+        let pair = distinct_pair();
+        let client = RoutedClient::with_connector(
+            pair.catalog
+                .endpoints
+                .iter()
+                .map(|slot| slot.endpoint.clone())
+                .collect(),
+            ControlledConnector {
+                block_first: true,
+                fail_first: true,
+                ..Default::default()
+            },
+        );
+        let operation = OperationKind::Authorization;
+        let circuit = &client.catalog.endpoints[0].operation(operation).circuit;
+        circuit.open();
+        let trial = circuit.try_begin_recovery(Duration::ZERO).unwrap();
+        let waiting = client.bind(operation, HOLD);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        client.connector.entered.notified().await;
+
+        assert!(trial.succeed());
+        client.connector.release.notify_one();
+        let binding = waiting.await.unwrap();
+        assert_eq!(binding.endpoint().name(), "primary");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn untried_endpoints_exclude_expired_catalog_entries_and_closed_clients() {
+        let client = distinct_pair();
+        let operation = OperationKind::Authorization;
+        let request = client.request(operation);
+        assert_eq!(request.bind(HOLD).await.unwrap().endpoint().name(), "primary");
+        let replacement = client
+            .with_endpoints(vec![client.catalog.endpoints[0].endpoint.clone()])
+            .await;
+        let cutoff = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+        client.retire_replaced_until(&replacement, cutoff);
+        assert!(request.has_untried(), "the backup is still usable before the cutoff");
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!request.has_untried(), "the retired backup cannot receive a retry");
+        let new_request = replacement.request(operation);
+        assert!(new_request.has_untried());
+        replacement.close();
+        assert!(!new_request.has_untried());
     }
 
     #[tokio::test]

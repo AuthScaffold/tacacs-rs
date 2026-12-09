@@ -1,6 +1,8 @@
 //! Request-scoped endpoint exclusions and provisional routing outcomes.
 
+use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use super::{BoundEndpoint, EndpointConnector, OperationKind, RoutedClient};
@@ -58,34 +60,76 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
         recovery_interval: Duration,
     ) -> anyhow::Result<BoundEndpoint<Connector>> {
         let _binding = self.binding.lock().await;
+        crate::RequestDeadline::after(recovery_interval)?;
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .recovery_interval = recovery_interval;
+        let mut error = match self
+            .client
+            .bind_attempt(self.operation, recovery_interval, Arc::clone(&self.state))
+            .await
+        {
+            Ok(binding) => return Ok(binding),
+            Err(error) => error,
+        };
+
         loop {
-            match self
+            let attempted = self.attempted();
+            let mut waiters = self
+                .client
+                .catalog
+                .route(self.operation)
+                .indices
+                .iter()
+                .filter_map(|&index| {
+                    let slot = &self.client.catalog.endpoints[index];
+                    if attempted.contains(&index) || slot.lifecycle.ensure_open().is_err() {
+                        return None;
+                    }
+                    // `notify_waiters` reaches this notification from creation,
+                    // even if the trial ends before the scan returns.
+                    let changed = slot.operation(self.operation).circuit.trial_changed();
+                    let wait = Box::pin(async move {
+                        tokio::select! {
+                            () = changed => {},
+                            () = slot.lifecycle.wait_closed() => {},
+                        }
+                    });
+                    Some((index, wait))
+                })
+                .collect::<Vec<_>>();
+            if waiters.is_empty() {
+                return Err(error);
+            }
+            error = match self
                 .client
                 .bind_attempt(self.operation, recovery_interval, Arc::clone(&self.state))
                 .await
             {
                 Ok(binding) => return Ok(binding),
-                Err(error) => {
-                    let attempted = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .attempted
-                        .clone();
-                    let Some((circuit, lifecycle)) =
-                        self.client.pending_trial(self.operation, &attempted)
-                    else {
-                        return Err(error);
-                    };
-                    tokio::select! {
-                        () = circuit.wait_for_trial() => {}
-                        () = lifecycle.wait_closed() => {}
+                Err(error) => error,
+            };
+            let attempted = self.attempted();
+            waiters.retain(|(index, _)| !attempted.contains(index));
+            let retry = poll_fn(|cx| {
+                let mut trial_active = false;
+                for (index, waiter) in &mut waiters {
+                    let slot = &self.client.catalog.endpoints[*index];
+                    trial_active |= slot.operation(self.operation).circuit.trial_active();
+                    if waiter.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(true);
                     }
                 }
+                if trial_active {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(false)
+                }
+            })
+            .await;
+            if !retry {
+                return Err(error);
             }
         }
     }
@@ -93,13 +137,15 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
     /// Reports whether an unvisited endpoint can be considered for another attempt now.
     #[must_use]
     pub fn has_untried(&self) -> bool {
-        let attempted = self
-            .state
+        self.client.has_untried(self.operation, &self.attempted())
+    }
+
+    fn attempted(&self) -> Vec<usize> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .attempted
-            .clone();
-        self.client.has_untried(self.operation, &attempted)
+            .clone()
     }
 
     /// Excludes optional probe rejections from aggregate operation-failure evidence.

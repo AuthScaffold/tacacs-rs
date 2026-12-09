@@ -3,6 +3,7 @@
 #[cfg(not(all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))))]
 compile_error!("tacacsrs-agentd supports Linux GNU or musl only");
 
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -38,19 +39,25 @@ fn main() -> anyhow::Result<()> {
     let log_output = Arc::new(Mutex::new(profile.process.logging.initialize()?));
 
     let result = runtime.block_on(run(profile.components, Arc::clone(&log_output)));
-    runtime.block_on(shutdown_log_output_if_needed(&log_output));
+    runtime.block_on(shutdown_log_output_if_needed(
+        &log_output,
+        Instant::now() + FALLBACK_LOG_SHUTDOWN_TIMEOUT,
+    ));
     result
 }
 
-async fn shutdown_log_output_if_needed(log_output: &Mutex<Option<log_writer::LogWriterGuard>>) {
+fn shutdown_log_output_if_needed(
+    log_output: &Mutex<Option<log_writer::LogWriterGuard>>,
+    deadline: Instant,
+) -> impl Future<Output = ()> + use<> {
     let log_output = log_output
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take();
-    if let Some(log_output) = log_output {
-        log_output
-            .shutdown_until(Instant::now() + FALLBACK_LOG_SHUTDOWN_TIMEOUT)
-            .await;
+    async move {
+        if let Some(log_output) = log_output {
+            log_output.shutdown_until(deadline).await;
+        }
     }
 }
 
@@ -59,20 +66,9 @@ async fn run(
     log_output: Arc<Mutex<Option<log_writer::LogWriterGuard>>>,
 ) -> anyhow::Result<()> {
     let signals = signals::ProcessSignals::register()?;
-    let shutdown_log_output = Arc::clone(&log_output);
-    tacacsrs_agent::host::run_until_with_shutdown(
-        components,
-        signals.wait(),
-        move |deadline| async move {
-            let log_output = shutdown_log_output
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if let Some(log_output) = log_output {
-                log_output.shutdown_until(deadline).await;
-            }
-        },
-    )
+    tacacsrs_agent::host::run_until_with_shutdown(components, signals.wait(), move |deadline| {
+        shutdown_log_output_if_needed(&log_output, deadline)
+    })
     .await
 }
 
@@ -107,12 +103,23 @@ mod tests {
         writer.write_all(b"bootstrap failed\n").unwrap();
         let log_output = Mutex::new(Some(guard));
 
-        shutdown_log_output_if_needed(&log_output).await;
+        shutdown_log_output_if_needed(&log_output, Instant::now() + FALLBACK_LOG_SHUTDOWN_TIMEOUT)
+            .await;
 
         assert_eq!(
             String::from_utf8(capture.0.lock().unwrap().clone()).unwrap(),
             "bootstrap failed\n"
         );
         assert!(log_output.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_host_shutdown_claims_log_guard_even_without_polling() {
+        let (_, guard) = log_writer::spawn(io::sink(), log_writer::LOG_QUEUE_RECORDS).unwrap();
+        let log_output = Mutex::new(Some(guard));
+
+        drop(shutdown_log_output_if_needed(&log_output, Instant::now()));
+
+        assert!(log_output.lock().unwrap().is_none(), "the fallback must not drain again");
     }
 }
