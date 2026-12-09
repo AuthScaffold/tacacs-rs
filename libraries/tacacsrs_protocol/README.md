@@ -31,7 +31,7 @@ response attributes.
 | `body` | The `TacacsBodyTrait` wire-serialization seam for message bodies |
 | `exchange` | Fixed accounting, PAP, and authorization exchanges without I/O |
 | `conversation` | Session identity, request/reply sequencing, and exhaustion |
-| `proxy_session` | Zero-allocation RFC 8907 proxy request/reply validation and continuation state |
+| `proxy_session` | Zero-allocation proxy framing, fixed protocol-field validation, and continuation state |
 | `operations` | Shared logical requests, responses, wire conversion, and unchanged-command authorization decisions |
 | `failure` | Failure facts and the structured `ServiceError` for failed operations |
 | `privilege` | Privilege levels limited to 0 through 15 |
@@ -42,11 +42,13 @@ Neither adapter defines a second logical operation model.
 
 ## Wire text encoding
 
-Every TACACS+ text field accepts only printable US-ASCII (`0x20` through `0x7E`). Encoding and decoding reject invalid text without replacing characters. [RFC 8907, Treatment of Text Strings](https://www.rfc-editor.org/rfc/rfc8907.html#section-3.7) defines the encoding rules for each kind of field and refers to [RFC 20, Control Characters](https://www.rfc-editor.org/rfc/rfc20.html#section-5.2) for the excluded characters.
+The typed message codecs accept only printable US-ASCII (`0x20` through `0x7E`) in text fields. Encoding and decoding reject invalid text without replacing characters. [RFC 8907, Treatment of Text Strings](https://www.rfc-editor.org/rfc/rfc8907.html#section-3.7) defines the encoding rules for each kind of field and refers to [RFC 20, Control Characters](https://www.rfc-editor.org/rfc/rfc20.html#section-5.2) for the excluded characters.
 
 The same text check applies to usernames in authentication `START`, authorization `REQUEST`, accounting `REQUEST`, and authentication `CONTINUE` answers to `GETUSER`. The codecs preserve case and all spaces, including leading, trailing, and repeated spaces. A field containing only spaces remains distinct from an empty field. This implementation uses printable US-ASCII for compatibility with ASCII-only servers and does not implement the [RFC 8265 UsernameCasePreserved profile](https://www.rfc-editor.org/rfc/rfc8265.html#section-3.4) specified by RFC 8907.
 
 Authentication data can carry binary bytes, such as CHAP challenges. The codecs preserve those bytes and apply the text rule when the protocol defines the data as text: the password in a PAP `START`, the reason in a `CONTINUE` with the abort flag set, and the diagnostic message in an `ERROR` reply.
+
+The raw proxy uses a separate framing reader over borrowed byte slices. It validates fixed protocol fields, declared lengths, argument counts, and conversation state, but treats all variable-length field contents as opaque. It preserves empty arguments, control characters, invalid UTF-8, and nonstandard argument syntax without decoding or rewriting them. This compatibility policy leaves content interpretation to the peers; it does not certify their contents as RFC-conforming text. Typed operation and codec validation remains unchanged.
 
 ## Build an operation
 

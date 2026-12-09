@@ -71,8 +71,8 @@ pub use statistics::{
 };
 pub use deadline::{ActiveTurn, DeadlineElapsed, ExchangeDeadline, ExecutionBudget, RequestDeadline};
 pub use codec::{
-    DecodedFrame, FrameDecoder, FramePolicy, PacketBodyLimit, PacketReadResult, PacketReader,
-    PacketWriteResult, PacketWriter, WireObfuscation,
+    DecodedFrame, FrameBodyLengthExceeded, FrameDecoder, FramePolicy, PacketBodyLimit,
+    PacketReadResult, PacketReader, PacketWriteResult, PacketWriter, WireObfuscation,
 };
 pub use endpoint::{ConnectionGuard, PreparedEndpoint};
 pub use preparation_payload::{PreparationPayload, PreparationPayloadLedger};

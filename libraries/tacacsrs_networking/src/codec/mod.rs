@@ -8,6 +8,6 @@ mod frame;
 mod reader;
 mod writer;
 
-pub use frame::{DecodedFrame, FrameDecoder, FramePolicy, WireObfuscation};
+pub use frame::{DecodedFrame, FrameBodyLengthExceeded, FrameDecoder, FramePolicy, WireObfuscation};
 pub use reader::{PacketBodyLimit, PacketReadResult, PacketReader};
 pub use writer::{PacketWriteResult, PacketWriter};
