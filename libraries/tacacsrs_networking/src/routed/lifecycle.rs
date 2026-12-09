@@ -92,6 +92,10 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         lifecycle
     }
 
+    pub(super) fn connector(&self) -> &Connector {
+        &self.connector
+    }
+
     pub(super) fn ensure_open(&self) -> anyhow::Result<()> {
         let state = self
             .state
@@ -469,6 +473,7 @@ impl<Connector: EndpointConnector> Drop for EndpointLifecycle<Connector> {
 pub(super) struct RoutingRuntime<Connector: EndpointConnector> {
     state: Mutex<(bool, Vec<Arc<EndpointLifecycle<Connector>>>)>,
     publication: RwLock<Catalogs<Connector>>,
+    idle_timeout: Mutex<std::time::Duration>,
 }
 
 impl<Connector: EndpointConnector> Default for RoutingRuntime<Connector> {
@@ -476,11 +481,26 @@ impl<Connector: EndpointConnector> Default for RoutingRuntime<Connector> {
         Self {
             state: Mutex::new((false, Vec::new())),
             publication: RwLock::default(),
+            idle_timeout: Mutex::new(std::time::Duration::from_secs(60)),
         }
     }
 }
 
 impl<Connector: EndpointConnector> RoutingRuntime<Connector> {
+    pub(super) fn idle_timeout(&self) -> std::time::Duration {
+        *self
+            .idle_timeout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn set_idle_timeout(&self, timeout: std::time::Duration) {
+        *self
+            .idle_timeout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timeout;
+    }
+
     pub(super) fn set_initial_catalog(&self, catalog: &Arc<Catalog<Connector>>) {
         self.publication
             .write()
@@ -638,7 +658,7 @@ mod tests {
         fn observed_transport(&self) -> Option<crate::ObservedTransport> {
             Some(crate::ObservedTransport {
                 origin: crate::TransportOrigin::fixed(Some(0)),
-                phase: crate::TransportPhase::Connected,
+                phase: crate::TransportPhase::Session,
             })
         }
     }

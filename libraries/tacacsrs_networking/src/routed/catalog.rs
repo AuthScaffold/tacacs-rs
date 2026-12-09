@@ -113,18 +113,10 @@ impl<Connector: EndpointConnector> Default for Catalogs<Connector> {
 }
 
 impl<Connector: EndpointConnector> Catalogs<Connector> {
-    pub(super) fn current(&self) -> Option<Arc<Catalog<Connector>>> {
-        self.0.last().and_then(Weak::upgrade)
-    }
-
-    fn is_current(&self, catalog: &Arc<Catalog<Connector>>) -> bool {
+    pub(super) fn is_current(&self, catalog: &Arc<Catalog<Connector>>) -> bool {
         self.0
             .last()
             .is_some_and(|current| current.as_ptr() == Arc::as_ptr(catalog))
-    }
-
-    pub(super) fn is_superseded(&self, catalog: &Arc<Catalog<Connector>>) -> bool {
-        !self.is_current(catalog) && self.is_published(catalog)
     }
 
     pub(super) fn is_published(&self, catalog: &Arc<Catalog<Connector>>) -> bool {
@@ -133,13 +125,17 @@ impl<Connector: EndpointConnector> Catalogs<Connector> {
             .any(|entry| entry.as_ptr() == Arc::as_ptr(catalog))
     }
 
+    pub(super) fn live(&self) -> impl DoubleEndedIterator<Item = Arc<Catalog<Connector>>> + '_ {
+        self.0.iter().filter_map(Weak::upgrade)
+    }
+
     pub(super) fn publish(
         &mut self,
         previous: Option<&Arc<Catalog<Connector>>>,
         next: &Arc<Catalog<Connector>>,
     ) {
         if let Some(previous) = previous {
-            if !self.is_current(previous) || Arc::ptr_eq(previous, next) {
+            if !self.is_current(previous) || self.is_published(next) {
                 return;
             }
             next.inherit_preferences(previous, true);
@@ -152,31 +148,10 @@ impl<Connector: EndpointConnector> Catalogs<Connector> {
         &'a self,
         slot: &'a Arc<EndpointSlot<Connector>>,
     ) -> impl DoubleEndedIterator<Item = (Arc<Catalog<Connector>>, usize)> + 'a {
-        self.0
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter_map(|catalog| {
-                let index = catalog.endpoint_index(slot)?;
-                Some((catalog, index))
-            })
-    }
-
-    pub(super) fn newest_retaining(
-        &self,
-        slot: &Arc<EndpointSlot<Connector>>,
-        captured: &Arc<Catalog<Connector>>,
-    ) -> (Arc<Catalog<Connector>>, usize) {
-        if self.is_superseded(captured) {
-            if let Some(found) = self.retaining(slot).next_back() {
-                return found;
-            }
-        }
-        (
-            Arc::clone(captured),
-            captured
-                .endpoint_index(slot)
-                .expect("the captured catalog contains the slot"),
-        )
+        self.live().filter_map(|catalog| {
+            let index = catalog.endpoint_index(slot)?;
+            Some((catalog, index))
+        })
     }
 }
 
@@ -210,17 +185,18 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
                 .map(|index| &previous.endpoints[index]);
             let route = self.route(operation);
             let mut state = route.state();
-            if state.revision != 0 {
-                continue;
-            }
-            // Keep the old preference only if there is no healthy endpoint before it.
+            // Prefer the first closed circuit in eligible order; fall back to the
+            // previous active endpoint only when every eligible circuit is open.
             let position = route
                 .indices
                 .iter()
-                .position(|index| {
-                    let slot = &self.endpoints[*index];
-                    previous.is_some_and(|previous| Arc::ptr_eq(previous, slot))
-                        || !slot.operation(operation).circuit.is_open()
+                .position(|&index| !self.endpoints[index].operation(operation).circuit.is_open())
+                .or_else(|| {
+                    let previous = previous?;
+                    route
+                        .indices
+                        .iter()
+                        .position(|&index| Arc::ptr_eq(&self.endpoints[index], previous))
                 })
                 .unwrap_or(0);
             if state.position != position {

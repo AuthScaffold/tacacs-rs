@@ -15,7 +15,11 @@ use crate::{ClientConversation, ExchangeDeadline, FixedExchangeError, ObservedTr
 /// The phase and completion time decide how an elapsed server deadline is
 /// recorded. Native setup settles its own outcome while a poll is active.
 /// Authoritative setup expiry is an endpoint-wide connection failure. Expiry
-/// after the attempt holds a session is an operation timeout.
+/// after timely transport setup before the attempt holds a session opens only
+/// the operation's circuit without adding aggregate evidence, regardless of
+/// whether setup published before or after the deadline. Expiry in
+/// [`crate::TransportPhase::Session`] is a session timeout that can contribute
+/// aggregate failure evidence.
 pub trait EndpointAttempt: Send + Sync + 'static {
     /// Returns the captured session, started attempt, or recorded transport-failure origin and its phase.
     fn observed_transport(&self) -> Option<ObservedTransport>;

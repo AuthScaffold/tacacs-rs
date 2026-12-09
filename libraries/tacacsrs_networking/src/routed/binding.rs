@@ -50,6 +50,9 @@ pub fn classify_anyhow_exchange_error(error: &anyhow::Error) -> ExchangeFailure 
 
 /// Reports an upstream attempt that its deadline interrupted.
 ///
+/// The guard borrows its [`BoundEndpoint`] so an immediate observation cannot
+/// outlive the connection lease.
+///
 /// Call [`Self::disarm`] after a valid reply or a local validation failure.
 /// Call [`Self::fail`] after an upstream I/O failure.
 ///
@@ -60,18 +63,18 @@ pub fn classify_anyhow_exchange_error(error: &anyhow::Error) -> ExchangeFailure 
 /// Ordinary cancellation does not prove that the server failed. Arm the
 /// observation only during upstream I/O.
 ///
-/// Each binding records at most one failure. The first report from the
+/// Each binding records at most one terminal outcome. The first report from the
 /// binding or any of its observations decides the effect. Reports update the
 /// captured connection generation synchronously. The endpoint lifecycle owns
 /// connection retirement.
-pub struct FailureObservation<Connector: EndpointConnector> {
-    report: Arc<OutcomeReporter<Connector>>,
+pub struct FailureObservation<'binding, Connector: EndpointConnector = NativeConnector> {
+    report: &'binding OutcomeReporter<Connector>,
     deadline: crate::RequestDeadline,
     server_authoritative: bool,
     armed: bool,
 }
 
-impl<Connector: EndpointConnector> FailureObservation<Connector> {
+impl<Connector: EndpointConnector> FailureObservation<'_, Connector> {
     /// Marks a valid response or local validation failure as non-interrupted.
     pub fn disarm(&mut self) {
         self.armed = false;
@@ -100,7 +103,7 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
     }
 }
 
-impl<Connector: EndpointConnector> Drop for FailureObservation<Connector> {
+impl<Connector: EndpointConnector> Drop for FailureObservation<'_, Connector> {
     fn drop(&mut self) {
         if !self.armed {
             return;
@@ -119,7 +122,7 @@ impl<Connector: EndpointConnector> Drop for FailureObservation<Connector> {
 /// The client retains the shared connection while any binding holds it.
 pub struct BoundEndpoint<Connector: EndpointConnector = NativeConnector> {
     cached: CachedConnection<Connector::Connection>,
-    report: Arc<OutcomeReporter<Connector>>,
+    report: OutcomeReporter<Connector>,
 }
 
 impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
@@ -133,9 +136,9 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         request: Arc<Mutex<AttemptState>>,
     ) -> Self {
         Self {
-            report: Arc::new(OutcomeReporter::new(
+            report: OutcomeReporter::new(
                 client, index, operation, &cached, request, revision, recovery,
-            )),
+            ),
             cached,
         }
     }
@@ -147,9 +150,9 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     pub fn observe_failure(
         &self,
         deadline: crate::RequestDeadline,
-    ) -> FailureObservation<Connector> {
+    ) -> FailureObservation<'_, Connector> {
         FailureObservation {
-            report: Arc::clone(&self.report),
+            report: &self.report,
             deadline,
             server_authoritative: true,
             armed: true,
@@ -175,11 +178,13 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     /// while a server timeout failure is recorded only when `server_deadline`
     /// came first (or tied with `caller_deadline`) and elapsed. That failure is
     /// a transport failure when the attempt was still opening its TCP or TLS
-    /// transport, and an operation timeout otherwise. Caller-first
-    /// cancellation — including timeout errors returned by an exchange that
-    /// enforces the execution deadline itself, or late polling after both
-    /// deadlines — does not report a server timeout. A definitive setup failure
-    /// remains reportable even if the caller stopped waiting for it.
+    /// transport, a setup-scoped operation timeout when transport setup finished
+    /// before `server_deadline` without entering a session, and a session
+    /// timeout otherwise. Caller-first cancellation — including timeout errors
+    /// returned by an exchange that enforces the execution deadline itself, or
+    /// late polling after both deadlines — does not report a server timeout. A
+    /// definitive setup failure remains reportable even if the caller stopped
+    /// waiting for it.
     ///
     /// # Errors
     /// Returns [`crate::DeadlineElapsed`] if the combined execution deadline expires.
@@ -300,9 +305,11 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
 
     /// Records a validated request-level `ERROR` and aggregate failure evidence.
     ///
-    /// Another attempt of this request can use an untried endpoint. Only a
-    /// completed result on an alternative commits a fallback preference.
-    /// Fresh failures across every supported operation can retire this generation.
+    /// Another attempt of this request can use an untried endpoint. An ordinary
+    /// closed-circuit `ERROR` stays provisional until an alternative completes
+    /// on the current published catalog, while an active or challenge-released
+    /// recovery trial restarts its recovery interval immediately. Fresh
+    /// failures across every supported operation can retire this generation.
     #[allow(clippy::unused_async, reason = "Outcome reporting never yields.")]
     pub async fn note_server_error(&self) {
         self.report_outcome(AttemptOutcome::ServerError);
@@ -312,7 +319,8 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     ///
     /// A current recovery trial closes its circuit even if a reload retained
     /// the endpoint. A request's rejections can affect preference only on the
-    /// route revision it captured. Unused alternatives enter idle retention.
+    /// current published catalog and route revision it captured. Newly
+    /// displaced endpoints enter idle retention.
     #[allow(
         clippy::unused_async,
         reason = "Retain the async reporting API while committing success state without yielding."

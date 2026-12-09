@@ -209,6 +209,11 @@ impl TransportOrigin {
         self.progress.as_ref()?.setup.get()
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_setup_stamp(&self) -> bool {
+        self.setup_stamp().is_some()
+    }
+
     fn begin_setup(&self) {
         if let Some(progress) = &self.progress {
             let _ = progress.setup.set(SetupStamp::default());
@@ -300,7 +305,7 @@ impl TransportOrigin {
         }
     }
 
-    fn setup_phase(&self) -> TransportPhase {
+    pub(crate) fn setup_phase(&self) -> TransportPhase {
         match self.completion() {
             Some(SetupCompletion::Connected(_)) => TransportPhase::Connected,
             Some(SetupCompletion::Cancelled) => TransportPhase::Abandoned,
@@ -798,15 +803,17 @@ enum Observation {
     Session(TransportOrigin),
 }
 
-/// Progress of one routed exchange toward a usable transport.
+/// Progress of one routed exchange toward an upstream session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportPhase {
     /// The exchange is opening or waiting for a new TCP or TLS transport.
     Connecting,
     /// The dial was cancelled; a live poll may still settle the setup result.
     Abandoned,
-    /// The exchange holds a session, or waits on an established transport.
+    /// Transport setup completed, or a shared stream is negotiating, before session creation.
     Connected,
+    /// The exchange holds an open session and has entered the operation phase.
+    Session,
 }
 
 /// Transport identity and progress captured for one routed exchange.
@@ -854,12 +861,14 @@ impl TransportObservation {
                     origin,
                 })
             }
-            Observation::Transport(origin) | Observation::Session(origin) => {
-                Some(ObservedTransport {
-                    origin: origin.clone(),
-                    phase: TransportPhase::Connected,
-                })
-            }
+            Observation::Transport(origin) => Some(ObservedTransport {
+                origin: origin.clone(),
+                phase: TransportPhase::Connected,
+            }),
+            Observation::Session(origin) => Some(ObservedTransport {
+                origin: origin.clone(),
+                phase: TransportPhase::Session,
+            }),
         }
     }
 

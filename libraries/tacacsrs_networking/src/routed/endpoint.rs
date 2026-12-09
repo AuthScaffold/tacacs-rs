@@ -173,6 +173,10 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         }
     }
 
+    pub(super) fn runtime(&self) -> Option<Arc<RoutingRuntime<Connector>>> {
+        self.runtime.upgrade()
+    }
+
     pub(super) fn state(&self) -> MutexGuard<'_, EndpointState<Connector::Connection>> {
         self.state
             .lock()
@@ -338,27 +342,43 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
     /// Starts or reschedules eviction from the original unused-since instant.
     pub(super) fn schedule_unused(
         self: &Arc<Self>,
-        catalog: &Arc<Catalog<Connector>>,
-        idle_timeout: &Mutex<Duration>,
+        fallback_catalog: Option<&Arc<Catalog<Connector>>>,
         reschedule: bool,
     ) {
-        if let Some(runtime) = self.runtime.upgrade() {
-            runtime.with_catalogs(|catalogs| {
-                let (catalog, index) = catalogs.newest_retaining(self, catalog);
-                self.schedule_unused_in(&catalog, index, idle_timeout, reschedule);
-            });
-        }
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
+        let timeout = runtime.idle_timeout();
+        runtime.with_catalogs(|catalogs| {
+            let active = if let Some((catalog, index)) = catalogs.retaining(self).next_back() {
+                catalog.is_active_anywhere(index)
+            } else if let Some(captured) =
+                fallback_catalog.filter(|captured| !catalogs.is_published(captured))
+            {
+                captured
+                    .endpoint_index(self)
+                    .is_some_and(|index| captured.is_active_anywhere(index))
+            } else {
+                false
+            };
+            self.schedule_unused_with_activity(
+                active,
+                fallback_catalog.map(Arc::downgrade),
+                timeout,
+                reschedule,
+            );
+        });
     }
 
-    fn schedule_unused_in(
+    fn schedule_unused_with_activity(
         self: &Arc<Self>,
-        catalog: &Arc<Catalog<Connector>>,
-        index: usize,
-        idle_timeout: &Mutex<Duration>,
+        active: bool,
+        fallback_catalog: Option<Weak<Catalog<Connector>>>,
+        timeout: Duration,
         reschedule: bool,
     ) {
         let mut state = self.state();
-        if state.connection.is_none() || catalog.is_active_anywhere(index) || state.bindings != 0 {
+        if state.connection.is_none() || active || state.bindings != 0 {
             state.cancel_idle();
             self.lifecycle.cancel_eviction();
             return;
@@ -366,10 +386,6 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         let Some((since, epoch)) = state.start_idle(reschedule) else {
             return;
         };
-        let timeout = *idle_timeout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let catalog = Arc::downgrade(catalog);
         let slot_weak = Arc::downgrade(self);
         let generation = self.generation();
         self.lifecycle.schedule_eviction(async move {
@@ -384,16 +400,25 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 return Ok(());
             };
             let detached = runtime.with_catalogs(|catalogs| {
-                let (catalog, index) = match catalog.upgrade() {
-                    Some(captured) => catalogs.newest_retaining(&slot, &captured),
-                    None => catalogs.retaining(&slot).next_back()?,
+                let active = if let Some((catalog, index)) = catalogs.retaining(&slot).next_back() {
+                    catalog.is_active_anywhere(index)
+                } else if let Some(captured) = fallback_catalog
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .filter(|captured| !catalogs.is_published(captured))
+                {
+                    captured
+                        .endpoint_index(&slot)
+                        .is_some_and(|index| captured.is_active_anywhere(index))
+                } else {
+                    false
                 };
                 let mut state = slot.state();
                 if state.unused_since != Some(since)
                     || state.eviction_epoch != epoch
                     || slot.generation() != generation
                     || state.bindings != 0
-                    || catalog.is_active_anywhere(index)
+                    || active
                 {
                     return None;
                 }
