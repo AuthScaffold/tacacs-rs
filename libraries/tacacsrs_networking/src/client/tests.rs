@@ -216,6 +216,33 @@ fn server_template() -> PreparedEndpoint {
     )
 }
 
+fn refusing_setup_endpoint(single_connection: bool) -> PreparedEndpoint {
+    struct RefuseDestination;
+
+    impl crate::ConnectionGuard for RefuseDestination {
+        fn check_destination(&self, _: std::net::SocketAddr) -> anyhow::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into())
+        }
+
+        fn check_connected(
+            &self,
+            _: std::net::SocketAddr,
+            _: std::net::SocketAddr,
+        ) -> anyhow::Result<()> {
+            unreachable!("a refused destination cannot connect")
+        }
+    }
+
+    PreparedEndpoint::new(
+        crate::ServerAddress::parse("127.0.0.1:49", 49).unwrap(),
+        crate::PreparedTransport::Tcp,
+        single_connection,
+        None,
+        ConnectOptions::default(),
+    )
+    .with_connection_guard(RefuseDestination)
+}
+
 fn test_packet(session_id: u32, seq_no: u8, flags: TacacsFlags) -> Packet {
     Packet::new(
         Header {
@@ -416,10 +443,9 @@ async fn receive_request(request_receiver: &mut mpsc::Receiver<Packet>) -> Packe
 async fn run_session_exchange(session: &crate::session::ClientSession) {
     let session_id = session.session_id();
     session
-        .send_packet(test_packet(session_id, 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG))
+        .round_trip(test_packet(session_id, 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG))
         .await
         .unwrap();
-    session.receive_packet().await.unwrap();
 }
 
 async fn run_two_round_authentication_conversation(
@@ -717,16 +743,19 @@ async fn terminal_close_releases_a_parked_dedicated_read_and_rejects_new_work() 
     let client = TacacsClient::connect_prepared(endpoint).await.unwrap();
     let session = client.create_session().await.unwrap();
     let (mut peer, _) = listener.accept().await.unwrap();
-    session
-        .send_packet(test_packet(session.session_id(), 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG))
-        .await
-        .unwrap();
-    assert!(matches!(
-        PacketReader::new(None).read_packet(&mut peer).await,
-        PacketReadResult::Success(_)
+    let read = session.round_trip(test_packet(
+        session.session_id(),
+        1,
+        TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
     ));
-    let read = session.receive_packet();
     tokio::pin!(read);
+    let packet_reader = PacketReader::new(None);
+    tokio::select! {
+        _ = &mut read => panic!("the dedicated read must wait for a reply"),
+        request = packet_reader.read_packet(&mut peer) => {
+            assert!(matches!(request, PacketReadResult::Success(_)));
+        }
+    }
     assert!(futures::poll!(&mut read).is_pending());
     tokio::time::timeout(
         Duration::from_secs(1),
@@ -950,7 +979,14 @@ async fn cancelled_shared_retirement_can_be_retried_without_losing_drivers() {
             .await
             .unwrap();
         assert!(connection.driver_finished());
-        assert!(session.receive_packet().await.is_err());
+        assert!(session
+            .round_trip(test_packet(
+                session.session_id(),
+                1,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
+            ))
+            .await
+            .is_err());
         assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
         assert!(client.shared_connection.retiring_is_empty_for_test());
     }
@@ -1092,6 +1128,7 @@ async fn dedicated_fixed_exchange_marks_valid_wrong_type_and_minor_as_protocol()
         assert_eq!(error.transmission_state(), crate::TransmissionState::OutcomeUnknown);
         assert_eq!(error.known_category(), Some(FailureCategory::Protocol));
         assert_malformed_exchange_diagnostics(&snapshot);
+        assert_eq!(snapshot.diagnostics.accounting.invalid_replies, 0);
     }
 }
 
@@ -1140,17 +1177,102 @@ async fn malformed_fixed_reply_bodies_and_pap_getpass_are_protocol_failures() {
     )
     .await;
 
-    for (result, snapshot) in [
-        (malformed_accounting.0.map(|_| ()), malformed_accounting.1),
-        (malformed_authorization.0.map(|_| ()), malformed_authorization.1),
-        (malformed_authentication.0.map(|_| ()), malformed_authentication.1),
-        (nonterminal_pap.0.map(|_| ()), nonterminal_pap.1),
+    for (result, snapshot, operation) in [
+        (
+            malformed_accounting.0.map(|_| ()),
+            malformed_accounting.1.clone(),
+            malformed_accounting.1.diagnostics.accounting,
+        ),
+        (
+            malformed_authorization.0.map(|_| ()),
+            malformed_authorization.1.clone(),
+            malformed_authorization.1.diagnostics.authorization,
+        ),
+        (
+            malformed_authentication.0.map(|_| ()),
+            malformed_authentication.1.clone(),
+            malformed_authentication.1.diagnostics.authentication,
+        ),
+        (
+            nonterminal_pap.0.map(|_| ()),
+            nonterminal_pap.1.clone(),
+            nonterminal_pap.1.diagnostics.authentication,
+        ),
     ] {
         let error = result.unwrap_err();
-        assert_eq!(error.transmission_state(), crate::TransmissionState::OutcomeUnknown);
+        assert_eq!(error.transmission_state(), crate::TransmissionState::InvalidReply);
         assert_eq!(error.known_category(), Some(FailureCategory::Protocol));
         assert_malformed_exchange_diagnostics(&snapshot);
+        assert_eq!(operation.invalid_replies, 1);
+        assert_eq!(operation.consecutive_failures, 1);
     }
+}
+
+#[tokio::test]
+async fn non_ascii_reply_is_counted_without_disconnecting_shared_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release, wait_for_release) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        for non_ascii in [false, true, false] {
+            let PacketReadResult::Success(request) =
+                PacketReader::new(None).read_packet(&mut stream).await
+            else {
+                panic!("request must decode");
+            };
+            let body = if non_ascii {
+                [
+                    0,
+                    2,
+                    0,
+                    0,
+                    TacacsAccountingStatus::TacPlusAcctStatusSuccess as u8,
+                    0xc3,
+                    0xa9,
+                ]
+                .to_vec()
+            } else {
+                AccountingReply {
+                    status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
+                    server_msg: String::new(),
+                    data: String::new(),
+                }
+                .to_bytes()
+                .unwrap()
+            };
+            let mut header = request.header().clone();
+            header.seq_no += 1;
+            header.flags =
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG;
+            header.length = u32::try_from(body.len()).unwrap();
+            stream
+                .write_all(&Packet::new(header, body).unwrap().to_bytes())
+                .await
+                .unwrap();
+        }
+        wait_for_release.await.unwrap();
+    });
+    let mut endpoint = server_template();
+    endpoint.address = address.try_into().unwrap();
+    let counters = endpoint.counters();
+    let client = TacacsClient::connect_prepared(endpoint).await.unwrap();
+    let exchange = test_accounting_exchange(accounting_watchdog_preflight_request());
+
+    client.execute_classified(&exchange).await.unwrap();
+    let error = client.execute_classified(&exchange).await.unwrap_err();
+    assert_eq!(error.transmission_state(), crate::TransmissionState::InvalidReply);
+    let accounting = counters.snapshot().diagnostics.accounting;
+    assert_eq!(accounting.invalid_replies, 1);
+    assert_eq!(accounting.consecutive_failures, 1);
+    client.execute_classified(&exchange).await.unwrap();
+    let snapshot = counters.snapshot();
+    assert_eq!(snapshot.connection_opens, 1);
+    assert_eq!(snapshot.diagnostics.malformed_disconnects, 0);
+    assert_eq!(snapshot.diagnostics.accounting.passed, 2);
+    assert_eq!(snapshot.diagnostics.accounting.consecutive_failures, 0);
+    release.send(()).unwrap();
+    peer.await.unwrap();
 }
 
 #[tokio::test]
@@ -1241,6 +1363,7 @@ async fn invalid_single_connect_first_reply_is_not_promoted() {
     .unwrap()
     .unwrap_err();
     assert_eq!(error.known_category(), Some(FailureCategory::Protocol));
+    assert_eq!(error.transmission_state(), crate::TransmissionState::OutcomeUnknown);
     tokio::time::timeout(Duration::from_secs(1), server_task)
         .await
         .unwrap()
@@ -1274,6 +1397,47 @@ async fn valid_interactive_conversation_promotes_after_terminal_reply() {
     assert!(cached);
     assert_eq!(snapshot.diagnostics.malformed_disconnects, 0);
     assert_eq!(snapshot.sessions, 1);
+}
+
+#[tokio::test]
+async fn rejected_conversation_reply_counts_one_invalid_reply() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let PacketReadResult::Success(request) =
+            PacketReader::new(None).read_packet(&mut stream).await
+        else {
+            panic!("the request must decode");
+        };
+        let mut header = request.header().clone();
+        header.seq_no += 1;
+        header.length = 1;
+        stream
+            .write_all(&Packet::new(header, vec![0]).unwrap().to_bytes())
+            .await
+            .unwrap();
+    });
+    let mut endpoint = server_template();
+    endpoint.address = address.try_into().unwrap();
+    endpoint.single_connection = false;
+    let counters = endpoint.counters();
+    let client = TacacsClient::connect_prepared(endpoint).await.unwrap();
+    let mut conversation = client.open_conversation().await.unwrap();
+    let session_id = conversation.session_id().unwrap();
+    let reply = conversation
+        .round_trip(authentication_request(session_id, 1))
+        .await
+        .expect("the header is valid, so the conversation returns the reply");
+
+    conversation.reject_reply(&reply).await;
+
+    server_task.await.unwrap();
+    let snapshot = counters.snapshot();
+    assert_eq!(snapshot.diagnostics.authentication.invalid_replies, 1);
+    assert_eq!(snapshot.diagnostics.authentication.consecutive_failures, 1);
+    assert_eq!(snapshot.diagnostics.authorization.invalid_replies, 0);
+    assert_eq!(snapshot.sessions, 0);
 }
 
 #[tokio::test]
@@ -1549,12 +1713,15 @@ async fn deadline_classifies_stalled_tls_and_sent_requests() {
         let endpoint = PreparedEndpoint::new(
             listener.local_addr().unwrap().try_into().unwrap(),
             transport,
-            false,
+            tls,
             None,
             ConnectOptions::default(),
         );
         let counters = endpoint.counters();
-        let client = TacacsClient::connect_prepared(endpoint).await.unwrap();
+        let client = TacacsClient::connect_prepared(endpoint)
+            .await
+            .unwrap()
+            .with_routed_failover();
         let deadline = RequestDeadline::after(Duration::from_millis(200)).unwrap();
         let prepared = test_accounting_exchange(accounting_watchdog_preflight_request());
         let exchange = client.execute_classified_until(&prepared, deadline);
@@ -1593,8 +1760,9 @@ async fn deadline_classifies_stalled_tls_and_sent_requests() {
         assert_eq!(snapshot.diagnostics.expected_replies, 0);
         assert_eq!(snapshot.diagnostics.malformed_disconnects, 0);
         if tls {
+            assert!(client.transport_failure_origin().is_none());
             assert_eq!(snapshot.connection_failures, 1);
-            assert_eq!(snapshot.connection_timeouts, 1);
+            assert_eq!(snapshot.connection_timeouts, 0, "the direct request owns this deadline");
             assert_eq!(snapshot.diagnostics.handshake_failures, 1);
         }
     }
@@ -1839,7 +2007,7 @@ async fn stale_negotiation_attempt_uses_dedicated_stream_after_not_supported() {
     client.update_single_connection_state(SingleConnectionState::NotSupported);
 
     let session = client
-        .create_single_connect_negotiation_session(None, None)
+        .create_single_connect_negotiation_session(None)
         .await
         .unwrap();
     run_session_exchange(&session).await;
@@ -1895,10 +2063,10 @@ async fn concurrent_sessions_wait_for_first_reply_and_fan_out_to_dedicated_when_
     assert_eq!(counters.snapshot().connection_opens, 1);
 
     let first_id = first_session.session_id();
-    first_session
-        .send_packet(test_packet(first_id, 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG))
-        .await
-        .unwrap();
+    let first_exchange =
+        first_session.round_trip(test_packet(first_id, 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG));
+    tokio::pin!(first_exchange);
+    assert!(futures::poll!(&mut first_exchange).is_pending());
 
     let second_client = std::sync::Arc::clone(&client);
     let mut second_create = Box::pin(second_client.create_session());
@@ -1913,7 +2081,7 @@ async fn concurrent_sessions_wait_for_first_reply_and_fan_out_to_dedicated_when_
     );
 
     release_first_reply_tx.send(()).unwrap();
-    first_session.receive_packet().await.unwrap();
+    first_exchange.await.unwrap();
 
     let second_session = tokio::time::timeout(Duration::from_secs(1), second_create)
         .await
@@ -1937,6 +2105,555 @@ async fn concurrent_sessions_wait_for_first_reply_and_fan_out_to_dedicated_when_
         .contains(TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG));
     assert_eq!(counters.snapshot().connection_opens, 2);
     server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn coalesced_setup_refusal_survives_owner_cancellation() {
+    let endpoint = refusing_setup_endpoint(true);
+    let counters = endpoint.counters();
+    let client = TacacsClient::from_prepared(endpoint).with_routed_failover();
+    let owner_observation = crate::TransportObservation::default();
+    let waiter_observation = crate::TransportObservation::default();
+    let budget = test_setup_deadline();
+    let mut owner = Box::pin(client.open_conversation_observed(&owner_observation, budget));
+    let mut waiter = Box::pin(client.open_conversation_observed(&waiter_observation, budget));
+    assert!(futures::poll!(&mut owner).is_pending());
+    assert!(futures::poll!(&mut waiter).is_pending());
+    let origin = owner_observation.observed().unwrap().origin;
+    assert!(waiter_observation
+        .observed()
+        .unwrap()
+        .origin
+        .same_source(&origin));
+
+    let deadline = crate::RequestDeadline::after(Duration::from_secs(2)).unwrap();
+    client.lifecycle.join_setups(deadline).await.unwrap();
+    let recorded = client
+        .transport_failure_origin()
+        .expect("setup must publish its failure without polling the owner");
+    assert!(recorded.same_source(&origin));
+    assert!(waiter.await.is_err());
+    drop(owner);
+
+    let later_observation = crate::TransportObservation::default();
+    assert!(client
+        .open_conversation_observed(&later_observation, budget)
+        .await
+        .is_err());
+    assert!(later_observation
+        .observed()
+        .unwrap()
+        .origin
+        .same_source(&origin));
+    assert_eq!(counters.snapshot().connection_opens, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coalesced_setup_timeout_does_not_penalize_an_abandoned_live_poll() {
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex, mpsc as thread_channel};
+
+    use crate::{DeadlineElapsed, RequestDeadline, TransportPhase};
+    use crate::routed::{
+        Endpoint, EndpointAttempt, OperationKind, ReconnectBlockReason, RoutedClient,
+        classify_anyhow_exchange_error,
+    };
+
+    struct BlockingGuard {
+        entered: Arc<tokio::sync::Notify>,
+        release: Mutex<thread_channel::Receiver<()>>,
+    }
+
+    impl crate::ConnectionGuard for BlockingGuard {
+        fn check_destination(&self, _destination: SocketAddr) -> anyhow::Result<()> {
+            self.entered.notify_one();
+            self.release.lock().unwrap().recv()?;
+            anyhow::bail!("connection guard rejected the pending dial");
+        }
+
+        fn check_connected(&self, _peer: SocketAddr, _local: SocketAddr) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (release, resume) = thread_channel::channel();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut endpoint = server_template();
+    endpoint.address = listener.local_addr().unwrap().try_into().unwrap();
+    let endpoint = endpoint.with_connection_guard(BlockingGuard {
+        entered: Arc::clone(&entered),
+        release: Mutex::new(resume),
+    });
+    let counters = endpoint.counters();
+    let interval = Duration::from_secs(60);
+    let client = RoutedClient::new(vec![Endpoint::new("server", endpoint, OperationKind::ALL)]);
+    let owner = client
+        .bind(OperationKind::Authorization, interval)
+        .await
+        .unwrap();
+    let owner = tokio::spawn(async move {
+        owner
+            .attempt()
+            .open_conversation(test_setup_deadline())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("transport setup must enter the connection guard");
+
+    // An independent thread releases the callback if cancellation regresses and blocks a worker.
+    let (dropped, observed_drop) = thread_channel::channel();
+    let watchdog = std::thread::spawn(move || {
+        let returned_while_blocked = observed_drop.recv_timeout(Duration::from_secs(5)).is_ok();
+        release.send(()).unwrap();
+        returned_while_blocked
+    });
+    owner.abort();
+    assert!(matches!(owner.await, Err(error) if error.is_cancelled()));
+    let waiter = client
+        .bind(OperationKind::Accounting, interval)
+        .await
+        .unwrap();
+    let caller = RequestDeadline::after(Duration::from_secs(3)).unwrap();
+    let server = RequestDeadline::after(Duration::from_millis(100)).unwrap();
+    let mut waiting = Box::pin(waiter.run_exchange_deadlines(
+        caller,
+        server,
+        classify_anyhow_exchange_error,
+        |deadline| waiter.attempt().open_conversation(deadline),
+    ));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!(waiter.attempt().observed_transport().unwrap().phase, TransportPhase::Abandoned,);
+    match waiting.await {
+        Err(DeadlineElapsed) => {}
+        Ok(Err(error)) if error.is::<DeadlineElapsed>() => {}
+        _ => panic!("the coalesced setup waiter must return at its own deadline"),
+    }
+    assert_eq!(
+        client
+            .endpoint_diagnostics(interval)
+            .next()
+            .unwrap()
+            .reconnect
+            .blocked_by,
+        None,
+    );
+    assert_eq!(counters.snapshot().connection_opens, 1);
+    dropped.send(()).unwrap();
+    assert!(watchdog.join().unwrap());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while counters.snapshot().connection_failures == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the abandoned poll must still publish its definitive failure");
+    assert!(client
+        .bind(OperationKind::Authentication, interval)
+        .await
+        .is_err());
+    assert_eq!(
+        client
+            .endpoint_diagnostics(interval)
+            .next()
+            .unwrap()
+            .reconnect
+            .blocked_by,
+        Some(ReconnectBlockReason::ConnectionBackoff),
+    );
+    assert_eq!(counters.snapshot().connection_timeouts, 0);
+    assert_eq!(counters.snapshot().connection_opens, 1);
+}
+
+#[tokio::test]
+async fn completed_setup_refusal_survives_late_owner_deadline() {
+    let endpoint = refusing_setup_endpoint(true);
+    let client = TacacsClient::from_prepared(endpoint).with_routed_failover();
+    let deadline = crate::RequestDeadline::after(Duration::from_secs(30)).unwrap();
+    let mut owner = Box::pin(client.create_session_until(deadline));
+    let observation = crate::TransportObservation::default();
+    let mut waiter =
+        Box::pin(client.open_conversation_observed(&observation, test_setup_deadline()));
+    assert!(futures::poll!(&mut owner).is_pending());
+    assert!(futures::poll!(&mut waiter).is_pending());
+    let origin = observation.observed().unwrap().origin;
+
+    client.lifecycle.join_setups(deadline).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let error = owner
+        .await
+        .err()
+        .expect("setup must not complete after its deadline");
+    assert!(error.is::<crate::DeadlineElapsed>());
+    assert!(client
+        .transport_failure_origin()
+        .unwrap()
+        .same_source(&origin));
+    assert!(waiter.await.is_err());
+}
+
+#[tokio::test]
+async fn successful_coalesced_setup_classifies_deadlines_by_completion_time() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut endpoint = server_template();
+    endpoint.address = listener.local_addr().unwrap().try_into().unwrap();
+    let client = TacacsClient::from_prepared(endpoint).with_routed_failover();
+    let owner_observation = crate::TransportObservation::default();
+    let waiter_observation = crate::TransportObservation::default();
+    let before_setup = crate::RequestDeadline::at(tokio::time::Instant::now());
+    let budget = test_setup_deadline();
+    let mut owner = Box::pin(client.open_conversation_observed(&owner_observation, budget));
+    let mut waiter = Box::pin(client.open_conversation_observed(&waiter_observation, budget));
+    assert!(futures::poll!(&mut owner).is_pending());
+    assert!(futures::poll!(&mut waiter).is_pending());
+    let waiting = waiter_observation.observed().unwrap();
+    assert_eq!(waiting.phase, crate::TransportPhase::Connecting);
+
+    let (_peer, _) = listener.accept().await.unwrap();
+    let deadline = crate::RequestDeadline::after(Duration::from_secs(2)).unwrap();
+    client.lifecycle.join_setups(deadline).await.unwrap();
+    let waiting_after_connect = waiter_observation.observed().unwrap();
+    assert!(waiting_after_connect.origin.same_source(&waiting.origin));
+    assert_eq!(waiting_after_connect.phase, crate::TransportPhase::Connected);
+    let after_setup = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+    assert!(waiting_after_connect.was_connecting_at(before_setup));
+    assert!(!waiting_after_connect.was_connecting_at(after_setup));
+
+    let first = owner.await.unwrap();
+    assert!(futures::poll!(&mut waiter).is_pending());
+    let negotiating = waiter_observation.observed().unwrap();
+    assert!(negotiating.origin.same_source(&waiting.origin));
+    assert!(negotiating.was_connecting_at(before_setup));
+    assert!(!negotiating.was_connecting_at(after_setup));
+    drop(first);
+}
+
+#[tokio::test]
+async fn delayed_routed_deadline_checks_when_shared_or_dedicated_setup_completed() {
+    use crate::routed::{
+        ConnectionRetirementReason, Endpoint, EndpointAttempt, OperationKind, ReconnectBlockReason,
+        RoutedClient,
+    };
+
+    let recovery_interval = Duration::from_secs(60);
+    for (single_connection, completed_before_deadline) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = PreparedEndpoint::new(
+            listener.local_addr().unwrap().try_into().unwrap(),
+            crate::PreparedTransport::Tcp,
+            single_connection,
+            None,
+            ConnectOptions::default(),
+        );
+        let routed = RoutedClient::new(vec![Endpoint::new("server", endpoint, OperationKind::ALL)]);
+        let owner = routed
+            .bind(OperationKind::Authorization, recovery_interval)
+            .await
+            .unwrap();
+        let waiter = routed
+            .bind(OperationKind::Accounting, recovery_interval)
+            .await
+            .unwrap();
+        let before_setup = tokio::time::Instant::now();
+        let budget = crate::RequestDeadline::after(recovery_interval)
+            .unwrap()
+            .into();
+        let mut opener = Box::pin(owner.attempt().open_conversation(budget));
+        let mut waiting =
+            single_connection.then(|| Box::pin(waiter.attempt().open_conversation(budget)));
+        assert!(futures::poll!(&mut opener).is_pending());
+        if let Some(waiting) = &mut waiting {
+            assert!(futures::poll!(waiting).is_pending());
+        }
+        let observer = if single_connection {
+            &waiter
+        } else {
+            &owner
+        };
+
+        let (_peer, _) = listener.accept().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !observer
+                .attempt()
+                .observed_transport()
+                .is_some_and(|observed| observed.phase == crate::TransportPhase::Connected)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("setup must complete without polling its callers");
+
+        let expires_at = if completed_before_deadline {
+            let after_setup = tokio::time::Instant::now() + Duration::from_secs(1);
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::time::resume();
+            after_setup
+        } else {
+            before_setup
+        };
+        drop(observer.observe_failure(crate::RequestDeadline::at(expires_at)));
+        let diagnostics = routed
+            .endpoint_diagnostics(recovery_interval)
+            .next()
+            .unwrap();
+        assert_eq!(
+            diagnostics.last_retirement.map(|event| event.reason),
+            (!completed_before_deadline).then_some(ConnectionRetirementReason::TransportFailure),
+        );
+        assert_eq!(
+            diagnostics.reconnect.blocked_by,
+            (!completed_before_deadline).then_some(ReconnectBlockReason::ConnectionBackoff),
+        );
+    }
+}
+
+fn stalled_tls_endpoint(listener: &TcpListener, single_connection: bool) -> PreparedEndpoint {
+    PreparedEndpoint::new(
+        listener.local_addr().unwrap().try_into().unwrap(),
+        crate::PreparedTransport::Tls(
+            crate::TlsClientConfig::prepare(
+                "localhost",
+                None,
+                crate::CertificateTrust::Platform,
+                None,
+                crate::CertificateVerification::Required,
+            )
+            .unwrap(),
+        ),
+        single_connection,
+        None,
+        ConnectOptions::default(),
+    )
+}
+
+fn test_setup_deadline() -> crate::ExchangeDeadline {
+    crate::RequestDeadline::after(Duration::from_secs(60))
+        .unwrap()
+        .into()
+}
+
+async fn accept_stalled_handshake(listener: &TcpListener) -> tokio::net::TcpStream {
+    use tokio::io::AsyncReadExt;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        assert!(peer.read(&mut [0; 1]).await.unwrap() > 0);
+        peer
+    })
+    .await
+    .expect("a TLS handshake must start")
+}
+
+#[tokio::test]
+async fn outer_drop_counts_tied_setup_deadline_but_not_earlier_caller_expiry() {
+    use crate::RequestDeadline;
+    use crate::routed::{
+        Endpoint, OperationKind, ReconnectBlockReason, RoutedClient, classify_anyhow_exchange_error,
+    };
+
+    let interval = Duration::from_secs(60);
+    for (single_connection, authoritative) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = stalled_tls_endpoint(&listener, single_connection);
+        let counters = endpoint.counters();
+        let client = RoutedClient::new(vec![Endpoint::new("server", endpoint, OperationKind::ALL)]);
+        let bound = client
+            .bind(OperationKind::Accounting, interval)
+            .await
+            .unwrap();
+        let server = RequestDeadline::after(Duration::from_secs(30)).unwrap();
+        let caller = if authoritative {
+            server
+        } else {
+            RequestDeadline::after(Duration::from_secs(20)).unwrap()
+        };
+        let mut exchange = Box::pin(bound.run_exchange_deadlines(
+            caller,
+            server,
+            classify_anyhow_exchange_error,
+            |deadline| bound.attempt().open_conversation(deadline),
+        ));
+        assert!(futures::poll!(&mut exchange).is_pending());
+        let _peer = accept_stalled_handshake(&listener).await;
+
+        tokio::time::pause();
+        {
+            let advance = tokio::time::advance(server.remaining());
+            tokio::pin!(advance);
+            // Advance the clock without giving the worker or its timer a poll.
+            assert!(futures::poll!(&mut advance).is_pending());
+        }
+        assert!(server.check().is_err());
+        drop(exchange);
+
+        assert_eq!(
+            client
+                .endpoint_diagnostics(interval)
+                .next()
+                .unwrap()
+                .reconnect
+                .blocked_by,
+            authoritative.then_some(ReconnectBlockReason::ConnectionBackoff),
+        );
+        client
+            .close_and_join(RequestDeadline::after(Duration::from_secs(2)).unwrap())
+            .await
+            .unwrap();
+        let stats = counters.snapshot();
+        assert_eq!(stats.connection_opens, 1);
+        assert_eq!(stats.connection_failures, 1);
+        assert_eq!(stats.connection_timeouts, u64::from(authoritative));
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn shorter_waiters_server_setup_expiry_blocks_redial_when_owner_drops_first() {
+    use crate::RequestDeadline;
+    use crate::routed::{
+        Endpoint, OperationKind, ReconnectBlockReason, RoutedClient, classify_anyhow_exchange_error,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = stalled_tls_endpoint(&listener, true);
+    let counters = endpoint.counters();
+    let interval = Duration::from_secs(60);
+    let client = RoutedClient::new(vec![Endpoint::new("server", endpoint, OperationKind::ALL)]);
+    let owner = client
+        .bind(OperationKind::Authorization, interval)
+        .await
+        .unwrap();
+    let waiter = client
+        .bind(OperationKind::Accounting, interval)
+        .await
+        .unwrap();
+    let racer = client
+        .bind(OperationKind::Authentication, interval)
+        .await
+        .unwrap();
+    let owner_budget = RequestDeadline::after(interval).unwrap().into();
+    let mut opening = Box::pin(owner.attempt().open_conversation(owner_budget));
+    assert!(futures::poll!(&mut opening).is_pending());
+    let _peer = accept_stalled_handshake(&listener).await;
+
+    tokio::time::pause();
+    let caller = RequestDeadline::after(Duration::from_secs(20)).unwrap();
+    let server = RequestDeadline::after(Duration::from_secs(10)).unwrap();
+    let mut waiting = Box::pin(waiter.run_exchange_deadlines(
+        caller,
+        server,
+        classify_anyhow_exchange_error,
+        |deadline| waiter.attempt().open_conversation(deadline),
+    ));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    {
+        let advance = tokio::time::advance(server.remaining());
+        tokio::pin!(advance);
+        assert!(futures::poll!(&mut advance).is_pending());
+    }
+    drop(opening);
+
+    let racing = racer.attempt().open_conversation(owner_budget);
+    tokio::pin!(racing);
+    assert!(
+        matches!(futures::poll!(&mut racing), std::task::Poll::Ready(Err(_))),
+        "the expired coalesced setup must fence the old owner before a new dial",
+    );
+    drop(waiting);
+    let reconnect = client
+        .endpoint_diagnostics(interval)
+        .next()
+        .unwrap()
+        .reconnect;
+    assert_eq!(reconnect.blocked_by, Some(ReconnectBlockReason::ConnectionBackoff));
+    client.close_and_join(caller).await.unwrap();
+    let stats = counters.snapshot();
+    assert_eq!(stats.connection_opens, 1);
+    assert_eq!(stats.connection_timeouts, 1);
+}
+
+#[tokio::test]
+async fn definitive_dedicated_setup_failure_survives_caller_cancellation() {
+    use crate::RequestDeadline;
+    use crate::routed::{
+        Endpoint, OperationKind, ReconnectBlockReason, RoutedClient, classify_anyhow_exchange_error,
+    };
+
+    let endpoint = refusing_setup_endpoint(false);
+    let counters = endpoint.counters();
+    let interval = Duration::from_secs(60);
+    let client = RoutedClient::new(vec![Endpoint::new("server", endpoint, OperationKind::ALL)]);
+    let bound = client
+        .bind(OperationKind::Accounting, interval)
+        .await
+        .unwrap();
+    let caller = RequestDeadline::after(Duration::from_secs(30)).unwrap();
+    let server = RequestDeadline::after(Duration::from_secs(40)).unwrap();
+    let mut exchange = Box::pin(bound.run_exchange_deadlines(
+        caller,
+        server,
+        classify_anyhow_exchange_error,
+        |deadline| bound.attempt().open_conversation(deadline),
+    ));
+    assert!(futures::poll!(&mut exchange).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while counters.snapshot().connection_failures == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("TCP setup must fail without polling the request");
+    drop(exchange);
+    assert_eq!(
+        client
+            .endpoint_diagnostics(interval)
+            .next()
+            .unwrap()
+            .reconnect
+            .blocked_by,
+        Some(ReconnectBlockReason::ConnectionBackoff),
+    );
+}
+
+#[tokio::test]
+async fn negotiation_waiter_rebinds_to_the_replacement_probe() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut endpoint = server_template();
+    endpoint.address = listener.local_addr().unwrap().try_into().unwrap();
+    let client = TacacsClient::from_prepared(endpoint);
+
+    let first = client.create_session().await.unwrap();
+    let first_origin = first.transport_origin();
+    let (_first_peer, _) = listener.accept().await.unwrap();
+    let observation = crate::TransportObservation::default();
+    let mut waiter =
+        Box::pin(client.open_conversation_observed(&observation, test_setup_deadline()));
+    assert!(futures::poll!(&mut waiter).is_pending());
+    assert!(observation
+        .observed()
+        .unwrap()
+        .origin
+        .same_source(&first_origin));
+
+    drop(first);
+    let replacement = client.create_session().await.unwrap();
+    let replacement_origin = replacement.transport_origin();
+    let (_replacement_peer, _) = listener.accept().await.unwrap();
+    assert!(!replacement_origin.same_source(&first_origin));
+
+    assert!(futures::poll!(&mut waiter).is_pending());
+    let rebound = observation.observed().unwrap();
+    assert!(rebound.origin.same_source(&replacement_origin));
+    assert_eq!(rebound.phase, crate::TransportPhase::Connected);
 }
 
 #[tokio::test]
@@ -2276,4 +2993,38 @@ async fn clean_idle_peer_close_on_shared_connection_records_zero_read_errors() {
         .close_and_join(crate::RequestDeadline::after(Duration::from_secs(1)).unwrap())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn transport_failure_is_recorded_before_sessions_observe_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TacacsClient::connect_prepared(PreparedEndpoint::new(
+        listener.local_addr().unwrap().try_into().unwrap(),
+        crate::PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default(),
+    ))
+    .await
+    .unwrap()
+    .with_routed_failover();
+    let mut conversation = client.open_conversation().await.unwrap();
+    let (peer, _) = listener.accept().await.unwrap();
+    let session_id = conversation.session_id().unwrap();
+
+    // A held cache lock must not delay the failure marker past session wakeup.
+    let cache_lock = client.shared_connection.lock_for_test().await;
+    drop(peer);
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        conversation.round_trip(test_packet(session_id, 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG)),
+    )
+    .await
+    .expect("the closed transport must fail the exchange");
+    assert!(result.is_err());
+    assert!(
+        client.transport_failure_origin().is_some(),
+        "the failure marker must be visible to every caller that observed the failure"
+    );
+    drop(cache_lock);
 }

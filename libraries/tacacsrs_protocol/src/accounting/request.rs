@@ -10,7 +10,7 @@ use crate::enumerations::{
 use crate::packet::{Packet, PacketTrait};
 use crate::operations::AuthorizationArg;
 use crate::privilege::PrivilegeLevel;
-use crate::wire_io::{WireArgIter, WireReader};
+use crate::wire_io::{WireArgIter, WireReader, validate_printable_ascii};
 
 /// Borrowed, validated view over an accounting `REQUEST` body without heap allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +28,7 @@ pub struct AccountingRequestWire<'a> {
 }
 
 impl<'a> AccountingRequestWire<'a> {
-    /// Returns a zero-allocation iterator over the validated UTF-8 arguments.
+    /// Returns a zero-allocation iterator over the validated printable US-ASCII arguments.
     pub fn args(&self) -> impl ExactSizeIterator<Item = &'a str> {
         WireArgIter::new(self.arg_lengths, self.args_payload)
     }
@@ -141,15 +141,15 @@ impl AccountingRequest {
             + args_total_len;
         reader.ensure_exact_length(expected, "accounting request")?;
 
-        let user = reader.read_str(user_len, "failed to read user")?;
-        let port = reader.read_str(port_len, "failed to read port")?;
-        let rem_address = reader.read_str(rem_addr_len, "failed to read rem_address")?;
+        let user = reader.read_ascii(user_len, "accounting request user")?;
+        let port = reader.read_ascii(port_len, "accounting request port")?;
+        let rem_address = reader.read_ascii(rem_addr_len, "accounting request rem_address")?;
         let args_payload = reader.read_bytes(args_total_len, "failed to read args")?;
         reader.finish("accounting request")?;
 
         let mut arg_reader = WireReader::new(args_payload);
         for &arg_len in arg_lengths {
-            arg_reader.read_str(usize::from(arg_len), "failed to read accounting argument")?;
+            arg_reader.read_ascii(usize::from(arg_len), "accounting request argument")?;
         }
         arg_reader.finish("accounting arguments")?;
 
@@ -207,6 +207,9 @@ impl TacacsBodyTrait for AccountingRequest {
             .context("accounting request rem_address field exceeds 255 bytes")?;
         let arg_cnt =
             u8::try_from(self.args.len()).context("accounting request args count exceeds 255")?;
+        validate_printable_ascii(self.user.as_bytes(), "accounting request user")?;
+        validate_printable_ascii(self.port.as_bytes(), "accounting request port")?;
+        validate_printable_ascii(self.rem_address.as_bytes(), "accounting request rem_address")?;
 
         let total = TACACS_ACCOUNTING_REQUEST_MIN_LENGTH
             + self.args.len()
@@ -229,6 +232,7 @@ impl TacacsBodyTrait for AccountingRequest {
         for arg in &self.args {
             let arg_len = u8::try_from(arg.len())
                 .context("accounting request arg field exceeds 255 bytes")?;
+            validate_printable_ascii(arg.as_bytes(), "accounting request argument")?;
             data.push(arg_len);
         }
 
@@ -288,6 +292,16 @@ mod tests {
         assert!(AccountingRequest::from_bytes(&data).is_ok());
         data.push(0);
         assert!(AccountingRequest::from_bytes(&data).is_err());
+    }
+
+    #[test]
+    fn accounting_request_preserves_space_only_username() {
+        let mut request =
+            AccountingRequest::from_bytes(&generate_accounting_request_data()).unwrap();
+        request.user = "   ".to_owned();
+
+        let body = request.to_bytes().unwrap();
+        assert_eq!(AccountingRequest::from_bytes(&body).unwrap().user, "   ");
     }
 
     #[test]
@@ -354,7 +368,7 @@ mod tests {
         let data = vec![65_u8, 66, 67, 68, 69, 70];
         let mut reader = WireReader::new(data.as_slice());
         let err = reader
-            .read_str(700, "failed to read string")
+            .read_ascii(700, "accounting argument")
             .expect_err("a short remaining buffer must cause string conversion to fail");
         assert!(err.to_string().contains("remaining buffer is too short"), "Actual error: {err}");
     }

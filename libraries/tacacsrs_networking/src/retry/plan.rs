@@ -11,37 +11,35 @@ pub enum AttemptDisposition {
     OutcomeUnknown,
 }
 
+impl From<crate::TransmissionState> for AttemptDisposition {
+    /// A correctly framed reply that fails validation proves delivery, not the
+    /// request's outcome, so it maps to [`Self::OutcomeUnknown`].
+    fn from(state: crate::TransmissionState) -> Self {
+        match state {
+            crate::TransmissionState::NotSent => Self::NotSent,
+            crate::TransmissionState::OutcomeUnknown | crate::TransmissionState::InvalidReply => {
+                Self::OutcomeUnknown
+            }
+        }
+    }
+}
+
 /// Immutable retry plan for one local operation request.
 #[derive(Debug, Clone, Copy)]
 pub struct FailoverPlan {
     max_attempts: usize,
-    replay_unknown: bool,
 }
 
 impl FailoverPlan {
     /// Creates a plan with an explicit attempt budget.
     ///
     /// A budget of one prevents retries. Zero performs no attempts. Only proven
-    /// non-delivery or a valid server error can use the remaining budget.
+    /// non-delivery or a valid server error can use the remaining budget. An
+    /// unknown outcome always stops the request because a replay can duplicate
+    /// its side effects.
     #[must_use]
     pub const fn new(max_attempts: usize) -> Self {
-        Self {
-            max_attempts,
-            replay_unknown: false,
-        }
-    }
-
-    /// Creates a plan for a request that has no side effects on the server.
-    ///
-    /// This plan also uses the remaining budget after an unknown outcome. Use
-    /// it only when a duplicate delivery cannot change server state, for
-    /// example a health probe.
-    #[must_use]
-    pub const fn side_effect_free(max_attempts: usize) -> Self {
-        Self {
-            max_attempts,
-            replay_unknown: true,
-        }
+        Self { max_attempts }
     }
 
     /// Returns the total attempt budget, including the initial attempt.
@@ -60,10 +58,7 @@ impl FailoverPlan {
         if completed_attempts >= self.max_attempts {
             return false;
         }
-        match disposition {
-            AttemptDisposition::ServerError | AttemptDisposition::NotSent => true,
-            AttemptDisposition::OutcomeUnknown => self.replay_unknown,
-        }
+        !matches!(disposition, AttemptDisposition::OutcomeUnknown)
     }
 }
 
@@ -88,14 +83,6 @@ mod tests {
     }
 
     #[test]
-    fn side_effect_free_plan_replays_unknown_outcomes_within_budget() {
-        let plan = FailoverPlan::side_effect_free(2);
-
-        assert!(plan.retry_after(1, AttemptDisposition::OutcomeUnknown));
-        assert!(!plan.retry_after(2, AttemptDisposition::OutcomeUnknown));
-    }
-
-    #[test]
     fn ordered_safe_retry_never_replays_unknown_outcomes() {
         let plan = FailoverPlan::new(3);
         for completed in 1..=3 {
@@ -103,5 +90,13 @@ mod tests {
             assert_eq!(plan.retry_after(completed, AttemptDisposition::NotSent), completed < 3);
             assert_eq!(plan.retry_after(completed, AttemptDisposition::ServerError), completed < 3);
         }
+    }
+
+    #[test]
+    fn invalid_reply_is_never_replayed() {
+        let disposition = AttemptDisposition::from(crate::TransmissionState::InvalidReply);
+
+        assert_eq!(disposition, AttemptDisposition::OutcomeUnknown);
+        assert!(!FailoverPlan::new(3).retry_after(1, disposition));
     }
 }

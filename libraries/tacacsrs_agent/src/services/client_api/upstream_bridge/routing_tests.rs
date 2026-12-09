@@ -27,13 +27,15 @@ use super::UpstreamBridge;
 use crate::config::{FailoverStrategy, OperationPolicies, PreparedProxyPolicy, RuntimePolicy};
 use crate::runtime::{REQUIRED_SERVER_TYPES, RuntimeHealthPublisher};
 use crate::upstream::manager::UpstreamManager;
-use crate::upstream::{OperationKind, UpstreamConnection, UpstreamRequestError};
+use crate::upstream::{OperationKind, UpstreamAttempt, UpstreamConnection, UpstreamRequestError};
 use crate::EnabledServices;
 
 struct ScriptedConnection {
     address: String,
     fail_authentication: AtomicBool,
     fail_accounting: AtomicBool,
+    fail_accounting_protocol: AtomicBool,
+    fail_accounting_protocol_transport: AtomicBool,
     fail_authorization: AtomicBool,
     enforce_deadline_internally: bool,
     authentication_status: TacacsAuthenticationStatus,
@@ -45,12 +47,45 @@ struct ScriptedConnection {
     bodies: Mutex<Vec<Vec<u8>>>,
 }
 
+#[tokio::test]
+async fn last_validated_error_survives_a_prior_connection_failure() {
+    let backup = Arc::new(ScriptedConnection {
+        accounting_status: TacacsAccountingStatus::TacPlusAcctStatusError,
+        ..ScriptedConnection::successful("backup:49")
+    });
+    let connector = Arc::new(OperationConnector::new(HashMap::from([(
+        ("backup:49".to_owned(), OperationKind::Accounting),
+        backup,
+    )])));
+    let bridge = bridge_with_policy(connector.clone(), RuntimePolicy::default());
+    let response = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap();
+    assert_eq!(response.status, AccountingResponseStatus::Error);
+    assert_eq!(response.server, "backup:49");
+    assert_eq!(
+        connector
+            .attempts("primary:49", OperationKind::Accounting)
+            .await,
+        1
+    );
+    assert_eq!(
+        connector
+            .attempts("backup:49", OperationKind::Accounting)
+            .await,
+        1
+    );
+}
+
 impl ScriptedConnection {
     fn successful(address: &str) -> Self {
         Self {
             address: address.to_owned(),
             fail_authentication: AtomicBool::new(false),
             fail_accounting: AtomicBool::new(false),
+            fail_accounting_protocol: AtomicBool::new(false),
+            fail_accounting_protocol_transport: AtomicBool::new(false),
             fail_authorization: AtomicBool::new(false),
             enforce_deadline_internally: false,
             authentication_status: TacacsAuthenticationStatus::TacPlusAuthenStatusPass,
@@ -66,8 +101,16 @@ impl ScriptedConnection {
 
 #[async_trait]
 impl UpstreamConnection for ScriptedConnection {
-    fn server_address(&self) -> &str {
-        &self.address
+    fn start_attempt(self: Arc<Self>) -> Arc<dyn crate::upstream::UpstreamAttempt> {
+        self
+    }
+
+    fn shared_transport_epoch(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn transport_failure_origin(&self) -> Option<tacacsrs_networking::TransportOrigin> {
+        None
     }
 
     async fn stop_accepting_new_sessions(&self) {}
@@ -80,15 +123,34 @@ impl UpstreamConnection for ScriptedConnection {
     ) -> anyhow::Result<()> {
         Ok(())
     }
+}
 
-    async fn open_conversation(&self) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
+impl tacacsrs_networking::routed::EndpointAttempt for ScriptedConnection {
+    fn observed_transport(&self) -> Option<tacacsrs_networking::ObservedTransport> {
+        Some(tacacsrs_networking::ObservedTransport {
+            origin: tacacsrs_networking::TransportOrigin::fixed(Some(0)),
+            phase: tacacsrs_networking::TransportPhase::Connected,
+        })
+    }
+}
+
+#[async_trait]
+impl crate::upstream::UpstreamAttempt for ScriptedConnection {
+    fn server_address(&self) -> &str {
+        &self.address
+    }
+
+    async fn open_conversation(
+        &self,
+        _deadline: tacacsrs_networking::ExchangeDeadline,
+    ) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
         anyhow::bail!("raw conversations are not used in client API routing tests")
     }
 
     async fn send_accounting(
         &self,
         exchange: &AccountingExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<AccountingReply, UpstreamRequestError> {
         self.bodies
             .lock()
@@ -105,7 +167,7 @@ impl UpstreamConnection for ScriptedConnection {
             }
         };
         if self.enforce_deadline_internally {
-            deadline.run(wait).await.map_err(|elapsed| {
+            deadline.deadline().run(wait).await.map_err(|elapsed| {
                 UpstreamRequestError::outcome_unknown(
                     anyhow::Error::new(elapsed).context("exchange deadline elapsed"),
                 )
@@ -118,6 +180,19 @@ impl UpstreamConnection for ScriptedConnection {
                 "injected accounting transport failure"
             )));
         }
+        if self.fail_accounting_protocol.swap(false, Ordering::AcqRel) {
+            return Err(UpstreamRequestError::invalid_reply(anyhow::anyhow!(
+                "injected accounting reply validation failure"
+            )));
+        }
+        if self
+            .fail_accounting_protocol_transport
+            .swap(false, Ordering::AcqRel)
+        {
+            return Err(UpstreamRequestError::protocol_transport_error(anyhow::anyhow!(
+                "injected malformed accounting reply header"
+            )));
+        }
         Ok(AccountingReply {
             status: self.accounting_status,
             server_msg: String::new(),
@@ -128,7 +203,7 @@ impl UpstreamConnection for ScriptedConnection {
     async fn authenticate_pap(
         &self,
         exchange: &PapAuthenticationExchange,
-        _deadline: tacacsrs_networking::RequestDeadline,
+        _deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<AuthenticationReply, UpstreamRequestError> {
         self.bodies
             .lock()
@@ -150,7 +225,7 @@ impl UpstreamConnection for ScriptedConnection {
     async fn send_authorization(
         &self,
         exchange: &AuthorizationExchange,
-        _deadline: tacacsrs_networking::RequestDeadline,
+        _deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<AuthorizationReply, UpstreamRequestError> {
         self.bodies
             .lock()
@@ -203,6 +278,20 @@ impl OperationConnector {
 #[async_trait]
 impl tacacsrs_networking::routed::EndpointConnector for OperationConnector {
     type Connection = dyn UpstreamConnection;
+    type Attempt = dyn crate::upstream::UpstreamAttempt;
+
+    fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+        Arc::clone(connection).start_attempt()
+    }
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
+        connection.shared_transport_epoch()
+    }
+    fn transport_failure_origin(
+        &self,
+        connection: &Self::Connection,
+    ) -> Option<tacacsrs_networking::TransportOrigin> {
+        connection.transport_failure_origin()
+    }
 
     async fn retire(&self, connection: &Self::Connection) {
         connection.stop_accepting_new_sessions().await;
@@ -337,7 +426,7 @@ async fn accounting_record_preserves_watchdog_body_and_reuses_the_client_connect
     let mut record = accounting().to_request();
     record.flags = TacacsAccountingFlags::WATCHDOG;
     let expected = record.to_bytes().unwrap();
-    bridge.execute_accounting_record(record).await.unwrap();
+    bridge.probe_accounting(record).await.unwrap();
     let bodies = primary.bodies.lock().await;
     assert_eq!(bodies[1], expected);
     assert_eq!(
@@ -477,12 +566,12 @@ async fn preparation_cannot_renew_the_captured_deadline() {
         const NAME: &'static str = "slow preparation";
         const DISPLAY_NAME: &'static str = "Slow preparation";
         const OPERATION: OperationKind = OperationKind::Accounting;
-        async fn send<Connection: UpstreamConnection + ?Sized>(
-            connection: &Connection,
+        async fn send<Attempt: UpstreamAttempt + ?Sized>(
+            attempt: &Attempt,
             exchange: &AccountingExchange,
-            deadline: tacacsrs_networking::RequestDeadline,
+            deadline: tacacsrs_networking::ExchangeDeadline,
         ) -> Result<AccountingReply, UpstreamRequestError> {
-            connection.send_accounting(exchange, deadline).await
+            attempt.send_accounting(exchange, deadline).await
         }
         fn is_server_error(_: &AccountingReply) -> bool {
             false
@@ -1052,6 +1141,82 @@ async fn malformed_authorization_reply_is_reported_as_protocol_failure() {
 }
 
 #[tokio::test]
+async fn malformed_accounting_reply_opens_the_operation_circuit_without_replay() {
+    let primary = Arc::new(ScriptedConnection {
+        fail_accounting_protocol: AtomicBool::new(true),
+        ..ScriptedConnection::successful("primary:49")
+    });
+    let backup = Arc::new(ScriptedConnection::successful("backup:49"));
+    let connector = Arc::new(OperationConnector::new(operation_map(
+        Arc::clone(&primary),
+        backup,
+        OperationKind::Accounting,
+    )));
+    let bridge = bridge(Arc::clone(&connector), FailoverStrategy::OrderedSafeRetry);
+
+    let error = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap_err();
+    assert_eq!(error.facts.category(), tacacsrs_protocol::failure::FailureCategory::Protocol);
+    assert_eq!(error.facts.delivery(), tacacsrs_protocol::failure::DeliveryState::OutcomeUnknown);
+    assert_eq!(error.facts.retry_advice(), tacacsrs_protocol::failure::RetryAdvice::Never);
+    assert_eq!(
+        connector
+            .attempts("backup:49", OperationKind::Accounting)
+            .await,
+        0,
+        "an outcome-unknown request must not be replayed"
+    );
+
+    let response = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .expect("a healthy backup can serve the next request");
+    assert_eq!(response.server, "backup:49");
+    assert_eq!(primary.bodies.lock().await.len(), 1);
+    assert_eq!(
+        connector
+            .attempts("backup:49", OperationKind::Accounting)
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn malformed_accounting_header_fails_the_route_without_replaying() {
+    let primary = Arc::new(ScriptedConnection {
+        fail_accounting_protocol_transport: AtomicBool::new(true),
+        ..ScriptedConnection::successful("primary:49")
+    });
+    let backup = Arc::new(ScriptedConnection::successful("backup:49"));
+    let connector = Arc::new(OperationConnector::new(operation_map(
+        primary,
+        backup,
+        OperationKind::Accounting,
+    )));
+    let bridge = bridge(Arc::clone(&connector), FailoverStrategy::OrderedSafeRetry);
+
+    let error = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap_err();
+    assert_eq!(error.facts.category(), tacacsrs_protocol::failure::FailureCategory::Protocol);
+    assert_eq!(error.facts.retry_advice(), tacacsrs_protocol::failure::RetryAdvice::Never);
+    assert_eq!(
+        connector
+            .attempts("backup:49", OperationKind::Accounting)
+            .await,
+        0
+    );
+    let next = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap();
+    assert_eq!(next.server, "backup:49");
+}
+
+#[tokio::test]
 async fn ordered_retry_preserves_explicit_authentication_error_failover() {
     let primary = Arc::new(ScriptedConnection {
         authentication_status: TacacsAuthenticationStatus::TacPlusAuthenStatusError,
@@ -1087,6 +1252,33 @@ async fn unsent_accounting_bind_failure_remains_retriable() {
         .unwrap_err();
     assert_eq!(error.facts.retry_advice(), tacacsrs_protocol::failure::RetryAdvice::AfterRecovery);
     assert_eq!(error.facts.delivery(), tacacsrs_protocol::failure::DeliveryState::NotSent);
+}
+
+#[tokio::test]
+async fn explicit_accounting_error_survives_a_later_connection_failure() {
+    let primary = Arc::new(ScriptedConnection {
+        accounting_status: TacacsAccountingStatus::TacPlusAcctStatusError,
+        ..ScriptedConnection::successful("primary:49")
+    });
+    let connector = Arc::new(OperationConnector::new(HashMap::from([(
+        ("primary:49".to_owned(), OperationKind::Accounting),
+        primary,
+    )])));
+    let bridge = bridge(Arc::clone(&connector), FailoverStrategy::OrderedSafeRetry);
+
+    let response = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap();
+
+    assert_eq!(response.status, AccountingResponseStatus::Error);
+    assert_eq!(response.server, "primary:49");
+    assert_eq!(
+        connector
+            .attempts("backup:49", OperationKind::Accounting)
+            .await,
+        1
+    );
 }
 
 #[tokio::test]
@@ -1232,12 +1424,14 @@ async fn ordered_retry_request_deadline_expiry_does_not_open_healthy_backup_circ
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(first_task.await.unwrap().is_err());
 
-    // Backup's circuit must still be closed (not blamed for caller's exhausted budget),
-    // so the next request routes to backup rather than skipping to tertiary.
+    // No alternative completed execution, so the primary remains preferred.
+    // The healthy backup must remain eligible after another explicit error.
     let second_task = tokio::spawn({
         let bridge = bridge.clone();
         async move { bridge.execute_accounting_request(accounting()).await }
     });
+    primary_entered.notified().await;
+    primary_release.notify_one();
     backup_entered.notified().await;
     backup_release.notify_one();
     let second = second_task.await.unwrap().unwrap();
@@ -1352,15 +1546,27 @@ async fn stalled_first_attempt_after_admission_delay_opens_circuit_while_retry_i
         )
         .unwrap(),
     );
-    let bridge2 = UpstreamBridge::new(manager2);
+    let bridge2 = UpstreamBridge::new(manager2.clone());
     let retry_err = bridge2
         .execute_accounting_request(accounting())
         .await
         .unwrap_err();
     assert_eq!(retry_err.facts.category(), tacacsrs_protocol::failure::FailureCategory::Deadline);
 
-    // Backup took 2s before caller's 6s total budget expired (< 5s server timeout),
-    // and can finish its 3s reply on a fresh 6s request because its circuit stayed closed!
+    // Neither attempt completed execution. A fresh request starts at the primary
+    // and can reach the healthy backup when its total budget covers both attempts.
+    let limits10 = limits6
+        .with_request_timeout(Duration::from_secs(10))
+        .unwrap();
+    manager2.reload_runtime_policy(
+        RuntimePolicy::new(
+            FailoverStrategy::OrderedSafeRetry,
+            FailoverStrategy::OrderedSafeRetry,
+            OperationPolicies::new(limits10, limits10, limits10),
+            Duration::from_secs(60),
+        )
+        .unwrap(),
+    );
     let recovered = bridge2
         .execute_accounting_request(accounting())
         .await

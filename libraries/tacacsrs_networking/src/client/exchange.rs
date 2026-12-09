@@ -11,7 +11,7 @@ use tacacsrs_protocol::header::Header;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
 use crate::exchange_error::FixedExchangeError;
-use crate::session::{ClientSession, ExpectedResponseHeader};
+use crate::session::ClientSession;
 
 use super::TacacsClient;
 
@@ -48,10 +48,8 @@ impl TacacsClient {
     where
         Exchange: FixedExchange,
     {
-        let expected =
-            ExpectedResponseHeader::fixed(exchange.packet_type(), exchange.minor_version());
         let session = self
-            .create_fixed_session(expected)
+            .create_session()
             .await
             .map_err(FixedExchangeError::not_sent)?;
         let result = execute_on_session(&session, exchange).await;
@@ -72,10 +70,48 @@ impl TacacsClient {
     where
         Exchange: FixedExchange,
     {
-        let expected =
-            ExpectedResponseHeader::fixed(exchange.packet_type(), exchange.minor_version());
+        self.execute_classified_until_inner(exchange, deadline.into(), None)
+            .await
+    }
+
+    /// Executes one fixed exchange while capturing its immutable transport origin.
+    ///
+    /// # Errors
+    /// Returns classified setup, I/O, deadline, or response validation failures.
+    pub(crate) async fn execute_classified_observed_until<Exchange>(
+        &self,
+        exchange: &Exchange,
+        deadline: crate::ExchangeDeadline,
+        observation: &crate::TransportObservation,
+    ) -> Result<Exchange::Reply, FixedExchangeError>
+    where
+        Exchange: FixedExchange,
+    {
+        self.execute_classified_until_inner(exchange, deadline, Some(observation))
+            .await
+    }
+
+    async fn execute_classified_until_inner<Exchange>(
+        &self,
+        exchange: &Exchange,
+        deadline: crate::ExchangeDeadline,
+        observation: Option<&crate::TransportObservation>,
+    ) -> Result<Exchange::Reply, FixedExchangeError>
+    where
+        Exchange: FixedExchange,
+    {
+        let create = async {
+            match observation {
+                Some(observation) => {
+                    self.create_session_observed_until(deadline, observation)
+                        .await
+                }
+                None => self.create_session_until(deadline.deadline()).await,
+            }
+        };
+        let deadline = deadline.deadline();
         let session = deadline
-            .run(self.create_fixed_session_until(expected, deadline))
+            .run(create)
             .await
             .map_err(FixedExchangeError::not_sent)?
             .map_err(FixedExchangeError::not_sent)?;
@@ -123,9 +159,9 @@ where
 
     let _reply_wait = session.awaiting_reply(&request);
     let response = session
-        .fixed_round_trip(request)
+        .round_trip(request)
         .await
-        .map_err(FixedExchangeError::outcome_unknown)?;
+        .map_err(FixedExchangeError::from_round_trip)?;
     let header = response.header();
 
     if header.session_id != session_id
@@ -134,7 +170,7 @@ where
         || header.major_version != TacacsMajorVersion::TacacsPlusMajor1
         || header.minor_version != minor_version
     {
-        session.reject_malformed_response().await;
+        session.reject_reply_header().await;
         return Err(FixedExchangeError::protocol_outcome_unknown(anyhow::anyhow!(
             "unexpected fixed TACACS+ response header: session_id={:#x}, seq_no={}, type={}, version={:?}.{:?}; expected session_id={:#x}, seq_no={}, type={}, version={:?}.{:?}",
             header.session_id,
@@ -153,8 +189,8 @@ where
     let reply = match exchange.decode_reply(response.body()) {
         Ok(reply) => reply,
         Err(error) => {
-            session.reject_malformed_response().await;
-            return Err(FixedExchangeError::protocol_outcome_unknown(error));
+            session.reject_reply(packet_type).await;
+            return Err(FixedExchangeError::invalid_reply(error));
         }
     };
     session.record_terminal_reply(&response);

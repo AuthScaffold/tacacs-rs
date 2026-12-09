@@ -97,7 +97,7 @@ The `components` module contains the components that do not depend on a source p
 
 `UpstreamWatchdogComponent` is an optional component. Its `ArmUpstreamWatchdog` startup check arms the probe before the listeners bind, so readiness waits for the first probe. The hosted service calls `UpstreamProbe` after each new server set and then once in each interval. The probes run in sequence and cannot overlap.
 
-The watchdog acts as an in-process client. Each tick submits one accounting `WATCHDOG` record through `ClientApiHandle`. Normal accounting admission, deadlines, failover policy, and networking recovery apply. The watchdog does not select servers or manage circuits. A final reply with any accounting status counts as connectivity success. A failed probe withdraws readiness until a later probe succeeds. No eligible accounting upstream produces a failed probe. A probe failure never stops the service.
+The watchdog acts as an in-process client. Each tick submits one accounting `WATCHDOG` record through `ClientApiHandle`. The watchdog uses accounting admission, deadlines, server selection, and networking recovery. The first valid reply ends the probe and proves connectivity, regardless of its status. If no accounting server is eligible, the probe fails. A failed probe withdraws readiness until a later probe succeeds. A probe failure never stops the service.
 
 ### Invalid source shutdown
 
@@ -272,9 +272,15 @@ The agent does not keep duplicate routing or retry state.
 Each ingress path implements `FailoverAttempt` and returns one `Attempt` value for each try.
 The networking executor decides whether another attempt is permitted. Unknown outcomes are never replayed automatically.
 
-One networking bind can try several connections before it selects a server. Each bind tries an eligible endpoint at most once. Later operation attempts can select that endpoint again, including a due recovery trial. The attempt budget does not guarantee distinct endpoint coverage. A new request to the only upstream can use the last-resort pass while its circuit remains open.
+One networking bind can try several connections before it selects a server. A captured `RoutedRequest` retains exclusions across every attempt, including recovery and last-resort selection. The retry executor checks remaining candidates before discarding a validated `ERROR`. A completed alternative result commits that operation's preference; an all-error request does not commit a fallback preference. Request-owned route advances are tracked separately from competing updates, and stale recovery completions cannot promote an open circuit.
 
-Bindings report upstream `ERROR` and server timeout through `note_server_failure`. Deadline-aware I/O observations report transport failures. Networking applies the circuit, reconnect, and retirement effects. The proxy conversation adapter owns those observations and the effective upstream I/O deadline. Downstream forwarding owns reply handling and conversation pinning.
+Last resort can reuse a warm connection despite an operation hold, but it shares trial admission with scheduled recovery and respects endpoint-wide cold reconnect backoff. Waiters retain their original request deadline and wake on closure. Fresh failures across every supported operation type, with at least two types and no intervening completed result, retire the transport generation. The recovery interval bounds both evidence freshness and error-driven replacement frequency. Completed results clear the evidence; unobserved types, optional probe rejections, caller expiry, cancellation, and local validation do not contribute. A later request can make one immediate replacement trial when no healthy alternative remains. A failed connection attempt then starts shared backoff that last resort cannot bypass.
+
+Bindings report validated `ERROR` through `note_server_error`, completed execution through `note_success`, authentication challenges through `note_intermediate_reply`, and correctly framed replies that fail validation through `reject_reply`. `reject_reply` notes the operation failure, records the `invalid-replies` statistic, and ends the upstream conversation. Deadline-aware I/O observations report genuine server timeouts and unexpected transport failures. Transport failures affect every supported operation sharing the failed connection. Networking applies routing, recovery, and cache lifetime. The proxy conversation adapter owns those observations and the effective upstream I/O deadline. Downstream forwarding owns reply handling and conversation pinning.
+
+The downstream writer opens the next client turn only after it writes a full authentication prompt. If a reply expires before any bytes are written, the session can queue one local `ERROR` with a separate write deadline when sequence space and queue capacity allow. Other sessions can continue on the connection. If a partial write expires, the writer closes the connection to protect the frame boundary.
+
+Both local services default to `ordered-safe-retry`. The explicit `deferred-failover` option permits one attempt and returns `ERROR` without promoting an untried alternative. `upstream-connection-idle-timeout-seconds` retains unbound connections that no operation prefers for 60 seconds by default. Zero evicts unused connections immediately. Policy-only publication updates pending idle deadlines without replacing the catalog; removal and shutdown cutoffs take precedence.
 
 Services reach routing and admission through `upstream::OperationRouter`. The
 router binds one `PolicyService` identity at construction. A service therefore
@@ -621,26 +627,20 @@ return protobuf response envelope
 
 ## Failover state chart
 
-Each operation has an independent ordered server catalog. IPC and proxy requests
-share one cursor for each operation. A retryable failure opens the applicable
-server-operation circuit and advances only that operation cursor.
-When no other server is eligible, the operation uses the failed server without waiting for the recovery interval.
-A failure guard that is dropped before its request deadline, for example after a downstream disconnect, does not open a circuit.
-A lost connection that already completed a valid exchange keeps the circuit closed, and the next request reconnects to the same server.
-All operations on one server share its cached connection. An `ERROR` or a timeout keeps that connection open for the other operations. When no operation route has a server active and no session holds its connection, that connection is retired.
+IPC and proxy requests share one preference for each operation. A validated `ERROR` permits a safe attempt on another server without changing preference. Completed execution on an alternative commits that operation's preference and starts recovery scheduling for earlier rejected servers. If every attempt returns `ERROR`, preference stays unchanged. A timeout affects its operation; an unexpected shared transport fault affects every supported operation on the endpoint. Caller cancellation and clean idle peer closure do not penalize the server.
+
+When no healthy alternative is available, a fresh request can use an open-circuit server without waiting for recovery. No request revisits an endpoint it already attempted. A reusable connection enters idle retention only when no operation prefers its endpoint and no binding holds it. Reuse cancels expiry; removal and shutdown retain their independent cutoffs.
 
 ```text
-active operation route
+preferred operation server
         |
-        | retryable failure
+        | validated ERROR
         v
-open server-operation circuit
+try an untried eligible server
         |
-        v
-select next eligible server
+        +-- every attempt returns ERROR --> return error; retain preference
         |
-        +-- no other eligible server --> last-resort use of the failed server
-        |                                  (success closes the circuit)
+        +-- completed result --> commit operation preference
         |
         | recovery interval expires
         v
@@ -648,7 +648,7 @@ one real recovery trial
         |
         +-- success --> restore higher-priority route
         |
-        +-- failure --> reopen circuit
+        +-- ERROR or failure --> retain alternative and recovery schedule
 ```
 
 ## Listener lifecycle and shutdown

@@ -33,10 +33,10 @@ mod proxy_transport;
 mod revocation;
 mod router;
 
-pub(crate) use connection::UpstreamConnection;
+pub(crate) use connection::UpstreamAttempt;
 #[cfg(test)]
-pub(crate) use connection::UpstreamConnector;
-pub(crate) use attempt::{AttemptFailureKind, UpstreamRequestError};
+pub(crate) use connection::{UpstreamConnection, UpstreamConnector};
+pub(crate) use attempt::UpstreamRequestError;
 pub(crate) use admission::{AdmissionError, AdmissionPermit};
 pub(crate) use network::NetworkUpstreamConnector;
 pub(crate) use proxy_transport::ProxyTransportSettings;

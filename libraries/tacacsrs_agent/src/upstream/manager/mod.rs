@@ -158,6 +158,9 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             .collect::<anyhow::Result<Vec<_>>>()?;
         let credential_lifetime = crate::runtime::CredentialLifetime::unbounded();
         let server_set = Arc::new(ServerSet::new(servers, connector));
+        server_set
+            .client
+            .set_idle_timeout(runtime_policy.upstream_connection_idle_timeout())?;
         Ok(Self {
             closed: std::sync::atomic::AtomicBool::new(false),
             shutdown_deadlines: std::sync::OnceLock::new(),
@@ -238,8 +241,14 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 .server_set
                 .servers
                 .iter()
-                .filter(|server| filter.is_none_or(|name| name == server.server.name))
-                .map(|server| {
+                .zip(
+                    runtime
+                        .server_set
+                        .client
+                        .endpoint_diagnostics(runtime.runtime_policy.failover_recovery_interval()),
+                )
+                .filter(|(server, _)| filter.is_none_or(|name| name == server.server.name))
+                .map(|(server, routing)| {
                     let snapshot = server.counters.snapshot();
                     tacacsrs_config::ServerOperationalStatistics {
                         name: server.server.name.clone(),
@@ -248,21 +257,14 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                             tacacsrs_config::ServerDiagnostics::new(
                                 &server.server,
                                 snapshot.diagnostics.clone(),
-                                tacacsrs_networking::routed::OperationKind::ALL
-                                    .into_iter()
-                                    .map(|operation| {
-                                        let circuit = runtime
-                                            .server_set
-                                            .client
-                                            .circuit_open(&server.server.name, operation);
-                                        tacacsrs_config::RoutingStatus {
-                                            operation: operation.name(),
-                                            eligible: circuit.is_some(),
-                                            on_hold: circuit.unwrap_or(false),
-                                        }
-                                    })
+                                routing
+                                    .operations
+                                    .iter()
+                                    .cloned()
+                                    .map(tacacsrs_config::RoutingStatus::from)
                                     .collect(),
                             )
+                            .with_connection_policy(routing.into())
                             .with_client_certificate_sha256(
                                 server.client_certificate_sha256.clone(),
                             ),

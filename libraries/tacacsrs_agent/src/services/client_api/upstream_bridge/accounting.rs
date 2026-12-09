@@ -7,10 +7,12 @@ use tacacsrs_protocol::operations::{
 use tacacsrs_protocol::failure::ServiceError;
 use tacacsrs_protocol::exchange::accounting::AccountingExchange;
 use tacacsrs_protocol::accounting::request::AccountingRequest;
+use tacacsrs_protocol::exchange::FixedExchange;
+use tacacsrs_protocol::enumerations::TacacsAccountingFlags;
 
 use super::UpstreamBridge;
-use super::routed::RoutedOperation;
-use crate::upstream::{OperationKind, UpstreamConnection, UpstreamRequestError};
+use super::routed::{RequestPurpose, RoutedOperation};
+use crate::upstream::{OperationKind, UpstreamAttempt, UpstreamRequestError};
 
 struct AccountingRoute;
 
@@ -23,13 +25,13 @@ impl RoutedOperation for AccountingRoute {
     const NAME: &'static str = "accounting";
     const DISPLAY_NAME: &'static str = "Accounting";
     const OPERATION: OperationKind = OperationKind::Accounting;
-    async fn send<Connection: UpstreamConnection + ?Sized>(
-        connection: &Connection,
+    async fn send<Attempt: UpstreamAttempt + ?Sized>(
+        attempt: &Attempt,
         exchange: &Self::Exchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<Self::Response, UpstreamRequestError> {
-        let reply = connection.send_accounting(exchange, deadline).await?;
-        Ok(AccountingOperationResponse::from_reply(connection.server_address(), reply))
+        let reply = attempt.send_accounting(exchange, deadline).await?;
+        Ok(AccountingOperationResponse::from_reply(attempt.server_address(), reply))
     }
 
     fn is_server_error(response: &Self::Response) -> bool {
@@ -41,18 +43,26 @@ impl RoutedOperation for AccountingRoute {
             .exchange()
             .map_err(UpstreamRequestError::invalid_request)
     }
+
+    fn contributes_operation_health(
+        exchange: &Self::Exchange,
+    ) -> Result<bool, UpstreamRequestError> {
+        let body = AccountingRequest::validate_wire(exchange.request_body().as_bytes())
+            .map_err(UpstreamRequestError::invalid_request)?;
+        Ok(!body.flags.contains(TacacsAccountingFlags::WATCHDOG))
+    }
 }
 
 impl<Connector: tacacsrs_networking::routed::EndpointConnector> UpstreamBridge<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
-    /// Runs an accounting record through the normal client API policy.
-    pub(crate) async fn execute_accounting_record(
+    /// Sends a watchdog record and stops as soon as a valid reply proves reachability.
+    pub(crate) async fn probe_accounting(
         &self,
         request: AccountingRequest,
     ) -> Result<AccountingOperationResponse, ServiceError> {
-        self.execute_preparing::<AccountingRoute>(move || {
+        self.execute_preparing::<AccountingRoute>(RequestPurpose::ReachabilityProbe, move || {
             AccountingExchange::new(request).map_err(UpstreamRequestError::invalid_request)
         })
         .await

@@ -6,27 +6,25 @@
 //! shared transport:
 //!
 //! - [`DedicatedSession`] owns its own single-exchange connection.
-//! - [`SharedSession`] and [`SharedFixedSession`] borrow a
+//! - [`SharedSession`] borrows a
 //!   [`MultiplexedConnection`](crate::connection::MultiplexedConnection) route.
+//!   Each request arms a one-shot reply slot, so the connection read loop
+//!   never waits for a session.
 //!
 //! [`SessionManager`] and [`SessionIdAllocator`] own packet dispatch and session
 //! ID reservation. [`ClientConversation`] is the public, sequential packet
 //! conversation built on a session.
 
-mod channel;
 mod conversation;
 mod dedicated;
 mod handle;
 mod id;
 mod manager;
 mod shared;
-mod shared_fixed;
 
 pub use conversation::{ClientConversation, InvalidConversationRequest};
 pub(crate) use handle::ClientSession;
-pub(crate) use channel::DuplexChannel;
 pub(crate) use dedicated::DedicatedSession;
 pub(crate) use id::{ReservedSessionId, SessionIdAllocator, random_nonzero_session_id};
-pub(crate) use manager::{ExpectedResponseHeader, PacketDispatchError, SessionManager};
+pub(crate) use manager::{ExpectedResponseHeader, OutboundPacket, PacketDispatchError, SessionManager};
 pub(crate) use shared::SharedSession;
-pub(crate) use shared_fixed::SharedFixedSession;

@@ -7,10 +7,14 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
 use anyhow::Context;
-use tacacsrs_networking::{DecodedFrame, FrameDecoder, FramePolicy, PacketWriteResult, PacketWriter};
+use tacacsrs_networking::{DecodedFrame, FrameDecoder, FramePolicy};
+#[cfg(test)]
+use tacacsrs_networking::{PacketWriteResult, PacketWriter};
 use tacacsrs_protocol::packet::Packet;
 use tacacsrs_secrets::SecretBytes;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+#[cfg(test)]
+use tokio::io::AsyncWrite;
 use tokio::time::Instant;
 
 use super::error::ProxyConnectionError;
@@ -50,7 +54,7 @@ where
     ) -> Self {
         Self {
             stream: BufReader::new(stream),
-            decoder: FrameDecoder::new(FramePolicy::strict(obfuscation_key)),
+            decoder: FrameDecoder::for_client_requests(FramePolicy::strict(obfuscation_key)),
             timeout,
             deadline: None,
         }
@@ -134,6 +138,7 @@ where
     }
 }
 
+#[cfg(test)]
 pub(super) async fn write_downstream_packet<Stream>(
     writer: &PacketWriter,
     stream: &mut Stream,
@@ -155,5 +160,49 @@ where
         PacketWriteResult::WriteError(error) => Err(ProxyConnectionError::Downstream(
             anyhow::Error::new(error).context("Failed to write a TACACS+ proxy reply downstream"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tacacsrs_protocol::enumerations::{
+        TacacsFlags, TacacsMajorVersion, TacacsMinorVersion, TacacsType,
+    };
+    use tacacsrs_protocol::header::Header;
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_client_sequence_is_rejected_without_reading_the_body() {
+        for obfuscated in [false, true] {
+            let (mut peer, stream) = tokio::io::duplex(64);
+            let key = obfuscated.then(|| SecretBytes::new(b"test key".to_vec()));
+            let mut reader = DownstreamReader::new(stream, Duration::from_secs(10), key);
+            let flags = if obfuscated {
+                TacacsFlags::empty()
+            } else {
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
+            };
+            let header = Header {
+                major_version: TacacsMajorVersion::TacacsPlusMajor1,
+                minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                tacacs_type: TacacsType::TacPlusAuthentication,
+                seq_no: 2,
+                flags,
+                session_id: 1,
+                length: 16,
+            };
+            peer.write_all(&header.to_bytes()).await.unwrap();
+            let result = reader
+                .next_packet(false, || NonZeroU32::new(64).unwrap())
+                .await;
+            let Err(ProxyConnectionError::Downstream(error)) = result else {
+                panic!("an invalid client header must fail before admission");
+            };
+            assert!(error
+                .to_string()
+                .contains("must use an odd sequence number"));
+        }
     }
 }

@@ -119,7 +119,7 @@ pub struct AuthorizationOperationResponse {
     pub server_message: String,
     /// Server argument-value pairs for `PASS_ADD` and `PASS_REPL`.
     ///
-    /// The field is empty if the server returned `arg_cnt = 0`.
+    /// The field is empty on `ERROR` or if the server returned `arg_cnt = 0`.
     pub args: Vec<AuthorizationArg>,
     /// Client-specific display or log data returned by the TACACS+ server.
     pub data: String,

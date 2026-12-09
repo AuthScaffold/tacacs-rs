@@ -111,6 +111,11 @@ def test_diagnostics_and_health_details_share_client_api_socket(
         )
         assert snapshot["server"][0]["statistics"]["connection-opens"] == "0"
         assert snapshot["server"][0]["statistics"]["messages-sent"] == "0"
+        policy = snapshot["server"][0]["tacacsrs:diagnostics"]["connection-policy"]
+        assert policy["cache-state"] == "absent"
+        assert policy["cold-reconnect-allowed"] is True
+        assert policy["reconnect-eligible-in-milliseconds"] == "0"
+        assert "generation" not in policy
 
     details_res = subprocess.run(
         [health_bin, "details", "--endpoint", str(endpoint), "--format", "json"],
@@ -129,6 +134,71 @@ def test_diagnostics_and_health_details_share_client_api_socket(
 
     assert process_manager.terminate(agent, signal.SIGTERM) == 0
     assert not endpoint.exists()
+
+
+def test_statistics_explain_reconnect_backoff_without_changing_probes(
+    tmp_path: Path,
+    socket_dir: Path,
+    binaries: Path,
+    process_manager: ProcessManager,
+) -> None:
+    endpoint = socket_dir / "agent.sock"
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        upstream_port = reserved.getsockname()[1]
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps({
+        "tacacsrs:runtime-policy": {"failover-recovery-interval-seconds": 5},
+    }), encoding="utf-8")
+    agent = process_manager.spawn("agent", [
+        str(binaries / "tacacsrs-agentd"),
+        "--server-addr", f"127.0.0.1:{upstream_port}",
+        "--shared-secret", "private-test-key",
+        "--host-integration", "none",
+        "--listen-endpoint", str(endpoint),
+        "--runtime-policy", str(policy_path),
+    ])
+    health = str(binaries / "tacacsrs-agent-health")
+
+    def check(name: str) -> int:
+        return subprocess.run(
+            [health, "--endpoint", str(endpoint), "--check", name],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        ).returncode
+
+    wait_until(lambda: endpoint.exists() and check("readiness") == 0, "configured agent readiness")
+    failed = subprocess.run([
+        str(binaries / "tacon"), "--service-endpoint", str(endpoint),
+        "accounting", "start", "-u", "diagnostic-user", "-p", "tty0", "-r", "192.0.2.10",
+    ], capture_output=True, text=True, check=False, timeout=10)
+    assert failed.returncode != 0
+    previous_remaining = 5000
+    for _ in range(5):
+        response = subprocess.run(
+            [health, "statistics", "--endpoint", str(endpoint), "--format", "json"],
+            capture_output=True, text=True, check=True,
+        )
+        assert "private-test-key" not in response.stdout
+        snapshot = json.loads(response.stdout)["ietf-system-tacacs-plus:tacacs-plus"]["server"][0]
+        policy = snapshot["tacacsrs:diagnostics"]["connection-policy"]
+        remaining = int(policy["reconnect-eligible-in-milliseconds"])
+        assert 0 < remaining <= previous_remaining
+        previous_remaining = remaining
+        assert policy["cold-reconnect-allowed"] is False
+        assert policy["cold-reconnect-blocked-by"] == "connection-backoff"
+        assert policy["generation"] == "1"
+        assert snapshot["statistics"]["connection-opens"] == "1"
+        assert all(not route["recovery-trial-in-progress"]
+                   for route in snapshot["tacacsrs:diagnostics"]["routing"])
+    text = subprocess.run(
+        [health, "statistics", "--endpoint", str(endpoint)],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    assert "Cold reconnect blocked by: connection-backoff" in text
+    assert "Reconnect eligible in (ms):" in text
+    assert check("liveness") == 0
+    assert check("readiness") == 0
+    assert process_manager.terminate(agent, signal.SIGTERM) == 0
 
 
 def test_statistics_export_failure_stops_supervised_daemon(

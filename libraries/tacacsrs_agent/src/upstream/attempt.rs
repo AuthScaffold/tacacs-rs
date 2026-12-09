@@ -1,18 +1,22 @@
-//! Classified upstream request failures used by replay policy.
+//! Classified upstream request failures used by routing and replay policy.
 
+use tacacsrs_networking::retry::AttemptDisposition;
+use tacacsrs_networking::routed::ExchangeFailure;
 use tacacsrs_networking::{FixedExchangeError, TransmissionState};
 use tacacsrs_protocol::failure::{DeliveryState, FailureCategory, FailureFacts, FailurePhase};
 use tacacsrs_protocol::failure::ServiceError;
 
 /// Conservative transmission state for one upstream request attempt.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(crate) enum AttemptFailureKind {
+enum AttemptFailureKind {
     /// Local request preparation failed before server selection could matter.
     InvalidRequest,
     /// The request did not reach a transport.
     NotSent,
     /// The request can have reached the server without a valid reply.
     OutcomeUnknown,
+    /// The server returned a correctly framed reply that failed validation.
+    InvalidReply,
 }
 
 /// Upstream request error with replay-relevant transmission state.
@@ -40,7 +44,16 @@ impl UpstreamRequestError {
         }
     }
 
-    pub(crate) fn protocol_error(source: impl Into<anyhow::Error>) -> Self {
+    pub(crate) fn invalid_reply(source: impl Into<anyhow::Error>) -> Self {
+        Self {
+            kind: AttemptFailureKind::InvalidReply,
+            category: Some(FailureCategory::Protocol),
+            source: source.into(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn protocol_transport_error(source: impl Into<anyhow::Error>) -> Self {
         Self {
             kind: AttemptFailureKind::OutcomeUnknown,
             category: Some(FailureCategory::Protocol),
@@ -52,6 +65,7 @@ impl UpstreamRequestError {
         let kind = match error.transmission_state() {
             TransmissionState::NotSent => AttemptFailureKind::NotSent,
             TransmissionState::OutcomeUnknown => AttemptFailureKind::OutcomeUnknown,
+            TransmissionState::InvalidReply => AttemptFailureKind::InvalidReply,
         };
         let category = error.known_category();
         Self {
@@ -61,9 +75,28 @@ impl UpstreamRequestError {
         }
     }
 
+    /// Returns the retry disposition, or `None` when local validation rejected the request.
     #[must_use]
-    pub(crate) const fn kind(&self) -> AttemptFailureKind {
-        self.kind
+    pub(crate) const fn disposition(&self) -> Option<AttemptDisposition> {
+        match self.kind {
+            AttemptFailureKind::InvalidRequest => None,
+            AttemptFailureKind::NotSent => Some(AttemptDisposition::NotSent),
+            AttemptFailureKind::OutcomeUnknown | AttemptFailureKind::InvalidReply => {
+                Some(AttemptDisposition::OutcomeUnknown)
+            }
+        }
+    }
+
+    /// Classifies this error for routed failure reporting.
+    #[must_use]
+    pub(crate) fn exchange_failure(&self) -> ExchangeFailure {
+        match self.kind {
+            AttemptFailureKind::InvalidRequest => ExchangeFailure::LocalRejection,
+            AttemptFailureKind::InvalidReply => ExchangeFailure::InvalidReply,
+            AttemptFailureKind::NotSent | AttemptFailureKind::OutcomeUnknown => {
+                tacacsrs_networking::routed::classify_anyhow_exchange_error(&self.source)
+            }
+        }
     }
 
     #[must_use]
@@ -79,7 +112,7 @@ impl UpstreamRequestError {
             AttemptFailureKind::NotSent => {
                 (FailureCategory::Transport, FailurePhase::Upstream, DeliveryState::NotSent)
             }
-            AttemptFailureKind::OutcomeUnknown => {
+            AttemptFailureKind::OutcomeUnknown | AttemptFailureKind::InvalidReply => {
                 (FailureCategory::Transport, FailurePhase::Upstream, DeliveryState::OutcomeUnknown)
             }
         };
@@ -111,13 +144,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_replies_fail_the_operation_without_replay() {
+        let invalid = UpstreamRequestError::invalid_reply(anyhow::anyhow!("malformed reply"));
+        let lost = UpstreamRequestError::outcome_unknown(anyhow::anyhow!("connection reset"));
+        let local = UpstreamRequestError::invalid_request(anyhow::anyhow!("bad request"));
+
+        assert_eq!(invalid.exchange_failure(), ExchangeFailure::InvalidReply);
+        assert_eq!(invalid.disposition(), Some(AttemptDisposition::OutcomeUnknown));
+        assert_eq!(lost.exchange_failure(), ExchangeFailure::Upstream);
+        assert_eq!(local.exchange_failure(), ExchangeFailure::LocalRejection);
+        assert_eq!(local.disposition(), None);
+    }
+
+    #[test]
     fn service_errors_preserve_delivery_independently_of_retry_advice() {
         let invalid =
             UpstreamRequestError::invalid_request(anyhow::anyhow!("failure")).into_service_error();
         let uncertain =
             UpstreamRequestError::outcome_unknown(anyhow::anyhow!("failure")).into_service_error();
         let malformed_reply =
-            UpstreamRequestError::protocol_error(anyhow::anyhow!("malformed reply"))
+            UpstreamRequestError::invalid_reply(anyhow::anyhow!("malformed reply"))
                 .into_service_error();
         let deadline = UpstreamRequestError::outcome_unknown(tacacsrs_networking::DeadlineElapsed)
             .into_service_error();

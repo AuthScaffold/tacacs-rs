@@ -1,0 +1,198 @@
+//! Serialized downstream writes and their per-session delivery results.
+
+use std::future::poll_fn;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Poll, ready};
+
+use tacacsrs_networking::{PacketWriter, RequestDeadline};
+use tacacsrs_protocol::enumerations::TacacsFlags;
+use tacacsrs_protocol::packet::{Packet, PacketTrait};
+use tacacsrs_secrets::SecretBytes;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
+
+use super::client_turn::ClientTurnOpener;
+use super::error::ProxyConnectionError;
+use super::packet_io::DownstreamObfuscation;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReplyDelivery {
+    Written,
+    ExpiredBeforeWrite,
+    EncodingFailed,
+}
+
+pub(super) struct SessionReply {
+    packet: Packet,
+    obfuscation: DownstreamObfuscation,
+    deadline: RequestDeadline,
+    next_turn: Option<ClientTurnOpener>,
+    acknowledgement: Option<ReplyAcknowledgement>,
+}
+
+impl SessionReply {
+    pub(super) const fn new(
+        packet: Packet,
+        obfuscation: DownstreamObfuscation,
+        deadline: RequestDeadline,
+    ) -> Self {
+        Self {
+            packet,
+            obfuscation,
+            deadline,
+            next_turn: None,
+            acknowledgement: None,
+        }
+    }
+
+    pub(super) fn track(mut self, next_turn: Option<ClientTurnOpener>) -> (Self, ReplyReceipt) {
+        let (sender, receiver) = oneshot::channel();
+        let claimed = Arc::new(AtomicBool::new(false));
+        self.next_turn = next_turn;
+        self.acknowledgement = Some(ReplyAcknowledgement {
+            claimed: Arc::clone(&claimed),
+            sender,
+        });
+        let deadline = self.deadline;
+        (
+            self,
+            ReplyReceipt {
+                claimed,
+                receiver,
+                deadline,
+            },
+        )
+    }
+}
+
+struct ReplyAcknowledgement {
+    claimed: Arc<AtomicBool>,
+    sender: oneshot::Sender<ReplyDelivery>,
+}
+
+/// A queued reply can expire behind an unrelated write. Either the writer
+/// claims the reply and reports its result, or the waiter claims it on expiry
+/// and prevents any write.
+pub(super) struct ReplyReceipt {
+    claimed: Arc<AtomicBool>,
+    receiver: oneshot::Receiver<ReplyDelivery>,
+    deadline: RequestDeadline,
+}
+
+impl ReplyReceipt {
+    pub(super) async fn wait(mut self) -> Result<ReplyDelivery, ProxyConnectionError> {
+        let result = match self.deadline.run(&mut self.receiver).await {
+            Ok(result) => result,
+            Err(_) if !self.claimed.swap(true, Ordering::Relaxed) => {
+                return Ok(ReplyDelivery::ExpiredBeforeWrite);
+            }
+            Err(_) => self.receiver.await,
+        };
+        result.map_err(|_| {
+            ProxyConnectionError::Downstream(anyhow::anyhow!(
+                "The downstream TACACS+ reply writer stopped before confirming delivery"
+            ))
+        })
+    }
+}
+
+pub(super) async fn run_downstream_writer<Writer>(
+    mut writer: Writer,
+    obfuscation_key: Option<SecretBytes>,
+    mut replies: mpsc::Receiver<SessionReply>,
+) -> Result<(), ProxyConnectionError>
+where
+    Writer: AsyncWrite + Unpin + Send,
+{
+    let packet_writer = obfuscation_key.map(|key| PacketWriter::new(Some(key)));
+    while let Some(reply) = replies.recv().await {
+        if reply
+            .acknowledgement
+            .as_ref()
+            .is_some_and(|ack| ack.claimed.swap(true, Ordering::Relaxed) || ack.sender.is_closed())
+        {
+            continue;
+        }
+        let delivery = write_reply(
+            &mut writer,
+            packet_writer.as_ref(),
+            reply.packet,
+            reply.obfuscation,
+            reply.deadline,
+        )
+        .await?;
+        if delivery == ReplyDelivery::EncodingFailed {
+            log::warn!("Could not encode a TACACS+ reply in the downstream connection mode");
+        }
+        if delivery == ReplyDelivery::Written {
+            if let Some(next_turn) = reply.next_turn {
+                next_turn.open();
+            }
+        }
+        if let Some(ack) = reply.acknowledgement {
+            let _received = ack.sender.send(delivery);
+        }
+    }
+    let _closed = writer.shutdown().await;
+    Ok(())
+}
+
+async fn write_reply<Writer: AsyncWrite + Unpin>(
+    writer: &mut Writer,
+    packet_writer: Option<&PacketWriter>,
+    packet: Packet,
+    obfuscation: DownstreamObfuscation,
+    deadline: RequestDeadline,
+) -> Result<ReplyDelivery, ProxyConnectionError> {
+    if deadline.check().is_err() {
+        return Ok(ReplyDelivery::ExpiredBeforeWrite);
+    }
+    if !packet
+        .header()
+        .flags
+        .contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG)
+    {
+        return Ok(ReplyDelivery::EncodingFailed);
+    }
+    let packet = match obfuscation {
+        DownstreamObfuscation::Unobfuscated => packet,
+        DownstreamObfuscation::Obfuscated => {
+            let Some(packet_writer) = packet_writer else {
+                return Ok(ReplyDelivery::EncodingFailed);
+            };
+            packet_writer.prepare_packet(packet)
+        }
+    };
+    let bytes = packet.to_bytes();
+    let mut written = 0;
+    let result = deadline
+        .run(poll_fn(|context| loop {
+            if deadline.check().is_err() {
+                return Poll::Ready(Ok(false));
+            }
+            match ready!(Pin::new(&mut *writer).poll_write(context, &bytes[written..])) {
+                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Ok(count) => {
+                    written += count;
+                    if written == bytes.len() {
+                        return Poll::Ready(Ok(true));
+                    }
+                }
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }))
+        .await;
+    match result {
+        Ok(Ok(true)) => Ok(ReplyDelivery::Written),
+        Ok(Ok(false)) | Err(_) if written == 0 => Ok(ReplyDelivery::ExpiredBeforeWrite),
+        Ok(Ok(false)) | Err(_) => Err(ProxyConnectionError::Downstream(anyhow::anyhow!(
+            "The TACACS+ reply deadline expired after a partial downstream write"
+        ))),
+        Ok(Err(error)) => Err(ProxyConnectionError::Downstream(
+            anyhow::Error::new(error).context("Failed to write a TACACS+ proxy reply downstream"),
+        )),
+    }
+}

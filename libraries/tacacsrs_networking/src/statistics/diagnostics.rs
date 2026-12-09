@@ -82,13 +82,21 @@ impl DisconnectReason {
     }
 }
 
-/// Validated terminal server replies in completion order.
+/// Per-operation request and reply outcomes for one server.
+///
+/// `passed`, `denied`, and `errors` count validated terminal replies.
+/// `invalid_replies` counts replies whose header matched the outstanding
+/// request but whose body or status failed validation. A reply header that
+/// does not match the request counts in
+/// [`DiagnosticsSnapshot::malformed_disconnects`] instead. Every outcome
+/// except `passed` extends `consecutive_failures`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OperationStatistics {
     pub requests: u64,
     pub passed: u64,
     pub denied: u64,
     pub errors: u64,
+    pub invalid_replies: u64,
     pub consecutive_failures: u64,
 }
 
@@ -105,6 +113,11 @@ impl OperationStatistics {
             }
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         }
+    }
+
+    fn invalid_reply(&mut self) {
+        self.invalid_replies = self.invalid_replies.wrapping_add(1);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
     }
 }
 
@@ -389,6 +402,20 @@ impl ServerCounters {
             TacacsType::TacPlusAccounting => &mut diagnostics.accounting,
         };
         operation.reply(passed, denied);
+    }
+
+    pub(crate) fn invalid_reply(&self, packet_type: TacacsType) {
+        let mut snapshot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let diagnostics = &mut snapshot.diagnostics;
+        match packet_type {
+            TacacsType::TacPlusAuthentication => &mut diagnostics.authentication,
+            TacacsType::TacPlusAuthorisation => &mut diagnostics.authorization,
+            TacacsType::TacPlusAccounting => &mut diagnostics.accounting,
+        }
+        .invalid_reply();
     }
 
     pub(crate) fn request_timeout(&self) {

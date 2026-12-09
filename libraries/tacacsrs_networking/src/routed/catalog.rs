@@ -15,25 +15,22 @@
 //!
 //! [`Endpoint`] identity is an opaque `Arc`: cloning reuses a cache slot across
 //! replacement catalogs, while a fresh identity resets the cached connection and
-//! circuit. The catalog does not own transport lifetime directly; the
-//! [`lifecycle`](super::lifecycle) module owns setup and retirement, and the
+//! circuit. Each endpoint slot owns its cached owner, binding count, idle
+//! eviction state, and aggregate health. The [`lifecycle`](super::lifecycle)
+//! module owns setup and retirement tasks, and the
 //! [`connection`](crate::connection) runtimes own packet I/O.
 //!
 //! The final shared slot unregisters its unused lifecycle. Its weak runtime
 //! reference creates no ownership cycle. Slot payload fields drop before the
 //! lifecycle, whose name drops before its shared payload accounting guard.
 
-use std::sync::{Arc, Mutex as StateMutex, Weak};
-use std::sync::atomic::{AtomicU64, AtomicUsize};
-
-use tokio::sync::Mutex;
+use std::sync::{Arc, Mutex as StateMutex, RwLock};
 
 use crate::PreparedEndpoint;
 
 use super::OperationKind;
 use super::EndpointConnector;
-use super::lifecycle::{EndpointLifecycle, RoutingRuntime};
-use super::circuit::OperationCircuit;
+use super::endpoint::EndpointSlot;
 
 /// Prepared endpoint identity and explicit operation eligibility.
 ///
@@ -101,86 +98,11 @@ impl Endpoint {
     }
 }
 
-pub(super) struct CachedConnection<Connection: ?Sized> {
-    pub(super) generation: u64,
-    pub(super) connection: Arc<Connection>,
-}
-
-/// Circuit state for one operation on one endpoint.
-pub(super) struct OperationSlot {
-    pub(super) circuit: Arc<OperationCircuit>,
-}
-
-impl Default for OperationSlot {
-    fn default() -> Self {
-        Self {
-            circuit: Arc::new(OperationCircuit::default()),
-        }
-    }
-}
-
-/// One endpoint's shared connection and its per-operation circuits.
-///
-/// All operations that route to this endpoint share one cached connection.
-/// Each operation keeps its own circuit, so an `ERROR` or a timeout for one
-/// operation moves only that operation away from the endpoint.
-pub(super) struct EndpointSlot<Connector: EndpointConnector> {
-    pub(super) endpoint: Endpoint,
-    pub(super) connection: StateMutex<Option<CachedConnection<Connector::Connection>>>,
-    pub(super) connect_lock: Mutex<()>,
-    pub(super) completed_connect_attempts: AtomicU64,
-    pub(super) connection_generation: AtomicU64,
-    /// The latest connection generation that completed a valid exchange.
-    pub(super) proven_generation: AtomicU64,
-    /// Bindings that still hold a connection from this slot.
-    ///
-    /// Change this count only while holding the `connection` lock, so an
-    /// unused-connection sweep cannot retire a connection that a new binding
-    /// has just received.
-    pub(super) bindings: AtomicUsize,
-    pub(super) operations: [OperationSlot; 3],
-    pub(super) lifecycle: Arc<EndpointLifecycle<Connector>>,
-    runtime: Weak<RoutingRuntime<Connector>>,
-}
-
-impl<Connector: EndpointConnector> EndpointSlot<Connector> {
-    pub(super) fn new(
-        endpoint: Endpoint,
-        lifecycle: Arc<EndpointLifecycle<Connector>>,
-        runtime: Weak<RoutingRuntime<Connector>>,
-    ) -> Self {
-        Self {
-            endpoint,
-            connection: StateMutex::new(None),
-            connect_lock: Mutex::new(()),
-            completed_connect_attempts: AtomicU64::new(0),
-            connection_generation: AtomicU64::new(0),
-            proven_generation: AtomicU64::new(u64::MAX),
-            bindings: AtomicUsize::new(0),
-            lifecycle,
-            operations: std::array::from_fn(|_| OperationSlot::default()),
-            runtime,
-        }
-    }
-
-    pub(super) fn operation(&self, operation: OperationKind) -> &OperationSlot {
-        &self.operations[operation.index()]
-    }
-}
-
-impl<Connector: EndpointConnector> Drop for EndpointSlot<Connector> {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.upgrade() {
-            runtime.discard_idle(&self.lifecycle);
-        }
-    }
-}
-
 pub(super) struct Catalog<Connector: EndpointConnector> {
     pub(super) endpoints: Vec<Arc<EndpointSlot<Connector>>>,
     routes: [OperationRoute; 3],
     /// The catalog published after this one. Links point only to newer catalogs.
-    successor: StateMutex<Option<Arc<Self>>>,
+    successor: RwLock<Option<Arc<Self>>>,
 }
 
 impl<Connector: EndpointConnector> Catalog<Connector> {
@@ -191,21 +113,57 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
                 .enumerate()
                 .filter_map(|(index, slot)| slot.endpoint.supports(operation).then_some(index))
                 .collect(),
-            active_position: StateMutex::new(0),
+            state: StateMutex::new(RouteState {
+                position: 0,
+                revision: 0,
+            }),
         });
         Self {
             endpoints,
             routes,
-            successor: StateMutex::new(None),
+            successor: RwLock::new(None),
         }
     }
 
     /// Records the catalog that replaced this one after publication.
     pub(super) fn supersede(&self, successor: &Arc<Self>) {
-        *self
+        let mut next = self
             .successor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(successor));
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A recovery may complete after the replacement was prepared.
+        successor.inherit_preferences(self, true);
+        *next = Some(Arc::clone(successor));
+    }
+
+    pub(super) fn inherit_preferences(&self, previous: &Self, publishing: bool) {
+        for operation in OperationKind::ALL {
+            let previous = previous
+                .route(operation)
+                .active_index()
+                .map(|index| &previous.endpoints[index]);
+            let route = self.route(operation);
+            let mut state = route.state();
+            if state.revision != 0 {
+                continue;
+            }
+            // Keep the old preference only if there is no healthy endpoint before it.
+            let position = route
+                .indices
+                .iter()
+                .position(|index| {
+                    let slot = &self.endpoints[*index];
+                    previous.is_some_and(|previous| Arc::ptr_eq(previous, slot))
+                        || !slot.operation(operation).circuit.is_open()
+                })
+                .unwrap_or(0);
+            if state.position != position {
+                state.position = position;
+                if publishing {
+                    state.revision = state.revision.wrapping_add(1);
+                }
+            }
+        }
     }
 
     /// Reports whether any operation routes to the slot in the newest catalog that retains it.
@@ -214,25 +172,44 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
     /// that a reload which moves every operation away from an endpoint can
     /// retire its connection.
     pub(super) fn routes_to(self: &Arc<Self>, slot: &Arc<EndpointSlot<Connector>>) -> bool {
+        self.with_latest_retaining(slot, |current| {
+            current
+                .endpoints
+                .iter()
+                .position(|other| Arc::ptr_eq(other, slot))
+                .is_some_and(|index| current.is_active_anywhere(index))
+        })
+    }
+
+    pub(super) fn latest_retaining(
+        self: &Arc<Self>,
+        slot: &Arc<EndpointSlot<Connector>>,
+    ) -> Arc<Self> {
+        self.with_latest_retaining(slot, Arc::clone)
+    }
+
+    /// Runs `apply` on the newest catalog that retains this slot, before another
+    /// replacement can be linked to that catalog.
+    pub(super) fn with_latest_retaining<Output>(
+        self: &Arc<Self>,
+        slot: &Arc<EndpointSlot<Connector>>,
+        apply: impl FnOnce(&Arc<Self>) -> Output,
+    ) -> Output {
         let mut current = Arc::clone(self);
         loop {
-            let next = current
+            let successor = current
                 .successor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            match next {
-                Some(next) if next.endpoints.iter().any(|other| Arc::ptr_eq(other, slot)) => {
-                    current = next;
-                }
-                _ => break,
-            }
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next = successor
+                .as_ref()
+                .filter(|next| next.endpoints.iter().any(|other| Arc::ptr_eq(other, slot)));
+            let Some(next) = next.cloned() else {
+                return apply(&current);
+            };
+            drop(successor);
+            current = next;
         }
-        current
-            .endpoints
-            .iter()
-            .position(|other| Arc::ptr_eq(other, slot))
-            .is_some_and(|index| current.is_active_anywhere(index))
     }
 
     pub(super) fn route(&self, operation: OperationKind) -> &OperationRoute {
@@ -249,28 +226,40 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
 
 pub(super) struct OperationRoute {
     pub(super) indices: Vec<usize>,
-    pub(super) active_position: StateMutex<usize>,
+    state: StateMutex<RouteState>,
+}
+
+pub(super) struct RouteState {
+    pub(super) position: usize,
+    pub(super) revision: u64,
 }
 
 impl OperationRoute {
-    pub(super) fn active_index(&self) -> Option<usize> {
-        let active = *self
-            .active_position
+    pub(super) fn state(&self) -> std::sync::MutexGuard<'_, RouteState> {
+        self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.indices.get(active).copied()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) fn advance_if_active(&self, failed_index: usize) {
+    pub(super) fn revision(&self) -> u64 {
+        self.state().revision
+    }
+
+    pub(super) fn active_index(&self) -> Option<usize> {
+        self.indices.get(self.state().position).copied()
+    }
+
+    pub(super) fn advance_if_active(&self, failed_index: usize) -> Option<(u64, u64)> {
         if self.indices.is_empty() {
-            return;
+            return None;
         }
-        let mut active = self
-            .active_position
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.indices[*active] == failed_index {
-            *active = (*active + 1) % self.indices.len();
+        let mut state = self.state();
+        if self.indices[state.position] == failed_index {
+            state.position = (state.position + 1) % self.indices.len();
+            let previous = state.revision;
+            state.revision = previous.wrapping_add(1);
+            return Some((previous, state.revision));
         }
+        None
     }
 }

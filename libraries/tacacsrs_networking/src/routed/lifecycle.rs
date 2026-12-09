@@ -1,6 +1,6 @@
 //! Endpoint setup ownership and deadline-bound retirement across catalogs.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use anyhow::{Context, ensure};
 use tokio::sync::oneshot;
@@ -10,6 +10,7 @@ use crate::connection::failure::{combine_results, record_failure};
 use crate::connection::task::DriverTask;
 
 use super::{Endpoint, EndpointConnector, OperationKind};
+use super::catalog::Catalog;
 
 /// Maximum graceful retirement wait before forcing connector cleanup.
 const FAILURE_RETIREMENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
@@ -22,6 +23,7 @@ struct State<Connection: ?Sized> {
     cleanups: Vec<Arc<DriverTask>>,
     runtime: Option<tokio::runtime::Handle>,
     retirement: Option<Arc<DriverTask>>,
+    eviction: Option<Arc<DriverTask>>,
 }
 
 pub(super) struct EndpointLifecycle<Connector: EndpointConnector> {
@@ -29,6 +31,7 @@ pub(super) struct EndpointLifecycle<Connector: EndpointConnector> {
     endpoint_identity: Option<Arc<()>>,
     connector: Arc<Connector>,
     state: Mutex<State<Connector::Connection>>,
+    closed: tokio::sync::Notify,
     _payload: crate::PreparationPayload,
 }
 
@@ -75,7 +78,9 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
                 cleanups: Vec::new(),
                 runtime: None,
                 retirement: None,
+                eviction: None,
             }),
+            closed: tokio::sync::Notify::new(),
             _payload: crate::PreparationPayload::default(),
         }
     }
@@ -97,6 +102,20 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
             "The TACACS+ endpoint is retired"
         );
         Ok(())
+    }
+
+    pub(super) fn retirement_snapshot(
+        &self,
+        now: tokio::time::Instant,
+    ) -> (bool, Option<std::time::Duration>) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remaining = state
+            .cutoff
+            .map(|deadline| deadline.expires_at().saturating_duration_since(now));
+        (state.closed || remaining.is_some_and(|time| time.is_zero()), remaining)
     }
 
     pub(super) async fn connect(
@@ -196,6 +215,7 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
 
     /// Stops new sessions on a detached connection and lets established sessions finish.
     pub(super) fn retire_detached(&self, connection: Arc<Connector::Connection>) {
+        self.connector.close(&connection);
         let mut state = self
             .state
             .lock()
@@ -260,6 +280,10 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.closed = true;
+            self.closed.notify_waiters();
+            if let Some(eviction) = &state.eviction {
+                eviction.abort();
+            }
             for setup in &state.setups {
                 setup.abort();
             }
@@ -267,6 +291,18 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         };
         for connection in connections {
             self.connector.close(&connection);
+        }
+    }
+
+    pub(super) async fn wait_closed(&self) {
+        loop {
+            let closed = self.closed.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if self.ensure_open().is_err() {
+                return;
+            }
+            closed.await;
         }
     }
 
@@ -285,13 +321,22 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
                 record_failure(&mut failure, error);
             }
         }
-        let (cleanups, connections) = {
+        let (mut cleanups, connections) = {
             let state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             (state.cleanups.clone(), state.connections.clone())
         };
+        if let Some(eviction) = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .eviction
+            .take()
+        {
+            cleanups.push(eviction);
+        }
         for task in cleanups {
             if let Err(error) = task.join_until(deadline).await {
                 record_failure(&mut failure, error);
@@ -310,6 +355,36 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         state.setups.retain(|task| !task.is_finished());
         state.cleanups.retain(|task| !task.is_finished());
         failure.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn cancel_eviction(&self) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(task) = &state.eviction {
+            task.abort();
+        }
+    }
+
+    pub(super) fn schedule_eviction(
+        &self,
+        future: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(previous) = state.eviction.take() {
+            previous.abort();
+            state.cleanups.push(previous);
+        }
+        state.cleanups.retain(|task| !task.is_finished());
+        if !state.closed {
+            if let Some(runtime) = &state.runtime {
+                state.eviction = Some(Arc::new(DriverTask::spawn_on(runtime, future)));
+            }
+        }
     }
 
     pub(super) fn retire(self: &Arc<Self>, deadline: RequestDeadline) {
@@ -393,17 +468,52 @@ impl<Connector: EndpointConnector> Drop for EndpointLifecycle<Connector> {
 
 pub(super) struct RoutingRuntime<Connector: EndpointConnector> {
     state: Mutex<(bool, Vec<Arc<EndpointLifecycle<Connector>>>)>,
+    publication: RwLock<Weak<Catalog<Connector>>>,
 }
 
 impl<Connector: EndpointConnector> Default for RoutingRuntime<Connector> {
     fn default() -> Self {
         Self {
             state: Mutex::new((false, Vec::new())),
+            publication: RwLock::default(),
         }
     }
 }
 
 impl<Connector: EndpointConnector> RoutingRuntime<Connector> {
+    pub(super) fn set_initial_catalog(&self, catalog: &Arc<Catalog<Connector>>) {
+        *self
+            .publication
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(catalog);
+    }
+
+    pub(super) fn publish_replacement(
+        &self,
+        previous: &Arc<Catalog<Connector>>,
+        replacement: &Arc<Catalog<Connector>>,
+    ) {
+        let mut published = self
+            .publication
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        previous.supersede(replacement);
+        if published.ptr_eq(&Arc::downgrade(previous)) {
+            *published = Arc::downgrade(replacement);
+        }
+    }
+
+    /// Runs settlement against one publication before another catalog can replace it.
+    pub(super) fn with_published_catalog(&self, apply: impl FnOnce(Arc<Catalog<Connector>>)) {
+        let published = self
+            .publication
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(catalog) = published.upgrade() {
+            apply(catalog);
+        }
+    }
+
     pub(super) fn discard_idle(&self, endpoint: &Arc<EndpointLifecycle<Connector>>) {
         self.state
             .lock()
@@ -525,12 +635,36 @@ mod tests {
         joined: AtomicUsize,
     }
 
+    struct CleanupAttempt;
+
+    impl crate::routed::EndpointAttempt for CleanupAttempt {
+        fn observed_transport(&self) -> Option<crate::ObservedTransport> {
+            Some(crate::ObservedTransport {
+                origin: crate::TransportOrigin::fixed(Some(0)),
+                phase: crate::TransportPhase::Connected,
+            })
+        }
+    }
+
     #[async_trait]
     impl EndpointConnector for CleanupConnector {
         type Connection = ();
+        type Attempt = CleanupAttempt;
 
         async fn connect(&self, _: PreparedEndpoint, _: OperationKind) -> anyhow::Result<Arc<()>> {
             Ok(Arc::new(()))
+        }
+
+        fn start_attempt(&self, _: &Arc<()>) -> Arc<CleanupAttempt> {
+            Arc::new(CleanupAttempt)
+        }
+
+        fn transport_failure_origin(&self, _: &()) -> Option<crate::TransportOrigin> {
+            None
+        }
+
+        fn shared_transport_epoch(&self, _: &()) -> Option<u64> {
+            Some(0)
         }
 
         async fn retire(&self, (): &()) {}

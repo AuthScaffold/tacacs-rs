@@ -5,6 +5,16 @@ use anyhow::Context;
 use crate::enumerations::{TacacsFlags, TacacsMajorVersion, TacacsMinorVersion, TacacsType};
 use crate::header::Header;
 
+pub(crate) fn matches_reply_header(
+    header: &Header,
+    identity: (TacacsType, TacacsMinorVersion),
+    expected_sequence: u8,
+) -> bool {
+    header.major_version == TacacsMajorVersion::TacacsPlusMajor1
+        && header.seq_no == expected_sequence
+        && (header.tacacs_type, header.minor_version) == identity
+}
+
 /// Validates the identity and sequence of one client-side TACACS+ conversation.
 #[derive(Debug)]
 pub struct ConversationState {
@@ -69,9 +79,9 @@ impl ConversationState {
             .pending_reply
             .context("TACACS+ conversation has no pending request")?;
         if header.session_id != self.session_id
-            || header.major_version != TacacsMajorVersion::TacacsPlusMajor1
-            || header.seq_no != expected
-            || Some((header.tacacs_type, header.minor_version)) != self.identity
+            || !self
+                .identity
+                .is_some_and(|identity| matches_reply_header(header, identity, expected))
         {
             anyhow::bail!("unexpected TACACS+ conversation response header");
         }

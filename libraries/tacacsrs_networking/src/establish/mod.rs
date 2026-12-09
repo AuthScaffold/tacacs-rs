@@ -128,24 +128,9 @@ impl ConnectOptions {
 /// - the TCP connect and handshake together exceed the connection timeout
 #[cfg(test)]
 pub(crate) async fn establish_stream(endpoint: &PreparedEndpoint) -> Result<BoxedTransport> {
-    establish_stream_until(endpoint, None).await
-}
-
-pub(crate) async fn establish_stream_until(
-    endpoint: &PreparedEndpoint,
-    deadline: Option<crate::RequestDeadline>,
-) -> Result<BoxedTransport> {
-    let mut attempt =
-        crate::statistics::ConnectionAttempt::new(endpoint.counters()).with_deadline(deadline);
-    let result = establish_transport(endpoint, &mut attempt).await;
-    match result {
-        Ok(transport) => {
-            attempt.succeeded();
-            let counters = endpoint
-                .counters()
-                .for_connection(attempt.peer_address(), transport.tls_details());
-            Ok(transport.with_counters(counters))
-        }
+    let mut attempt = crate::statistics::ConnectionAttempt::new(endpoint.counters());
+    match establish_transport(endpoint, &mut attempt, None).await {
+        Ok(transport) => Ok(attempt.complete_transport(transport)),
         Err(error) => {
             attempt.failed_error(&error);
             Err(error)
@@ -176,19 +161,21 @@ impl ConnectionGuard for CertificateTlsConnectionGuard<'_> {
     }
 }
 
-async fn establish_transport(
+pub(crate) async fn establish_transport(
     endpoint: &PreparedEndpoint,
     attempt: &mut crate::statistics::ConnectionAttempt,
+    execution_deadline: Option<crate::RequestDeadline>,
 ) -> Result<BoxedTransport> {
     endpoint
         .validate_client_certificate_dates()
         .context(crate::statistics::CertificateFailure)?;
-    establish_transport_inner(endpoint, attempt).await
+    establish_transport_inner(endpoint, attempt, execution_deadline).await
 }
 
 async fn establish_transport_inner(
     endpoint: &PreparedEndpoint,
     attempt: &mut crate::statistics::ConnectionAttempt,
+    execution_deadline: Option<crate::RequestDeadline>,
 ) -> Result<BoxedTransport> {
     let address = endpoint.address();
     let timeout = endpoint.options.timeout;
@@ -196,7 +183,12 @@ async fn establish_transport_inner(
         "Connecting to TACACS+ server {address} (security: {}, timeout: {timeout:?})",
         endpoint.security_label(),
     );
-    let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
+    let connection_deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
+    let deadline = match (connection_deadline, execution_deadline) {
+        (Some(connection), Some(execution)) => Some(connection.min(execution.expires_at())),
+        (Some(connection), None) => Some(connection),
+        (None, execution) => execution.map(crate::RequestDeadline::expires_at),
+    };
     let connection = connect_and_handshake(endpoint, attempt, deadline);
     match timeout {
         Some(duration) => tokio::time::timeout(duration, connection)

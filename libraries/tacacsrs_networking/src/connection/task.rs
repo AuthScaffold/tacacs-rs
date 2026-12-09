@@ -4,7 +4,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::RequestDeadline;
@@ -12,7 +12,6 @@ use crate::RequestDeadline;
 #[derive(Default)]
 struct TaskFinished {
     done: AtomicBool,
-    notify: Notify,
 }
 
 struct TaskFinishedGuard(Arc<TaskFinished>);
@@ -20,7 +19,6 @@ struct TaskFinishedGuard(Arc<TaskFinished>);
 impl Drop for TaskFinishedGuard {
     fn drop(&mut self) {
         self.0.done.store(true, Ordering::Release);
-        self.0.notify.notify_waiters();
     }
 }
 
@@ -54,18 +52,6 @@ impl DriverTask {
 
     pub(crate) fn is_finished(&self) -> bool {
         self.finished.done.load(Ordering::Acquire) || self.abort.is_finished()
-    }
-
-    pub(crate) async fn wait_finished(&self) {
-        loop {
-            let notified = self.finished.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.finished.done.load(Ordering::Acquire) {
-                return;
-            }
-            notified.await;
-        }
     }
 
     pub(crate) fn abort(&self) {

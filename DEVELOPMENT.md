@@ -255,6 +255,7 @@ Start with the owner and its transition, then read the adjacent tests:
 | Catalog and policy commits | [Publication](libraries/tacacsrs_agent/src/upstream/manager/publication.rs) |
 | Client construction and closure | [Client facade](libraries/tacacsrs_networking/src/client/mod.rs) |
 | First-reply negotiation and cache promotion | [Single-connect ownership](libraries/tacacsrs_networking/src/single_connect/mod.rs) |
+| Routed endpoint state and outcomes | [Endpoint owner](libraries/tacacsrs_networking/src/routed/endpoint.rs), [attempts](libraries/tacacsrs_networking/src/routed/attempt.rs), and [outcome transitions](libraries/tacacsrs_networking/src/routed/outcome.rs). The [routing design](docs/design/upstream-routing.md) explains the model. |
 | Logical operations and wire conversion | [Operation facade](libraries/tacacsrs_protocol/src/operations.rs) |
 | CLI transport selection | [Backend](executables/tacon/src/backend.rs) |
 | Unix listener lifetime | [Socket owner](libraries/tacacsrs_unix_socket/src/listener.rs) |

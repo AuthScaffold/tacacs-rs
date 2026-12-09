@@ -16,9 +16,43 @@ struct CircuitState {
 #[derive(Debug, Default)]
 pub(super) struct OperationCircuit {
     state: Mutex<CircuitState>,
+    changed: tokio::sync::Notify,
+}
+
+pub(super) struct CircuitSnapshot {
+    pub(super) revision: u64,
+    pub(super) on_hold: bool,
+    pub(super) trial_in_progress: bool,
+    pub(super) recovery_eligible_in: Option<Duration>,
 }
 
 impl OperationCircuit {
+    pub(super) fn snapshot(&self, now: Instant, interval: Duration) -> CircuitSnapshot {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CircuitSnapshot {
+            revision: state.revision,
+            on_hold: state.opened_at.is_some(),
+            trial_in_progress: state.recovery_trial_active,
+            recovery_eligible_in: state
+                .opened_at
+                .map(|at| interval.saturating_sub(now.saturating_duration_since(at))),
+        }
+    }
+
+    pub(super) fn trial_changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+
+    pub(super) fn trial_active(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recovery_trial_active
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.state
             .lock()
@@ -36,6 +70,7 @@ impl OperationCircuit {
         state.opened_at = Some(Instant::now());
         state.recovery_trial_active = false;
         state.revision = state.revision.wrapping_add(1);
+        self.changed.notify_waiters();
     }
 
     /// Returns the current revision, which changes on every open or close.
@@ -50,40 +85,26 @@ impl OperationCircuit {
     ///
     /// An already open circuit restarts its recovery interval.
     pub(super) fn open_if_unchanged(&self, revision: u64) -> bool {
+        self.open_at_revision(revision, true)
+    }
+
+    /// A settled setup timeout cannot overwrite a recovery request that started while it waited.
+    pub(super) fn open_after_setup_if_unchanged(&self, revision: u64) -> bool {
+        self.open_at_revision(revision, false)
+    }
+
+    fn open_at_revision(&self, revision: u64, allow_active_trial: bool) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.revision != revision {
+        if state.revision != revision || (!allow_active_trial && state.recovery_trial_active) {
             return false;
         }
         state.opened_at = Some(Instant::now());
         state.recovery_trial_active = false;
         state.revision = state.revision.wrapping_add(1);
-        true
-    }
-
-    /// Returns the circuit revision while the circuit is open.
-    pub(super) fn open_revision(&self) -> Option<u64> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.opened_at.map(|_| state.revision)
-    }
-
-    /// Closes the circuit if no other outcome changed it after `revision`.
-    pub(super) fn close_if_unchanged(&self, revision: u64) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.revision != revision || state.opened_at.is_none() {
-            return false;
-        }
-        state.opened_at = None;
-        state.recovery_trial_active = false;
-        state.revision = state.revision.wrapping_add(1);
+        self.changed.notify_waiters();
         true
     }
 
@@ -102,6 +123,39 @@ impl OperationCircuit {
         }
         state.recovery_trial_active = false;
         state.revision = state.revision.wrapping_add(1);
+        self.changed.notify_waiters();
+        true
+    }
+
+    fn release_recovery(&self, revision: u64) -> Option<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.revision != revision || !state.recovery_trial_active {
+            return None;
+        }
+        state.recovery_trial_active = false;
+        state.revision = state.revision.wrapping_add(1);
+        self.changed.notify_waiters();
+        Some(state.revision)
+    }
+
+    fn resolve_released_recovery(&self, revision: u64, succeeded: bool) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.revision != revision || state.recovery_trial_active || state.opened_at.is_none() {
+            return false;
+        }
+        state.opened_at = if succeeded {
+            None
+        } else {
+            Some(Instant::now())
+        };
+        state.revision = state.revision.wrapping_add(1);
+        self.changed.notify_waiters();
         true
     }
 
@@ -132,12 +186,40 @@ pub(super) struct RecoveryPermit {
 }
 
 impl RecoveryPermit {
+    pub(super) fn release(self) -> Option<ReleasedRecoveryPermit> {
+        let revision = self.circuit.release_recovery(self.revision)?;
+        Some(ReleasedRecoveryPermit {
+            circuit: Arc::clone(&self.circuit),
+            revision,
+        })
+    }
+
     pub(super) fn succeed(&self) -> bool {
         self.circuit.resolve_recovery(self.revision, Some(true))
     }
 
     pub(super) fn fail(&self) {
         self.circuit.resolve_recovery(self.revision, Some(false));
+    }
+}
+
+/// Fenced completion rights after a challenge releases trial admission.
+pub(super) struct ReleasedRecoveryPermit {
+    circuit: Arc<OperationCircuit>,
+    revision: u64,
+}
+
+impl ReleasedRecoveryPermit {
+    pub(super) const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(super) fn succeed(&self) -> bool {
+        self.circuit.resolve_released_recovery(self.revision, true)
+    }
+
+    pub(super) fn fail(&self) {
+        self.circuit.resolve_released_recovery(self.revision, false);
     }
 }
 
@@ -150,6 +232,17 @@ impl Drop for RecoveryPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_setup_timeout_does_not_supersede_an_active_recovery_trial() {
+        let circuit = Arc::new(OperationCircuit::default());
+        circuit.open();
+        let revision = circuit.revision();
+        let trial = circuit.try_begin_recovery(Duration::ZERO).unwrap();
+        assert!(!circuit.open_after_setup_if_unchanged(revision));
+        assert!(trial.succeed());
+        assert!(!circuit.is_open());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stale_success_cannot_close_a_newer_failure() {
@@ -211,5 +304,37 @@ mod tests {
                 .expect("first trial"),
         );
         assert!(circuit.try_begin_recovery(Duration::from_secs(1)).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn released_recovery_trial_allows_another_trial_without_clearing_open_state() {
+        let circuit = Arc::new(OperationCircuit::default());
+        circuit.open();
+        let recovery = circuit.try_begin_recovery(Duration::ZERO).unwrap();
+        let released = recovery.release().expect("the active trial is released");
+
+        assert!(circuit.is_open());
+        assert!(!circuit.trial_active());
+        let next = circuit
+            .try_begin_recovery(Duration::ZERO)
+            .expect("another request can claim the recovery trial");
+        assert!(circuit.trial_active());
+        assert!(!released.succeed(), "an old completion cannot close a new trial");
+        drop(next);
+        assert!(circuit.is_open());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn released_recovery_trial_can_complete_if_no_new_trial_started() {
+        let circuit = Arc::new(OperationCircuit::default());
+        circuit.open();
+        let released = circuit
+            .try_begin_recovery(Duration::ZERO)
+            .unwrap()
+            .release()
+            .expect("the active trial is released");
+
+        assert!(released.succeed());
+        assert!(!circuit.is_open());
     }
 }

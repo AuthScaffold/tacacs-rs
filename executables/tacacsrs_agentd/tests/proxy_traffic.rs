@@ -381,6 +381,42 @@ enum Outcome {
 }
 
 async fn run_operation(client: &TacacsClient, kind: Kind, user: &str) -> anyhow::Result<Outcome> {
+    run_operation_inner(TrafficTarget::Direct(client), kind, user).await
+}
+
+async fn run_routed_operation(
+    attempt: &tacacsrs_networking::routed::NativeAttempt,
+    kind: Kind,
+    user: &str,
+    deadline: tacacsrs_networking::RequestDeadline,
+) -> anyhow::Result<Outcome> {
+    run_operation_inner(TrafficTarget::Routed(attempt, deadline), kind, user).await
+}
+
+#[derive(Clone, Copy)]
+enum TrafficTarget<'a> {
+    Direct(&'a TacacsClient),
+    Routed(&'a tacacsrs_networking::routed::NativeAttempt, tacacsrs_networking::RequestDeadline),
+}
+
+async fn execute_traffic_exchange<Exchange: tacacsrs_protocol::exchange::FixedExchange>(
+    target: TrafficTarget<'_>,
+    exchange: &Exchange,
+) -> anyhow::Result<Exchange::Reply> {
+    match target {
+        TrafficTarget::Routed(attempt, deadline) => attempt
+            .execute_classified_until(exchange, deadline)
+            .await
+            .map_err(tacacsrs_networking::FixedExchangeError::into_error),
+        TrafficTarget::Direct(client) => client.execute(exchange).await,
+    }
+}
+
+async fn run_operation_inner(
+    target: TrafficTarget<'_>,
+    kind: Kind,
+    user: &str,
+) -> anyhow::Result<Outcome> {
     let port = "pts/1".to_owned();
     let remote_address = "192.0.2.1".to_owned();
     let result = match kind {
@@ -392,14 +428,16 @@ async fn run_operation(client: &TacacsClient, kind: Kind, user: &str) -> anyhow:
                 remote_address,
                 privilege_level: PrivilegeLevel::MAX,
             };
-            client.execute(&operation.exchange()?).await.map(|reply| {
-                let status = match reply.status {
-                    TacacsAuthenticationStatus::TacPlusAuthenStatusPass => Status::Success,
-                    TacacsAuthenticationStatus::TacPlusAuthenStatusError => Status::Error,
-                    _ => Status::Fail,
-                };
-                (status, reply.server_msg)
-            })
+            execute_traffic_exchange(target, &operation.exchange()?)
+                .await
+                .map(|reply| {
+                    let status = match reply.status {
+                        TacacsAuthenticationStatus::TacPlusAuthenStatusPass => Status::Success,
+                        TacacsAuthenticationStatus::TacPlusAuthenStatusError => Status::Error,
+                        _ => Status::Fail,
+                    };
+                    (status, reply.server_msg)
+                })
         }
         Kind::Authorization => {
             let operation = AuthorizationOperation::builder(
@@ -412,15 +450,17 @@ async fn run_operation(client: &TacacsClient, kind: Kind, user: &str) -> anyhow:
             .service("shell")
             .command("show")
             .build()?;
-            client.execute(&operation.exchange()?).await.map(|reply| {
-                let status = match reply.status {
-                    TacacsAuthorizationStatus::TacPlusPassAdd
-                    | TacacsAuthorizationStatus::TacPlusPassRepl => Status::Success,
-                    TacacsAuthorizationStatus::TacPlusError => Status::Error,
-                    _ => Status::Fail,
-                };
-                (status, reply.server_msg)
-            })
+            execute_traffic_exchange(target, &operation.exchange()?)
+                .await
+                .map(|reply| {
+                    let status = match reply.status {
+                        TacacsAuthorizationStatus::TacPlusPassAdd
+                        | TacacsAuthorizationStatus::TacPlusPassRepl => Status::Success,
+                        TacacsAuthorizationStatus::TacPlusError => Status::Error,
+                        _ => Status::Fail,
+                    };
+                    (status, reply.server_msg)
+                })
         }
         Kind::Accounting => {
             let operation = AccountingOperation {
@@ -430,14 +470,16 @@ async fn run_operation(client: &TacacsClient, kind: Kind, user: &str) -> anyhow:
                 command: "show".to_owned(),
                 command_arguments: vec!["version".to_owned()],
             };
-            client.execute(&operation.exchange()?).await.map(|reply| {
-                let status = match reply.status {
-                    TacacsAccountingStatus::TacPlusAcctStatusSuccess => Status::Success,
-                    TacacsAccountingStatus::TacPlusAcctStatusError => Status::Error,
-                    _ => Status::Fail,
-                };
-                (status, reply.server_msg)
-            })
+            execute_traffic_exchange(target, &operation.exchange()?)
+                .await
+                .map(|reply| {
+                    let status = match reply.status {
+                        TacacsAccountingStatus::TacPlusAcctStatusSuccess => Status::Success,
+                        TacacsAccountingStatus::TacPlusAcctStatusError => Status::Error,
+                        _ => Status::Fail,
+                    };
+                    (status, reply.server_msg)
+                })
         }
     };
     Ok(match result {
@@ -736,6 +778,7 @@ const RECOVERY_LIMIT: Duration = Duration::from_secs(10);
 /// Adds the short recovery interval to a runtime policy.
 fn fast_recovery(mut policy: serde_json::Value) -> serde_json::Value {
     policy["failover-recovery-interval-seconds"] = RECOVERY_INTERVAL_SECONDS.into();
+    policy["upstream-connection-idle-timeout-seconds"] = 1.into();
     policy
 }
 
@@ -1221,11 +1264,12 @@ async fn sigterm_during_slow_traffic_stops_promptly_without_hung_clients() {
 }
 
 // The regression tests below cover problems that the scenarios above found.
-// They use the default 30-second recovery interval, as production does.
+// They cover reusable connections and bounded reconnect backoff.
 
-/// Checks that a request immediately after one fault succeeds on one server.
+/// Checks that one fault leaves the only server reusable or recoverable after backoff.
 async fn assert_single_fault_is_contained(fault: Fault, kind: Kind) {
     let upstream = Upstream::start(SingleConnect::Accept).await;
+    let cold_failure = fault == Fault::Close;
     let daemon = Daemon::start(
         upstream.address(),
         Options {
@@ -1234,6 +1278,7 @@ async fn assert_single_fault_is_contained(fault: Fault, kind: Kind) {
                 "authentication": { "request-timeout-seconds": 2 },
                 "authorization": { "request-timeout-seconds": 2 },
                 "accounting": { "request-timeout-seconds": 2 },
+                "failover-recovery-interval-seconds": if cold_failure { 1 } else { 30 },
             }),
             ..Options::default()
         },
@@ -1242,6 +1287,10 @@ async fn assert_single_fault_is_contained(fault: Fault, kind: Kind) {
     upstream.set_plan(once(kind, fault));
     let first = single_request(daemon.port, kind, &format!("{USER_PREFIX}first")).await;
     assert!(!succeeded(&first), "the fault was not injected: {first:?}");
+    if cold_failure {
+        assert!(!succeeded(&single_request(daemon.port, kind, "during-reconnect-backoff").await));
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
     let user = format!("{USER_PREFIX}second");
     let second = single_request(daemon.port, kind, &user).await;
     assert!(
@@ -1257,7 +1306,7 @@ async fn upstream_error_reply_does_not_disable_the_only_server() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn upstream_connection_close_does_not_disable_the_only_server() {
+async fn upstream_connection_close_recovers_after_shared_backoff() {
     assert_single_fault_is_contained(Fault::Close, Kind::Authentication).await;
 }
 
@@ -1410,7 +1459,7 @@ async fn assert_error_isolated_to_operation(primary: &Upstream, backup: &Upstrea
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn deferred_failover_forwards_an_error_and_moves_only_that_operation() {
+async fn deferred_failover_forwards_an_error_without_committing_a_preference() {
     let (primary, backup, daemon) = start_failover_pair("deferred-failover").await;
     assert_eq!(primary.open_connections(), 1, "operations did not share one connection");
     primary.set_plan(once(Kind::Authorization, Fault::Error));
@@ -1430,19 +1479,14 @@ async fn deferred_failover_forwards_an_error_and_moves_only_that_operation() {
 
     let next = single_request(daemon.port, Kind::Authorization, &format!("{USER_PREFIX}n")).await;
     assert!(succeeded(&next), "the next authorization failed: {next:?}");
-    assert_eq!(backup.received(Kind::Authorization), 1, "authorization did not fail over");
-    assert_eq!(primary.received(Kind::Authorization), 2);
-
-    assert_error_isolated_to_operation(&primary, &backup, daemon.port).await;
+    assert_eq!(backup.received_total(), 0, "an ERROR alone changed the preference");
+    assert_eq!(primary.received(Kind::Authorization), 3);
     daemon.stop().await;
 }
 
-/// Checks that a dropped connection that served valid replies reconnects to the same server.
-///
-/// A lost connection is a transport fault. If the server accepts the next
-/// connection, the operation stays on the preferred server.
+/// Checks that unexpected loss of a proven shared connection moves all operations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dropped_proven_connection_reconnects_to_the_preferred_server() {
+async fn dropped_proven_connection_moves_operations_to_one_backup_connection() {
     let (primary, backup, daemon) = start_failover_pair("deferred-failover").await;
     let accepted = primary.connections_accepted();
     primary.set_plan(once(Kind::Authorization, Fault::Close));
@@ -1453,9 +1497,13 @@ async fn dropped_proven_connection_reconnects_to_the_preferred_server() {
 
     let next = single_request(daemon.port, Kind::Authorization, &format!("{USER_PREFIX}n")).await;
     assert!(succeeded(&next), "the next authorization failed: {next:?}");
-    assert_eq!(primary.connections_accepted(), accepted + 1, "authorization did not reconnect");
-    assert_eq!(backup.received_total(), 0, "a transport fault moved traffic to the backup");
-    assert_eq!(backup.connections_accepted(), 0);
+    for kind in [Kind::Authentication, Kind::Accounting] {
+        assert!(succeeded(&single_request(daemon.port, kind, "after-disconnect").await));
+        assert_eq!(backup.received(kind), 1);
+    }
+    assert_eq!(primary.connections_accepted(), accepted);
+    assert_eq!(backup.received_total(), 3);
+    assert_eq!(backup.connections_accepted(), 1);
     daemon.stop().await;
 }
 

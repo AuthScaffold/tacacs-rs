@@ -48,11 +48,79 @@ pub(crate) struct SharedConnectionCache {
     generation: AtomicU64,
     /// Set once the client closes; blocks any further publication.
     closed: AtomicBool,
+    transport_failure: Mutex<Option<crate::TransportOrigin>>,
+    transport_epoch: crate::TransportEpoch,
+    confirmed_epoch: AtomicU64,
     /// Connections removed from the slot that still have sessions draining.
     retiring: Mutex<Vec<Arc<MultiplexedConnection>>>,
 }
 
 impl SharedConnectionCache {
+    pub(crate) fn begin_transport(&self) -> crate::TransportOrigin {
+        self.transport_epoch.advance()
+    }
+
+    pub(crate) fn transport_epoch(&self) -> u64 {
+        self.confirmed_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn transport_failure_origin(&self) -> Option<crate::TransportOrigin> {
+        self.transport_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn current_transport_failure_origin(&self) -> Option<crate::TransportOrigin> {
+        let origin = self.transport_failure_origin()?;
+        let still_recorded = origin.with_current(|| {
+            self.transport_failure_origin()
+                .is_some_and(|recorded| recorded.same_source(&origin))
+        });
+        matches!(still_recorded, Some(true)).then_some(origin)
+    }
+
+    /// Records that the transport identified by `origin` failed.
+    ///
+    /// Setup and driver code call this before waking waiters, so any caller that
+    /// observes the failure also observes this marker. If a replacement has
+    /// already started, the epoch fence rejects the stale origin.
+    pub(crate) fn record_transport_failure(&self, origin: &crate::TransportOrigin) {
+        let _recorded = origin.with_current(|| self.store_transport_failure(origin));
+    }
+
+    /// Publishes a failure from a native setup.
+    ///
+    /// Shared setup still owns the pending slot, which prevents another dial
+    /// from advancing the origin. Dedicated origins never advance. Neither
+    /// path needs to wait for routing code that holds the epoch lock.
+    pub(crate) fn record_setup_failure(&self, origin: &crate::TransportOrigin) {
+        self.store_transport_failure(origin);
+    }
+
+    fn store_transport_failure(&self, origin: &crate::TransportOrigin) {
+        *self
+            .transport_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(origin.clone());
+    }
+
+    /// Starts a replacement transport unless the current transport has a recorded failure.
+    ///
+    /// The failure check and the epoch advance are atomic with
+    /// [`Self::record_transport_failure`]. A caller that passed an earlier
+    /// failure check therefore cannot start a replacement that hides a
+    /// failure recorded in the meantime.
+    ///
+    /// # Errors
+    /// Returns the recorded failure's origin when the current transport failed.
+    pub(crate) fn begin_transport_unless_failed(
+        &self,
+    ) -> Result<crate::TransportOrigin, crate::TransportOrigin> {
+        self.transport_epoch
+            .advance_unless_failed(|| self.transport_failure_origin())
+    }
+
     /// Returns the current epoch so a negotiation can detect later retirements.
     ///
     /// A promotion captures this value when it starts and presents it to
@@ -64,6 +132,7 @@ impl SharedConnectionCache {
     /// Permanently blocks publication after the client closes.
     pub(crate) fn mark_closed(&self) {
         self.closed.store(true, Ordering::Release);
+        self.confirmed_epoch.store(0, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.slot.try_write() {
             if let Some(connection) = slot.take() {
@@ -92,6 +161,7 @@ impl SharedConnectionCache {
         let mut slot = self.slot.write().await;
         self.generation.fetch_add(1, Ordering::AcqRel);
         if let Some(connection) = slot.take() {
+            self.confirmed_epoch.store(0, Ordering::Release);
             self.retain_retiring(connection);
         }
     }
@@ -112,6 +182,7 @@ impl SharedConnectionCache {
             .is_some_and(|current| Arc::ptr_eq(current, connection))
         {
             rejected();
+            self.confirmed_epoch.store(0, Ordering::Release);
             if let Some(connection) = slot.take() {
                 self.retain_retiring(connection);
             }
@@ -130,6 +201,7 @@ impl SharedConnectionCache {
             .is_some_and(|current| Arc::ptr_eq(current, connection))
         {
             rejected();
+            self.confirmed_epoch.store(0, Ordering::Release);
             if let Some(connection) = slot.take() {
                 connection.disable_new_sessions();
             }
@@ -157,6 +229,18 @@ impl SharedConnectionCache {
             return;
         }
         if let Some(connection) = upgrade() {
+            connection.transport_origin().confirm_shared();
+            self.confirmed_epoch.store(
+                connection
+                    .transport_origin()
+                    .shared_epoch()
+                    .unwrap_or_default(),
+                Ordering::Release,
+            );
+            *self
+                .transport_failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
             *slot = Some(connection);
         }
     }
