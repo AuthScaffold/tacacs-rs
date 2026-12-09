@@ -21,7 +21,7 @@ impl EndpointAttempt for FixedAttempt {
     fn observed_transport(&self) -> Option<tacacsrs_networking::ObservedTransport> {
         Some(tacacsrs_networking::ObservedTransport {
             origin: tacacsrs_networking::TransportOrigin::fixed(Some(0)),
-            phase: tacacsrs_networking::TransportPhase::Connected,
+            phase: tacacsrs_networking::TransportPhase::Session,
         })
     }
 }

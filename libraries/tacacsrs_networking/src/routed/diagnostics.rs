@@ -196,10 +196,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 let now = Instant::now();
                 let observed_at = SystemTime::now();
                 let bindings = state.bindings;
-                let timeout = *self
-                    .idle_timeout
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let timeout = self.runtime.idle_timeout();
                 let unused = state.unused_since;
                 let (retired, retirement_cutoff_in) = slot.lifecycle.retirement_snapshot(now);
                 let preferred = self.catalog.is_active_anywhere(index);

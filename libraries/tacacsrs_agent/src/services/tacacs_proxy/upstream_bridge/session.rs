@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
+use tacacsrs_networking::routed::AttemptOutcome;
 use tacacsrs_networking::retry::{
     Attempt, AttemptDisposition, FailoverAttempt, FailoverOutcome, run_with_failover,
 };
@@ -320,7 +321,7 @@ where
         };
 
         let Some(upstream_session_id) = conversation.session_id() else {
-            conversation.note_operation_failure().await;
+            conversation.report_outcome(AttemptOutcome::OperationFailure);
             complete_conversation(&mut conversation, caller_deadline, server_deadline).await;
             return Attempt::Failed {
                 error: anyhow::anyhow!(
@@ -368,11 +369,15 @@ where
         };
         let kind = match self.state.on_reply(&reply) {
             Ok(ReplyClassification::TerminalError) => {
-                upstream.conversation.note_server_error().await;
+                upstream
+                    .conversation
+                    .report_outcome(AttemptOutcome::ServerError);
                 FirstReplyKind::Error(Some(upstream))
             }
             Ok(ReplyClassification::TerminalDecision) => {
-                upstream.conversation.note_success().await;
+                upstream
+                    .conversation
+                    .report_outcome(AttemptOutcome::Completed);
                 FirstReplyKind::Decision(upstream)
             }
             Ok(ReplyClassification::Challenge) => FirstReplyKind::Challenge {
@@ -529,7 +534,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                 };
 
             if let FirstReplyKind::Challenge { upstream, .. } = &kind {
-                upstream.conversation.note_intermediate_reply().await;
+                upstream.conversation.report_outcome(AttemptOutcome::Challenge);
             }
             (
                 PreparedReply::Forwarded(packet, kind.classification()),
@@ -678,14 +683,14 @@ where
                         match outcome {
                             ReplyClassification::TerminalError => {
                                 if !idle_window.upstream_may_have_expired() {
-                                    conversation.note_server_error().await;
+                                    conversation.report_outcome(AttemptOutcome::ServerError);
                                 }
                             }
                             ReplyClassification::TerminalDecision => {
-                                conversation.note_success().await;
+                                conversation.report_outcome(AttemptOutcome::Completed);
                             }
                             ReplyClassification::Challenge => {
-                                conversation.note_intermediate_reply().await;
+                                conversation.report_outcome(AttemptOutcome::Challenge);
                             }
                         }
                         outcome

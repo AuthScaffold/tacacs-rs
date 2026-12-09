@@ -632,9 +632,11 @@ mod tests {
             }
         }
 
-        async fn note_intermediate_reply(&self) {
-            if let Some(counter) = &self.intermediate_replies {
-                counter.fetch_add(1, Ordering::AcqRel);
+        fn report_outcome(&self, outcome: tacacsrs_networking::routed::AttemptOutcome) {
+            if outcome == tacacsrs_networking::routed::AttemptOutcome::Challenge {
+                if let Some(counter) = &self.intermediate_replies {
+                    counter.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
 

@@ -129,7 +129,7 @@ impl tacacsrs_networking::routed::EndpointAttempt for ScriptedConnection {
     fn observed_transport(&self) -> Option<tacacsrs_networking::ObservedTransport> {
         Some(tacacsrs_networking::ObservedTransport {
             origin: tacacsrs_networking::TransportOrigin::fixed(Some(0)),
-            phase: tacacsrs_networking::TransportPhase::Connected,
+            phase: tacacsrs_networking::TransportPhase::Session,
         })
     }
 }
@@ -1572,4 +1572,112 @@ async fn stalled_first_attempt_after_admission_delay_opens_circuit_while_retry_i
         .await
         .unwrap();
     assert_eq!(recovered.server, "backup:49");
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_watchdog_probe_leaves_open_circuit_recovery_and_preference_unchanged() {
+    use tacacsrs_protocol::enumerations::TacacsAccountingFlags;
+
+    for probe_status in [
+        TacacsAccountingStatus::TacPlusAcctStatusSuccess,
+        TacacsAccountingStatus::TacPlusAcctStatusError,
+    ] {
+        let primary = Arc::new(ScriptedConnection {
+            fail_accounting_protocol: AtomicBool::new(true),
+            accounting_status: probe_status,
+            ..ScriptedConnection::successful("primary:49")
+        });
+        let backup = Arc::new(ScriptedConnection::successful("backup:49"));
+        let connector = Arc::new(OperationConnector::new(operation_map(
+            primary,
+            backup,
+            OperationKind::Accounting,
+        )));
+        let manager = Arc::new(
+            UpstreamManager::new_shared_with_proxy_downstream_obfuscation(
+                vec![server("primary"), server("backup")],
+                PreparedProxyPolicy::unobfuscated(),
+                policy(FailoverStrategy::OrderedSafeRetry),
+                connector,
+                RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+                tacacsrs_config::prepare::PrepareOptions::default(),
+            )
+            .unwrap(),
+        );
+        let bridge = UpstreamBridge::new(Arc::clone(&manager));
+
+        // Open primary's accounting circuit on the first request and verify traffic uses backup.
+        assert!(bridge
+            .execute_accounting_request(accounting())
+            .await
+            .is_err());
+        assert_eq!(
+            bridge
+                .execute_accounting_request(accounting())
+                .await
+                .unwrap()
+                .server,
+            "backup:49"
+        );
+
+        tokio::time::advance(Duration::from_secs(30)).await;
+
+        let mut watchdog = accounting().to_request();
+        watchdog.flags = TacacsAccountingFlags::WATCHDOG;
+        let probe_reply = bridge.probe_accounting(watchdog).await.unwrap();
+        assert_eq!(probe_reply.server, "primary:49");
+
+        // The probe must neither close the open circuit, restart its timer, nor restore preference.
+        let stats = manager.statistics();
+        let primary_routing = stats.servers[0]
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .routing
+            .iter()
+            .find(|entry| entry.operation == "accounting")
+            .unwrap();
+        let backup_routing = stats.servers[1]
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .routing
+            .iter()
+            .find(|entry| entry.operation == "accounting")
+            .unwrap();
+        assert!(primary_routing.on_hold);
+        assert!(!primary_routing.recovery_trial_in_progress);
+        assert_eq!(primary_routing.recovery_eligible_in_milliseconds, Some(Duration::ZERO));
+        assert!(!primary_routing.preferred);
+        assert!(backup_routing.preferred);
+
+        // The next user request still claims the due recovery trial on primary:
+        // Success closes the circuit and restores preference; Error restarts the timer and fails over.
+        let real = bridge
+            .execute_accounting_request(accounting())
+            .await
+            .unwrap();
+        let after = manager.statistics();
+        let after_primary = after.servers[0]
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .routing
+            .iter()
+            .find(|entry| entry.operation == "accounting")
+            .unwrap();
+        if probe_status == TacacsAccountingStatus::TacPlusAcctStatusSuccess {
+            assert_eq!(real.server, "primary:49");
+            assert!(!after_primary.on_hold);
+            assert!(after_primary.preferred);
+        } else {
+            assert_eq!(real.server, "backup:49");
+            assert!(after_primary.on_hold);
+            assert_eq!(
+                after_primary.recovery_eligible_in_milliseconds,
+                Some(Duration::from_secs(30))
+            );
+            assert!(!after_primary.preferred);
+        }
+    }
 }

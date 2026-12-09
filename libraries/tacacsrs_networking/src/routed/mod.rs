@@ -11,28 +11,35 @@
 //!
 //! Capture a [`RoutedRequest`] for all attempts of one operation. Report a validated
 //! `ERROR` through [`BoundEndpoint::note_server_error`]. The endpoint is excluded
-//! from that request without retiring a connection for an isolated operation error.
-//! A terminal non-`ERROR` result reported through [`BoundEndpoint::note_success`]
-//! commits the operation's preference and recovery schedule for bypassed servers.
-//! An all-error request does not commit a fallback preference. [`crate::retry`]
-//! owns replay safety and the attempt budget.
+//! from that request without retiring a connection for an isolated operation error;
+//! closed-circuit rejections remain provisional until an alternative completes on
+//! the current published catalog, whereas an active or challenge-released recovery
+//! trial restarts its recovery interval immediately. A terminal non-`ERROR` result
+//! reported through [`BoundEndpoint::note_success`] commits the operation's
+//! preference and opens circuits for bypassed servers on the current published
+//! catalog. An all-error request on closed circuits does not commit a fallback
+//! preference. [`crate::retry`] owns replay safety and the attempt budget.
 //!
 //! Use [`BoundEndpoint::attempt`] for typed exchanges or raw conversations. Each
 //! attempt captures the session, setup, or detected transport-failure origin
-//! used for outcome reporting.
+//! and phase used for outcome reporting.
 //! Report outcomes through the binding, not through a newly published catalog.
 //! Arm [`BoundEndpoint::observe_failure`] only during upstream I/O, with the
-//! deadline that bounds that I/O. Disarm it after a valid reply or local
+//! deadline that bounds that I/O; the guard borrows the binding so it cannot
+//! outlive the connection lease. Disarm it after a valid reply or local
 //! validation failure. Call [`FailureObservation::fail`] after an upstream
 //! I/O failure. An observed I/O failure invalidates the shared connection before the
 //! next bind, opens circuits for the affected endpoint's operations, and schedules
-//! owned retirement. A server timeout initially affects only its operation. Clean idle
-//! closure reconnects on demand without penalizing the endpoint. Intermediate
-//! authentication replies do not commit a preference. Dropping an armed guard
-//! records a failure only after its deadline expires, so caller cancellation
-//! does not open a circuit. Do not keep it armed during downstream waits.
-//! Fresh errors or server timeouts across every supported operation (at least
-//! two types) retire a shared generation if no completed result intervened.
+//! owned retirement. A session timeout initially affects only its operation, and a
+//! pre-session timeout after timely transport setup opens only its operation's
+//! circuit without adding aggregate evidence. Clean idle closure reconnects on
+//! demand without penalizing the endpoint. Intermediate authentication replies
+//! release trial admission without changing the attempt's circuit revision or
+//! committing a preference. Dropping an armed guard records a failure only after
+//! its deadline expires, so caller cancellation does not open a circuit. Do not
+//! keep it armed during downstream waits. Fresh errors or session-phase server
+//! timeouts across every supported operation (at least two types) retire a
+//! shared generation if no completed result intervened.
 //! Optional probes can call [`RoutedRequest::exclude_operation_health`].
 //! Failure evidence is scoped to the physical shared transport epoch.
 //! When every eligible endpoint has an open circuit, [`RoutedClient::bind`]
@@ -79,6 +86,7 @@ pub use binding::{
     BoundEndpoint, ExchangeFailure, FailureObservation, classify_anyhow_exchange_error,
     is_anyhow_timeout,
 };
+pub use outcome::AttemptOutcome;
 pub use attempt::{EndpointAttempt, NativeAttempt};
 pub use client::RoutedClient;
 pub use connector::{EndpointConnector, NativeConnector};
