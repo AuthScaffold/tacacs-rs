@@ -1,9 +1,9 @@
 //! Generation-fenced routing outcomes and preference commits.
 //!
 //! Failure transitions pin publication, then hold endpoint state before checking the
-//! transport origin. They advance the captured routes and, for a retained endpoint,
-//! any affected published route that still prefers it.
-//! Preference commits pin the current catalog, lock origin trackers in address
+//! transport origin. They advance affected routes that still prefer the same slot
+//! in each live catalog. Request-local rejection commits require an unsuperseded catalog.
+//! Preference commits pin publication, lock origin trackers in address
 //! order, then lock route and request state. They use atomic generation fences
 //! rather than acquiring endpoint state under those locks, which would invert
 //! the failure lock order.
@@ -14,9 +14,11 @@ use crate::transport_observation::SetupTimeout;
 use crate::{RequestDeadline, TransportOrigin};
 
 use super::{EndpointAttempt, EndpointConnector, OperationKind, RoutedClient};
-use super::catalog::Catalog;
+use super::catalog::{Catalog, Catalogs};
 use super::circuit::{RecoveryPermit, ReleasedRecoveryPermit};
-use super::endpoint::{AcquireFailure, AcquireFailureKind, CachedConnection, EndpointState};
+use super::endpoint::{
+    AcquireFailure, AcquireFailureKind, CachedConnection, EndpointSlot, EndpointState,
+};
 use super::request::{AttemptState, RejectedEndpoint};
 
 /// A validated outcome reported by an upstream exchange.
@@ -149,7 +151,6 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
             ObservedOutcome::Reply(AttemptOutcome::Challenge) => unreachable!(),
             ObservedOutcome::Reply(AttemptOutcome::Completed) => self.complete(state, origin),
             ObservedOutcome::Reply(AttemptOutcome::ServerError) => {
-                state.fail_trial(origin);
                 self.request
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -222,7 +223,7 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
             &self.request,
             origin,
             || match &state.recovery {
-                RecoveryState::None => (!circuit.is_open() && circuit.revision() == state.revision)
+                RecoveryState::None => (circuit.closed_revision() == Some(state.revision))
                     .then_some(CompletedCircuit::Established),
                 RecoveryState::Active(permit) => {
                     permit.succeed().then_some(CompletedCircuit::Recovered)
@@ -258,14 +259,14 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
         let captured_catalog = Arc::downgrade(&self.client.catalog);
         let (operation, generation) = (self.operation, self.generation);
         origin.defer_setup_timeout(deadline, move |origin| {
-            target.with_published_endpoint(|client, index| {
+            let settlement = target.with_published_endpoint(|client, index, catalogs| {
                 let request = if captured_catalog.ptr_eq(&Arc::downgrade(&client.catalog)) {
                     request.upgrade()
                 } else {
                     None
                 };
-                client.apply_published_failure(
-                    index,
+                client.invalidate_failure(
+                    &OutcomeRoutes::new(&client.catalog, index, catalogs),
                     operation,
                     FailureReport {
                         generation,
@@ -274,8 +275,11 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
                         fence: FailureFence::Session(origin.clone()),
                     },
                     request.as_deref().unwrap_or(&snapshot),
-                );
+                )
             });
+            if let Some((client, index, effect)) = settlement {
+                client.finish_failure(index, effect);
+            }
         });
     }
 }
@@ -316,12 +320,35 @@ enum CompletedCircuit {
 }
 
 struct OutcomeRoutes<'a, Connector: EndpointConnector> {
-    captured: &'a Catalog<Connector>,
+    captured: &'a Arc<Catalog<Connector>>,
     index: usize,
-    published: Option<(&'a Catalog<Connector>, usize)>,
+    other_catalogs: Vec<(Arc<Catalog<Connector>>, usize)>,
 }
 
-impl<Connector: EndpointConnector> OutcomeRoutes<'_, Connector> {
+impl<'a, Connector: EndpointConnector> OutcomeRoutes<'a, Connector> {
+    fn new(
+        captured: &'a Arc<Catalog<Connector>>,
+        index: usize,
+        catalogs: &'a Catalogs<Connector>,
+    ) -> Self {
+        Self {
+            captured,
+            index,
+            other_catalogs: if catalogs.is_published(captured) {
+                catalogs
+                    .retaining(&captured.endpoints[index])
+                    .filter(|(catalog, _)| !Arc::ptr_eq(catalog, captured))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn slot(&self) -> &Arc<EndpointSlot<Connector>> {
+        &self.captured.endpoints[self.index]
+    }
+
     fn advance(
         &self,
         affected: OperationKind,
@@ -339,8 +366,8 @@ impl<Connector: EndpointConnector> OutcomeRoutes<'_, Connector> {
                 }
             }
         }
-        if let Some((catalog, index)) = self.published {
-            catalog.route(affected).advance_if_active(index);
+        for (catalog, index) in &self.other_catalogs {
+            catalog.route(affected).advance_if_active(*index);
         }
     }
 }
@@ -375,24 +402,8 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         index: usize,
         apply: impl FnOnce(OutcomeRoutes<'_, Connector>) -> Output,
     ) -> Output {
-        self.runtime.with_published_catalog(|published| {
-            let published = published
-                .as_ref()
-                .filter(|catalog| !Arc::ptr_eq(catalog, &self.catalog));
-            let published = published.and_then(|catalog| {
-                let slot = &self.catalog.endpoints[index];
-                catalog
-                    .endpoints
-                    .iter()
-                    .position(|current| Arc::ptr_eq(current, slot))
-                    .map(|index| (catalog.as_ref(), index))
-            });
-            apply(OutcomeRoutes {
-                captured: &self.catalog,
-                index,
-                published,
-            })
-        })
+        self.runtime
+            .with_catalogs(|catalogs| apply(OutcomeRoutes::new(&self.catalog, index, catalogs)))
     }
 
     fn apply_failure(
@@ -405,23 +416,6 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         let detached = self.with_outcome_routes(index, |routes| {
             self.invalidate_failure(&routes, operation, failure, request)
         });
-        self.finish_failure(index, detached);
-    }
-
-    fn apply_published_failure(
-        &self,
-        index: usize,
-        operation: OperationKind,
-        failure: FailureReport,
-        request: &Mutex<AttemptState>,
-    ) {
-        // Deferred settlement already holds the publication read guard.
-        let routes = OutcomeRoutes {
-            captured: &self.catalog,
-            index,
-            published: None,
-        };
-        let detached = self.invalidate_failure(&routes, operation, failure, request);
         self.finish_failure(index, detached);
     }
 
@@ -458,7 +452,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             revision,
             fence,
         } = failure;
-        let slot = &self.catalog.endpoints[routes.index];
+        let slot = routes.slot();
         let (interval, operation_health) = {
             let request = request
                 .lock()
@@ -512,12 +506,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         )
                     } else {
                         let circuit = &slot.operation(operation).circuit;
-                        let opened = if kind == FailureKind::SetupTimeout {
-                            circuit.open_after_setup_if_unchanged(revision)
-                        } else {
-                            circuit.open_if_unchanged(revision)
-                        };
-                        if opened {
+                        if circuit.open_if_unchanged(revision) {
                             routes.advance(operation, operation, request);
                         }
                         None
@@ -572,7 +561,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         state: &mut EndpointState<Connector::Connection>,
         reason: super::ConnectionRetirementReason,
     ) -> Option<Arc<Connector::Connection>> {
-        let slot = &self.catalog.endpoints[routes.index];
+        let slot = routes.slot();
         if let Some(cached) = state.connection.as_ref() {
             self.connector.close(&cached.connection);
         }
@@ -580,7 +569,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         for affected in OperationKind::ALL {
             if slot.endpoint.supports(affected) {
                 let circuit = &slot.operation(affected).circuit;
-                circuit.open_if_unchanged(circuit.revision());
+                circuit.open();
                 routes.advance(affected, operation, request);
             }
         }
@@ -653,16 +642,14 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         complete_circuit: impl FnOnce() -> Option<CompletedCircuit>,
     ) {
         let slot = &self.catalog.endpoints[index];
-        let preference = self.catalog.with_latest_retaining(slot, |catalog| {
+        let preference = self.runtime.with_catalogs(|catalogs| {
+            let (catalog, selected_index) = catalogs.newest_retaining(slot, &self.catalog);
             let route = catalog.route(operation);
-            let captured = Arc::ptr_eq(catalog, &self.catalog);
-            let position = route.indices.iter().position(|candidate| {
-                if captured {
-                    *candidate == index
-                } else {
-                    Arc::ptr_eq(&catalog.endpoints[*candidate], slot)
-                }
-            })?;
+            let captured = !catalogs.is_superseded(&self.catalog);
+            let position = route
+                .indices
+                .iter()
+                .position(|candidate| *candidate == selected_index)?;
             let rejected = if captured {
                 request
                     .lock()
@@ -720,7 +707,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     }
                     Some(route.indices[active.position])
                 })?;
-            Some((Arc::clone(catalog), active_index))
+            Some((catalog, active_index))
         });
         let Some((catalog, active_index)) = preference else {
             return;

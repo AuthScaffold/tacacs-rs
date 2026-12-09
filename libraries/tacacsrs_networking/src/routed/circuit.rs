@@ -61,19 +61,15 @@ impl OperationCircuit {
             .is_some()
     }
 
-    #[cfg(test)]
     pub(super) fn open(&self) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.opened_at = Some(Instant::now());
-        state.recovery_trial_active = false;
-        state.revision = state.revision.wrapping_add(1);
-        self.changed.notify_waiters();
+        self.open_locked(&mut state);
     }
 
-    /// Returns the current revision, which changes on every open or close.
+    #[cfg(test)]
     pub(super) fn revision(&self) -> u64 {
         self.state
             .lock()
@@ -85,27 +81,30 @@ impl OperationCircuit {
     ///
     /// An already open circuit restarts its recovery interval.
     pub(super) fn open_if_unchanged(&self, revision: u64) -> bool {
-        self.open_at_revision(revision, true)
-    }
-
-    /// A settled setup timeout cannot overwrite a recovery request that started while it waited.
-    pub(super) fn open_after_setup_if_unchanged(&self, revision: u64) -> bool {
-        self.open_at_revision(revision, false)
-    }
-
-    fn open_at_revision(&self, revision: u64, allow_active_trial: bool) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.revision != revision || (!allow_active_trial && state.recovery_trial_active) {
+        if state.revision != revision {
             return false;
         }
+        self.open_locked(&mut state);
+        true
+    }
+
+    fn open_locked(&self, state: &mut CircuitState) {
         state.opened_at = Some(Instant::now());
         state.recovery_trial_active = false;
         state.revision = state.revision.wrapping_add(1);
         self.changed.notify_waiters();
-        true
+    }
+
+    pub(super) fn closed_revision(&self) -> Option<u64> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.opened_at.is_none().then_some(state.revision)
     }
 
     fn resolve_recovery(&self, revision: u64, succeeded: Option<bool>) -> bool {
@@ -171,6 +170,7 @@ impl OperationCircuit {
         if state.recovery_trial_active || opened_at.elapsed() < recovery_interval {
             return None;
         }
+        state.revision = state.revision.wrapping_add(1);
         state.recovery_trial_active = true;
         Some(RecoveryPermit {
             circuit: Arc::clone(self),
@@ -186,6 +186,10 @@ pub(super) struct RecoveryPermit {
 }
 
 impl RecoveryPermit {
+    pub(super) const fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub(super) fn release(self) -> Option<ReleasedRecoveryPermit> {
         let revision = self.circuit.release_recovery(self.revision)?;
         Some(ReleasedRecoveryPermit {
@@ -239,7 +243,7 @@ mod tests {
         circuit.open();
         let revision = circuit.revision();
         let trial = circuit.try_begin_recovery(Duration::ZERO).unwrap();
-        assert!(!circuit.open_after_setup_if_unchanged(revision));
+        assert!(!circuit.open_if_unchanged(revision));
         assert!(trial.succeed());
         assert!(!circuit.is_open());
     }

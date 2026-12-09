@@ -342,8 +342,23 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         idle_timeout: &Mutex<Duration>,
         reschedule: bool,
     ) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.with_catalogs(|catalogs| {
+                let (catalog, index) = catalogs.newest_retaining(self, catalog);
+                self.schedule_unused_in(&catalog, index, idle_timeout, reschedule);
+            });
+        }
+    }
+
+    fn schedule_unused_in(
+        self: &Arc<Self>,
+        catalog: &Arc<Catalog<Connector>>,
+        index: usize,
+        idle_timeout: &Mutex<Duration>,
+        reschedule: bool,
+    ) {
         let mut state = self.state();
-        if state.connection.is_none() || catalog.routes_to(self) || state.bindings != 0 {
+        if state.connection.is_none() || catalog.is_active_anywhere(index) || state.bindings != 0 {
             state.cancel_idle();
             self.lifecycle.cancel_eviction();
             return;
@@ -354,7 +369,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         let timeout = *idle_timeout
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let catalog = Arc::downgrade(&catalog.latest_retaining(self));
+        let catalog = Arc::downgrade(catalog);
         let slot_weak = Arc::downgrade(self);
         let generation = self.generation();
         self.lifecycle.schedule_eviction(async move {
@@ -362,21 +377,28 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 anyhow::anyhow!("The upstream idle deadline exceeds the monotonic clock")
             })?;
             tokio::time::sleep_until(deadline).await;
-            let (Some(catalog), Some(slot)) = (catalog.upgrade(), slot_weak.upgrade()) else {
+            let Some(slot) = slot_weak.upgrade() else {
                 return Ok(());
             };
-            let detached = {
+            let Some(runtime) = slot.runtime.upgrade() else {
+                return Ok(());
+            };
+            let detached = runtime.with_catalogs(|catalogs| {
+                let (catalog, index) = match catalog.upgrade() {
+                    Some(captured) => catalogs.newest_retaining(&slot, &captured),
+                    None => catalogs.retaining(&slot).next_back()?,
+                };
                 let mut state = slot.state();
                 if state.unused_since != Some(since)
                     || state.eviction_epoch != epoch
                     || slot.generation() != generation
                     || state.bindings != 0
-                    || catalog.routes_to(&slot)
+                    || catalog.is_active_anywhere(index)
                 {
-                    return Ok(());
+                    return None;
                 }
                 state.detach(ConnectionRetirementReason::IdleExpiry)
-            };
+            });
             if let Some(detached) = detached {
                 log::info!(
                     "Retiring the unused upstream connection to {}",

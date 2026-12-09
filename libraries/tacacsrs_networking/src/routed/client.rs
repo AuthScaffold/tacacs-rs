@@ -7,7 +7,7 @@ use anyhow::bail;
 
 use super::{Endpoint, EndpointConnector, NativeConnector, OperationKind};
 use super::binding::BoundEndpoint;
-use super::catalog::Catalog;
+use super::catalog::{Catalog, Catalogs};
 use super::circuit::RecoveryPermit;
 use super::endpoint::{CachedConnection, EndpointSlot};
 use super::lifecycle::{EndpointLifecycle, RoutingRuntime};
@@ -34,29 +34,17 @@ pub(super) struct WeakRoutedEndpoint<Connector: EndpointConnector> {
 }
 
 impl<Connector: EndpointConnector> WeakRoutedEndpoint<Connector> {
-    pub(super) fn with_published_endpoint(
+    pub(super) fn with_published_endpoint<Output>(
         &self,
-        apply: impl FnOnce(&RoutedClient<Connector>, usize),
-    ) {
-        let (Some(slot), Some(runtime), Some(connector), Some(idle_timeout)) = (
-            self.slot.upgrade(),
-            self.runtime.upgrade(),
-            self.connector.upgrade(),
-            self.idle_timeout.upgrade(),
-        ) else {
-            return;
-        };
-        runtime.with_published_catalog(|catalog| {
-            let Some(catalog) = catalog else {
-                return;
-            };
-            let Some(index) = catalog
-                .endpoints
-                .iter()
-                .position(|current| Arc::ptr_eq(current, &slot))
-            else {
-                return;
-            };
+        apply: impl FnOnce(&RoutedClient<Connector>, usize, &Catalogs<Connector>) -> Output,
+    ) -> Option<(RoutedClient<Connector>, usize, Output)> {
+        let slot = self.slot.upgrade()?;
+        let runtime = self.runtime.upgrade()?;
+        let connector = self.connector.upgrade()?;
+        let idle_timeout = self.idle_timeout.upgrade()?;
+        runtime.with_catalogs(|catalogs| {
+            let catalog = catalogs.current()?;
+            let index = catalog.endpoint_index(&slot)?;
             let client = RoutedClient {
                 catalog,
                 connector,
@@ -65,8 +53,9 @@ impl<Connector: EndpointConnector> WeakRoutedEndpoint<Connector> {
                 #[cfg(test)]
                 drop_checkpoint: None,
             };
-            apply(&client, index);
-        });
+            let output = apply(&client, index, catalogs);
+            Some((client, index, output))
+        })
     }
 }
 
@@ -432,27 +421,28 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     continue;
                 };
                 let circuit = &slot.operation(operation).circuit;
-                let recovery = match pass {
+                let (recovery, revision) = match pass {
                     SelectionPass::ScheduledRecovery => {
                         let Some(permit) = circuit.try_begin_recovery(recovery_interval) else {
                             continue;
                         };
-                        Some(permit)
+                        let revision = permit.revision();
+                        (Some(permit), revision)
                     }
                     SelectionPass::Available => {
-                        if circuit.is_open() {
+                        let Some(revision) = circuit.closed_revision() else {
                             continue;
-                        }
-                        None
+                        };
+                        (None, revision)
                     }
                     SelectionPass::LastResort => {
                         let Some(permit) = circuit.try_begin_recovery(Duration::ZERO) else {
                             continue;
                         };
-                        Some(permit)
+                        let revision = permit.revision();
+                        (Some(permit), revision)
                     }
                 };
-                let revision = circuit.revision();
                 attempted.push(index);
                 request
                     .lock()
@@ -1155,6 +1145,41 @@ mod tests {
         trial.note_success().await;
         assert!(!client.circuit_open("primary", operation).unwrap());
         assert_eq!(client.active_endpoint(operation).await.unwrap().name(), "primary");
+    }
+
+    #[tokio::test]
+    async fn released_trial_failure_cannot_overwrite_a_newer_trial() {
+        for server_timeout in [false, true] {
+            let client = distinct_pair();
+            let operation = OperationKind::Authentication;
+            client
+                .bind(operation, HOLD)
+                .await
+                .unwrap()
+                .note_operation_failure()
+                .await;
+            let challenged = client.bind(operation, Duration::ZERO).await.unwrap();
+            challenged.note_intermediate_reply();
+            let newer = client.bind(operation, Duration::ZERO).await.unwrap();
+            assert_eq!(newer.endpoint().name(), "primary");
+
+            if server_timeout {
+                drop(
+                    challenged
+                        .observe_failure(crate::RequestDeadline::at(tokio::time::Instant::now())),
+                );
+            } else {
+                challenged.note_operation_failure().await;
+            }
+            assert_eq!(client.active_endpoint(operation).await.unwrap().name(), "secondary");
+            assert!(client.catalog.endpoints[0]
+                .operation(operation)
+                .circuit
+                .trial_active());
+            newer.note_success().await;
+            assert_eq!(client.circuit_open("primary", operation), Some(false));
+            assert_eq!(client.active_endpoint(operation).await.unwrap().name(), "primary");
+        }
     }
 
     #[tokio::test]
@@ -2300,6 +2325,65 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn late_failure_updates_live_catalogs_across_two_reloads() {
+        let operation = OperationKind::Authorization;
+        for retain_primary in [false, true] {
+            let original = distinct_pair();
+            let primary = original.catalog.endpoints[0].endpoint.clone();
+            let secondary = original.catalog.endpoints[1].endpoint.clone();
+            original.set_idle_timeout(Duration::from_secs(1)).unwrap();
+            let held = original.bind(operation, HOLD).await.unwrap();
+            let other_bindings = [
+                original
+                    .bind(OperationKind::Authentication, HOLD)
+                    .await
+                    .unwrap(),
+                original
+                    .bind(OperationKind::Accounting, HOLD)
+                    .await
+                    .unwrap(),
+            ];
+            let cutoff = crate::RequestDeadline::after(HOLD).unwrap();
+            let intermediate = original
+                .with_endpoints(vec![primary.clone(), secondary.clone()])
+                .await;
+            original.retire_replaced_until(&intermediate, cutoff);
+            let endpoints = if retain_primary {
+                vec![primary, secondary]
+            } else {
+                vec![secondary]
+            };
+            let latest = intermediate.with_endpoints(endpoints).await;
+            intermediate.retire_replaced_until(&latest, cutoff);
+
+            held.note_operation_failure().await;
+
+            for catalog in [&original, &intermediate, &latest] {
+                assert_eq!(catalog.active_endpoint(operation).await.unwrap().name(), "secondary");
+            }
+            assert_eq!(
+                intermediate
+                    .active_endpoint(OperationKind::Accounting)
+                    .await
+                    .unwrap()
+                    .name(),
+                "primary"
+            );
+            for binding in other_bindings {
+                binding.note_operation_failure().await;
+            }
+            drop(held);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            wait_for_retired(&original, 1).await;
+            let primary = original.endpoint_diagnostics(HOLD).next().unwrap();
+            assert_eq!(
+                primary.last_retirement.unwrap().reason,
+                super::super::ConnectionRetirementReason::IdleExpiry
+            );
+        }
+    }
+
     #[tokio::test]
     async fn transport_failure_on_unproven_connection_opens_circuit() {
         let client = failover_pair();
@@ -2506,6 +2590,25 @@ mod tests {
         assert_eq!(replacement.circuit_open("primary", operation), Some(false));
         assert_eq!(replacement.circuit_open("secondary", operation), Some(false));
         assert_eq!(replacement.active_endpoint(operation).await.unwrap().name(), "primary");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removed_fallback_cannot_apply_old_rejections_to_retained_primary() {
+        let client = distinct_pair();
+        let operation = OperationKind::Authorization;
+        let request = client.request(operation);
+        request.bind(HOLD).await.unwrap().note_server_error().await;
+        let fallback = request.bind(HOLD).await.unwrap();
+        assert_eq!(fallback.endpoint().name(), "secondary");
+        let primary = client.catalog.endpoints[0].endpoint.clone();
+        let replacement = client.with_endpoints(vec![primary]).await;
+        client.retire_replaced_until(&replacement, crate::RequestDeadline::after(HOLD).unwrap());
+
+        fallback.note_success().await;
+
+        assert_eq!(replacement.circuit_open("primary", operation), Some(false));
+        assert_eq!(replacement.active_endpoint(operation).await.unwrap().name(), "primary");
+        assert_eq!(client.active_endpoint(operation).await.unwrap().name(), "primary");
     }
 
     #[tokio::test(start_paused = true)]
@@ -3519,6 +3622,19 @@ mod tests {
                 settle.take().unwrap()(completed_at);
             }
             client.retire_replaced_until(&replacement, RequestDeadline::after(HOLD).unwrap());
+            let newest = if matches!(case, Case::Retained) {
+                let endpoints = replacement
+                    .catalog
+                    .endpoints
+                    .iter()
+                    .map(|slot| slot.endpoint.clone())
+                    .collect();
+                let newest = replacement.with_endpoints(endpoints).await;
+                replacement.retire_replaced_until(&newest, RequestDeadline::after(HOLD).unwrap());
+                newest
+            } else {
+                replacement.clone()
+            };
             drop(client);
             assert!(old_catalog.upgrade().is_none());
             if let Some(settle) = settle {
@@ -3545,6 +3661,14 @@ mod tests {
                 } else {
                     "backup"
                 }
+            );
+            assert_eq!(
+                newest
+                    .active_endpoint(OperationKind::Accounting)
+                    .await
+                    .unwrap()
+                    .name(),
+                active.name()
             );
         }
     }

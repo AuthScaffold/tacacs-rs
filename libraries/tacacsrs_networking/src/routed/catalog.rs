@@ -24,7 +24,7 @@
 //! reference creates no ownership cycle. Slot payload fields drop before the
 //! lifecycle, whose name drops before its shared payload accounting guard.
 
-use std::sync::{Arc, Mutex as StateMutex, RwLock};
+use std::sync::{Arc, Mutex as StateMutex, Weak};
 
 use crate::PreparedEndpoint;
 
@@ -101,8 +101,83 @@ impl Endpoint {
 pub(super) struct Catalog<Connector: EndpointConnector> {
     pub(super) endpoints: Vec<Arc<EndpointSlot<Connector>>>,
     routes: [OperationRoute; 3],
-    /// The catalog published after this one. Links point only to newer catalogs.
-    successor: RwLock<Option<Arc<Self>>>,
+}
+
+/// Published catalogs in order. Older entries exist only while callers still use them.
+pub(super) struct Catalogs<Connector: EndpointConnector>(Vec<Weak<Catalog<Connector>>>);
+
+impl<Connector: EndpointConnector> Default for Catalogs<Connector> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<Connector: EndpointConnector> Catalogs<Connector> {
+    pub(super) fn current(&self) -> Option<Arc<Catalog<Connector>>> {
+        self.0.last().and_then(Weak::upgrade)
+    }
+
+    fn is_current(&self, catalog: &Arc<Catalog<Connector>>) -> bool {
+        self.0
+            .last()
+            .is_some_and(|current| current.as_ptr() == Arc::as_ptr(catalog))
+    }
+
+    pub(super) fn is_superseded(&self, catalog: &Arc<Catalog<Connector>>) -> bool {
+        !self.is_current(catalog) && self.is_published(catalog)
+    }
+
+    pub(super) fn is_published(&self, catalog: &Arc<Catalog<Connector>>) -> bool {
+        self.0
+            .iter()
+            .any(|entry| entry.as_ptr() == Arc::as_ptr(catalog))
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        previous: Option<&Arc<Catalog<Connector>>>,
+        next: &Arc<Catalog<Connector>>,
+    ) {
+        if let Some(previous) = previous {
+            if !self.is_current(previous) || Arc::ptr_eq(previous, next) {
+                return;
+            }
+            next.inherit_preferences(previous, true);
+        }
+        self.0.retain(|catalog| catalog.strong_count() != 0);
+        self.0.push(Arc::downgrade(next));
+    }
+
+    pub(super) fn retaining<'a>(
+        &'a self,
+        slot: &'a Arc<EndpointSlot<Connector>>,
+    ) -> impl DoubleEndedIterator<Item = (Arc<Catalog<Connector>>, usize)> + 'a {
+        self.0
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter_map(|catalog| {
+                let index = catalog.endpoint_index(slot)?;
+                Some((catalog, index))
+            })
+    }
+
+    pub(super) fn newest_retaining(
+        &self,
+        slot: &Arc<EndpointSlot<Connector>>,
+        captured: &Arc<Catalog<Connector>>,
+    ) -> (Arc<Catalog<Connector>>, usize) {
+        if self.is_superseded(captured) {
+            if let Some(found) = self.retaining(slot).next_back() {
+                return found;
+            }
+        }
+        (
+            Arc::clone(captured),
+            captured
+                .endpoint_index(slot)
+                .expect("the captured catalog contains the slot"),
+        )
+    }
 }
 
 impl<Connector: EndpointConnector> Catalog<Connector> {
@@ -118,22 +193,13 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
                 revision: 0,
             }),
         });
-        Self {
-            endpoints,
-            routes,
-            successor: RwLock::new(None),
-        }
+        Self { endpoints, routes }
     }
 
-    /// Records the catalog that replaced this one after publication.
-    pub(super) fn supersede(&self, successor: &Arc<Self>) {
-        let mut next = self
-            .successor
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A recovery may complete after the replacement was prepared.
-        successor.inherit_preferences(self, true);
-        *next = Some(Arc::clone(successor));
+    pub(super) fn endpoint_index(&self, slot: &Arc<EndpointSlot<Connector>>) -> Option<usize> {
+        self.endpoints
+            .iter()
+            .position(|current| Arc::ptr_eq(current, slot))
     }
 
     pub(super) fn inherit_preferences(&self, previous: &Self, publishing: bool) {
@@ -163,52 +229,6 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
                     state.revision = state.revision.wrapping_add(1);
                 }
             }
-        }
-    }
-
-    /// Reports whether any operation routes to the slot in the newest catalog that retains it.
-    ///
-    /// Bindings from an older catalog use this check when they finish, so
-    /// that a reload which moves every operation away from an endpoint can
-    /// retire its connection.
-    pub(super) fn routes_to(self: &Arc<Self>, slot: &Arc<EndpointSlot<Connector>>) -> bool {
-        self.with_latest_retaining(slot, |current| {
-            current
-                .endpoints
-                .iter()
-                .position(|other| Arc::ptr_eq(other, slot))
-                .is_some_and(|index| current.is_active_anywhere(index))
-        })
-    }
-
-    pub(super) fn latest_retaining(
-        self: &Arc<Self>,
-        slot: &Arc<EndpointSlot<Connector>>,
-    ) -> Arc<Self> {
-        self.with_latest_retaining(slot, Arc::clone)
-    }
-
-    /// Runs `apply` on the newest catalog that retains this slot, before another
-    /// replacement can be linked to that catalog.
-    pub(super) fn with_latest_retaining<Output>(
-        self: &Arc<Self>,
-        slot: &Arc<EndpointSlot<Connector>>,
-        apply: impl FnOnce(&Arc<Self>) -> Output,
-    ) -> Output {
-        let mut current = Arc::clone(self);
-        loop {
-            let successor = current
-                .successor
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let next = successor
-                .as_ref()
-                .filter(|next| next.endpoints.iter().any(|other| Arc::ptr_eq(other, slot)));
-            let Some(next) = next.cloned() else {
-                return apply(&current);
-            };
-            drop(successor);
-            current = next;
         }
     }
 

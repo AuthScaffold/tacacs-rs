@@ -1,6 +1,6 @@
 //! Endpoint setup ownership and deadline-bound retirement across catalogs.
 
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, ensure};
 use tokio::sync::oneshot;
@@ -10,7 +10,7 @@ use crate::connection::failure::{combine_results, record_failure};
 use crate::connection::task::DriverTask;
 
 use super::{Endpoint, EndpointConnector, OperationKind};
-use super::catalog::Catalog;
+use super::catalog::{Catalog, Catalogs};
 
 /// Maximum graceful retirement wait before forcing connector cleanup.
 const FAILURE_RETIREMENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
@@ -468,7 +468,7 @@ impl<Connector: EndpointConnector> Drop for EndpointLifecycle<Connector> {
 
 pub(super) struct RoutingRuntime<Connector: EndpointConnector> {
     state: Mutex<(bool, Vec<Arc<EndpointLifecycle<Connector>>>)>,
-    publication: RwLock<Weak<Catalog<Connector>>>,
+    publication: RwLock<Catalogs<Connector>>,
 }
 
 impl<Connector: EndpointConnector> Default for RoutingRuntime<Connector> {
@@ -482,10 +482,10 @@ impl<Connector: EndpointConnector> Default for RoutingRuntime<Connector> {
 
 impl<Connector: EndpointConnector> RoutingRuntime<Connector> {
     pub(super) fn set_initial_catalog(&self, catalog: &Arc<Catalog<Connector>>) {
-        *self
-            .publication
+        self.publication
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(catalog);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publish(None, catalog);
     }
 
     pub(super) fn publish_replacement(
@@ -493,26 +493,22 @@ impl<Connector: EndpointConnector> RoutingRuntime<Connector> {
         previous: &Arc<Catalog<Connector>>,
         replacement: &Arc<Catalog<Connector>>,
     ) {
-        let mut published = self
-            .publication
+        self.publication
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        previous.supersede(replacement);
-        if published.ptr_eq(&Arc::downgrade(previous)) {
-            *published = Arc::downgrade(replacement);
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publish(Some(previous), replacement);
     }
 
     /// Runs settlement against one publication before another catalog can replace it.
-    pub(super) fn with_published_catalog<Output>(
+    pub(super) fn with_catalogs<Output>(
         &self,
-        apply: impl FnOnce(Option<Arc<Catalog<Connector>>>) -> Output,
+        apply: impl FnOnce(&Catalogs<Connector>) -> Output,
     ) -> Output {
         let published = self
             .publication
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        apply(published.upgrade())
+        apply(&published)
     }
 
     pub(super) fn discard_idle(&self, endpoint: &Arc<EndpointLifecycle<Connector>>) {
