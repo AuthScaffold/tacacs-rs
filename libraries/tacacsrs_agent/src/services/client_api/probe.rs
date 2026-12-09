@@ -269,6 +269,43 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn valid_probe_replies_leave_due_accounting_recovery_unchanged() {
+        for primary in ["accounting-error", "primary"] {
+            let fixture = Fixture::new(&[primary, "backup"], FailoverStrategy::OrderedSafeRetry);
+            let router = OperationRouter::new(fixture.manager.clone(), PolicyService::ClientApi);
+            let initial = router
+                .capture_request(OperationKind::Accounting)
+                .bind()
+                .await
+                .unwrap();
+            initial.note_operation_failure().await;
+            drop(initial);
+            tokio::time::advance(Duration::from_secs(30)).await;
+
+            assert_eq!(fixture.probe().await, UpstreamProbeOutcome::Succeeded);
+
+            let statistics = fixture.manager.statistics();
+            let server = statistics
+                .servers
+                .iter()
+                .find(|server| server.name == primary)
+                .unwrap();
+            let accounting = server
+                .diagnostics
+                .as_ref()
+                .unwrap()
+                .routing
+                .iter()
+                .find(|route| route.operation == "accounting")
+                .unwrap();
+            assert!(accounting.on_hold);
+            assert!(!accounting.preferred);
+            assert!(!accounting.recovery_trial_in_progress);
+            assert_eq!(accounting.recovery_eligible_in_milliseconds, Some(Duration::ZERO));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn admission_pressure_is_inconclusive_without_upstream_io() {
         let fixture = Fixture::new(&["primary"], FailoverStrategy::default());
         let routing = OperationRouter::new(fixture.manager.clone(), PolicyService::ClientApi)

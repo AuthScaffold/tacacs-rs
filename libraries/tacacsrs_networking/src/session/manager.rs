@@ -8,7 +8,7 @@ use tacacsrs_protocol::enumerations::{TacacsMajorVersion, TacacsMinorVersion, Ta
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::exchange_error::{copy_protocol_failure, protocol_failure};
+use crate::exchange_error::{PacketNotSent, copy_protocol_failure, protocol_failure};
 use crate::single_connect::SingleConnectionState;
 
 use super::{ReservedSessionId, SessionIdAllocator, SharedSession};
@@ -26,17 +26,24 @@ type ReplySender = oneshot::Sender<anyhow::Result<Packet>>;
 pub(crate) type ReplyReceiver = oneshot::Receiver<anyhow::Result<Packet>>;
 
 #[derive(Debug)]
+pub(crate) struct OutboundPacket {
+    pub(crate) packet: Packet,
+    pub(crate) abort_written: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Debug)]
 struct SessionRoute {
     /// The slot for the reply to the one outstanding request, if any.
     pending: Option<PendingReply>,
     /// Whether the session has received at least one reply.
     answered: bool,
+    abort_in_progress: bool,
     _reservation: ReservedSessionId,
 }
 
 impl SessionRoute {
     const fn is_idle(&self) -> bool {
-        self.pending.is_none() && self.answered
+        self.pending.is_none() && self.answered && !self.abort_in_progress
     }
 }
 
@@ -119,7 +126,7 @@ pub(crate) enum PacketDispatchError {
     Unsolicited(u32),
     ProtocolViolation {
         session_id: u32,
-        message: String,
+        source: anyhow::Error,
     },
 }
 
@@ -136,24 +143,28 @@ impl fmt::Display for PacketDispatchError {
                 formatter,
                 "TACACS+ session {session_id:#x} received a reply without an outstanding request"
             ),
-            Self::ProtocolViolation {
-                session_id,
-                message,
-            } => write!(
+            Self::ProtocolViolation { session_id, source } => write!(
                 formatter,
-                "protocol violation for TACACS+ session {session_id:#x}: {message}"
+                "protocol violation for TACACS+ session {session_id:#x}: {source}"
             ),
         }
     }
 }
 
-impl Error for PacketDispatchError {}
+impl Error for PacketDispatchError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ProtocolViolation { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct SessionManager {
     routes: Mutex<HashMap<u32, SessionRoute>>,
-    outbound: mpsc::Sender<Packet>,
-    receiver: Mutex<Option<tokio::sync::mpsc::Receiver<Packet>>>,
+    outbound: mpsc::Sender<OutboundPacket>,
+    receiver: Mutex<Option<mpsc::Receiver<OutboundPacket>>>,
     session_id_allocator: Arc<SessionIdAllocator>,
 
     can_accept_new_sessions: AtomicBool,
@@ -191,7 +202,7 @@ impl SessionManager {
         initial_state: SingleConnectionState,
         publication: Option<crate::single_connect::FirstReplyPublication>,
     ) -> Self {
-        let (outbound, receiver) = mpsc::channel::<Packet>(CONNECTION_QUEUE_CAPACITY);
+        let (outbound, receiver) = mpsc::channel(CONNECTION_QUEUE_CAPACITY);
 
         Self {
             routes: HashMap::new().into(),
@@ -251,6 +262,7 @@ impl SessionManager {
             SessionRoute {
                 pending: None,
                 answered: false,
+                abort_in_progress: false,
                 _reservation: reservation,
             },
         );
@@ -270,19 +282,38 @@ impl SessionManager {
         expected: ExpectedResponseHeader,
     ) -> anyhow::Result<ReplyReceiver> {
         let mut routes = self.routes();
-        let route = routes
-            .get_mut(&session_id)
-            .ok_or_else(|| anyhow::anyhow!("no route for TACACS+ session {session_id:#x}"))?;
-        if route
-            .pending
-            .as_ref()
-            .is_some_and(|pending| !pending.reply.is_closed())
-        {
-            anyhow::bail!("TACACS+ session {session_id:#x} already waits for a reply");
-        }
+        let route = Self::route_for_send(&mut routes, session_id)?;
         let (reply, receiver) = oneshot::channel();
         route.pending = Some(PendingReply { expected, reply });
         Ok(receiver)
+    }
+
+    pub(crate) fn begin_abort(&self, session_id: u32) -> anyhow::Result<()> {
+        let mut routes = self.routes();
+        let route = Self::route_for_send(&mut routes, session_id)?;
+        route.abort_in_progress = true;
+        Ok(())
+    }
+
+    fn route_for_send(
+        routes: &mut HashMap<u32, SessionRoute>,
+        session_id: u32,
+    ) -> anyhow::Result<&mut SessionRoute> {
+        let route = routes
+            .get_mut(&session_id)
+            .ok_or_else(|| PacketNotSent::new("multiplexed TACACS+ session route is closed"))?;
+        if route.abort_in_progress
+            || route
+                .pending
+                .as_ref()
+                .is_some_and(|pending| !pending.reply.is_closed())
+        {
+            return Err(PacketNotSent::new(
+                "multiplexed TACACS+ session already has an outstanding request",
+            )
+            .into());
+        }
+        Ok(route)
     }
 
     pub(crate) fn can_create_sessions(&self) -> bool {
@@ -462,64 +493,44 @@ impl SessionManager {
         }
     }
 
-    pub(crate) fn take_receiver(&self) -> Option<mpsc::Receiver<Packet>> {
+    pub(crate) fn take_receiver(&self) -> Option<mpsc::Receiver<OutboundPacket>> {
         self.receiver
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
     }
 
-    /// Closes all sessions by clearing the session registry.
+    /// Closes all sessions after the driver publishes any terminal failure.
     ///
-    /// Waiting requests get an error and can stop.
-    pub(crate) fn close_all_sessions(&self) {
-        self.close_all_sessions_with_error(None);
+    /// A routable protocol failure reaches only the affected session. An
+    /// unrouteable protocol failure reaches all sessions. Other failures close
+    /// their reply slots without a protocol error.
+    pub(crate) fn close_all_sessions_with_error(&self, error: Option<&anyhow::Error>) {
+        let protocol = error.map(|error| match error.downcast_ref::<PacketDispatchError>() {
+            Some(PacketDispatchError::ProtocolViolation { session_id, source }) => {
+                (Some(*session_id), source)
+            }
+            _ => (None, error),
+        });
+        self.close_all_sessions(protocol);
     }
 
-    /// Closes all sessions and labels waiting requests with a protocol failure.
-    ///
-    /// Only a connection-wide protocol failure reaches the waiting requests.
-    /// Other errors close the reply slots without a value, so a collateral
-    /// request is not reported as the cause of the failure.
-    pub(crate) fn close_all_sessions_with_error(&self, error: Option<&anyhow::Error>) {
-        let mut routes = self.routes();
+    fn close_all_sessions(&self, protocol: Option<(Option<u32>, &anyhow::Error)>) {
+        let routes = std::mem::take(&mut *self.routes());
         let session_count = routes.len();
-        for route in routes.values_mut() {
-            if let (Some(pending), Some(protocol_error)) =
-                (route.pending.take(), error.and_then(copy_protocol_failure))
-            {
-                let _ = pending.reply.send(Err(protocol_error));
+        for (id, route) in routes {
+            let error = protocol
+                .filter(|(target, _)| target.is_none_or(|target| id == target))
+                .and_then(|(_, source)| copy_protocol_failure(source));
+            if let (Some(pending), Some(error)) = (route.pending, error) {
+                let _ = pending.reply.send(Err(error));
             }
         }
-        routes.clear();
-        drop(routes);
 
         log::info!(
             target: "tacacsrs_networking::session::manager::close_all_sessions",
             "Closed all {session_count} sessions in the session registry"
         );
-    }
-
-    /// Fails the waiting request of one session and removes its route.
-    ///
-    /// The read loop calls this function when a reply for a known session
-    /// cannot be framed, before the loop ends the connection.
-    pub(crate) fn reject_response(
-        &self,
-        session_id: u32,
-        error: anyhow::Error,
-    ) -> PacketDispatchError {
-        let message = format!("{error:#}");
-        let Some(route) = self.routes().remove(&session_id) else {
-            return PacketDispatchError::UnknownSession(session_id);
-        };
-        if let Some(pending) = route.pending {
-            let _ = pending.reply.send(Err(error));
-        }
-        PacketDispatchError::ProtocolViolation {
-            session_id,
-            message,
-        }
     }
 
     /// Matches a reply to its waiting request and validates its header.
@@ -542,15 +553,9 @@ impl SessionManager {
             .pending
             .take()
             .ok_or(PacketDispatchError::Unsolicited(session_id))?;
-        if let Err(error) = pending.expected.validate(&packet) {
-            routes.remove(&session_id);
-            drop(routes);
-            let message = format!("{error:#}");
-            let _ = pending.reply.send(Err(error));
-            return Err(PacketDispatchError::ProtocolViolation {
-                session_id,
-                message,
-            });
+        if let Err(source) = pending.expected.validate(&packet) {
+            route.pending = Some(pending);
+            return Err(PacketDispatchError::ProtocolViolation { session_id, source });
         }
         route.answered = true;
         Ok(PreparedDispatch {
@@ -568,7 +573,15 @@ impl SessionManager {
         &self,
         packet: Packet,
     ) -> Result<(), PacketDispatchError> {
-        self.prepare_dispatch(packet)?.deliver()
+        match self.prepare_dispatch(packet) {
+            Ok(dispatch) => dispatch.deliver(),
+            Err(PacketDispatchError::ProtocolViolation { session_id, source }) => {
+                self.disable_new_sessions();
+                self.close_all_sessions(Some((Some(session_id), &source)));
+                Err(PacketDispatchError::ProtocolViolation { session_id, source })
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

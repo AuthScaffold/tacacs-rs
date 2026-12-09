@@ -85,11 +85,20 @@ impl OperationCircuit {
     ///
     /// An already open circuit restarts its recovery interval.
     pub(super) fn open_if_unchanged(&self, revision: u64) -> bool {
+        self.open_at_revision(revision, true)
+    }
+
+    /// A settled setup timeout cannot overwrite a recovery request that started while it waited.
+    pub(super) fn open_after_setup_if_unchanged(&self, revision: u64) -> bool {
+        self.open_at_revision(revision, false)
+    }
+
+    fn open_at_revision(&self, revision: u64, allow_active_trial: bool) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.revision != revision {
+        if state.revision != revision || (!allow_active_trial && state.recovery_trial_active) {
             return false;
         }
         state.opened_at = Some(Instant::now());
@@ -223,6 +232,17 @@ impl Drop for RecoveryPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_setup_timeout_does_not_supersede_an_active_recovery_trial() {
+        let circuit = Arc::new(OperationCircuit::default());
+        circuit.open();
+        let revision = circuit.revision();
+        let trial = circuit.try_begin_recovery(Duration::ZERO).unwrap();
+        assert!(!circuit.open_after_setup_if_unchanged(revision));
+        assert!(trial.succeed());
+        assert!(!circuit.is_open());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stale_success_cannot_close_a_newer_failure() {

@@ -153,7 +153,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
             .clone()
     }
 
-    /// Excludes optional probe rejections from aggregate operation-failure evidence.
+    /// Excludes this request's outcomes from aggregate operation health evidence.
     pub fn exclude_operation_health(&self) {
         self.state
             .lock()

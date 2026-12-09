@@ -220,6 +220,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         generation: u64,
         operation: OperationKind,
         origin: &crate::TransportOrigin,
+        operation_health: bool,
     ) -> bool {
         let mut state = self.state();
         if !self.is_current(generation)
@@ -232,9 +233,11 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         }
         origin
             .with_current(|| {
-                state
-                    .health
-                    .completed(generation, origin.shared_epoch(), operation)
+                if operation_health {
+                    state
+                        .health
+                        .completed(generation, origin.shared_epoch(), operation);
+                }
             })
             .is_some()
     }

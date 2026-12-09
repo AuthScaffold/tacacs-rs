@@ -70,7 +70,7 @@ impl TacacsClient {
     where
         Exchange: FixedExchange,
     {
-        self.execute_classified_until_inner(exchange, deadline, None)
+        self.execute_classified_until_inner(exchange, deadline.into(), None)
             .await
     }
 
@@ -81,7 +81,7 @@ impl TacacsClient {
     pub(crate) async fn execute_classified_observed_until<Exchange>(
         &self,
         exchange: &Exchange,
-        deadline: crate::RequestDeadline,
+        deadline: crate::ExchangeDeadline,
         observation: &crate::TransportObservation,
     ) -> Result<Exchange::Reply, FixedExchangeError>
     where
@@ -94,7 +94,7 @@ impl TacacsClient {
     async fn execute_classified_until_inner<Exchange>(
         &self,
         exchange: &Exchange,
-        deadline: crate::RequestDeadline,
+        deadline: crate::ExchangeDeadline,
         observation: Option<&crate::TransportObservation>,
     ) -> Result<Exchange::Reply, FixedExchangeError>
     where
@@ -106,9 +106,10 @@ impl TacacsClient {
                     self.create_session_observed_until(deadline, observation)
                         .await
                 }
-                None => self.create_session_until(deadline).await,
+                None => self.create_session_until(deadline.deadline()).await,
             }
         };
+        let deadline = deadline.deadline();
         let session = deadline
             .run(create)
             .await
@@ -160,7 +161,7 @@ where
     let response = session
         .round_trip(request)
         .await
-        .map_err(FixedExchangeError::outcome_unknown)?;
+        .map_err(FixedExchangeError::from_round_trip)?;
     let header = response.header();
 
     if header.session_id != session_id

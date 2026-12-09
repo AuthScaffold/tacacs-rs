@@ -21,17 +21,18 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use anyhow::Context;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
+use tokio::sync::{mpsc, oneshot};
 use tacacsrs_secrets::SecretBytes;
 use crate::connection::failure::ConnectionFailure;
 use crate::connection::task::DriverTask;
 
 use crate::codec::{PacketReadResult, PacketReader, PacketWriter};
-use crate::exchange_error::protocol_failure;
+use crate::exchange_error::{ProtocolFailure, protocol_failure};
 
 mod write_loop;
 
 use crate::single_connect::{SingleConnectFlag, SingleConnectionState};
-use crate::session::{PacketDispatchError, SessionManager, SharedSession};
+use crate::session::{OutboundPacket, PacketDispatchError, SessionManager, SharedSession};
 
 use self::write_loop::run_write_loop;
 
@@ -64,13 +65,37 @@ struct ConnectionRuntime {
     negotiate_single_connect: bool,
 }
 
-struct SessionCleanup(Arc<SessionManager>);
+struct DriverQueue {
+    sessions: Arc<SessionManager>,
+    receiver: mpsc::Receiver<OutboundPacket>,
+    abort_written: Option<oneshot::Sender<()>>,
+}
 
-impl Drop for SessionCleanup {
+impl DriverQueue {
+    fn new(sessions: &Arc<SessionManager>) -> anyhow::Result<Self> {
+        Ok(Self {
+            receiver: sessions
+                .take_receiver()
+                .context("multiplexed TACACS+ connection runtime has already been started")?,
+            sessions: Arc::clone(sessions),
+            abort_written: None,
+        })
+    }
+
+    fn close(&mut self, error: Option<&anyhow::Error>) {
+        self.sessions.disable_new_sessions();
+        self.receiver.close();
+        drop(self.abort_written.take());
+        drop(self.sessions.take_publication());
+        self.sessions.close_all_sessions_with_error(error);
+    }
+}
+
+impl Drop for DriverQueue {
     fn drop(&mut self) {
-        self.0.disable_new_sessions();
-        drop(self.0.take_publication());
-        self.0.close_all_sessions();
+        if !self.receiver.is_closed() {
+            self.close(None);
+        }
     }
 }
 
@@ -163,11 +188,10 @@ impl MultiplexedConnection {
         let runtime = Arc::clone(&self.runtime);
         let owner = Arc::downgrade(self);
         self.driver.get_or_init(|| {
-            let cleanup = SessionCleanup(Arc::clone(&self.session_manager));
+            let queue = DriverQueue::new(&self.session_manager);
             DriverTask::spawn(async move {
-                let _cleanup = cleanup;
                 runtime
-                    .handle_connection_with_halves(reader, writer, Some(owner))
+                    .handle_connection_with_halves(reader, writer, Some(owner), queue?)
                     .await
                     .map_err(|error| error.context(ConnectionFailure))
             })
@@ -188,20 +212,12 @@ impl MultiplexedConnection {
     }
 
     async fn evict_from_cache(self: &Arc<Self>) {
-        self.record_transport_failure();
         if let Some((cache, state)) = &self.cache_eviction {
             if let (Some(cache), Some(state)) = (cache.upgrade(), state.upgrade()) {
                 cache
                     .evict_if_same(self, || state.update(SingleConnectionState::Initial))
                     .await;
             }
-        }
-    }
-
-    pub(crate) async fn wait_driver_finished(&self) {
-        if let Some(driver) = self.driver.get() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), driver.wait_finished())
-                .await;
         }
     }
 
@@ -235,7 +251,12 @@ impl MultiplexedConnection {
         W: AsyncWrite + Unpin + Send,
     {
         self.runtime
-            .handle_connection_with_halves(reader, writer, None)
+            .handle_connection_with_halves(
+                reader,
+                writer,
+                None,
+                DriverQueue::new(&self.session_manager)?,
+            )
             .await
     }
 }
@@ -245,44 +266,56 @@ impl ConnectionRuntime {
         &self,
         reader: R,
         mut writer: W,
-        owner: Option<std::sync::Weak<MultiplexedConnection>>,
+        owner: Option<Weak<MultiplexedConnection>>,
+        queue: DriverQueue,
     ) -> anyhow::Result<()>
     where
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
         let mut reader = BufReader::new(reader);
-        self.handle_connection_halves(&mut reader, &mut writer, owner)
-            .await
+        let result = self
+            .handle_connection_halves(&mut reader, &mut writer, owner.as_ref(), queue)
+            .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<ProtocolFailure>() || error.is::<PacketDispatchError>())
+        {
+            drop((reader, writer));
+            if let Some(connection) = owner.as_ref().and_then(Weak::upgrade) {
+                connection.evict_from_cache().await;
+            }
+        }
+        result
     }
 
     async fn handle_connection_halves<R, W>(
         &self,
         reader: &mut R,
         writer: &mut W,
-        owner: Option<std::sync::Weak<MultiplexedConnection>>,
+        owner: Option<&Weak<MultiplexedConnection>>,
+        mut queue: DriverQueue,
     ) -> anyhow::Result<()>
     where
         R: AsyncBufRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
-        let receiver = self
-            .session_manager
-            .take_receiver()
-            .context("multiplexed TACACS+ connection runtime has already been started")?;
-
+        // The branches borrow the queue and any pending abort acknowledgment so
+        // try_join cannot drop either before we publish a terminal failure.
         let write_future = async {
             match run_write_loop(
                 &self.packet_writer,
-                receiver,
+                &mut queue.receiver,
+                &mut queue.abort_written,
                 writer,
-                Arc::clone(&self.session_manager),
+                &self.session_manager,
                 self.negotiate_single_connect,
             )
             .await
             {
                 Ok(()) => Ok(()),
                 Err(error) => {
+                    self.publish_driver_failure(owner);
                     log::error!(
                         target: "tacacsrs_networking::connection::multiplexed::handle_connection",
                         "Write task failed: {error}"
@@ -292,11 +325,11 @@ impl ConnectionRuntime {
             }
         };
 
-        let failed_owner = owner.clone();
         let read_future = async {
             match self.read_handler(reader, owner).await {
                 Ok(()) => Ok(()),
                 Err(error) => {
+                    self.publish_driver_failure(owner);
                     log::error!(
                         target: "tacacsrs_networking::connection::multiplexed::handle_connection",
                         "Read task failed: {error}"
@@ -308,21 +341,17 @@ impl ConnectionRuntime {
         };
 
         let result = tokio::try_join!(write_future, read_future);
+        queue.close(result.as_ref().err());
+        result.map(|_| ())
+    }
 
-        // Publish the failure before any waiter can observe it. A waiter that
-        // reacts first could otherwise start a replacement transport and
-        // fence this failure out as stale.
-        if result.is_err() {
-            if let Some(connection) = failed_owner.as_ref().and_then(std::sync::Weak::upgrade) {
-                connection.record_transport_failure();
-            }
+    fn publish_driver_failure(&self, owner: Option<&Weak<MultiplexedConnection>>) {
+        // Publish before try_join drops the other branch, which may hold the
+        // first reply and the pending single-connect publication.
+        if let Some(connection) = owner.and_then(Weak::upgrade) {
+            connection.record_transport_failure();
         }
         self.session_manager.disable_new_sessions();
-        self.session_manager
-            .close_all_sessions_with_error(result.as_ref().err());
-
-        result?;
-        Ok(())
     }
 
     /// Internal read handler loop.
@@ -352,7 +381,7 @@ impl ConnectionRuntime {
     async fn read_handler<R: AsyncBufRead + Unpin + Send>(
         &self,
         reader: &mut R,
-        owner: Option<std::sync::Weak<MultiplexedConnection>>,
+        owner: Option<&Weak<MultiplexedConnection>>,
     ) -> anyhow::Result<()> {
         loop {
             let read_result = tokio::select! {
@@ -394,9 +423,6 @@ impl ConnectionRuntime {
                         target: "tacacsrs_networking::connection::multiplexed::read_handler",
                         "Failed to parse TACACS+ packet header: {error}"
                     );
-                    if let Some(conn) = owner.as_ref().and_then(std::sync::Weak::upgrade) {
-                        conn.evict_from_cache().await;
-                    }
                     return Err(protocol_failure(
                         error.context("failed to parse TACACS+ packet header"),
                     ));
@@ -411,28 +437,21 @@ impl ConnectionRuntime {
                         target: "tacacsrs_networking::connection::multiplexed::read_handler",
                         "Rejected packet for correlation {correlation}: body length {body_length} exceeds maximum {max_length}. Closing the connection to prevent packet framing errors."
                     );
-                    if let Some(conn) = owner.as_ref().and_then(std::sync::Weak::upgrade) {
-                        conn.evict_from_cache().await;
+                    return Err(PacketDispatchError::ProtocolViolation {
+                        session_id,
+                        source: protocol_failure(anyhow::anyhow!(
+                            "Packet body length {body_length} exceeds maximum {max_length}"
+                        )),
                     }
-                    let error = protocol_failure(anyhow::Error::msg(format!(
-                        "Packet body length {body_length} exceeds maximum {max_length}"
-                    )));
-                    return Err(self
-                        .session_manager
-                        .reject_response(session_id, error)
-                        .into());
+                    .into());
                 }
                 PacketReadResult::UnencryptedPacket { session_id } => {
-                    if let Some(conn) = owner.as_ref().and_then(std::sync::Weak::upgrade) {
-                        conn.evict_from_cache().await;
-                    }
-                    let error = protocol_failure(anyhow::anyhow!(
-                        "rejected unencrypted TACACS+ response: a shared secret requires body obfuscation"
-                    ));
-                    return Err(self
-                        .session_manager
-                        .reject_response(session_id, error)
-                        .into());
+                    return Err(PacketDispatchError::ProtocolViolation {
+                        session_id,
+                        source: protocol_failure(anyhow::anyhow!(
+                            "rejected unencrypted TACACS+ response: a shared secret requires body obfuscation"
+                        )),
+                    }.into());
                 }
                 PacketReadResult::BodyReadError { session_id, error } => {
                     let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
@@ -459,7 +478,7 @@ impl ConnectionRuntime {
                     self.session_manager
                         .set_single_connection_state(flag.is_set());
                     if let Some(publication) = self.session_manager.take_publication() {
-                        if let Some(conn) = owner.as_ref().and_then(std::sync::Weak::upgrade) {
+                        if let Some(conn) = owner.and_then(Weak::upgrade) {
                             publication
                                 .settle(&conn, flag, self.packet_writer.counters().as_ref())
                                 .await;
@@ -489,9 +508,6 @@ impl ConnectionRuntime {
                 Err(error @ PacketDispatchError::ProtocolViolation { .. }) => {
                     if let Some(counters) = self.packet_writer.counters() {
                         counters.disconnect_reason(crate::DisconnectReason::MalformedPacket);
-                    }
-                    if let Some(conn) = owner.as_ref().and_then(std::sync::Weak::upgrade) {
-                        conn.evict_from_cache().await;
                     }
                     return Err(error.into());
                 }

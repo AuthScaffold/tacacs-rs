@@ -26,7 +26,7 @@ An unexpected transport failure on a current connection, such as a reset, a trun
 
 ## RT-004: Retire a connection only after aggregate failure
 
-A shared connection reaches aggregate failure when every supported operation has recent `server-error` or `server-timeout` evidence on the connection's generation and shared transport epoch, with no completed result between those failures. At least two supported operations must fail, and operations that the connection has not carried do not count. Evidence expires after the recovery interval, and a completed result, including a denial, clears it. WATCHDOG and preflight requests add no evidence.
+A shared connection reaches aggregate failure when every supported operation has recent `server-error` or `server-timeout` evidence on the connection's generation and shared transport epoch, with no evidence-clearing result between those failures. At least two supported operations must fail, and operations that the connection has not carried do not count. Evidence expires after the recovery interval. An ordinary completed operation, including a denial, clears it. WATCHDOG and preflight requests neither add nor clear evidence.
 
 Aggregate failure detaches the connection with the `aggregate-failure` reason and opens the endpoint's circuits. The endpoint then allows one immediate replacement connection and sets a refresh cooldown of one recovery interval. If the replacement also reaches aggregate failure, the endpoint refuses new connections until the cooldown ends. Aggregate failure never replays a request with an unknown outcome.
 

@@ -161,7 +161,7 @@ where
                 caller_deadline,
                 attempt_server_deadline,
                 classify_anyhow_exchange_error,
-                |_| bound_server.attempt().open_conversation(),
+                |deadline| bound_server.attempt().open_conversation(deadline),
             )
             .await??;
         Ok(ManagedProxyConversation {
@@ -278,5 +278,86 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
 
     async fn note_server_error(&self) {
         self.bound_server.note_server_error().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+    use crate::config::{EnabledServices, PolicyService};
+    use crate::runtime::{ProxyLoopGuard, REQUIRED_SERVER_TYPES, RuntimeHealthPublisher};
+    use crate::upstream::NetworkUpstreamConnector;
+    use crate::upstream::manager::UpstreamManager;
+
+    #[tokio::test]
+    async fn proxy_setup_counts_server_expiry_but_not_earlier_caller_expiry() {
+        for server_first in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = listener.local_addr().unwrap();
+            let server = tacacsrs_config::TacacsPlusServerBuilder::new(
+                "stalled-peer",
+                REQUIRED_SERVER_TYPES,
+                endpoint.ip().to_string(),
+                endpoint.port(),
+            )
+            .with_single_connection(true)
+            .with_timeout(60)
+            .with_tls13_epsk_psk_only("test-client", vec![7; 32])
+            .build();
+            let manager = Arc::new(UpstreamManager::new(
+                vec![server],
+                NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default())
+                    .erased(),
+                Duration::from_secs(60),
+                RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+            ));
+            let provider = UpstreamConversationProvider::new(OperationRouter::new(
+                Arc::clone(&manager),
+                PolicyService::TacacsProxy,
+            ));
+            let request = provider.capture_request(OperationKind::Accounting);
+            let early = RequestDeadline::after(Duration::from_secs(10)).unwrap();
+            let late = RequestDeadline::after(Duration::from_secs(20)).unwrap();
+            let (caller_deadline, server_deadline) = if server_first {
+                (late, early)
+            } else {
+                (early, late)
+            };
+            let opening = provider.open_conversation(&request, caller_deadline, server_deadline);
+            tokio::pin!(opening);
+            let mut peer = tokio::select! {
+                result = &mut opening => panic!("unexpected setup result: {}", result.is_ok()),
+                result = async {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        let (mut peer, _) = listener.accept().await.unwrap();
+                        assert!(peer.read(&mut [0; 1]).await.unwrap() > 0);
+                        peer
+                    }).await.unwrap()
+                } => result,
+            };
+
+            tokio::time::pause();
+            tokio::time::advance(early.remaining()).await;
+            let error = opening
+                .await
+                .err()
+                .expect("stalled upstream setup must expire");
+            assert!(error.is::<tacacsrs_networking::DeadlineElapsed>());
+            tokio::time::resume();
+            tokio::time::timeout(Duration::from_secs(5), peer.read_to_end(&mut Vec::new()))
+                .await
+                .unwrap()
+                .unwrap();
+            let snapshot = manager.statistics();
+            let counters = &snapshot.servers[0].statistics;
+            assert_eq!(counters.connection_opens, 1);
+            assert_eq!(counters.connection_failures, 1);
+            assert_eq!(counters.connection_timeouts, u64::from(server_first));
+            assert_eq!(counters.messages_sent, 0);
+        }
     }
 }

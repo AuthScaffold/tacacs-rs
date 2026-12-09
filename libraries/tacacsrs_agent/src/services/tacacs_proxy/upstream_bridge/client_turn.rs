@@ -5,13 +5,12 @@
 //! packet. The proxy enforces this order instead of buffering packets.
 //!
 //! The read loop delivers the first packet of a session when it spawns the
-//! session task, so a new turn starts closed. The session opens the next client
-//! turn just before it queues a reply that asks the client for more input, such
-//! as an authentication prompt. Opening the turn before the reply leaves the
-//! connection means that a fast client cannot reach the read loop before the
-//! turn is ready. The read loop then hands exactly one packet into the open
-//! turn. A packet that arrives while no turn is open breaks the turn order, and
-//! the read loop closes the client connection.
+//! session task, so a new turn starts closed. The downstream writer opens the
+//! next client turn after it writes a full authentication prompt. The same
+//! connection task drives reads and writes, so the read loop cannot dispatch a
+//! continuation between writing the prompt and opening the turn. The read loop
+//! hands exactly one packet into the open turn. If a packet arrives while no
+//! turn is open, the read loop closes the client connection.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -112,17 +111,16 @@ pub(super) struct ClientTurnReceiver {
 }
 
 impl ClientTurnReceiver {
-    /// Opens the next client turn.
+    /// Prepares the next client turn without accepting any packets yet.
     ///
-    /// Call this before queuing the reply that asks the client for input.
-    pub(super) fn open(&mut self) {
-        let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(*state, TurnState::SessionEnded | TurnState::ReadLoopStopped) {
-            return;
-        }
+    /// The writer opens this turn after delivering the prompt.
+    pub(super) fn prepare(&mut self) -> ClientTurnOpener {
         let (sender, receiver) = oneshot::channel();
-        *state = TurnState::Open(sender);
         self.opened = Some(receiver);
+        ClientTurnOpener {
+            shared: Arc::clone(&self.shared),
+            sender,
+        }
     }
 
     /// Waits for the packet of the open turn.
@@ -138,6 +136,27 @@ impl ClientTurnReceiver {
             *state = TurnState::SessionEnded;
         }
         self.opened = None;
+    }
+}
+
+impl Drop for ClientTurnReceiver {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// Opens the client turn for a prompt that was fully written.
+pub(super) struct ClientTurnOpener {
+    shared: Arc<Mutex<TurnState>>,
+    sender: oneshot::Sender<SessionPacket>,
+}
+
+impl ClientTurnOpener {
+    pub(super) fn open(self) {
+        let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, TurnState::Closed) {
+            *state = TurnState::Open(self.sender);
+        }
     }
 }
 
@@ -172,7 +191,9 @@ mod tests {
     async fn open_turn_accepts_exactly_one_packet() {
         let (sender, mut receiver) = client_turn();
         assert_eq!(sender.deliver(packet()), Err(TurnError::OutOfTurn));
-        receiver.open();
+        let prompt = receiver.prepare();
+        assert_eq!(sender.deliver(packet()), Err(TurnError::OutOfTurn));
+        prompt.open();
         sender.deliver(packet()).unwrap();
         assert_eq!(sender.deliver(packet()), Err(TurnError::OutOfTurn));
         assert!(receiver.next().await.is_some());
@@ -182,18 +203,19 @@ mod tests {
     #[tokio::test]
     async fn abandoned_turn_reports_ended_session() {
         let (sender, mut receiver) = client_turn();
-        receiver.open();
+        let prompt = receiver.prepare();
         drop(receiver);
+        prompt.open();
         assert_eq!(sender.deliver(packet()), Err(TurnError::SessionEnded));
     }
 
     #[tokio::test]
     async fn stopped_read_loop_wakes_waiting_session() {
         let (sender, mut receiver) = client_turn();
-        receiver.open();
+        receiver.prepare().open();
         drop(sender);
         assert!(receiver.next().await.is_none());
-        receiver.open();
+        receiver.prepare().open();
         assert!(receiver.next().await.is_none());
     }
 }

@@ -77,14 +77,17 @@ impl UpstreamAttempt for FakeConnection {
         &self.address
     }
 
-    async fn open_conversation(&self) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
+    async fn open_conversation(
+        &self,
+        _deadline: tacacsrs_networking::ExchangeDeadline,
+    ) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
         anyhow::bail!("Fake server {} does not implement raw proxy sessions", self.address)
     }
 
     async fn send_accounting(
         &self,
         _exchange: &AccountingExchange,
-        _deadline: tacacsrs_networking::RequestDeadline,
+        _deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<AccountingReply, UpstreamRequestError> {
         if self.fail_next_request.swap(false, Ordering::Relaxed) {
             self.usable.store(false, Ordering::Relaxed);
@@ -110,7 +113,7 @@ impl UpstreamAttempt for FakeConnection {
     async fn authenticate_pap(
         &self,
         _exchange: &PapAuthenticationExchange,
-        _deadline: tacacsrs_networking::RequestDeadline,
+        _deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<AuthenticationReply, UpstreamRequestError> {
         if self.fail_next_request.swap(false, Ordering::Relaxed) {
             self.usable.store(false, Ordering::Relaxed);
@@ -130,7 +133,7 @@ impl UpstreamAttempt for FakeConnection {
     async fn send_authorization(
         &self,
         _exchange: &AuthorizationExchange,
-        _deadline: tacacsrs_networking::RequestDeadline,
+        _deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<AuthorizationReply, UpstreamRequestError> {
         if self.fail_next_request.swap(false, Ordering::Relaxed) {
             self.usable.store(false, Ordering::Relaxed);

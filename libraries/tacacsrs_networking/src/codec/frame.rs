@@ -85,6 +85,7 @@ pub(super) fn validate_strict_flags(flags: TacacsFlags, obfuscated: bool) -> any
 /// Stateful, cancellation-safe TACACS+ frame reader.
 pub struct FrameDecoder {
     policy: FramePolicy,
+    client_requests_only: bool,
     header_bytes: [u8; TACACS_HEADER_LENGTH],
     header_filled: usize,
     header: Option<Header>,
@@ -96,14 +97,25 @@ impl FrameDecoder {
     /// Creates a new cancellation-safe frame decoder with `policy`.
     #[must_use]
     pub const fn new(policy: FramePolicy) -> Self {
+        Self::with_client_sequence_check(policy, false)
+    }
+
+    const fn with_client_sequence_check(policy: FramePolicy, client_requests_only: bool) -> Self {
         Self {
             policy,
+            client_requests_only,
             header_bytes: [0_u8; TACACS_HEADER_LENGTH],
             header_filled: 0,
             header: None,
             body: Vec::new(),
             body_filled: 0,
         }
+    }
+
+    /// Creates a decoder that accepts only frames with a client request sequence number.
+    #[must_use]
+    pub const fn for_client_requests(policy: FramePolicy) -> Self {
+        Self::with_client_sequence_check(policy, true)
     }
 
     /// Returns `true` when no bytes of the next frame have been buffered yet.
@@ -118,7 +130,7 @@ impl FrameDecoder {
     ///
     /// # Errors
     /// Returns an error on mid-frame EOF, header parse failure, body length
-    /// limit violation, flag-policy violation, or allocation/I/O error.
+    /// limit violation, direction or flag-policy violation, or allocation/I/O error.
     pub async fn read_frame<Reader>(
         &mut self,
         reader: &mut Reader,
@@ -144,6 +156,9 @@ impl FrameDecoder {
         if self.header.is_none() {
             let header =
                 Header::from_bytes(&self.header_bytes).context("Failed to parse TACACS+ header")?;
+            if self.client_requests_only && header.seq_no.is_multiple_of(2) {
+                bail!("A downstream TACACS+ request must use an odd sequence number");
+            }
             let max_bytes = max_body_length().get();
             if header.length > max_bytes {
                 bail!(

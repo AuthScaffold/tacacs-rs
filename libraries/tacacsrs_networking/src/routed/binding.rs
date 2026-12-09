@@ -3,6 +3,9 @@
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::ExchangeDeadline;
+use crate::transport_observation::{SetupCancelled, SetupTimeout};
+
 use super::{
     Endpoint, EndpointAttempt, EndpointConnector, NativeConnector, OperationKind, RoutedClient,
 };
@@ -14,7 +17,7 @@ use super::request::{AttemptState, RejectedEndpoint};
 /// Classification of an exchange error returned inside [`BoundEndpoint::run_exchange_deadlines`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExchangeFailure {
-    /// Local validation rejected the request before upstream transmission.
+    /// Local validation or setup cancellation ended the request before upstream transmission.
     LocalRejection,
     /// A correctly framed reply failed operation-level protocol validation.
     InvalidReply,
@@ -39,7 +42,7 @@ pub fn is_anyhow_timeout(error: &anyhow::Error) -> bool {
 /// Classifies an [`anyhow::Error`] from a conversation or transport operation.
 #[must_use]
 pub fn classify_anyhow_exchange_error(error: &anyhow::Error) -> ExchangeFailure {
-    if error.is::<crate::InvalidConversationRequest>() {
+    if error.is::<crate::InvalidConversationRequest>() || error.is::<SetupCancelled>() {
         ExchangeFailure::LocalRejection
     } else if is_anyhow_timeout(error) {
         ExchangeFailure::TimedOut
@@ -107,17 +110,10 @@ impl<Attempt: EndpointAttempt + ?Sized> BindingReport<Attempt> {
         origin
     }
 
-    /// Classifies an elapsed server deadline by the attempt's transport phase.
-    ///
-    /// Expiry during TCP or TLS setup means the endpoint did not accept a
-    /// connection in time, so it starts the endpoint-wide reconnect backoff.
-    /// If setup finished before the deadline, the timeout affects only this
-    /// operation, even if the caller had not resumed.
-    fn server_timeout_kind(&self, deadline: crate::RequestDeadline) -> FailureKind {
-        match self.attempt.observed_transport() {
-            Some(observed) if observed.was_connecting_at(deadline) => FailureKind::Transport,
-            _ => FailureKind::Server,
-        }
+    fn setup_failed(&self) -> bool {
+        self.attempt
+            .observed_transport()
+            .is_some_and(|observed| observed.origin.setup_failed())
     }
 }
 
@@ -126,10 +122,12 @@ impl<Attempt: EndpointAttempt + ?Sized> BindingReport<Attempt> {
 /// Call [`Self::disarm`] after a valid reply or a local validation failure.
 /// Call [`Self::fail`] after an upstream I/O failure.
 ///
-/// Dropping an armed observation after its deadline records a server timeout,
-/// or a transport failure when the attempt was still setting up its transport.
-/// Dropping it before its deadline records nothing, because caller cancellation
-/// does not prove that the server failed. Arm it only during upstream I/O.
+/// Dropping an armed observation reports a definitive setup failure if setup
+/// already recorded one. Otherwise, the deadline must expire before an armed
+/// observation reports a server timeout or a transport setup failure. If a
+/// setup poll is still active, it settles the server deadline when it returns.
+/// Ordinary cancellation does not prove that the server failed. Arm the
+/// observation only during upstream I/O.
 ///
 /// Each binding records at most one failure. The first report from the
 /// binding or any of its observations decides the effect. Reports update the
@@ -142,6 +140,7 @@ pub struct FailureObservation<Connector: EndpointConnector> {
     generation: u64,
     report: Arc<BindingReport<Connector::Attempt>>,
     deadline: crate::RequestDeadline,
+    server_authoritative: bool,
     armed: bool,
 }
 
@@ -160,12 +159,79 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
     /// failures can retire the generation.
     pub fn fail(mut self) {
         self.armed = false;
-        let kind = if self.deadline.check().is_err() {
-            self.report.server_timeout_kind(self.deadline)
+        if self.server_authoritative && self.deadline.check().is_err() {
+            self.record_server_timeout();
         } else {
-            FailureKind::Transport
+            self.record_failure(FailureKind::Transport);
+        }
+    }
+
+    fn record_server_timeout(&self) {
+        let Some(observed) = self.report.attempt.observed_transport() else {
+            return;
         };
-        self.record_failure(kind);
+        let kind = match observed.origin.setup_timeout_at(self.deadline) {
+            Some(SetupTimeout::Pending) => {
+                self.defer_server_timeout(&observed.origin);
+                return;
+            }
+            Some(SetupTimeout::Ignored) => return,
+            Some(SetupTimeout::Transport) => FailureKind::Transport,
+            None if observed.was_connecting_at(self.deadline) => FailureKind::Transport,
+            Some(SetupTimeout::Operation) | None => FailureKind::Server,
+        };
+        self.record_failure_with_origin(kind, Some(observed.origin));
+    }
+
+    fn defer_server_timeout(&self, origin: &crate::TransportOrigin) {
+        if self.report.reported.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.report.release_recovery_trial();
+        let revision = self.report.revision.load(Ordering::Acquire);
+        let request = Arc::downgrade(&self.report.request);
+        let snapshot = {
+            let request = self
+                .report
+                .request
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Mutex::new(AttemptState {
+                route_revision: request.route_revision,
+                attempted: Vec::new(),
+                rejected: Vec::new(),
+                recovery_interval: request.recovery_interval,
+                operation_health: request.operation_health,
+            })
+        };
+        let target = self.client.downgrade_endpoint(self.index);
+        let captured_catalog = Arc::downgrade(&self.client.catalog);
+        let (operation, generation) = (self.operation, self.generation);
+        origin.defer_setup_timeout(self.deadline, move |origin| {
+            target.with_published_endpoint(|client, index| {
+                let request = if captured_catalog.ptr_eq(&Arc::downgrade(&client.catalog)) {
+                    request.upgrade()
+                } else {
+                    None
+                };
+                let detached = client.invalidate_failure(
+                    index,
+                    operation,
+                    FailureReport {
+                        generation,
+                        kind: FailureKind::SetupTimeout,
+                        revision,
+                        fence: FailureFence::Session(Some(origin.clone())),
+                    },
+                    request.as_deref().unwrap_or(&snapshot),
+                );
+                if let Some(connection) = detached {
+                    client.catalog.endpoints[index]
+                        .lifecycle
+                        .retire_detached(connection);
+                }
+            });
+        });
     }
 
     fn fail_with_kind(mut self, kind: FailureKind) {
@@ -174,6 +240,14 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
     }
 
     fn record_failure(&self, kind: FailureKind) {
+        self.record_failure_with_origin(kind, self.report.origin());
+    }
+
+    fn record_failure_with_origin(
+        &self,
+        kind: FailureKind,
+        origin: Option<crate::TransportOrigin>,
+    ) {
         if self.report.reported.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -184,7 +258,7 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
                 generation: self.generation,
                 kind,
                 revision: self.report.revision.load(Ordering::Acquire),
-                fence: FailureFence::Session(self.report.origin()),
+                fence: FailureFence::Session(origin),
             },
             &self.report.request,
         );
@@ -199,8 +273,13 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
 
 impl<Connector: EndpointConnector> Drop for FailureObservation<Connector> {
     fn drop(&mut self) {
-        if self.armed && self.deadline.check().is_err() {
-            self.record_failure(self.report.server_timeout_kind(self.deadline));
+        if !self.armed {
+            return;
+        }
+        if self.report.setup_failed() {
+            self.record_failure(FailureKind::Transport);
+        } else if self.server_authoritative && self.deadline.check().is_err() {
+            self.record_server_timeout();
         }
     }
 }
@@ -258,6 +337,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             generation: self.cached.generation,
             report: Arc::clone(&self.report),
             deadline,
+            server_authoritative: true,
             armed: true,
         }
     }
@@ -278,9 +358,9 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     /// a transport failure when the attempt was still opening its TCP or TLS
     /// transport, and an operation timeout otherwise. Caller-first
     /// cancellation — including timeout errors returned by an exchange that
-    /// enforces `exec_deadline` itself, or late polling after both deadlines —
-    /// disarms failure reporting while preserving upstream transport/protocol
-    /// failure reports that occurred before execution expiry.
+    /// enforces the execution deadline itself, or late polling after both
+    /// deadlines — does not report a server timeout. A definitive setup failure
+    /// remains reportable even if the caller stopped waiting for it.
     ///
     /// # Errors
     /// Returns [`crate::DeadlineElapsed`] if the combined execution deadline expires.
@@ -289,53 +369,43 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         caller_deadline: crate::RequestDeadline,
         server_deadline: crate::RequestDeadline,
         classify_error: impl FnOnce(&Error) -> ExchangeFailure,
-        make_exchange: impl FnOnce(crate::RequestDeadline) -> Fut,
+        make_exchange: impl FnOnce(ExchangeDeadline) -> Fut,
     ) -> Result<Result<Output, Error>, crate::DeadlineElapsed>
     where
         Fut: std::future::Future<Output = Result<Output, Error>>,
     {
-        let caller_first = caller_deadline.expires_at() < server_deadline.expires_at();
-        let exec_deadline = if caller_first {
-            caller_deadline
-        } else {
-            server_deadline
-        };
-        exec_deadline
-            .run(async {
-                let mut observation = self.observe_failure(server_deadline);
-                if caller_first {
-                    observation.disarm();
+        let exec_deadline = ExchangeDeadline::earliest(caller_deadline, server_deadline);
+        exec_deadline.deadline().check()?;
+        let mut observation = self.observe_failure(server_deadline);
+        observation.server_authoritative = exec_deadline.server_deadline().is_some();
+        // Drop the bounded exchange before consuming or dropping its observer.
+        // Setup cancellation either settles the outcome or leaves it with the live poll.
+        let result = exec_deadline
+            .deadline()
+            .run(async { make_exchange(exec_deadline).await })
+            .await;
+        if let Ok(result) = &result {
+            match result {
+                Ok(_) => observation.disarm(),
+                Err(_) if self.report.setup_failed() => {
+                    observation.fail_with_kind(FailureKind::Transport);
                 }
-                let result = make_exchange(exec_deadline).await;
-                match &result {
-                    Ok(_) => observation.disarm(),
-                    Err(error) => match classify_error(error) {
-                        ExchangeFailure::LocalRejection => observation.disarm(),
-                        ExchangeFailure::InvalidReply => {
-                            observation.fail_with_kind(FailureKind::Operation);
-                        }
-                        ExchangeFailure::TimedOut
-                            if caller_first && exec_deadline.check().is_err() =>
-                        {
-                            observation.disarm();
-                        }
-                        ExchangeFailure::TimedOut
-                            if !caller_first && exec_deadline.check().is_err() =>
-                        {
-                            let kind = self.report.server_timeout_kind(server_deadline);
-                            observation.fail_with_kind(kind);
-                        }
-                        ExchangeFailure::TimedOut | ExchangeFailure::Upstream if caller_first => {
-                            observation.fail_with_kind(FailureKind::Transport);
-                        }
-                        ExchangeFailure::TimedOut | ExchangeFailure::Upstream => {
-                            observation.fail();
-                        }
-                    },
-                }
-                result
-            })
-            .await
+                Err(error) => match classify_error(error) {
+                    ExchangeFailure::LocalRejection => observation.disarm(),
+                    ExchangeFailure::InvalidReply => {
+                        observation.fail_with_kind(FailureKind::Operation);
+                    }
+                    ExchangeFailure::TimedOut
+                        if exec_deadline.deadline().check().is_err()
+                            && !observation.server_authoritative =>
+                    {
+                        observation.disarm();
+                    }
+                    ExchangeFailure::TimedOut | ExchangeFailure::Upstream => observation.fail(),
+                },
+            }
+        }
+        result
     }
 
     /// Runs one upstream exchange bounded by `caller_deadline` and a fresh `server_budget`.
@@ -347,7 +417,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         caller_deadline: crate::RequestDeadline,
         server_budget: std::time::Duration,
         classify_error: impl FnOnce(&Error) -> ExchangeFailure,
-        make_exchange: impl FnOnce(crate::RequestDeadline) -> Fut,
+        make_exchange: impl FnOnce(ExchangeDeadline) -> Fut,
     ) -> Result<Result<Output, Error>, crate::DeadlineElapsed>
     where
         Fut: std::future::Future<Output = Result<Output, Error>>,
@@ -481,7 +551,14 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         };
         let slot = &self.client.catalog.endpoints[self.index];
         let circuit = &slot.operation(self.operation).circuit;
-        if !slot.record_completed(self.cached.generation, self.operation, &origin) {
+        let operation_health = self
+            .report
+            .request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .operation_health;
+        if !slot.record_completed(self.cached.generation, self.operation, &origin, operation_health)
+        {
             return;
         }
         self.client.complete_request(

@@ -28,7 +28,7 @@ impl RoutedOperation for AccountingRoute {
     async fn send<Attempt: UpstreamAttempt + ?Sized>(
         attempt: &Attempt,
         exchange: &Self::Exchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<Self::Response, UpstreamRequestError> {
         let reply = attempt.send_accounting(exchange, deadline).await?;
         Ok(AccountingOperationResponse::from_reply(attempt.server_address(), reply))

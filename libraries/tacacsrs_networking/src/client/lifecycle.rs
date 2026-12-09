@@ -8,8 +8,10 @@ use tokio::sync::oneshot;
 use crate::{DeadlineElapsed, PreparedEndpoint, RequestDeadline};
 use crate::connection::failure::record_failure;
 use crate::connection::task::DriverTask;
+use crate::statistics::ConnectionAttempt;
 use crate::transport::BoxedTransport;
 use crate::transport::managed::{TransportActivity, TransportControl};
+use crate::transport_observation::{SetupCancelled, SetupProgress};
 
 #[derive(Default)]
 struct State {
@@ -24,11 +26,16 @@ pub(super) struct ClientLifecycle {
     activity: Arc<TransportActivity>,
 }
 
-struct SetupRequest(Arc<DriverTask>);
+struct SetupRequest<'client> {
+    task: Arc<DriverTask>,
+    lifecycle: &'client ClientLifecycle,
+    setup: Arc<SetupProgress>,
+}
 
-impl Drop for SetupRequest {
+impl Drop for SetupRequest<'_> {
     fn drop(&mut self) {
-        self.0.abort();
+        self.setup.cancel(self.lifecycle.ensure_open().is_ok());
+        self.task.abort();
     }
 }
 
@@ -40,7 +47,7 @@ impl ClientLifecycle {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .closed,
-            "The TACACS+ client is closed"
+            SetupCancelled
         );
         Ok(())
     }
@@ -61,7 +68,7 @@ impl ClientLifecycle {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ensure!(!state.closed, "The TACACS+ client closed during connection setup");
+        ensure!(!state.closed, SetupCancelled);
         let (transport, control) = TransportControl::wrap(transport, self.activity.clone());
         state
             .transports
@@ -73,8 +80,7 @@ impl ClientLifecycle {
     pub(super) async fn establish(
         self: &Arc<Self>,
         endpoint: PreparedEndpoint,
-        deadline: Option<RequestDeadline>,
-        observe_setup: impl FnOnce(Result<(), &anyhow::Error>) + Send + 'static,
+        setup: Arc<SetupProgress>,
     ) -> anyhow::Result<BoxedTransport> {
         let (sender, receiver) = oneshot::channel();
         let task = {
@@ -82,43 +88,57 @@ impl ClientLifecycle {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ensure!(!state.closed, "The TACACS+ client is closed");
+            ensure!(!state.closed, SetupCancelled);
             state.setups.retain(|task| !task.is_finished());
             let lifecycle = Arc::downgrade(self);
+            let setup = Arc::clone(&setup);
             let task = Arc::new(DriverTask::spawn(async move {
-                let setup = crate::establish::establish_stream_until(&endpoint, deadline);
-                let completed = match deadline {
-                    Some(deadline) if deadline.check().is_err() => Err(DeadlineElapsed),
-                    Some(deadline) => {
-                        tokio::select! {
-                            biased;
-                            () = tokio::time::sleep_until(deadline.expires_at()) => Err(DeadlineElapsed),
-                            result = setup => Ok(result),
+                let deadline = setup.deadline();
+                let is_open = || {
+                    lifecycle
+                        .upgrade()
+                        .is_some_and(|client| client.ensure_open().is_ok())
+                };
+                let mut stats = ConnectionAttempt::new(endpoint.counters())
+                    .with_setup_origin(setup.origin().cloned());
+                let result = {
+                    use std::future::Future;
+
+                    let transport =
+                        crate::establish::establish_transport(&endpoint, &mut stats, deadline);
+                    tokio::pin!(transport);
+                    let expires = async {
+                        match deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline.expires_at()).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        () = setup.wait_for_expiry() => Err(DeadlineElapsed.into()),
+                        result = std::future::poll_fn(|cx| setup.poll(is_open, || transport.as_mut().poll(cx))) => result,
+                        () = expires => {
+                            setup.cancel(is_open());
+                            Err(DeadlineElapsed.into())
                         }
                     }
-                    None => Ok(setup.await),
                 };
-                let result = match completed {
-                    Err(elapsed) => Err(elapsed.into()),
-                    Ok(Ok(transport)) => {
-                        observe_setup(Ok(()));
+                let result = match result {
+                    Ok(transport) => {
+                        let transport = stats.complete_transport(transport);
                         lifecycle
                             .upgrade()
-                            .context("The TACACS+ client was dropped")
+                            .context(SetupCancelled)
                             .and_then(|lifecycle| lifecycle.register(transport))
                     }
-                    Ok(Err(error)) => {
-                        let error = error.context(format!(
+                    Err(error) => {
+                        if !error.is::<DeadlineElapsed>() && !error.is::<SetupCancelled>() {
+                            stats.failed_error(&error);
+                        }
+                        Err(error.context(format!(
                             "Failed to connect to TACACS+ server {}",
                             endpoint.address()
-                        ));
-                        if lifecycle
-                            .upgrade()
-                            .is_some_and(|client| client.ensure_open().is_ok())
-                        {
-                            observe_setup(Err(&error));
-                        }
-                        Err(error)
+                        )))
                     }
                 };
                 let _delivered = sender.send(result);
@@ -127,10 +147,12 @@ impl ClientLifecycle {
             state.setups.push(task.clone());
             task
         };
-        let _request = SetupRequest(task);
-        receiver
-            .await
-            .context("TACACS+ connection setup was cancelled")?
+        let _request = SetupRequest {
+            task,
+            lifecycle: self,
+            setup,
+        };
+        receiver.await.context(SetupCancelled)?
     }
 
     pub(super) async fn join_setups(&self, deadline: RequestDeadline) -> anyhow::Result<()> {

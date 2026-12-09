@@ -26,5 +26,5 @@ pub use conversation::{ClientConversation, InvalidConversationRequest};
 pub(crate) use handle::ClientSession;
 pub(crate) use dedicated::DedicatedSession;
 pub(crate) use id::{ReservedSessionId, SessionIdAllocator, random_nonzero_session_id};
-pub(crate) use manager::{ExpectedResponseHeader, PacketDispatchError, SessionManager};
+pub(crate) use manager::{ExpectedResponseHeader, OutboundPacket, PacketDispatchError, SessionManager};
 pub(crate) use shared::SharedSession;

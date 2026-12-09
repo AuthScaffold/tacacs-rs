@@ -93,13 +93,8 @@ impl UpstreamRequestError {
         match self.kind {
             AttemptFailureKind::InvalidRequest => ExchangeFailure::LocalRejection,
             AttemptFailureKind::InvalidReply => ExchangeFailure::InvalidReply,
-            AttemptFailureKind::NotSent | AttemptFailureKind::OutcomeUnknown
-                if self.is_timeout() =>
-            {
-                ExchangeFailure::TimedOut
-            }
             AttemptFailureKind::NotSent | AttemptFailureKind::OutcomeUnknown => {
-                ExchangeFailure::Upstream
+                tacacsrs_networking::routed::classify_anyhow_exchange_error(&self.source)
             }
         }
     }

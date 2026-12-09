@@ -275,7 +275,7 @@ Statistics queries do not connect upstream, claim recovery admission, renew back
 | --- | --- |
 | `connection-opens` | A logical establishment request for the configured server, including DNS and address selection |
 | `connection-failures` | An unsuccessful or cancelled establishment request |
-| `connection-timeouts` | A native configured connection-timeout failure; caller cancellation is a failure without a timeout classification |
+| `connection-timeouts` | A configured connection timeout or a server execution deadline that expires during TCP or TLS setup; ordinary cancellation and an earlier caller expiry do not increment this counter |
 | `connection-closes` | Clean EOF or successful transport shutdown, recorded once when the transport closes |
 | `connection-aborts` | Forced closure, transport error, or failed/cancelled setup after TCP connects |
 | `messages-sent` | One fully written TACACS+ packet; queued or partial writes do not count |
@@ -363,7 +363,9 @@ After a request acquires an in-flight slot, its admission consumes one token fro
 
 Each operation also has an active `request-timeout-seconds` budget, with a generated default of 30 seconds and a minimum of one second. The request captures its budget before admission. Admission, connection setup, retries, and active proxy round trips consume that budget. For multi-packet authentication sessions, downstream prompt wait uses `authentication/prompt-idle-timeout-seconds` (default: 120 seconds) per server challenge and pauses the active request budget until the next `CONTINUE` packet arrives. The active server timeout can shorten the admission wait. The selected server timeout can shorten an exchange attempt. Neither a retry nor a policy reload extends an existing session's captured budgets.
 
-Expiry before transmission is classified as not sent. An expired exchange with an unknown outcome does not retry automatically. Proxy expiry terminates the conversation and releases admission capacity. The proxy reserves active or pending capacity before creating each session task. Overload replies use a bounded connection-level queue and create no session task. The request deadline covers upstream execution, reply queueing, and physical proxy socket writes. A final reply retains admission capacity until the writer acknowledges delivery. A partial write that expires closes the connection; it is not resumed or replayed. A packet sent before the proxy replied to the previous packet of its session also closes the connection; the read loop never waits for one session, so one session cannot block dispatch to all other sessions. Client API physical delivery is bounded by the connection lifetime; its operation deadline still bounds upstream execution.
+Expiry before upstream transmission is classified as not sent. An expired exchange with an unknown outcome does not retry automatically. The proxy reserves active or pending capacity before creating each session task. Overload replies use a bounded connection-level queue and create no session task. The request deadline covers upstream execution, reply queueing, and socket writes. An admitted exchange retains capacity until the writer completes the reply or confirms that no bytes were written. Client API physical delivery is bounded by the connection lifetime; its operation deadline still bounds upstream execution.
+
+If the request expires before any bytes of the reply are written, the proxy ends that session and can send one local `ERROR` with a separate write deadline. If sequence space or queue capacity is unavailable, the proxy skips the fallback. Other sessions can continue on the same socket. If a partial write expires, the proxy closes the connection to protect framing. The writer opens a new client turn only after it writes a full authentication prompt. A packet sent out of turn closes the connection; the read loop does not wait for any session to accept a packet.
 
 ## Components and composition
 
@@ -679,7 +681,7 @@ The agent validates each TACACS+ message in both directions. A client request mu
 
 ### Framing and header checks
 
-Every packet must have a complete 12-byte header and a body of the declared length. The proxy also applies the downstream obfuscation policy to each client header, as [raw TACACS+ proxy](#raw-tacacs-proxy) describes. If a frame is unreadable or violates the connection's obfuscation policy, the agent closes that connection. On an upstream connection, the endpoint records `malformed-disconnects` and reports a transport failure.
+Every packet must have a complete 12-byte header and a body of the declared length. Before reading or decoding a downstream body, the proxy checks that the request sequence number is odd and that the header meets the [downstream obfuscation policy](#raw-tacacs-proxy). If either check fails or the frame is unreadable, the proxy closes that client connection without sending a reply. On an upstream connection, a malformed frame or mismatched reply header counts as a `malformed-disconnect` and a transport failure.
 
 After the frame is complete, the agent checks the header against the conversation. A client request must use major version 1. The first request of a session must use sequence number 1, and a later authentication `CONTINUE` must use the next odd sequence number. A server reply must keep the session ID, packet type, and major and minor versions of the request, and it must use the next even sequence number. The minor version that each message type requires is in the tables that follow.
 
@@ -761,7 +763,7 @@ The recovery interval defaults to 30 seconds. Recovery uses real requests rather
 
 The daemon retires a shared connection when every supported operation type has recently returned a validated `ERROR` or reached a genuine server timeout on that transport, with no completed non-`ERROR` result between those failures. At least two distinct supported operation types must fail. Unobserved operations do not count as failed. Evidence expires after the recovery interval and does not carry across connection generations or a clean reconnect to a new transport. Each report retains the originating session or connection-attempt identity. Delayed reports from an earlier transport cannot change the current transport's evidence, recovery state, or routing preference.
 
-A completed result, including a normal denial, clears the accumulated evidence. For example, AuthN and AuthZ can return `ERROR` for a local account while accounting succeeds; that connection remains reusable. Optional WATCHDOG and preflight rejections, local validation errors, caller expiry, and cancellation do not contribute to aggregate failure.
+A completed operation, including a normal denial, clears the accumulated evidence. For example, AuthN and AuthZ can return `ERROR` for a local account while ordinary accounting succeeds; that connection remains reusable. Accounting WATCHDOG records and connection preflights do not add or clear aggregate evidence. Local validation errors, caller expiry, and cancellation also do not contribute to aggregate failure.
 
 Aggregate failure removes the connection from the reusable cache and opens the endpoint's operation circuits. Existing sessions drain; new sessions select another server or a later replacement connection. This is a bounded refresh policy based on observed operation failures, not proof that TCP or TLS is broken. It does not replay a request with an unknown outcome.
 
@@ -903,7 +905,7 @@ The daemon does not exit because the initial configuration is unavailable. It bi
 
 The optional upstream watchdog (`--upstream-watchdog-interval-seconds`) also gates readiness. Readiness waits for the first successful probe after each new server set. A policy reload does not start a new server set. Each tick submits one logical accounting operation through the normal client API path. The operation shares admission capacity, its total request deadline, and the configured client API failover strategy with other accounting requests. Unknown delivery stops the request without special watchdog replay.
 
-The first valid accounting reply ends the probe and proves connectivity, regardless of its status. A failed probe withdraws readiness until a later probe succeeds. If no accounting server is eligible, the probe fails. Capacity pressure or cancellation produces an inconclusive result and leaves watchdog health unchanged. A result from an old server set has no effect. Frequent server changes can briefly withdraw readiness while the watchdog waits for a new result.
+The first valid accounting reply ends the probe and proves connectivity, regardless of its status. A valid probe reply leaves accounting recovery and server preference unchanged. A failed probe withdraws readiness until a later probe succeeds. If no accounting server is eligible, the probe fails. Capacity pressure or cancellation produces an inconclusive result and leaves watchdog health unchanged. A result from an old server set has no effect. Frequent server changes can briefly withdraw readiness while the watchdog waits for a new result.
 
 ## Retirement and shutdown
 

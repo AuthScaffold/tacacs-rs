@@ -25,7 +25,7 @@ impl RoutedOperation for AuthorizationRoute {
     async fn send<Attempt: UpstreamAttempt + ?Sized>(
         attempt: &Attempt,
         exchange: &Self::Exchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<Self::Response, UpstreamRequestError> {
         let reply = attempt.send_authorization(exchange, deadline).await?;
         AuthorizationOperationResponse::from_reply(attempt.server_address(), reply)

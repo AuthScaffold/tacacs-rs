@@ -1017,7 +1017,11 @@ async fn cancelled_serving_future_closes_retained_upstreams() {
         let health = RuntimeHealthPublisher::new(EnabledServices::CLIENT_API);
         let service = Arc::new(TacacsClientService::new(config, health.clone()).unwrap());
         let bound = service.manager.bind_server_for_new_session().await.unwrap();
-        let _conversation = bound.attempt().open_conversation().await.unwrap();
+        let _conversation = bound
+            .attempt()
+            .open_conversation(test_exchange_deadline())
+            .await
+            .unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
         let running = service.clone();
         let task =
@@ -1068,7 +1072,11 @@ async fn embedded_shutdown_joins_retained_upstreams_and_prevents_restart() {
         let health = RuntimeHealthPublisher::new(EnabledServices::CLIENT_API);
         let service = Arc::new(TacacsClientService::new(config, health.clone()).unwrap());
         let bound = service.manager.bind_server_for_new_session().await.unwrap();
-        let _conversation = bound.attempt().open_conversation().await.unwrap();
+        let _conversation = bound
+            .attempt()
+            .open_conversation(test_exchange_deadline())
+            .await
+            .unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let running = service.clone();
@@ -1090,7 +1098,11 @@ async fn embedded_shutdown_joins_retained_upstreams_and_prevents_restart() {
         assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
         assert_eq!(health.snapshot().lifecycle(), RuntimeLifecycle::Stopped);
         assert!(!tokio::fs::try_exists(&path).await.unwrap());
-        assert!(bound.attempt().open_conversation().await.is_err());
+        assert!(bound
+            .attempt()
+            .open_conversation(test_exchange_deadline())
+            .await
+            .is_err());
         assert!(service
             .reload_materialized_servers_with_proxy_downstream_obfuscation(
                 Vec::new(),
@@ -1156,9 +1168,12 @@ async fn ephemeral_proxy_binding_guards_production_clients_after_reload_and_shut
         .await
         .unwrap();
     let bound = service.manager.bind_server_for_new_session().await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(2), bound.attempt().open_conversation())
-        .await
-        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        bound.attempt().open_conversation(test_exchange_deadline()),
+    )
+    .await
+    .unwrap();
     let error = match result {
         Ok(_) => panic!("production client connected to its proxy"),
         Err(error) => error,
@@ -1176,7 +1191,17 @@ async fn ephemeral_proxy_binding_guards_production_clients_after_reload_and_shut
         .proxy_loop_guard()
         .check_destination(bound_address)
         .is_err());
-    assert!(bound.attempt().open_conversation().await.is_err());
+    assert!(bound
+        .attempt()
+        .open_conversation(test_exchange_deadline())
+        .await
+        .is_err());
+}
+
+fn test_exchange_deadline() -> tacacsrs_networking::ExchangeDeadline {
+    tacacsrs_networking::RequestDeadline::after(Duration::from_secs(5))
+        .unwrap()
+        .into()
 }
 
 #[tokio::test]

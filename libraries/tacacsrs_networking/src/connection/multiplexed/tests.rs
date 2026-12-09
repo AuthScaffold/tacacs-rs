@@ -1,4 +1,7 @@
+use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -11,8 +14,11 @@ use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
 use super::MultiplexedConnection;
 use crate::codec::{PacketReadResult, PacketReader};
-use crate::exchange_error::ProtocolFailure;
+use crate::exchange_error::{FixedExchangeError, PacketNotSent, ProtocolFailure};
 use crate::session::{ClientConversation, ExpectedResponseHeader, PacketDispatchError};
+use crate::single_connect::{
+    FirstReplyPublication, NegotiationState, SharedConnectionCache, SingleConnectionState,
+};
 
 async fn wait_for_driver(connection: &MultiplexedConnection) {
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -45,19 +51,14 @@ async fn clean_idle_peer_close_is_successful_retirement() {
     assert_eq!(diagnostics.peer_disconnects, 0);
 }
 
-#[tokio::test]
-async fn malformed_connection_records_failure_before_cache_eviction_resets_negotiation() {
-    let cache = Arc::new(crate::single_connect::SharedConnectionCache::default());
-    let state = Arc::new(crate::single_connect::NegotiationState::new(
-        crate::single_connect::SingleConnectionState::Initial,
-    ));
+fn negotiating_connection(
+) -> (Arc<SharedConnectionCache>, Arc<NegotiationState>, Arc<MultiplexedConnection>) {
+    let cache = Arc::new(SharedConnectionCache::default());
+    let state = Arc::new(NegotiationState::new(SingleConnectionState::Initial));
     let origin = cache.begin_transport();
-    let publication = crate::single_connect::FirstReplyPublication::begin(
-        Arc::clone(&cache),
-        Arc::clone(&state),
-        origin.clone(),
-    )
-    .expect("the initial negotiation can begin");
+    let publication =
+        FirstReplyPublication::begin(Arc::clone(&cache), Arc::clone(&state), origin.clone())
+            .expect("the initial negotiation can begin");
     let connection = Arc::new(MultiplexedConnection::new_negotiating(
         None,
         crate::PacketBodyLimit::default(),
@@ -67,13 +68,19 @@ async fn malformed_connection_records_failure_before_cache_eviction_resets_negot
         Arc::downgrade(&state),
         origin,
     ));
+    (cache, state, connection)
+}
+
+#[tokio::test]
+async fn malformed_connection_records_failure_before_cache_eviction_resets_negotiation() {
+    let (cache, state, connection) = negotiating_connection();
     cache.store_for_test(Arc::clone(&connection)).await;
 
     let cache_lock = cache.lock_for_test().await;
-    let eviction = tokio::spawn({
-        let connection = Arc::clone(&connection);
-        async move { connection.evict_from_cache().await }
-    });
+    let (client, mut peer) = tokio::io::duplex(256);
+    let (reader, writer) = tokio::io::split(client);
+    connection.run_with_halves(reader, writer);
+    peer.write_all(&[0xff; 12]).await.unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
         while cache.transport_failure_origin().is_none() {
             tokio::task::yield_now().await;
@@ -87,9 +94,96 @@ async fn malformed_connection_records_failure_before_cache_eviction_resets_negot
     );
 
     drop(cache_lock);
-    eviction.await.unwrap();
-    assert_eq!(state.snapshot(), crate::single_connect::SingleConnectionState::Initial);
+    wait_for_driver(&connection).await;
+    assert_eq!(state.snapshot(), SingleConnectionState::Initial);
     assert!(cache.current().await.is_none());
+}
+
+struct FailureWake {
+    cache: Arc<SharedConnectionCache>,
+    connection: Arc<MultiplexedConnection>,
+    called: AtomicBool,
+}
+
+impl Wake for FailureWake {
+    fn wake(self: Arc<Self>) {
+        assert!(self.cache.current_transport_failure_origin().is_some());
+        assert!(!self.connection.can_create_sessions());
+        self.called.store(true, Ordering::Release);
+    }
+}
+
+async fn failure_wakes_blocked_senders_after_publication(fail_read: bool) {
+    let (cache, _state, connection) = negotiating_connection();
+    let session = connection.create_session().unwrap();
+    connection.session_manager.set_single_connection_state(true);
+    let (reader, read_peer) = tokio::io::duplex(32);
+    let (writer, mut write_peer) = tokio::io::duplex(1);
+    connection.run_with_halves(reader, writer);
+    let admitted = session.round_trip(request(session.session_id()));
+    tokio::pin!(admitted);
+    assert!(futures::poll!(&mut admitted).is_pending());
+    write_peer.read_exact(&mut [0]).await.unwrap();
+
+    // The in-flight frame fills the one-byte write buffer, so the remaining
+    // requests saturate the packet queue without letting the writer advance.
+    let sessions: Vec<_> = (0..128)
+        .map(|_| connection.create_session().unwrap())
+        .collect();
+    let mut queued = Box::pin(futures::future::join_all(
+        sessions
+            .iter()
+            .map(|session| session.round_trip(request(session.session_id()))),
+    ));
+    assert!(futures::poll!(&mut queued).is_pending());
+
+    let blocked_session = connection.create_session().unwrap();
+    let mut blocked = Box::pin(blocked_session.round_trip(request(blocked_session.session_id())));
+    let wake = Arc::new(FailureWake {
+        cache,
+        connection: Arc::clone(&connection),
+        called: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&wake));
+    assert!(blocked
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+
+    let surviving_write_peer = if fail_read {
+        drop(read_peer);
+        Some(write_peer)
+    } else {
+        drop(write_peer);
+        None
+    };
+    wait_for_driver(&connection).await;
+    assert!(wake.called.load(Ordering::Acquire));
+    let not_sent = blocked.await.unwrap_err();
+    assert!(not_sent.is::<PacketNotSent>());
+    assert_eq!(
+        FixedExchangeError::from_round_trip(not_sent).transmission_state(),
+        crate::TransmissionState::NotSent,
+    );
+    assert_eq!(
+        FixedExchangeError::from_round_trip(admitted.await.unwrap_err()).transmission_state(),
+        crate::TransmissionState::OutcomeUnknown,
+    );
+    if let Some(mut write_peer) = surviving_write_peer {
+        let mut tail = Vec::new();
+        write_peer.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.len() <= 1, "the driver must not drain the queue on failure");
+    }
+}
+
+#[tokio::test]
+async fn read_failure_is_published_before_waking_blocked_senders() {
+    failure_wakes_blocked_senders_after_publication(true).await;
+}
+
+#[tokio::test]
+async fn write_failure_is_published_before_waking_blocked_senders() {
+    failure_wakes_blocked_senders_after_publication(false).await;
 }
 
 #[tokio::test]
@@ -160,6 +254,136 @@ fn reply(session_id: u32) -> Packet {
         Vec::new(),
     )
     .unwrap()
+}
+
+fn authentication_packet(session_id: u32, seq_no: u8, flags: TacacsFlags, body: &[u8]) -> Packet {
+    Packet::new(
+        Header {
+            major_version: TacacsMajorVersion::TacacsPlusMajor1,
+            minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+            tacacs_type: TacacsType::TacPlusAuthentication,
+            seq_no,
+            flags: flags | TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+            session_id,
+            length: u32::try_from(body.len()).unwrap(),
+        },
+        body.to_vec(),
+    )
+    .unwrap()
+}
+
+async fn draining_authentication_conversation(
+    single_connect: bool,
+) -> (Arc<MultiplexedConnection>, ClientConversation, tokio::io::DuplexStream) {
+    let (_cache, _state, connection) = negotiating_connection();
+    let session = connection.create_session().unwrap();
+    let id = session.session_id();
+    let mut conversation = ClientConversation::new(crate::session::ClientSession::shared(session));
+    let (client, mut peer) = tokio::io::duplex(1);
+    let (reader, writer) = tokio::io::split(client);
+    connection.run_with_halves(reader, writer);
+
+    {
+        let start = conversation.round_trip(authentication_packet(
+            id,
+            1,
+            TacacsFlags::empty(),
+            &[1, 1, 1, 1, 0, 0, 0, 0],
+        ));
+        tokio::pin!(start);
+        assert!(futures::poll!(&mut start).is_pending());
+        let PacketReadResult::Success(packet) =
+            PacketReader::new(None).read_packet(&mut peer).await
+        else {
+            panic!("the authentication START must arrive");
+        };
+        assert!(packet
+            .header()
+            .flags
+            .contains(TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG));
+        let flags = if single_connect {
+            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG
+        } else {
+            TacacsFlags::empty()
+        };
+        peer.write_all(&authentication_packet(id, 2, flags, &[5, 0, 0, 0, 0, 0]).to_bytes())
+            .await
+            .unwrap();
+        start.await.unwrap();
+    }
+
+    if single_connect {
+        assert_eq!(connection.single_connection_state(), SingleConnectionState::Supported);
+        connection.disable_new_sessions();
+    } else {
+        assert_eq!(connection.single_connection_state(), SingleConnectionState::NotSupported);
+    }
+    assert!(!connection.can_create_sessions());
+    (connection, conversation, peer)
+}
+
+async fn abort_is_written_before_last_session_closes(single_connect: bool) {
+    let (_connection, mut conversation, mut peer) =
+        draining_authentication_conversation(single_connect).await;
+    let id = conversation.session_id().unwrap();
+    let abort = authentication_packet(id, 3, TacacsFlags::empty(), &[0, 0, 0, 0, 1]);
+    let expected = abort.to_bytes();
+    let result = conversation.send_abort(abort);
+    tokio::pin!(result);
+    assert!(futures::poll!(&mut result).is_pending(), "enqueue must not complete the abort");
+    let mut received = vec![0; expected.len()];
+    peer.read_exact(&mut received[..1]).await.unwrap();
+    assert!(
+        futures::poll!(&mut result).is_pending(),
+        "a partial write must not complete the abort"
+    );
+    peer.read_exact(&mut received[1..]).await.unwrap();
+    result.await.unwrap();
+    assert_eq!(received, expected);
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_is_written_before_draining_connection_closes() {
+    tokio::time::timeout(Duration::from_secs(1), abort_is_written_before_last_session_closes(true))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_is_written_when_server_declines_single_connect() {
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        abort_is_written_before_last_session_closes(false),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_abort_releases_session_without_truncating_the_in_flight_write() {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let (_connection, mut conversation, mut peer) =
+            draining_authentication_conversation(true).await;
+        let id = conversation.session_id().unwrap();
+        let abort = authentication_packet(id, 3, TacacsFlags::empty(), &[0, 0, 0, 0, 1]);
+        let expected = abort.to_bytes();
+        let mut received = vec![0; expected.len()];
+        {
+            let send_abort = conversation.send_abort(abort);
+            tokio::pin!(send_abort);
+            assert!(futures::poll!(&mut send_abort).is_pending());
+            peer.read_exact(&mut received[..1]).await.unwrap();
+            assert!(futures::poll!(&mut send_abort).is_pending());
+        }
+
+        assert_eq!(conversation.session_id(), None);
+        peer.read_exact(&mut received[1..]).await.unwrap();
+        assert_eq!(received, expected);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
 }
 
 #[test]
@@ -283,7 +507,7 @@ async fn cancelled_exchange_releases_route_and_allows_retirement() {
         let exchange = async move { session.round_trip(request(session_id)).await };
         tokio::pin!(exchange);
         assert!(futures::poll!(&mut exchange).is_pending());
-        assert_eq!(outbound.try_recv().unwrap().header().session_id, session_id);
+        assert_eq!(outbound.try_recv().unwrap().packet.header().session_id, session_id);
     }
     assert!(matches!(
         connection
@@ -785,7 +1009,7 @@ async fn shared_session_routing_burst_baseline() {
     let responder = tokio::spawn(async move {
         let mut requests = Vec::with_capacity(EXCHANGE_COUNT);
         while requests.len() < EXCHANGE_COUNT {
-            requests.push(outbound.recv().await.unwrap());
+            requests.push(outbound.recv().await.unwrap().packet);
         }
         for request in requests.iter().rev() {
             manager

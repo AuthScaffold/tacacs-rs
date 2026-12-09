@@ -54,14 +54,17 @@ execute(&exchange)
   -> completion removes the route and releases the ID
 ```
 
-Conversations register a bounded per-session inbox instead. Only interactive
-and proxy traffic pays that channel cost.
+Conversations keep a route across turns and arm a one-shot slot only while waiting for a reply.
 
 The reader ignores unknown or late replies after cancellation. A metadata
 mismatch on an active route is a protocol violation and closes the shared
 connection. Reader or writer failure stops admission and closes all routes so
 every waiter observes connection failure. Networking serializes shared
 connection recovery to avoid simultaneous reconnect probes.
+
+The driver records a terminal failure and stops accepting sessions before it closes the outbound queue or wakes reply waiters. A request that the writer queue did not accept returns `PacketNotSent`. If the queue accepted the request and the connection failed before a valid reply, the outcome remains unknown. The writer does not drain queued packets after a terminal failure.
+
+An authentication abort has no server reply. The conversation keeps its session open until the writer confirms the abort write, so a graceful close cannot overtake the abort. Ordinary packets do not wait for a separate write acknowledgment.
 
 The single-connect flag negotiates connection reuse only in the first request
 and first reply. Later packets can omit the flag. They do not change the

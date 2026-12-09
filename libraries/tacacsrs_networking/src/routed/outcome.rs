@@ -32,6 +32,8 @@ pub(super) enum FailureKind {
     Server,
     /// Another execution failure affects only the operation's route.
     Operation,
+    /// Setup completed in time, but a deferred operation reached its deadline before it ran.
+    SetupTimeout,
     /// An established connection failed during I/O.
     Transport,
 }
@@ -106,7 +108,21 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             let apply = |state: &mut EndpointState<Connector::Connection>,
                          origin: Option<&crate::TransportOrigin>| match kind
             {
-                FailureKind::Server | FailureKind::Operation => {
+                FailureKind::Server | FailureKind::Operation | FailureKind::SetupTimeout => {
+                    if kind == FailureKind::SetupTimeout
+                        && (slot.lifecycle.ensure_open().is_err()
+                            || state.connection.as_ref().is_none_or(|cached| {
+                                cached.generation != failed_generation
+                                    || self
+                                        .connector
+                                        .transport_failure_origin(&cached.connection)
+                                        .is_some_and(|failed| {
+                                            origin.is_some_and(|origin| failed.same_source(origin))
+                                        })
+                            }))
+                    {
+                        return None;
+                    }
                     let all_failed = kind == FailureKind::Server
                         && operation_health
                         && state.connection.is_some()
@@ -130,11 +146,13 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                             super::ConnectionRetirementReason::AggregateFailure,
                         )
                     } else {
-                        if slot
-                            .operation(operation)
-                            .circuit
-                            .open_if_unchanged(revision)
-                        {
+                        let circuit = &slot.operation(operation).circuit;
+                        let opened = if kind == FailureKind::SetupTimeout {
+                            circuit.open_after_setup_if_unchanged(revision)
+                        } else {
+                            circuit.open_if_unchanged(revision)
+                        };
+                        if opened {
                             self.advance_request_route(index, operation, request);
                         }
                         None

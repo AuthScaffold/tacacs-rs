@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tacacsrs_protocol::exchange::FixedExchange;
 
-use crate::{ClientConversation, FixedExchangeError, ObservedTransport, RequestDeadline, TacacsClient};
+use crate::{ClientConversation, ExchangeDeadline, FixedExchangeError, ObservedTransport, TacacsClient};
 
 /// A routed attempt that identifies its session, setup, or failed transport.
 ///
@@ -12,10 +12,10 @@ use crate::{ClientConversation, FixedExchangeError, ObservedTransport, RequestDe
 /// must retain the originating identity after an internal reconnect. Each binding
 /// creates a separate attempt for its exchange.
 ///
-/// The phase decides how an elapsed server deadline is recorded. Expiry while
-/// the attempt opens a TCP or TLS transport is a connection failure for the
-/// whole endpoint. Expiry after the attempt holds a session is an operation
-/// timeout.
+/// The phase and completion time decide how an elapsed server deadline is
+/// recorded. Native setup settles its own outcome while a poll is active.
+/// Authoritative setup expiry is an endpoint-wide connection failure. Expiry
+/// after the attempt holds a session is an operation timeout.
 pub trait EndpointAttempt: Send + Sync + 'static {
     /// Returns the captured session, started attempt, or recorded transport-failure origin and its phase.
     fn observed_transport(&self) -> Option<ObservedTransport>;
@@ -39,25 +39,42 @@ impl NativeAttempt {
 
     /// Executes one fixed exchange within an absolute deadline.
     ///
+    /// A bare request deadline limits the caller. Pass an [`ExchangeDeadline`]
+    /// to identify a server deadline that can affect routing.
+    ///
     /// # Errors
     /// Returns a classified setup, I/O, deadline, or response validation failure.
     pub async fn execute_classified_until<Exchange: FixedExchange>(
         &self,
         exchange: &Exchange,
-        deadline: RequestDeadline,
+        deadline: impl Into<ExchangeDeadline>,
     ) -> Result<Exchange::Reply, FixedExchangeError> {
         self.client
-            .execute_classified_observed_until(exchange, deadline, &self.observation)
+            .execute_classified_observed_until(exchange, deadline.into(), &self.observation)
             .await
     }
 
-    /// Opens a raw conversation and captures its transport origin.
+    /// Opens a raw conversation within the exchange budget and captures its transport origin.
+    ///
+    /// Pass the budget supplied by the routed exchange so setup can report a
+    /// server deadline before releasing the pending dial slot.
+    ///
+    /// ```compile_fail
+    /// use tacacsrs_networking::routed::NativeAttempt;
+    ///
+    /// async fn open_without_budget(attempt: &NativeAttempt) {
+    ///     let _conversation = attempt.open_conversation().await;
+    /// }
+    /// ```
     ///
     /// # Errors
-    /// Returns an error if session creation fails.
-    pub async fn open_conversation(&self) -> anyhow::Result<ClientConversation> {
+    /// Returns an error if session creation fails or the deadline expires.
+    pub async fn open_conversation(
+        &self,
+        deadline: ExchangeDeadline,
+    ) -> anyhow::Result<ClientConversation> {
         self.client
-            .open_conversation_observed(&self.observation)
+            .open_conversation_observed(&self.observation, deadline)
             .await
     }
 }

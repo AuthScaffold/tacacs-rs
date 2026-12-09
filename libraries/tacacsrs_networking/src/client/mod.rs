@@ -33,7 +33,7 @@
 //! requests immediate cleanup; retained conversations do not extend its transport
 //! lifetime.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::connection::failure::combine_results;
 use crate::endpoint::PreparedEndpoint;
@@ -48,7 +48,7 @@ mod selection;
 mod tests;
 
 use lifecycle::ClientLifecycle;
-use selection::ConnectAttempt;
+use crate::transport_observation::PendingConnect;
 
 /// A configured TACACS+ client that selects a dedicated or shared connection.
 ///
@@ -69,7 +69,7 @@ pub struct TacacsClient {
     shared_connection: Arc<SharedConnectionCache>,
     single_connection_state: Arc<NegotiationState>,
     /// Coalesces concurrent transport establishment attempts before negotiation begins.
-    pending_connect: Mutex<Option<Arc<ConnectAttempt>>>,
+    pending_connect: Arc<PendingConnect>,
     report_transport_failure: bool,
 }
 
@@ -95,7 +95,7 @@ impl TacacsClient {
                     SingleConnectionState::NotSupported
                 },
             )),
-            pending_connect: Mutex::new(None),
+            pending_connect: Arc::default(),
             report_transport_failure: false,
         }
     }
@@ -116,14 +116,14 @@ impl TacacsClient {
         Ok(connection)
     }
 
-    /// Leaves unexpected shared-transport reconnect decisions to a routed owner.
+    /// Leaves setup failures and shared-transport reconnect decisions to routing.
     #[must_use]
     pub fn with_routed_failover(mut self) -> Self {
         self.report_transport_failure = true;
         self
     }
 
-    /// Returns the origin of the most recently recorded shared-transport failure.
+    /// Returns the origin of the most recently recorded setup or shared-driver failure.
     ///
     /// The origin can refer to an earlier transport if this client has reconnected.
     #[must_use]

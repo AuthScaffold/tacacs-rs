@@ -25,7 +25,7 @@ impl RoutedOperation for PapAuthenticationRoute {
     async fn send<Attempt: UpstreamAttempt + ?Sized>(
         attempt: &Attempt,
         exchange: &Self::Exchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<Self::Response, UpstreamRequestError> {
         let reply = attempt.authenticate_pap(exchange, deadline).await?;
         PapAuthenticationOperationResponse::from_reply(attempt.server_address(), reply)

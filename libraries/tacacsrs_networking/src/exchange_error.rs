@@ -4,6 +4,29 @@ use std::sync::Arc;
 
 use tacacsrs_protocol::failure::FailureCategory;
 
+/// A packet rejected before the shared connection writer accepted it.
+///
+/// This error applies only to the packet that the call tried to send, not to
+/// earlier packets in the same conversation.
+#[derive(Debug)]
+pub struct PacketNotSent {
+    reason: &'static str,
+}
+
+impl PacketNotSent {
+    pub(crate) const fn new(reason: &'static str) -> Self {
+        Self { reason }
+    }
+}
+
+impl std::fmt::Display for PacketNotSent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.reason)
+    }
+}
+
+impl std::error::Error for PacketNotSent {}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ProtocolFailure {
     source: Arc<anyhow::Error>,
@@ -73,6 +96,14 @@ impl FixedExchangeError {
         Self {
             state: TransmissionState::OutcomeUnknown,
             source: source.into(),
+        }
+    }
+
+    pub(crate) fn from_round_trip(source: anyhow::Error) -> Self {
+        if source.is::<PacketNotSent>() {
+            Self::not_sent(source)
+        } else {
+            Self::outcome_unknown(source)
         }
     }
 

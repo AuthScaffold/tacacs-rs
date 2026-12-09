@@ -303,7 +303,7 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
         caller_deadline: tacacsrs_networking::RequestDeadline,
         server_deadline: tacacsrs_networking::RequestDeadline,
         classify_error: impl FnOnce(&Error) -> ExchangeFailure,
-        make_exchange: impl FnOnce(tacacsrs_networking::RequestDeadline) -> Fut,
+        make_exchange: impl FnOnce(tacacsrs_networking::ExchangeDeadline) -> Fut,
     ) -> Result<Result<Output, Error>, tacacsrs_networking::DeadlineElapsed>
     where
         Fut: std::future::Future<Output = Result<Output, Error>>,

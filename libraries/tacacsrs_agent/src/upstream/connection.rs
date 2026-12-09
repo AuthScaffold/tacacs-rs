@@ -7,7 +7,7 @@ use tacacsrs_protocol::authentication::reply::AuthenticationReply;
 use tacacsrs_protocol::authorization::reply::AuthorizationReply;
 use tacacsrs_protocol::exchange::accounting::AccountingExchange;
 use tacacsrs_protocol::exchange::authorization::AuthorizationExchange;
-use tacacsrs_networking::ClientConversation;
+use tacacsrs_networking::{ClientConversation, ExchangeDeadline};
 use tacacsrs_protocol::exchange::authentication::PapAuthenticationExchange;
 
 use super::UpstreamRequestError;
@@ -44,7 +44,7 @@ pub(crate) trait UpstreamAttempt: tacacsrs_networking::routed::EndpointAttempt {
     /// Returns the `host:port` address string for this upstream server.
     fn server_address(&self) -> &str;
 
-    /// Creates a raw TACACS+ packet session against this upstream server.
+    /// Creates a raw TACACS+ packet session within the selected exchange deadline.
     ///
     /// The caller sends and receives TACACS+ packets through the returned
     /// session. The caller marks the session complete when proxying stops.
@@ -52,7 +52,10 @@ pub(crate) trait UpstreamAttempt: tacacsrs_networking::routed::EndpointAttempt {
     /// # Errors
     ///
     /// Returns an error if a new upstream session cannot be created.
-    async fn open_conversation(&self) -> anyhow::Result<ClientConversation>;
+    async fn open_conversation(
+        &self,
+        deadline: ExchangeDeadline,
+    ) -> anyhow::Result<ClientConversation>;
 
     /// Sends one accounting request and returns the server's reply.
     ///
@@ -63,14 +66,14 @@ pub(crate) trait UpstreamAttempt: tacacsrs_networking::routed::EndpointAttempt {
     async fn send_accounting(
         &self,
         exchange: &AccountingExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: ExchangeDeadline,
     ) -> Result<AccountingReply, UpstreamRequestError>;
 
     /// Runs one fixed PAP authentication exchange.
     async fn authenticate_pap(
         &self,
         exchange: &PapAuthenticationExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: ExchangeDeadline,
     ) -> Result<AuthenticationReply, UpstreamRequestError>;
 
     /// Sends one authorization request and returns the server's reply.
@@ -82,7 +85,7 @@ pub(crate) trait UpstreamAttempt: tacacsrs_networking::routed::EndpointAttempt {
     async fn send_authorization(
         &self,
         exchange: &AuthorizationExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: ExchangeDeadline,
     ) -> Result<AuthorizationReply, UpstreamRequestError>;
 }
 

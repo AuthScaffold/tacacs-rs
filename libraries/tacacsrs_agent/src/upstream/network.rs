@@ -9,7 +9,7 @@ use tacacsrs_protocol::accounting::reply::AccountingReply;
 use tacacsrs_protocol::authentication::reply::AuthenticationReply;
 use tacacsrs_protocol::authorization::reply::AuthorizationReply;
 use tacacsrs_protocol::exchange::FixedExchange;
-use tacacsrs_networking::{PreparedEndpoint, TacacsClient};
+use tacacsrs_networking::{ExchangeDeadline, PreparedEndpoint, TacacsClient};
 use tacacsrs_networking::routed::{EndpointAttempt, NativeAttempt};
 
 use super::connection::{UpstreamAttempt, UpstreamConnection};
@@ -232,9 +232,12 @@ impl UpstreamAttempt for TacacsUpstreamAttempt {
         &self.server_address
     }
 
-    async fn open_conversation(&self) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
+    async fn open_conversation(
+        &self,
+        deadline: ExchangeDeadline,
+    ) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
         self.connection
-            .open_conversation()
+            .open_conversation(deadline)
             .await
             .with_context(|| format!("Failed to open a session on {}", self.server_address))
     }
@@ -242,7 +245,7 @@ impl UpstreamAttempt for TacacsUpstreamAttempt {
     async fn send_accounting(
         &self,
         exchange: &AccountingExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: ExchangeDeadline,
     ) -> Result<AccountingReply, UpstreamRequestError> {
         log_session_start(
             "accounting",
@@ -280,7 +283,7 @@ impl UpstreamAttempt for TacacsUpstreamAttempt {
     async fn authenticate_pap(
         &self,
         exchange: &PapAuthenticationExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: ExchangeDeadline,
     ) -> Result<AuthenticationReply, UpstreamRequestError> {
         self.connection
             .execute_classified_until(exchange, deadline)
@@ -296,7 +299,7 @@ impl UpstreamAttempt for TacacsUpstreamAttempt {
     async fn send_authorization(
         &self,
         exchange: &AuthorizationExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: ExchangeDeadline,
     ) -> Result<AuthorizationReply, UpstreamRequestError> {
         log_session_start(
             "authorization",

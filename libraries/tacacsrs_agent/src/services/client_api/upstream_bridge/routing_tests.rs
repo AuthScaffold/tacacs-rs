@@ -140,14 +140,17 @@ impl crate::upstream::UpstreamAttempt for ScriptedConnection {
         &self.address
     }
 
-    async fn open_conversation(&self) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
+    async fn open_conversation(
+        &self,
+        _deadline: tacacsrs_networking::ExchangeDeadline,
+    ) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
         anyhow::bail!("raw conversations are not used in client API routing tests")
     }
 
     async fn send_accounting(
         &self,
         exchange: &AccountingExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<AccountingReply, UpstreamRequestError> {
         self.bodies
             .lock()
@@ -164,7 +167,7 @@ impl crate::upstream::UpstreamAttempt for ScriptedConnection {
             }
         };
         if self.enforce_deadline_internally {
-            deadline.run(wait).await.map_err(|elapsed| {
+            deadline.deadline().run(wait).await.map_err(|elapsed| {
                 UpstreamRequestError::outcome_unknown(
                     anyhow::Error::new(elapsed).context("exchange deadline elapsed"),
                 )
@@ -200,7 +203,7 @@ impl crate::upstream::UpstreamAttempt for ScriptedConnection {
     async fn authenticate_pap(
         &self,
         exchange: &PapAuthenticationExchange,
-        _deadline: tacacsrs_networking::RequestDeadline,
+        _deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<AuthenticationReply, UpstreamRequestError> {
         self.bodies
             .lock()
@@ -222,7 +225,7 @@ impl crate::upstream::UpstreamAttempt for ScriptedConnection {
     async fn send_authorization(
         &self,
         exchange: &AuthorizationExchange,
-        _deadline: tacacsrs_networking::RequestDeadline,
+        _deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<AuthorizationReply, UpstreamRequestError> {
         self.bodies
             .lock()
@@ -566,7 +569,7 @@ async fn preparation_cannot_renew_the_captured_deadline() {
         async fn send<Attempt: UpstreamAttempt + ?Sized>(
             attempt: &Attempt,
             exchange: &AccountingExchange,
-            deadline: tacacsrs_networking::RequestDeadline,
+            deadline: tacacsrs_networking::ExchangeDeadline,
         ) -> Result<AccountingReply, UpstreamRequestError> {
             attempt.send_accounting(exchange, deadline).await
         }

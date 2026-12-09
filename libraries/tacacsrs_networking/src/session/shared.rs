@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use tacacsrs_protocol::packet::Packet;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
-use super::{ExpectedResponseHeader, SessionManager};
+use crate::exchange_error::PacketNotSent;
+
+use super::{ExpectedResponseHeader, OutboundPacket, SessionManager};
 
 /// One TACACS+ session on a shared connection.
 ///
@@ -18,7 +20,7 @@ use super::{ExpectedResponseHeader, SessionManager};
 pub(crate) struct SharedSession {
     pub(crate) connection_owner: Option<Arc<crate::connection::MultiplexedConnection>>,
     id: u32,
-    outbound: mpsc::Sender<Packet>,
+    outbound: mpsc::Sender<OutboundPacket>,
     complete: AtomicBool,
     manager: Arc<SessionManager>,
 }
@@ -26,7 +28,7 @@ pub(crate) struct SharedSession {
 impl SharedSession {
     pub(crate) fn new(
         id: u32,
-        outbound: mpsc::Sender<Packet>,
+        outbound: mpsc::Sender<OutboundPacket>,
         manager: Arc<SessionManager>,
     ) -> Self {
         Self {
@@ -45,8 +47,8 @@ impl SharedSession {
     /// Sends one request and waits for its reply.
     ///
     /// The reply header must carry the request version and type and the next
-    /// sequence number. If the request fails, the call waits for the connection
-    /// driver to finish, so the caller observes the recorded connection failure.
+    /// sequence number. The driver publishes any terminal transport failure
+    /// before this call can observe closure of the writer queue or reply slot.
     ///
     /// # Errors
     /// Returns an error if another request is outstanding, the connection
@@ -55,30 +57,38 @@ impl SharedSession {
         let reply = self
             .manager
             .arm_reply(self.id, ExpectedResponseHeader::for_request(&packet))?;
-        self.outbound
-            .send(packet)
-            .await
-            .context("multiplexed TACACS+ writer is closed")?;
-        let result = reply.await.unwrap_or_else(|_| {
+        self.enqueue(OutboundPacket {
+            packet,
+            abort_written: None,
+        })
+        .await?;
+        reply.await.unwrap_or_else(|_| {
             Err(anyhow::anyhow!("multiplexed TACACS+ connection closed before the reply arrived"))
-        });
-        if result.is_err() {
-            if let Some(connection) = &self.connection_owner {
-                connection.wait_driver_finished().await;
-            }
-        }
-        result
+        })
     }
 
-    /// Sends a request that has no reply, such as an authentication abort.
+    /// Waits until the writer finishes writing an authentication abort.
     ///
     /// # Errors
-    /// Returns an error if the connection writer is closed.
+    /// Returns an error if the writer rejects the abort or cannot confirm the write.
     pub(crate) async fn send_abort(&self, packet: Packet) -> anyhow::Result<()> {
+        self.manager.begin_abort(self.id)?;
+        let (abort_written, written) = oneshot::channel();
+        self.enqueue(OutboundPacket {
+            packet,
+            abort_written: Some(abort_written),
+        })
+        .await?;
+        written
+            .await
+            .context("multiplexed TACACS+ writer closed before confirming the abort write")
+    }
+
+    async fn enqueue(&self, packet: OutboundPacket) -> anyhow::Result<()> {
         self.outbound
             .send(packet)
             .await
-            .context("multiplexed TACACS+ writer is closed")
+            .map_err(|_| PacketNotSent::new("multiplexed TACACS+ writer is closed").into())
     }
 
     fn mark_complete(&self) -> bool {

@@ -60,8 +60,9 @@ impl ClientConversation {
     /// # Errors
     ///
     /// Returns [`InvalidConversationRequest`] for an inactive conversation or
-    /// invalid request metadata. Packet I/O failures and mismatched replies
-    /// return separate errors.
+    /// invalid request metadata. A packet rejected before queue admission on a
+    /// shared connection returns [`crate::PacketNotSent`]. Other packet I/O
+    /// failures and mismatched replies return separate errors.
     pub async fn round_trip(&mut self, request: Packet) -> anyhow::Result<Packet> {
         self.state
             .validate_request(request.header())
@@ -76,21 +77,27 @@ impl ClientConversation {
     /// Sends an RFC 8907 authentication `CONTINUE` abort packet and completes the conversation.
     ///
     /// Per RFC 8907 Section 5.3, setting `TAC_PLUS_CONTINUE_FLAG_ABORT` terminates
-    /// the session without a server `REPLY`.
+    /// the session without a server `REPLY`. This call waits for the transport
+    /// write. Once the abort passes validation, cancelling this call also ends
+    /// the conversation, but does not establish whether the abort was sent.
     ///
     /// # Errors
     ///
     /// Returns [`InvalidConversationRequest`] for an inactive conversation or
-    /// invalid request metadata. Packet write failures return separate errors.
+    /// invalid request metadata. A packet rejected before queue admission on a
+    /// shared connection returns [`crate::PacketNotSent`]. If the transport
+    /// cannot confirm an accepted write, this call returns a separate error.
     pub async fn send_abort(&mut self, request: Packet) -> anyhow::Result<()> {
         self.state
             .validate_request(request.header())
             .map_err(InvalidConversationRequest)?;
-        let result = match self.session.as_ref() {
-            Some(session) => session.send_abort(request).await,
-            None => Err(anyhow::anyhow!("TACACS+ conversation is complete")),
-        };
-        self.complete().await;
+        let session = self
+            .session
+            .take()
+            .context("TACACS+ conversation is complete")?;
+        self.state.complete();
+        let result = session.send_abort(request).await;
+        session.complete().await;
         result
     }
 
@@ -110,10 +117,10 @@ impl ClientConversation {
 
     /// Completes the conversation and releases its session route.
     pub async fn complete(&mut self) {
+        self.state.complete();
         if let Some(session) = self.session.take() {
             session.complete().await;
         }
-        self.state.complete();
     }
 
     async fn round_trip_inner(&mut self, request: Packet) -> anyhow::Result<Packet> {

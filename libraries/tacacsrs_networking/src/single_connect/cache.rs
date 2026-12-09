@@ -86,12 +86,23 @@ impl SharedConnectionCache {
     /// observes the failure also observes this marker. If a replacement has
     /// already started, the epoch fence rejects the stale origin.
     pub(crate) fn record_transport_failure(&self, origin: &crate::TransportOrigin) {
-        let _recorded = origin.with_current(|| {
-            *self
-                .transport_failure
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(origin.clone());
-        });
+        let _recorded = origin.with_current(|| self.store_transport_failure(origin));
+    }
+
+    /// Publishes a failure from a native setup.
+    ///
+    /// Shared setup still owns the pending slot, which prevents another dial
+    /// from advancing the origin. Dedicated origins never advance. Neither
+    /// path needs to wait for routing code that holds the epoch lock.
+    pub(crate) fn record_setup_failure(&self, origin: &crate::TransportOrigin) {
+        self.store_transport_failure(origin);
+    }
+
+    fn store_transport_failure(&self, origin: &crate::TransportOrigin) {
+        *self
+            .transport_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(origin.clone());
     }
 
     /// Starts a replacement transport unless the current transport has a recorded failure.

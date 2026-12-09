@@ -64,7 +64,7 @@ enum Phase {
 /// Tracks sequence progression and exchange rules for one proxied TACACS+ session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxySessionState {
-    tacacs_type: TacacsType,
+    identity: (TacacsType, TacacsMinorVersion),
     interactive_allowed: bool,
     phase: Phase,
 }
@@ -103,7 +103,7 @@ impl ProxySessionState {
         };
 
         Ok(Self {
-            tacacs_type: header.tacacs_type,
+            identity: (header.tacacs_type, header.minor_version),
             interactive_allowed,
             phase: Phase::AwaitingReply { reply_seq: 2 },
         })
@@ -112,18 +112,25 @@ impl ProxySessionState {
     /// Validates an upstream reply against the current session state and advances the phase.
     ///
     /// Every reply must pass exact body framing and status validation for its
-    /// packet type. Authorization replies must also carry RFC 8907
-    /// `name=value` or `name*value` arguments. A malformed reply is therefore
+    /// packet type. Authorization replies other than `ERROR` must also carry
+    /// RFC 8907 `name=value` or `name*value` arguments. A malformed reply is
     /// never forwarded to the client or treated as a server rejection for
     /// retry replay.
     ///
     /// # Errors
-    /// Returns an error if the session is not awaiting a reply or the reply
-    /// body fails validation.
+    /// Returns an error if the session is not awaiting a reply, the version
+    /// or type differs from the request, the reply sequence is unexpected, or
+    /// the body is invalid.
+    /// The upstream transport owns session ID validation because the proxy can
+    /// use a different session ID on each side.
     pub fn on_reply(&mut self, packet: &Packet) -> anyhow::Result<ReplyClassification> {
         let Phase::AwaitingReply { reply_seq } = self.phase else {
             bail!("TACACS+ proxy session received a reply while not awaiting one");
         };
+        ensure!(
+            crate::conversation::matches_reply_header(packet.header(), self.identity, reply_seq),
+            "unexpected TACACS+ proxy response header"
+        );
         let outcome = classify_validated_reply(packet, self.interactive_allowed)
             .context("Invalid TACACS+ upstream reply")?;
         self.phase = match outcome {
@@ -464,6 +471,17 @@ mod tests {
         }
         .to_bytes()
         .unwrap();
+        for (kind, minor, seq) in [
+            (TacacsType::TacPlusAccounting, TacacsMinorVersion::TacacsPlusMinorVerDefault, 2),
+            (TacacsType::TacPlusAuthentication, TacacsMinorVersion::TacacsPlusMinorVerOne, 2),
+            (TacacsType::TacPlusAuthentication, TacacsMinorVersion::TacacsPlusMinorVerDefault, 4),
+        ] {
+            let reply = packet(kind, minor, seq, challenge.clone());
+            assert_eq!(
+                state.on_reply(&reply).unwrap_err().to_string(),
+                "unexpected TACACS+ proxy response header"
+            );
+        }
         assert_eq!(
             state
                 .on_reply(&packet(

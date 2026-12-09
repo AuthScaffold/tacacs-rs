@@ -1735,7 +1735,7 @@ async fn deadline_classifies_stalled_tls_and_sent_requests() {
         if tls {
             assert!(client.transport_failure_origin().is_none());
             assert_eq!(snapshot.connection_failures, 1);
-            assert_eq!(snapshot.connection_timeouts, 1);
+            assert_eq!(snapshot.connection_timeouts, 0, "the direct request owns this deadline");
             assert_eq!(snapshot.diagnostics.handshake_failures, 1);
         }
     }
@@ -2090,8 +2090,9 @@ async fn coalesced_setup_refusal_survives_owner_cancellation() {
     let client = TacacsClient::from_prepared(endpoint).with_routed_failover();
     let owner_observation = crate::TransportObservation::default();
     let waiter_observation = crate::TransportObservation::default();
-    let mut owner = Box::pin(client.open_conversation_observed(&owner_observation));
-    let mut waiter = Box::pin(client.open_conversation_observed(&waiter_observation));
+    let budget = test_setup_deadline();
+    let mut owner = Box::pin(client.open_conversation_observed(&owner_observation, budget));
+    let mut waiter = Box::pin(client.open_conversation_observed(&waiter_observation, budget));
     assert!(futures::poll!(&mut owner).is_pending());
     assert!(futures::poll!(&mut waiter).is_pending());
     let origin = owner_observation.observed().unwrap().origin;
@@ -2110,7 +2111,7 @@ async fn coalesced_setup_refusal_survives_owner_cancellation() {
 
     let later_observation = crate::TransportObservation::default();
     assert!(client
-        .open_conversation_observed(&later_observation)
+        .open_conversation_observed(&later_observation, budget)
         .await
         .is_err());
     assert!(later_observation
@@ -2118,6 +2119,125 @@ async fn coalesced_setup_refusal_survives_owner_cancellation() {
         .unwrap()
         .origin
         .same_source(&origin));
+    assert_eq!(counters.snapshot().connection_opens, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coalesced_setup_timeout_does_not_penalize_an_abandoned_live_poll() {
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex, mpsc as thread_channel};
+
+    use crate::{DeadlineElapsed, RequestDeadline, TransportPhase};
+    use crate::routed::{
+        Endpoint, EndpointAttempt, OperationKind, ReconnectBlockReason, RoutedClient,
+        classify_anyhow_exchange_error,
+    };
+
+    struct BlockingGuard {
+        entered: Arc<tokio::sync::Notify>,
+        release: Mutex<thread_channel::Receiver<()>>,
+    }
+
+    impl crate::ConnectionGuard for BlockingGuard {
+        fn check_destination(&self, _destination: SocketAddr) -> anyhow::Result<()> {
+            self.entered.notify_one();
+            self.release.lock().unwrap().recv()?;
+            anyhow::bail!("connection guard rejected the pending dial");
+        }
+
+        fn check_connected(&self, _peer: SocketAddr, _local: SocketAddr) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (release, resume) = thread_channel::channel();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut endpoint = server_template();
+    endpoint.address = listener.local_addr().unwrap().try_into().unwrap();
+    let endpoint = endpoint.with_connection_guard(BlockingGuard {
+        entered: Arc::clone(&entered),
+        release: Mutex::new(resume),
+    });
+    let counters = endpoint.counters();
+    let interval = Duration::from_secs(60);
+    let client = RoutedClient::new(vec![Endpoint::new("server", endpoint, OperationKind::ALL)]);
+    let owner = client
+        .bind(OperationKind::Authorization, interval)
+        .await
+        .unwrap();
+    let owner = tokio::spawn(async move {
+        owner
+            .attempt()
+            .open_conversation(test_setup_deadline())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("transport setup must enter the connection guard");
+
+    // An independent thread releases the callback if cancellation regresses and blocks a worker.
+    let (dropped, observed_drop) = thread_channel::channel();
+    let watchdog = std::thread::spawn(move || {
+        let returned_while_blocked = observed_drop.recv_timeout(Duration::from_secs(5)).is_ok();
+        release.send(()).unwrap();
+        returned_while_blocked
+    });
+    owner.abort();
+    assert!(matches!(owner.await, Err(error) if error.is_cancelled()));
+    let waiter = client
+        .bind(OperationKind::Accounting, interval)
+        .await
+        .unwrap();
+    let caller = RequestDeadline::after(Duration::from_secs(3)).unwrap();
+    let server = RequestDeadline::after(Duration::from_millis(100)).unwrap();
+    let mut waiting = Box::pin(waiter.run_exchange_deadlines(
+        caller,
+        server,
+        classify_anyhow_exchange_error,
+        |deadline| waiter.attempt().open_conversation(deadline),
+    ));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!(waiter.attempt().observed_transport().unwrap().phase, TransportPhase::Abandoned,);
+    match waiting.await {
+        Err(DeadlineElapsed) => {}
+        Ok(Err(error)) if error.is::<DeadlineElapsed>() => {}
+        _ => panic!("the coalesced setup waiter must return at its own deadline"),
+    }
+    assert_eq!(
+        client
+            .endpoint_diagnostics(interval)
+            .next()
+            .unwrap()
+            .reconnect
+            .blocked_by,
+        None,
+    );
+    assert_eq!(counters.snapshot().connection_opens, 1);
+    dropped.send(()).unwrap();
+    assert!(watchdog.join().unwrap());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while counters.snapshot().connection_failures == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the abandoned poll must still publish its definitive failure");
+    assert!(client
+        .bind(OperationKind::Authentication, interval)
+        .await
+        .is_err());
+    assert_eq!(
+        client
+            .endpoint_diagnostics(interval)
+            .next()
+            .unwrap()
+            .reconnect
+            .blocked_by,
+        Some(ReconnectBlockReason::ConnectionBackoff),
+    );
+    assert_eq!(counters.snapshot().connection_timeouts, 0);
     assert_eq!(counters.snapshot().connection_opens, 1);
 }
 
@@ -2131,7 +2251,8 @@ async fn completed_setup_refusal_survives_late_owner_deadline() {
     let deadline = crate::RequestDeadline::after(Duration::from_secs(30)).unwrap();
     let mut owner = Box::pin(client.create_session_until(deadline));
     let observation = crate::TransportObservation::default();
-    let mut waiter = Box::pin(client.open_conversation_observed(&observation));
+    let mut waiter =
+        Box::pin(client.open_conversation_observed(&observation, test_setup_deadline()));
     assert!(futures::poll!(&mut owner).is_pending());
     assert!(futures::poll!(&mut waiter).is_pending());
     let origin = observation.observed().unwrap().origin;
@@ -2160,8 +2281,9 @@ async fn successful_coalesced_setup_classifies_deadlines_by_completion_time() {
     let owner_observation = crate::TransportObservation::default();
     let waiter_observation = crate::TransportObservation::default();
     let before_setup = crate::RequestDeadline::at(tokio::time::Instant::now());
-    let mut owner = Box::pin(client.open_conversation_observed(&owner_observation));
-    let mut waiter = Box::pin(client.open_conversation_observed(&waiter_observation));
+    let budget = test_setup_deadline();
+    let mut owner = Box::pin(client.open_conversation_observed(&owner_observation, budget));
+    let mut waiter = Box::pin(client.open_conversation_observed(&waiter_observation, budget));
     assert!(futures::poll!(&mut owner).is_pending());
     assert!(futures::poll!(&mut waiter).is_pending());
     let waiting = waiter_observation.observed().unwrap();
@@ -2187,17 +2309,24 @@ async fn successful_coalesced_setup_classifies_deadlines_by_completion_time() {
 }
 
 #[tokio::test]
-async fn delayed_routed_deadline_checks_when_coalesced_setup_completed() {
+async fn delayed_routed_deadline_checks_when_shared_or_dedicated_setup_completed() {
     use crate::routed::{
         ConnectionRetirementReason, Endpoint, EndpointAttempt, OperationKind, ReconnectBlockReason,
         RoutedClient,
     };
 
     let recovery_interval = Duration::from_secs(60);
-    for completed_before_deadline in [false, true] {
+    for (single_connection, completed_before_deadline) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut endpoint = server_template();
-        endpoint.address = listener.local_addr().unwrap().try_into().unwrap();
+        let endpoint = PreparedEndpoint::new(
+            listener.local_addr().unwrap().try_into().unwrap(),
+            crate::PreparedTransport::Tcp,
+            single_connection,
+            None,
+            ConnectOptions::default(),
+        );
         let routed = RoutedClient::new(vec![Endpoint::new("server", endpoint, OperationKind::ALL)]);
         let owner = routed
             .bind(OperationKind::Authorization, recovery_interval)
@@ -2208,14 +2337,25 @@ async fn delayed_routed_deadline_checks_when_coalesced_setup_completed() {
             .await
             .unwrap();
         let before_setup = tokio::time::Instant::now();
-        let mut opener = Box::pin(owner.attempt().open_conversation());
-        let mut waiting = Box::pin(waiter.attempt().open_conversation());
+        let budget = crate::RequestDeadline::after(recovery_interval)
+            .unwrap()
+            .into();
+        let mut opener = Box::pin(owner.attempt().open_conversation(budget));
+        let mut waiting =
+            single_connection.then(|| Box::pin(waiter.attempt().open_conversation(budget)));
         assert!(futures::poll!(&mut opener).is_pending());
-        assert!(futures::poll!(&mut waiting).is_pending());
+        if let Some(waiting) = &mut waiting {
+            assert!(futures::poll!(waiting).is_pending());
+        }
+        let observer = if single_connection {
+            &waiter
+        } else {
+            &owner
+        };
 
         let (_peer, _) = listener.accept().await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !waiter
+            while !observer
                 .attempt()
                 .observed_transport()
                 .is_some_and(|observed| observed.phase == crate::TransportPhase::Connected)
@@ -2224,7 +2364,7 @@ async fn delayed_routed_deadline_checks_when_coalesced_setup_completed() {
             }
         })
         .await
-        .expect("coalesced setup must complete without polling either caller");
+        .expect("setup must complete without polling its callers");
 
         let expires_at = if completed_before_deadline {
             let after_setup = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -2235,7 +2375,7 @@ async fn delayed_routed_deadline_checks_when_coalesced_setup_completed() {
         } else {
             before_setup
         };
-        drop(waiter.observe_failure(crate::RequestDeadline::at(expires_at)));
+        drop(observer.observe_failure(crate::RequestDeadline::at(expires_at)));
         let diagnostics = routed
             .endpoint_diagnostics(recovery_interval)
             .next()
@@ -2251,6 +2391,224 @@ async fn delayed_routed_deadline_checks_when_coalesced_setup_completed() {
     }
 }
 
+fn stalled_tls_endpoint(listener: &TcpListener, single_connection: bool) -> PreparedEndpoint {
+    PreparedEndpoint::new(
+        listener.local_addr().unwrap().try_into().unwrap(),
+        crate::PreparedTransport::Tls(
+            crate::TlsClientConfig::prepare(
+                "localhost",
+                None,
+                crate::CertificateTrust::Platform,
+                None,
+                crate::CertificateVerification::Required,
+            )
+            .unwrap(),
+        ),
+        single_connection,
+        None,
+        ConnectOptions::default(),
+    )
+}
+
+fn test_setup_deadline() -> crate::ExchangeDeadline {
+    crate::RequestDeadline::after(Duration::from_secs(60))
+        .unwrap()
+        .into()
+}
+
+async fn accept_stalled_handshake(listener: &TcpListener) -> tokio::net::TcpStream {
+    use tokio::io::AsyncReadExt;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        assert!(peer.read(&mut [0; 1]).await.unwrap() > 0);
+        peer
+    })
+    .await
+    .expect("a TLS handshake must start")
+}
+
+#[tokio::test]
+async fn outer_drop_counts_tied_setup_deadline_but_not_earlier_caller_expiry() {
+    use crate::RequestDeadline;
+    use crate::routed::{
+        Endpoint, OperationKind, ReconnectBlockReason, RoutedClient, classify_anyhow_exchange_error,
+    };
+
+    let interval = Duration::from_secs(60);
+    for (single_connection, authoritative) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = stalled_tls_endpoint(&listener, single_connection);
+        let counters = endpoint.counters();
+        let client = RoutedClient::new(vec![Endpoint::new("server", endpoint, OperationKind::ALL)]);
+        let bound = client
+            .bind(OperationKind::Accounting, interval)
+            .await
+            .unwrap();
+        let server = RequestDeadline::after(Duration::from_secs(30)).unwrap();
+        let caller = if authoritative {
+            server
+        } else {
+            RequestDeadline::after(Duration::from_secs(20)).unwrap()
+        };
+        let mut exchange = Box::pin(bound.run_exchange_deadlines(
+            caller,
+            server,
+            classify_anyhow_exchange_error,
+            |deadline| bound.attempt().open_conversation(deadline),
+        ));
+        assert!(futures::poll!(&mut exchange).is_pending());
+        let _peer = accept_stalled_handshake(&listener).await;
+
+        tokio::time::pause();
+        {
+            let advance = tokio::time::advance(server.remaining());
+            tokio::pin!(advance);
+            // Advance the clock without giving the worker or its timer a poll.
+            assert!(futures::poll!(&mut advance).is_pending());
+        }
+        assert!(server.check().is_err());
+        drop(exchange);
+
+        assert_eq!(
+            client
+                .endpoint_diagnostics(interval)
+                .next()
+                .unwrap()
+                .reconnect
+                .blocked_by,
+            authoritative.then_some(ReconnectBlockReason::ConnectionBackoff),
+        );
+        client
+            .close_and_join(RequestDeadline::after(Duration::from_secs(2)).unwrap())
+            .await
+            .unwrap();
+        let stats = counters.snapshot();
+        assert_eq!(stats.connection_opens, 1);
+        assert_eq!(stats.connection_failures, 1);
+        assert_eq!(stats.connection_timeouts, u64::from(authoritative));
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn shorter_waiters_server_setup_expiry_blocks_redial_when_owner_drops_first() {
+    use crate::RequestDeadline;
+    use crate::routed::{
+        Endpoint, OperationKind, ReconnectBlockReason, RoutedClient, classify_anyhow_exchange_error,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = stalled_tls_endpoint(&listener, true);
+    let counters = endpoint.counters();
+    let interval = Duration::from_secs(60);
+    let client = RoutedClient::new(vec![Endpoint::new("server", endpoint, OperationKind::ALL)]);
+    let owner = client
+        .bind(OperationKind::Authorization, interval)
+        .await
+        .unwrap();
+    let waiter = client
+        .bind(OperationKind::Accounting, interval)
+        .await
+        .unwrap();
+    let racer = client
+        .bind(OperationKind::Authentication, interval)
+        .await
+        .unwrap();
+    let owner_budget = RequestDeadline::after(interval).unwrap().into();
+    let mut opening = Box::pin(owner.attempt().open_conversation(owner_budget));
+    assert!(futures::poll!(&mut opening).is_pending());
+    let _peer = accept_stalled_handshake(&listener).await;
+
+    tokio::time::pause();
+    let caller = RequestDeadline::after(Duration::from_secs(20)).unwrap();
+    let server = RequestDeadline::after(Duration::from_secs(10)).unwrap();
+    let mut waiting = Box::pin(waiter.run_exchange_deadlines(
+        caller,
+        server,
+        classify_anyhow_exchange_error,
+        |deadline| waiter.attempt().open_conversation(deadline),
+    ));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    {
+        let advance = tokio::time::advance(server.remaining());
+        tokio::pin!(advance);
+        assert!(futures::poll!(&mut advance).is_pending());
+    }
+    drop(opening);
+
+    let racing = racer.attempt().open_conversation(owner_budget);
+    tokio::pin!(racing);
+    assert!(
+        matches!(futures::poll!(&mut racing), std::task::Poll::Ready(Err(_))),
+        "the expired coalesced setup must fence the old owner before a new dial",
+    );
+    drop(waiting);
+    let reconnect = client
+        .endpoint_diagnostics(interval)
+        .next()
+        .unwrap()
+        .reconnect;
+    assert_eq!(reconnect.blocked_by, Some(ReconnectBlockReason::ConnectionBackoff));
+    client.close_and_join(caller).await.unwrap();
+    let stats = counters.snapshot();
+    assert_eq!(stats.connection_opens, 1);
+    assert_eq!(stats.connection_timeouts, 1);
+}
+
+#[tokio::test]
+async fn definitive_dedicated_setup_failure_survives_caller_cancellation() {
+    use crate::RequestDeadline;
+    use crate::routed::{
+        Endpoint, OperationKind, ReconnectBlockReason, RoutedClient, classify_anyhow_exchange_error,
+    };
+
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = PreparedEndpoint::new(
+        socket.local_addr().unwrap().try_into().unwrap(),
+        crate::PreparedTransport::Tcp,
+        false,
+        None,
+        ConnectOptions::default(),
+    );
+    let counters = endpoint.counters();
+    let interval = Duration::from_secs(60);
+    let client = RoutedClient::new(vec![Endpoint::new("server", endpoint, OperationKind::ALL)]);
+    let bound = client
+        .bind(OperationKind::Accounting, interval)
+        .await
+        .unwrap();
+    let caller = RequestDeadline::after(Duration::from_secs(30)).unwrap();
+    let server = RequestDeadline::after(Duration::from_secs(40)).unwrap();
+    let mut exchange = Box::pin(bound.run_exchange_deadlines(
+        caller,
+        server,
+        classify_anyhow_exchange_error,
+        |deadline| bound.attempt().open_conversation(deadline),
+    ));
+    assert!(futures::poll!(&mut exchange).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while counters.snapshot().connection_failures == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("TCP setup must fail without polling the request");
+    drop(exchange);
+    assert_eq!(
+        client
+            .endpoint_diagnostics(interval)
+            .next()
+            .unwrap()
+            .reconnect
+            .blocked_by,
+        Some(ReconnectBlockReason::ConnectionBackoff),
+    );
+}
+
 #[tokio::test]
 async fn negotiation_waiter_rebinds_to_the_replacement_probe() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2262,7 +2620,8 @@ async fn negotiation_waiter_rebinds_to_the_replacement_probe() {
     let first_origin = first.transport_origin();
     let (_first_peer, _) = listener.accept().await.unwrap();
     let observation = crate::TransportObservation::default();
-    let mut waiter = Box::pin(client.open_conversation_observed(&observation));
+    let mut waiter =
+        Box::pin(client.open_conversation_observed(&observation, test_setup_deadline()));
     assert!(futures::poll!(&mut waiter).is_pending());
     assert!(observation
         .observed()
