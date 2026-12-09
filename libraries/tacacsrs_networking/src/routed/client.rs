@@ -1580,7 +1580,7 @@ mod tests {
         assert!(futures::poll!(waiting.as_mut()).is_pending());
         client.connector.entered.notified().await;
 
-        assert!(trial.succeed());
+        assert!(trial.succeed().is_some());
         client.connector.release.notify_one();
         let binding = waiting.await.unwrap();
         assert_eq!(binding.endpoint().name(), "primary");
@@ -3517,7 +3517,8 @@ mod tests {
                     assert!(circuit
                         .try_begin_recovery(Duration::ZERO)
                         .unwrap()
-                        .succeed());
+                        .succeed()
+                        .is_some());
                 }
                 Case::RecordedTransportFailure => client.connector.set_transport_failed(true),
                 _ => {}
@@ -4321,5 +4322,209 @@ mod tests {
             primary.last_retirement.map(|record| record.reason),
             Some(super::super::ConnectionRetirementReason::AggregateFailure)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovered_trial_rechecks_closed_revision_and_generation_under_route_lock() {
+        use super::super::AttemptOutcome;
+
+        #[derive(Debug, Clone, Copy)]
+        enum WindowChange {
+            ReopenedByConcurrentFailover,
+            ReopenedAndReclosedAtNewRevision,
+            GenerationRetiredBeforeCircuitLoop,
+        }
+
+        for change in [
+            WindowChange::ReopenedByConcurrentFailover,
+            WindowChange::ReopenedAndReclosedAtNewRevision,
+            WindowChange::GenerationRetiredBeforeCircuitLoop,
+        ] {
+            let endpoint = |name: &str, port: u16| {
+                Endpoint::new(
+                    name,
+                    PreparedEndpoint::new(
+                        crate::ServerAddress::parse(&format!("127.0.0.1:{port}"), port).unwrap(),
+                        crate::PreparedTransport::Tcp,
+                        false,
+                        None,
+                        ConnectOptions::default(),
+                    ),
+                    OperationKind::ALL,
+                )
+            };
+            let first = endpoint("first", 48);
+            let primary = endpoint("primary", 49);
+            let secondary = endpoint("secondary", 50);
+            let third = endpoint("third", 51);
+            let operation = OperationKind::Authorization;
+
+            // Dedicated sessions have no shared origin tracker lock (`fixed_origin: true`).
+            let original = RoutedClient::with_connector(
+                vec![primary.clone(), secondary.clone(), third.clone()],
+                ControlledConnector {
+                    fixed_origin: std::sync::atomic::AtomicBool::new(true),
+                    ..Default::default()
+                },
+            );
+            original
+                .bind(operation, HOLD)
+                .await
+                .unwrap()
+                .note_operation_failure()
+                .await;
+            assert_eq!(original.active_endpoint(operation).await.unwrap().name(), "secondary");
+
+            let current = original
+                .with_endpoints(vec![
+                    first.clone(),
+                    primary.clone(),
+                    secondary.clone(),
+                    third.clone(),
+                ])
+                .await;
+            original.retire_replaced_until(
+                &current,
+                crate::RequestDeadline::after(Duration::from_secs(300)).unwrap(),
+            );
+            assert_eq!(current.active_endpoint(operation).await.unwrap().name(), "first");
+
+            // On the current catalog, record a provisional ERROR on `first`, then advance to due
+            // recovery so the same request claims the recovery trial on `primary`.
+            let trial_request = current.request(operation);
+            let first_attempt = trial_request.bind(HOLD).await.unwrap();
+            assert_eq!(first_attempt.endpoint().name(), "first");
+            first_attempt.note_server_error().await;
+
+            tokio::time::advance(HOLD).await;
+            let trial = trial_request.bind(HOLD).await.unwrap();
+            assert_eq!(trial.endpoint().name(), "primary");
+            let generation = trial.connection_generation();
+
+            let primary_slot = Arc::clone(&original.catalog.endpoints[0]);
+            let circuit_closed = primary_slot.operation(operation).circuit.trial_changed();
+            tokio::pin!(circuit_closed);
+            circuit_closed.as_mut().enable();
+
+            // Hold original's route lock on a helper thread so `commit_recovered_preference` pauses
+            // right after `permit.succeed()` closes `primary` and before acquiring either route lock.
+            let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(0);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+            let locked_original = original.clone();
+            let lock_thread = std::thread::spawn(move || {
+                let _guard = locked_original.catalog.route(operation).state();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            locked_rx.recv().unwrap();
+            let recover_thread = std::thread::spawn(move || {
+                trial.report_outcome(AttemptOutcome::Completed);
+            });
+            circuit_closed.await;
+
+            match change {
+                WindowChange::ReopenedByConcurrentFailover => {
+                    let concurrent = current.request(operation);
+                    concurrent.state.lock().unwrap().attempted.push(0);
+                    let reopened_primary = concurrent.bind(HOLD).await.unwrap();
+                    assert_eq!(reopened_primary.endpoint().name(), "primary");
+                    reopened_primary.note_server_error().await;
+                    let settled_secondary = concurrent.bind(HOLD).await.unwrap();
+                    assert_eq!(settled_secondary.endpoint().name(), "secondary");
+                    settled_secondary.note_success().await;
+                }
+                WindowChange::ReopenedAndReclosedAtNewRevision => {
+                    let concurrent = current.request(operation);
+                    concurrent.state.lock().unwrap().attempted.push(0);
+                    let reopened_primary = concurrent.bind(HOLD).await.unwrap();
+                    assert_eq!(reopened_primary.endpoint().name(), "primary");
+                    reopened_primary.note_server_error().await;
+                    let settled_secondary = concurrent.bind(HOLD).await.unwrap();
+                    assert_eq!(settled_secondary.endpoint().name(), "secondary");
+                    settled_secondary.note_success().await;
+
+                    // A newer trial closes `primary` at a later revision without route promotion,
+                    // while `current` moves on to `third`. Stale `trial` must not match the new closed revision.
+                    let newer_permit = primary_slot
+                        .operation(operation)
+                        .circuit
+                        .try_begin_recovery(Duration::ZERO)
+                        .unwrap();
+                    let move_to_third = current.request(operation);
+                    move_to_third.state.lock().unwrap().attempted.extend([0, 1]);
+                    let rej_secondary = move_to_third.bind(HOLD).await.unwrap();
+                    assert_eq!(rej_secondary.endpoint().name(), "secondary");
+                    rej_secondary.note_server_error().await;
+                    let settled_third = move_to_third.bind(HOLD).await.unwrap();
+                    assert_eq!(settled_third.endpoint().name(), "third");
+                    settled_third.note_success().await;
+                    assert!(newer_permit.succeed().is_some());
+                }
+                WindowChange::GenerationRetiredBeforeCircuitLoop => {
+                    let mut state = primary_slot.state();
+                    let _detached = primary_slot.detach_failed(
+                        &mut state,
+                        generation,
+                        super::super::ConnectionRetirementReason::TransportFailure,
+                    );
+                }
+            }
+
+            release_tx.send(()).unwrap();
+            lock_thread.join().unwrap();
+            recover_thread.join().unwrap();
+
+            assert_eq!(
+                original.active_endpoint(operation).await.unwrap().name(),
+                "secondary",
+                "stale recovery completion must not promote primary in the retaining older catalog ({change:?})"
+            );
+            match change {
+                WindowChange::ReopenedByConcurrentFailover => {
+                    assert_eq!(current.circuit_open("primary", operation), Some(true));
+                    assert_eq!(current.circuit_open("first", operation), Some(false));
+                    assert_eq!(
+                        current.active_endpoint(operation).await.unwrap().name(),
+                        "secondary"
+                    );
+                    assert_eq!(
+                        current
+                            .bind(operation, HOLD)
+                            .await
+                            .unwrap()
+                            .endpoint()
+                            .name(),
+                        "secondary"
+                    );
+                }
+                WindowChange::ReopenedAndReclosedAtNewRevision => {
+                    assert_eq!(current.circuit_open("primary", operation), Some(false));
+                    assert_eq!(current.circuit_open("first", operation), Some(false));
+                    assert_eq!(current.active_endpoint(operation).await.unwrap().name(), "third");
+                    assert_eq!(
+                        current
+                            .bind(operation, HOLD)
+                            .await
+                            .unwrap()
+                            .endpoint()
+                            .name(),
+                        "third"
+                    );
+                }
+                WindowChange::GenerationRetiredBeforeCircuitLoop => {
+                    assert_eq!(current.circuit_open("first", operation), Some(false));
+                    assert_eq!(current.active_endpoint(operation).await.unwrap().name(), "first");
+                    assert_eq!(
+                        current
+                            .bind(operation, HOLD)
+                            .await
+                            .unwrap()
+                            .endpoint()
+                            .name(),
+                        "first"
+                    );
+                }
+            }
+        }
     }
 }

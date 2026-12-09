@@ -120,19 +120,20 @@ impl OperationCircuit {
         self.changed.notify_waiters();
     }
 
-    fn close_trial(&self, revision: u64) -> bool {
+    fn close_trial(&self, revision: u64) -> Option<u64> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.revision != revision || state.opened_at.is_none() {
-            return false;
+            return None;
         }
         state.opened_at = None;
         state.recovery_trial_active = false;
         state.revision = state.revision.wrapping_add(1);
+        let closed_revision = state.revision;
         self.changed.notify_waiters();
-        true
+        Some(closed_revision)
     }
 
     fn cancel_trial(&self, revision: u64) {
@@ -189,7 +190,7 @@ impl RecoveryPermit {
         }
     }
 
-    pub(super) fn succeed(mut self) -> bool {
+    pub(super) fn succeed(mut self) -> Option<u64> {
         self.holding_admission = false;
         self.circuit.close_trial(self.revision)
     }
@@ -214,7 +215,7 @@ mod tests {
         let revision = circuit.revision();
         let trial = circuit.try_begin_recovery(Duration::ZERO).unwrap();
         assert!(!circuit.open_if_unchanged(revision));
-        assert!(trial.succeed());
+        assert_eq!(trial.succeed(), circuit.closed_revision());
         assert!(!circuit.is_open());
     }
 
@@ -225,10 +226,10 @@ mod tests {
         let stale = circuit.try_begin_recovery(Duration::ZERO).unwrap();
         circuit.open();
         let current = circuit.try_begin_recovery(Duration::ZERO).unwrap();
-        assert!(!stale.succeed());
+        assert!(stale.succeed().is_none());
         assert!(circuit.is_open());
         assert!(circuit.try_begin_recovery(Duration::ZERO).is_none());
-        assert!(current.succeed());
+        assert_eq!(current.succeed(), circuit.closed_revision());
         assert!(!circuit.is_open());
     }
 
@@ -245,7 +246,7 @@ mod tests {
             }
             drop(stale);
             assert!(circuit.try_begin_recovery(Duration::ZERO).is_none());
-            assert!(current.succeed());
+            assert_eq!(current.succeed(), circuit.closed_revision());
             assert!(!circuit.is_open());
         }
     }
@@ -262,7 +263,7 @@ mod tests {
             .try_begin_recovery(Duration::from_secs(5))
             .expect("one recovery trial");
         assert!(circuit.try_begin_recovery(Duration::from_secs(5)).is_none());
-        assert!(permit.succeed());
+        assert_eq!(permit.succeed(), circuit.closed_revision());
         assert!(!circuit.is_open());
     }
 
@@ -296,7 +297,7 @@ mod tests {
             .expect("another request can claim the recovery trial");
         assert!(circuit.trial_active());
         assert!(!circuit.open_if_unchanged(revision));
-        assert!(!recovery.succeed(), "an old completion cannot close a new trial");
+        assert!(recovery.succeed().is_none(), "an old completion cannot close a new trial");
         drop(next);
         assert!(circuit.is_open());
     }
@@ -308,7 +309,7 @@ mod tests {
         let mut recovery = circuit.try_begin_recovery(Duration::ZERO).unwrap();
         recovery.release_admission();
 
-        assert!(recovery.succeed());
+        assert_eq!(recovery.succeed(), circuit.closed_revision());
         assert!(!circuit.is_open());
     }
 

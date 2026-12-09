@@ -718,9 +718,7 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
             return None;
         }
         let permit = trial.take()?;
-        if !permit.succeed() {
-            return None;
-        }
+        let closed_revision = permit.succeed()?;
         let mut displaced: Vec<Arc<EndpointSlot<Connector>>> = Vec::new();
         for (catalog, selected_index) in targets {
             let route = catalog.route(operation);
@@ -732,6 +730,11 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
                 continue;
             };
             let mut active = route.state();
+            if !slot.is_current(generation)
+                || slot.operation(operation).circuit.closed_revision() != Some(closed_revision)
+            {
+                break;
+            }
             let mut current_rejection = false;
             if is_current_published
                 && Arc::ptr_eq(catalog, captured_catalog)
