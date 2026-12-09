@@ -32,14 +32,14 @@ pub enum UpstreamProbeOutcome {
 
 /// Cloneable handle that proves the upstream path with RFC 8907 WATCHDOG records.
 ///
-/// Each probe uses the same server selection, failover, and connection reuse
-/// as client API accounting. The probe publishes its result to runtime health.
+/// Each probe uses client API accounting server selection and connection reuse.
+/// The first valid reply ends the probe. The probe publishes its result to runtime health.
 /// A failed probe adds
 /// [`DegradationReason::UpstreamWatchdogFailed`](crate::DegradationReason::UpstreamWatchdogFailed)
 /// and withdraws readiness. A successful probe removes this reason.
 ///
-/// Each tick submits one ordinary accounting operation. Admission, deadlines,
-/// routing, recovery, and retry use the client API policy. A result applies
+/// Each tick submits one accounting operation. Admission, deadlines, routing,
+/// and retry before any reply use the client API policy. A result applies
 /// only to the server set that was active when the probe started.
 #[derive(Clone)]
 pub struct UpstreamProbe {
@@ -64,7 +64,7 @@ impl UpstreamProbe {
     ///
     /// No eligible accounting server produces a failed probe.
     pub async fn probe(&self) -> UpstreamProbeOutcome {
-        run_probe(self.client.accounting_record(watchdog_request()), &self.health).await
+        run_probe(self.client.probe_accounting(watchdog_request()), &self.health).await
     }
 }
 
@@ -218,7 +218,7 @@ mod tests {
         }
 
         async fn probe(&self) -> UpstreamProbeOutcome {
-            run_probe(self.bridge.execute_accounting_record(watchdog_request()), &self.health).await
+            run_probe(self.bridge.probe_accounting(watchdog_request()), &self.health).await
         }
     }
 
@@ -242,37 +242,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn error_reply_uses_the_normal_failover_strategy() {
+    async fn first_valid_error_reply_proves_reachability_under_either_strategy() {
         for strategy in [
             FailoverStrategy::DeferredFailover,
             FailoverStrategy::OrderedSafeRetry,
         ] {
             let fixture = Fixture::new(&["accounting-error", "backup"], strategy);
+            fixture.connector.connections["backup:49"]
+                .usable
+                .store(false, Ordering::Relaxed);
             assert_eq!(fixture.probe().await, UpstreamProbeOutcome::Succeeded);
-            let expected = usize::from(strategy == FailoverStrategy::OrderedSafeRetry);
-            assert_eq!(fixture.connector.connect_attempts_for("backup:49").await, expected);
+            assert_eq!(fixture.connector.connect_attempts_for("backup:49").await, 0);
             assert!(fixture.health.snapshot().is_readiness_serving());
         }
-    }
-
-    #[tokio::test]
-    async fn intermediate_error_does_not_override_a_later_failed_attempt() {
-        let fixture =
-            Fixture::new(&["accounting-error", "backup"], FailoverStrategy::OrderedSafeRetry);
-        fixture.connector.connections["backup:49"]
-            .fail_next_request
-            .store(true, Ordering::Relaxed);
-        assert_eq!(fixture.probe().await, UpstreamProbeOutcome::Failed);
-    }
-
-    #[tokio::test]
-    async fn three_servers_use_ordinary_ordered_retry() {
-        let fixture = Fixture::new(
-            &["accounting-error-a", "accounting-error-b", "healthy"],
-            FailoverStrategy::OrderedSafeRetry,
-        );
-        assert_eq!(fixture.probe().await, UpstreamProbeOutcome::Succeeded);
-        assert_eq!(fixture.connector.connect_attempts_for("healthy:49").await, 1);
     }
 
     #[tokio::test]
@@ -305,10 +287,7 @@ mod tests {
     async fn old_probe_cannot_publish_health_for_a_replacement() {
         let fixture = Fixture::new(&["primary"], FailoverStrategy::default());
         let request = async {
-            let response = fixture
-                .bridge
-                .execute_accounting_record(watchdog_request())
-                .await;
+            let response = fixture.bridge.probe_accounting(watchdog_request()).await;
             fixture
                 .manager
                 .reload_shared_servers(Vec::new())

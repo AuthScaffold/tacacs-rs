@@ -24,7 +24,7 @@
 //! reference creates no ownership cycle. Slot payload fields drop before the
 //! lifecycle, whose name drops before its shared payload accounting guard.
 
-use std::sync::{Arc, Mutex as StateMutex};
+use std::sync::{Arc, Mutex as StateMutex, RwLock};
 
 use crate::PreparedEndpoint;
 
@@ -102,7 +102,7 @@ pub(super) struct Catalog<Connector: EndpointConnector> {
     pub(super) endpoints: Vec<Arc<EndpointSlot<Connector>>>,
     routes: [OperationRoute; 3],
     /// The catalog published after this one. Links point only to newer catalogs.
-    successor: StateMutex<Option<Arc<Self>>>,
+    successor: RwLock<Option<Arc<Self>>>,
 }
 
 impl<Connector: EndpointConnector> Catalog<Connector> {
@@ -121,16 +121,49 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
         Self {
             endpoints,
             routes,
-            successor: StateMutex::new(None),
+            successor: RwLock::new(None),
         }
     }
 
     /// Records the catalog that replaced this one after publication.
     pub(super) fn supersede(&self, successor: &Arc<Self>) {
-        *self
+        let mut next = self
             .successor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(successor));
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A recovery may complete after the replacement was prepared.
+        successor.inherit_preferences(self, true);
+        *next = Some(Arc::clone(successor));
+    }
+
+    pub(super) fn inherit_preferences(&self, previous: &Self, publishing: bool) {
+        for operation in OperationKind::ALL {
+            let previous = previous
+                .route(operation)
+                .active_index()
+                .map(|index| &previous.endpoints[index]);
+            let route = self.route(operation);
+            let mut state = route.state();
+            if state.revision != 0 {
+                continue;
+            }
+            // Keep the old preference only if there is no healthy endpoint before it.
+            let position = route
+                .indices
+                .iter()
+                .position(|index| {
+                    let slot = &self.endpoints[*index];
+                    previous.is_some_and(|previous| Arc::ptr_eq(previous, slot))
+                        || !slot.operation(operation).circuit.is_open()
+                })
+                .unwrap_or(0);
+            if state.position != position {
+                state.position = position;
+                if publishing {
+                    state.revision = state.revision.wrapping_add(1);
+                }
+            }
+        }
     }
 
     /// Reports whether any operation routes to the slot in the newest catalog that retains it.
@@ -139,33 +172,44 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
     /// that a reload which moves every operation away from an endpoint can
     /// retire its connection.
     pub(super) fn routes_to(self: &Arc<Self>, slot: &Arc<EndpointSlot<Connector>>) -> bool {
-        let current = self.latest_retaining(slot);
-        current
-            .endpoints
-            .iter()
-            .position(|other| Arc::ptr_eq(other, slot))
-            .is_some_and(|index| current.is_active_anywhere(index))
+        self.with_latest_retaining(slot, |current| {
+            current
+                .endpoints
+                .iter()
+                .position(|other| Arc::ptr_eq(other, slot))
+                .is_some_and(|index| current.is_active_anywhere(index))
+        })
     }
 
     pub(super) fn latest_retaining(
         self: &Arc<Self>,
         slot: &Arc<EndpointSlot<Connector>>,
     ) -> Arc<Self> {
+        self.with_latest_retaining(slot, Arc::clone)
+    }
+
+    /// Runs `apply` on the newest catalog that retains this slot, before another
+    /// replacement can be linked to that catalog.
+    pub(super) fn with_latest_retaining<Output>(
+        self: &Arc<Self>,
+        slot: &Arc<EndpointSlot<Connector>>,
+        apply: impl FnOnce(&Arc<Self>) -> Output,
+    ) -> Output {
         let mut current = Arc::clone(self);
         loop {
-            let next = current
+            let successor = current
                 .successor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            match next {
-                Some(next) if next.endpoints.iter().any(|other| Arc::ptr_eq(other, slot)) => {
-                    current = next;
-                }
-                _ => break,
-            }
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next = successor
+                .as_ref()
+                .filter(|next| next.endpoints.iter().any(|other| Arc::ptr_eq(other, slot)));
+            let Some(next) = next.cloned() else {
+                return apply(&current);
+            };
+            drop(successor);
+            current = next;
         }
-        current
     }
 
     pub(super) fn route(&self, operation: OperationKind) -> &OperationRoute {

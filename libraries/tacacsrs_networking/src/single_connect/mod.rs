@@ -19,9 +19,9 @@
 //!    +-- cached shared connection lost, no capability denial -- reset and reprobe
 //! ```
 //!
-//! - **First-reply gate** ([`state`]): concurrent callers wait while a probe is
-//!   in [`SingleConnectionState::Negotiating`] until the first reply settles
-//!   capability or the probe abandons.
+//! - **First-reply gate** ([`state`]): concurrent callers wait for a specific
+//!   probe. The first reply settles capability; if the probe ends without a
+//!   reply, callers select again and can wait for a replacement probe.
 //! - **First-reply publication** ([`promotion`]): [`FirstReplyPublication::settle`]
 //!   publishes the negotiating [`MultiplexedConnection`](crate::connection::MultiplexedConnection)
 //!   into the cache immediately on the first validated reply, even when the

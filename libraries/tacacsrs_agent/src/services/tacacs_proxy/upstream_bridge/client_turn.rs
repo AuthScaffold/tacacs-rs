@@ -38,6 +38,8 @@ enum TurnState {
     Closed,
     /// The session is waiting for exactly one client packet.
     Open(oneshot::Sender<SessionPacket>),
+    /// The session stopped waiting and is cleaning up.
+    SessionEnded,
     /// The read loop stopped, so no further packet can arrive.
     ReadLoopStopped,
 }
@@ -76,8 +78,18 @@ impl ClientTurnSender {
     pub(super) fn deliver(&self, packet: SessionPacket) -> Result<(), TurnError> {
         let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         match std::mem::replace(&mut *state, TurnState::Closed) {
-            TurnState::Open(turn) => turn.send(packet).map_err(|_| TurnError::SessionEnded),
+            TurnState::Open(turn) => {
+                if turn.send(packet).is_err() {
+                    *state = TurnState::SessionEnded;
+                    return Err(TurnError::SessionEnded);
+                }
+                Ok(())
+            }
             TurnState::Closed => Err(TurnError::OutOfTurn),
+            TurnState::SessionEnded => {
+                *state = TurnState::SessionEnded;
+                Err(TurnError::SessionEnded)
+            }
             TurnState::ReadLoopStopped => {
                 *state = TurnState::ReadLoopStopped;
                 Err(TurnError::SessionEnded)
@@ -105,7 +117,7 @@ impl ClientTurnReceiver {
     /// Call this before queuing the reply that asks the client for input.
     pub(super) fn open(&mut self) {
         let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(*state, TurnState::ReadLoopStopped) {
+        if matches!(*state, TurnState::SessionEnded | TurnState::ReadLoopStopped) {
             return;
         }
         let (sender, receiver) = oneshot::channel();
@@ -118,6 +130,14 @@ impl ClientTurnReceiver {
     /// Returns `None` if no turn is open or the read loop stopped.
     pub(super) async fn next(&mut self) -> Option<SessionPacket> {
         self.opened.take()?.await.ok()
+    }
+
+    pub(super) fn end(&mut self) {
+        let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*state, TurnState::ReadLoopStopped) {
+            *state = TurnState::SessionEnded;
+        }
+        self.opened = None;
     }
 }
 

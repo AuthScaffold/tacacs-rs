@@ -250,10 +250,7 @@ fn classify_validated_reply(
         }
         TacacsType::TacPlusAuthorisation => {
             let reply = AuthorizationReply::validate_wire(packet.body())?;
-            for argument in reply.args() {
-                AuthorizationArg::validate_wire(argument)
-                    .context("invalid TACACS+ authorization reply argument")?;
-            }
+            reply.validate_argument_syntax()?;
             if reply.status == TacacsAuthorizationStatus::TacPlusError {
                 ReplyClassification::TerminalError
             } else {
@@ -651,6 +648,21 @@ mod tests {
         truncated.pop();
         let mut unknown_status = valid.clone();
         unknown_status[crate::authorization::reply::AUTHORIZATION_REPLY_STATUS_OFFSET] = 0xff;
+        let mut error = reply(&["missing-separator"]);
+        error[crate::authorization::reply::AUTHORIZATION_REPLY_STATUS_OFFSET] =
+            TacacsAuthorizationStatus::TacPlusError as u8;
+        assert_eq!(
+            state
+                .clone()
+                .on_reply(&packet(
+                    TacacsType::TacPlusAuthorisation,
+                    TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    2,
+                    error
+                ))
+                .unwrap(),
+            ReplyClassification::TerminalError
+        );
 
         assert_eq!(
             state

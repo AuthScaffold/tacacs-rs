@@ -60,10 +60,6 @@ impl SharedConnectionCache {
         self.transport_epoch.advance()
     }
 
-    pub(crate) fn current_transport_origin(&self) -> crate::TransportOrigin {
-        self.transport_epoch.current_origin()
-    }
-
     pub(crate) fn transport_epoch(&self) -> u64 {
         self.confirmed_epoch.load(Ordering::Acquire)
     }
@@ -86,10 +82,9 @@ impl SharedConnectionCache {
 
     /// Records that the transport identified by `origin` failed.
     ///
-    /// The driver calls this before it disables sessions or wakes waiters, so
-    /// any caller that observes the failure also observes this marker. The
-    /// record is skipped when a replacement transport has already started,
-    /// because the epoch fence then rejects the stale origin.
+    /// Setup and driver code call this before waking waiters, so any caller that
+    /// observes the failure also observes this marker. If a replacement has
+    /// already started, the epoch fence rejects the stale origin.
     pub(crate) fn record_transport_failure(&self, origin: &crate::TransportOrigin) {
         let _recorded = origin.with_current(|| {
             *self

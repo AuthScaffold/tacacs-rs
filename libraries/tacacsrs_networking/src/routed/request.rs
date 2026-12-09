@@ -134,7 +134,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
         }
     }
 
-    /// Reports whether an unvisited endpoint can be considered for another attempt now.
+    /// Reports whether an unvisited endpoint can be tried now or after its active recovery trial.
     #[must_use]
     pub fn has_untried(&self) -> bool {
         self.client.has_untried(self.operation, &self.attempted())

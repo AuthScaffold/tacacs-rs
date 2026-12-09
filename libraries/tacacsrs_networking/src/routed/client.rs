@@ -97,6 +97,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     /// circuit is closed. The previous active endpoint stays active only while
     /// every endpoint before it has an open circuit, so a reload that adds or
     /// moves a healthy server ahead of the current one uses that server.
+    #[allow(clippy::unused_async, reason = "Retain the async catalog construction API.")]
     pub async fn with_endpoints(&self, endpoints: Vec<Endpoint>) -> Self {
         let slots = endpoints
             .into_iter()
@@ -128,20 +129,9 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             #[cfg(test)]
             drop_checkpoint: None,
         };
-        for operation in OperationKind::ALL {
-            if let Some(previous) = self.active_endpoint(operation).await {
-                let route = replacement.catalog.route(operation);
-                // Keep the previous active endpoint only while every endpoint before it has an
-                // open circuit. A new or healthy endpoint earlier in the order becomes active.
-                if let Some(position) = route.indices.iter().position(|index| {
-                    let slot = &replacement.catalog.endpoints[*index];
-                    slot.endpoint.same_identity(previous)
-                        || !slot.operation(operation).circuit.is_open()
-                }) {
-                    route.state().position = position;
-                }
-            }
-        }
+        replacement
+            .catalog
+            .inherit_preferences(&self.catalog, false);
         replacement
     }
 
@@ -325,11 +315,11 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         }
         self.catalog.route(operation).indices.iter().any(|index| {
             let slot = &self.catalog.endpoints[*index];
-            if attempted.contains(index)
-                || slot.lifecycle.ensure_open().is_err()
-                || slot.operation(operation).circuit.trial_active()
-            {
+            if attempted.contains(index) || slot.lifecycle.ensure_open().is_err() {
                 return false;
+            }
+            if slot.operation(operation).circuit.trial_active() {
+                return true;
             }
             let state = slot.state();
             state.connection.is_some() || state.health.can_connect()
@@ -1456,6 +1446,34 @@ mod tests {
         assert_eq!(binding.endpoint().name(), "secondary");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn ordered_retry_can_wait_for_an_untried_recovery_trial() {
+        let client = distinct_pair();
+        let operation = OperationKind::Authorization;
+        client
+            .bind_excluding(operation, HOLD, &[0])
+            .await
+            .unwrap()
+            .note_operation_failure()
+            .await;
+        let trial = client.bind(operation, Duration::ZERO).await.unwrap();
+        assert_eq!(trial.endpoint().name(), "secondary");
+        let request = client.request(operation);
+        let initial = request.bind(HOLD).await.unwrap();
+        assert_eq!(initial.endpoint().name(), "primary");
+        initial.note_server_error().await;
+
+        assert!(request.has_untried());
+        let retry = request.bind(HOLD);
+        tokio::pin!(retry);
+        assert!(futures::poll!(retry.as_mut()).is_pending());
+        trial.note_success().await;
+        let Poll::Ready(Ok(binding)) = futures::poll!(retry.as_mut()) else {
+            panic!("the alternate became usable after its recovery trial");
+        };
+        assert_eq!(binding.endpoint().name(), "secondary");
+    }
+
     #[tokio::test]
     async fn bind_retries_when_a_trial_finishes_during_selection() {
         let pair = distinct_pair();
@@ -2211,6 +2229,146 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next.endpoint().name(), "a");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retained_recovery_wins_over_a_prepared_fallback_before_or_after_publication() {
+        for published_before_reply in [false, true] {
+            let client = distinct_pair();
+            let operation = OperationKind::Authorization;
+            client
+                .bind(operation, HOLD)
+                .await
+                .unwrap()
+                .note_operation_failure()
+                .await;
+            client
+                .bind(OperationKind::Accounting, HOLD)
+                .await
+                .unwrap()
+                .note_operation_failure()
+                .await;
+            let trial = client.bind(operation, Duration::ZERO).await.unwrap();
+            assert_eq!(trial.endpoint().name(), "primary");
+            trial.note_intermediate_reply();
+            let replacement = client
+                .with_endpoints(
+                    client
+                        .catalog
+                        .endpoints
+                        .iter()
+                        .map(|slot| slot.endpoint.clone())
+                        .collect(),
+                )
+                .await;
+            assert_eq!(replacement.active_endpoint(operation).await.unwrap().name(), "secondary");
+
+            if published_before_reply {
+                client.retire_replaced(&replacement).await;
+            }
+            trial.note_success().await;
+            if !published_before_reply {
+                client.retire_replaced(&replacement).await;
+            }
+
+            assert_eq!(replacement.circuit_open("primary", operation), Some(false));
+            assert_eq!(replacement.active_endpoint(operation).await.unwrap().name(), "primary");
+            assert_eq!(
+                replacement
+                    .active_endpoint(OperationKind::Accounting)
+                    .await
+                    .unwrap()
+                    .name(),
+                "secondary"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn current_recovery_closes_its_circuit_after_the_route_revision_changes() {
+        let client = distinct_pair();
+        let operation = OperationKind::Authorization;
+        client
+            .bind(operation, HOLD)
+            .await
+            .unwrap()
+            .note_operation_failure()
+            .await;
+        let trial = client.bind(operation, Duration::ZERO).await.unwrap();
+        assert_eq!(trial.endpoint().name(), "primary");
+        let backup = client.bind(operation, HOLD).await.unwrap();
+        assert_eq!(backup.endpoint().name(), "secondary");
+        backup.note_operation_failure().await;
+
+        trial.note_success().await;
+
+        assert_eq!(client.circuit_open("primary", operation), Some(false));
+        assert_eq!(client.active_endpoint(operation).await.unwrap().name(), "primary");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retained_recovery_does_not_apply_rejections_from_the_old_catalog() {
+        let client = distinct_pair();
+        let operation = OperationKind::Authorization;
+        client
+            .bind_excluding(operation, HOLD, &[0])
+            .await
+            .unwrap()
+            .note_operation_failure()
+            .await;
+        let request = client.request(operation);
+        let initial = request.bind(HOLD).await.unwrap();
+        assert_eq!(initial.endpoint().name(), "primary");
+        initial.note_server_error().await;
+        let trial = request.bind(HOLD).await.unwrap();
+        assert_eq!(trial.endpoint().name(), "secondary");
+        let replacement = client
+            .with_endpoints(
+                client
+                    .catalog
+                    .endpoints
+                    .iter()
+                    .map(|slot| slot.endpoint.clone())
+                    .collect(),
+            )
+            .await;
+        client.retire_replaced(&replacement).await;
+
+        trial.note_success().await;
+
+        assert_eq!(replacement.circuit_open("primary", operation), Some(false));
+        assert_eq!(replacement.circuit_open("secondary", operation), Some(false));
+        assert_eq!(replacement.active_endpoint(operation).await.unwrap().name(), "primary");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retained_recovery_with_a_stale_transport_cannot_reconcile_preference() {
+        let client = distinct_pair();
+        let operation = OperationKind::Authorization;
+        client
+            .bind(operation, HOLD)
+            .await
+            .unwrap()
+            .note_operation_failure()
+            .await;
+        let trial = client.bind(operation, Duration::ZERO).await.unwrap();
+        let replacement = client
+            .with_endpoints(
+                client
+                    .catalog
+                    .endpoints
+                    .iter()
+                    .map(|slot| slot.endpoint.clone())
+                    .collect(),
+            )
+            .await;
+        client.retire_replaced(&replacement).await;
+        let _new_transport = client.connector.transport_source.advance();
+
+        trial.note_success().await;
+
+        assert_eq!(replacement.circuit_open("primary", operation), Some(true));
+        assert_eq!(replacement.active_endpoint(operation).await.unwrap().name(), "secondary");
     }
 
     #[tokio::test]

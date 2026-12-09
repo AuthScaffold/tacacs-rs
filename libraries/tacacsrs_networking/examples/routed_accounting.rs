@@ -50,7 +50,12 @@ impl FailoverAttempt for AccountingAttempt {
             .and_then(std::convert::identity)
         {
             Ok(binding) => binding,
-            Err(error) => return Attempt::Aborted(error),
+            Err(error) => {
+                return Attempt::Failed {
+                    error,
+                    disposition: AttemptDisposition::NotSent,
+                };
+            }
         };
         let result = match binding
             .run_exchange_deadlines(

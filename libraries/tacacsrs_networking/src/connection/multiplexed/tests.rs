@@ -51,9 +51,13 @@ async fn malformed_connection_records_failure_before_cache_eviction_resets_negot
     let state = Arc::new(crate::single_connect::NegotiationState::new(
         crate::single_connect::SingleConnectionState::Initial,
     ));
-    let publication =
-        crate::single_connect::FirstReplyPublication::begin(Arc::clone(&cache), Arc::clone(&state))
-            .expect("the initial negotiation can begin");
+    let origin = cache.begin_transport();
+    let publication = crate::single_connect::FirstReplyPublication::begin(
+        Arc::clone(&cache),
+        Arc::clone(&state),
+        origin.clone(),
+    )
+    .expect("the initial negotiation can begin");
     let connection = Arc::new(MultiplexedConnection::new_negotiating(
         None,
         crate::PacketBodyLimit::default(),
@@ -61,7 +65,7 @@ async fn malformed_connection_records_failure_before_cache_eviction_resets_negot
         publication,
         Arc::downgrade(&cache),
         Arc::downgrade(&state),
-        cache.begin_transport(),
+        origin,
     ));
     cache.store_for_test(Arc::clone(&connection)).await;
 

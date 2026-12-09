@@ -11,7 +11,7 @@ use tacacsrs_protocol::exchange::FixedExchange;
 use tacacsrs_protocol::enumerations::TacacsAccountingFlags;
 
 use super::UpstreamBridge;
-use super::routed::RoutedOperation;
+use super::routed::{RequestPurpose, RoutedOperation};
 use crate::upstream::{OperationKind, UpstreamAttempt, UpstreamRequestError};
 
 struct AccountingRoute;
@@ -57,12 +57,12 @@ impl<Connector: tacacsrs_networking::routed::EndpointConnector> UpstreamBridge<C
 where
     Connector::Attempt: UpstreamAttempt,
 {
-    /// Runs an accounting record through the normal client API policy.
-    pub(crate) async fn execute_accounting_record(
+    /// Sends a watchdog record and stops as soon as a valid reply proves reachability.
+    pub(crate) async fn probe_accounting(
         &self,
         request: AccountingRequest,
     ) -> Result<AccountingOperationResponse, ServiceError> {
-        self.execute_preparing::<AccountingRoute>(move || {
+        self.execute_preparing::<AccountingRoute>(RequestPurpose::ReachabilityProbe, move || {
             AccountingExchange::new(request).map_err(UpstreamRequestError::invalid_request)
         })
         .await

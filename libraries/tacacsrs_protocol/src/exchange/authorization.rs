@@ -1,6 +1,7 @@
 //! Fixed authorization exchanges.
 
 use crate::authorization::{reply::AuthorizationReply, request::AuthorizationRequest};
+use crate::enumerations::TacacsAuthorizationStatus;
 use crate::enumerations::{TacacsMinorVersion, TacacsType};
 #[cfg(test)]
 use crate::body::TacacsBodyTrait;
@@ -62,11 +63,14 @@ impl FixedExchange for AuthorizationExchange {
     }
 
     fn decode_reply(&self, body: &[u8]) -> anyhow::Result<Self::Reply> {
-        let reply = AuthorizationReply::from_bytes(body)?;
-        for argument in &reply.args {
-            crate::operations::AuthorizationArg::validate_wire(argument)?;
-        }
-        Ok(reply)
+        let wire = AuthorizationReply::validate_wire(body)?;
+        wire.validate_argument_syntax()?;
+        let args = if wire.status == TacacsAuthorizationStatus::TacPlusError {
+            Vec::new()
+        } else {
+            wire.args().map(str::to_owned).collect()
+        };
+        Ok(AuthorizationReply::from_wire(wire, args))
     }
 }
 
@@ -111,6 +115,15 @@ mod tests {
         }
         .to_bytes()?;
         assert!(exchange.decode_reply(&malformed_argument).is_err());
+        let error = AuthorizationReply {
+            status: TacacsAuthorizationStatus::TacPlusError,
+            server_msg: "unavailable".to_owned(),
+            data: String::new(),
+            args: vec!["missing-separator".to_owned()],
+        };
+        let reply = exchange.decode_reply(&error.to_bytes()?)?;
+        assert_eq!(reply.status, TacacsAuthorizationStatus::TacPlusError);
+        assert!(reply.args.is_empty());
         Ok(())
     }
 

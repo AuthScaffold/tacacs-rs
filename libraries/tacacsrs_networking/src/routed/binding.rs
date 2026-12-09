@@ -8,7 +8,7 @@ use super::{
 };
 use super::endpoint::CachedConnection;
 use super::circuit::{RecoveryPermit, ReleasedRecoveryPermit};
-use super::outcome::{FailureFence, FailureKind, FailureReport};
+use super::outcome::{CompletedCircuit, FailureFence, FailureKind, FailureReport};
 use super::request::{AttemptState, RejectedEndpoint};
 
 /// Classification of an exchange error returned inside [`BoundEndpoint::run_exchange_deadlines`].
@@ -111,12 +111,11 @@ impl<Attempt: EndpointAttempt + ?Sized> BindingReport<Attempt> {
     ///
     /// Expiry during TCP or TLS setup means the endpoint did not accept a
     /// connection in time, so it starts the endpoint-wide reconnect backoff.
-    /// Expiry on an established session affects only this operation.
-    fn server_timeout_kind(&self) -> FailureKind {
+    /// If setup finished before the deadline, the timeout affects only this
+    /// operation, even if the caller had not resumed.
+    fn server_timeout_kind(&self, deadline: crate::RequestDeadline) -> FailureKind {
         match self.attempt.observed_transport() {
-            Some(observed) if observed.phase == crate::TransportPhase::Connecting => {
-                FailureKind::Transport
-            }
+            Some(observed) if observed.was_connecting_at(deadline) => FailureKind::Transport,
             _ => FailureKind::Server,
         }
     }
@@ -162,7 +161,7 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
     pub fn fail(mut self) {
         self.armed = false;
         let kind = if self.deadline.check().is_err() {
-            self.report.server_timeout_kind()
+            self.report.server_timeout_kind(self.deadline)
         } else {
             FailureKind::Transport
         };
@@ -201,7 +200,7 @@ impl<Connector: EndpointConnector> FailureObservation<Connector> {
 impl<Connector: EndpointConnector> Drop for FailureObservation<Connector> {
     fn drop(&mut self) {
         if self.armed && self.deadline.check().is_err() {
-            self.record_failure(self.report.server_timeout_kind());
+            self.record_failure(self.report.server_timeout_kind(self.deadline));
         }
     }
 }
@@ -323,7 +322,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                         ExchangeFailure::TimedOut
                             if !caller_first && exec_deadline.check().is_err() =>
                         {
-                            let kind = self.report.server_timeout_kind();
+                            let kind = self.report.server_timeout_kind(server_deadline);
                             observation.fail_with_kind(kind);
                         }
                         ExchangeFailure::TimedOut | ExchangeFailure::Upstream if caller_first => {
@@ -464,9 +463,9 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
 
     /// Records a valid exchange on this connection.
     ///
-    /// A success on a recovery trial or last-resort binding closes its circuit.
-    /// Completed fallback execution commits the operation preference when its
-    /// captured route revision remains current. Unused alternatives enter idle retention.
+    /// A current recovery trial closes its circuit even if a reload retained
+    /// the endpoint. A request's rejections can affect preference only on the
+    /// route revision it captured. Unused alternatives enter idle retention.
     #[allow(
         clippy::unused_async,
         reason = "Retain the async reporting API while committing success state without yielding."
@@ -499,8 +498,9 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                 {
                     RecoveryState::None => {
-                        return !circuit.is_open()
-                            && circuit.revision() == self.report.revision.load(Ordering::Acquire);
+                        return (!circuit.is_open()
+                            && circuit.revision() == self.report.revision.load(Ordering::Acquire))
+                        .then_some(CompletedCircuit::Established);
                     }
                     RecoveryState::Active(permit) => permit.succeed(),
                     RecoveryState::Released(permit) => permit.succeed(),
@@ -510,7 +510,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                         .revision
                         .store(circuit.revision(), Ordering::Release);
                 }
-                closed
+                closed.then_some(CompletedCircuit::Recovered)
             },
         );
     }

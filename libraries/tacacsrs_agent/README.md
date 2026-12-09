@@ -97,7 +97,7 @@ The `components` module contains the components that do not depend on a source p
 
 `UpstreamWatchdogComponent` is an optional component. Its `ArmUpstreamWatchdog` startup check arms the probe before the listeners bind, so readiness waits for the first probe. The hosted service calls `UpstreamProbe` after each new server set and then once in each interval. The probes run in sequence and cannot overlap.
 
-The watchdog acts as an in-process client. Each tick submits one accounting `WATCHDOG` record through `ClientApiHandle`. Normal accounting admission, deadlines, failover policy, and networking recovery apply. The watchdog does not select servers or manage circuits. A final reply with any accounting status counts as connectivity success. A failed probe withdraws readiness until a later probe succeeds. No eligible accounting upstream produces a failed probe. A probe failure never stops the service.
+The watchdog acts as an in-process client. Each tick submits one accounting `WATCHDOG` record through `ClientApiHandle`. The watchdog uses accounting admission, deadlines, server selection, and networking recovery. The first valid reply ends the probe and proves connectivity, regardless of its status. If no accounting server is eligible, the probe fails. A failed probe withdraws readiness until a later probe succeeds. A probe failure never stops the service.
 
 ### Invalid source shutdown
 

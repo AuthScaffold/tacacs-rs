@@ -23,11 +23,11 @@ pub struct ClientApiHandle {
 }
 
 impl ClientApiHandle {
-    pub(crate) async fn accounting_record(
+    pub(crate) async fn probe_accounting(
         &self,
         request: AccountingRequest,
     ) -> Result<AccountingOperationResponse, ServiceError> {
-        self.bridge.execute_accounting_record(request).await
+        self.bridge.probe_accounting(request).await
     }
 
     /// Creates a handle over the shared client API bridge.

@@ -7,7 +7,9 @@ use tacacsrs_protocol::exchange::FixedExchange;
 use tacacsrs_networking::routed::EndpointConnector;
 use tacacsrs_protocol::failure::{DeliveryState, FailureCategory, FailureFacts, FailurePhase};
 use tacacsrs_protocol::failure::ServiceError;
-use tacacsrs_networking::retry::{Attempt, FailoverAttempt, FailoverOutcome, run_with_failover};
+use tacacsrs_networking::retry::{
+    Attempt, AttemptDisposition, FailoverAttempt, FailoverOutcome, run_with_failover,
+};
 
 use super::UpstreamBridge;
 use crate::upstream::{OperationKind, RequestRouting, UpstreamAttempt, UpstreamRequestError};
@@ -58,6 +60,13 @@ where
 {
     routing: RequestRouting<Connector>,
     exchange: &'request Operation::Exchange,
+    purpose: RequestPurpose,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestPurpose {
+    Operation,
+    ReachabilityProbe,
 }
 
 impl<Operation: RoutedOperation, Connector: EndpointConnector>
@@ -101,7 +110,10 @@ where
                     error.to_string(),
                     FailureFacts::new(category, FailurePhase::Routing, DeliveryState::NotSent),
                 );
-                return Attempt::Aborted(self.with_attempt_context(error, attempt_index));
+                return Attempt::Failed {
+                    error: self.with_attempt_context(error, attempt_index),
+                    disposition: AttemptDisposition::NotSent,
+                };
             }
         };
 
@@ -124,7 +136,10 @@ where
                 ),
             )
             .with_server(bound_server.attempt().server_address());
-            return Attempt::Aborted(self.with_attempt_context(error, attempt_index));
+            return Attempt::Failed {
+                error: self.with_attempt_context(error, attempt_index),
+                disposition: AttemptDisposition::NotSent,
+            };
         }
         let server_deadline = self
             .routing
@@ -144,7 +159,10 @@ where
         match response {
             Ok(response) if Operation::is_server_error(&response) => {
                 bound_server.note_server_error().await;
-                Attempt::Rejected(response)
+                match self.purpose {
+                    RequestPurpose::Operation => Attempt::Rejected(response),
+                    RequestPurpose::ReachabilityProbe => Attempt::Accepted(response),
+                }
             }
             Ok(response) => {
                 bound_server.note_success().await;
@@ -193,12 +211,15 @@ where
     where
         Operation: RoutedOperation,
     {
-        self.execute_preparing::<Operation>(move || Operation::prepare(&request))
-            .await
+        self.execute_preparing::<Operation>(RequestPurpose::Operation, move || {
+            Operation::prepare(&request)
+        })
+        .await
     }
 
     pub(super) async fn execute_preparing<Operation>(
         &self,
+        purpose: RequestPurpose,
         prepare: impl FnOnce() -> Result<Operation::Exchange, UpstreamRequestError> + Send,
     ) -> Result<Operation::Response, ServiceError>
     where
@@ -239,6 +260,7 @@ where
         let mut attempt = RoutedAttempt::<Operation, Connector> {
             routing,
             exchange: &exchange,
+            purpose,
         };
 
         match run_with_failover(plan, &mut attempt).await {

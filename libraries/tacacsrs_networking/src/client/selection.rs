@@ -36,7 +36,7 @@ impl ConnectAttempt {
         Self {
             state: Mutex::new(ConnectAttemptState::Pending),
             notify: Notify::new(),
-            origin: Arc::new(OnceLock::new()),
+            origin: Arc::default(),
         }
     }
 
@@ -44,12 +44,13 @@ impl ConnectAttempt {
         self.notify.notify_waiters();
     }
 
-    fn finish(&self, next: ConnectAttemptState) {
+    fn fail(&self, error: &anyhow::Error, record_transport_failure: impl FnOnce()) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(*state, ConnectAttemptState::Pending) {
-            *state = next;
+            record_transport_failure();
+            *state = ConnectAttemptState::Failed(format!("{error:#}"));
             drop(state);
-            self.notify.notify_waiters();
+            self.wake_waiters();
         }
     }
 
@@ -63,6 +64,9 @@ impl ConnectAttempt {
             tokio::pin!(notified);
             notified.as_mut().enable();
             is_open()?;
+            if let Some(deadline) = deadline {
+                deadline.check()?;
+            }
             match self
                 .state
                 .lock()
@@ -91,6 +95,11 @@ impl<'client> ConnectAttemptGuard<'client> {
         let Some(attempt) = self.attempt.take() else {
             return;
         };
+        // A setup failure must be recorded before cancellation can free the slot.
+        let mut state = attempt.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, ConnectAttemptState::Pending) {
+            *state = next;
+        }
         let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if slot
             .as_ref()
@@ -99,15 +108,12 @@ impl<'client> ConnectAttemptGuard<'client> {
             *slot = None;
         }
         drop(slot);
-        attempt.finish(next);
+        drop(state);
+        attempt.wake_waiters();
     }
 
     fn complete_ready(mut self) {
         self.clear_slot_and_finish(ConnectAttemptState::Ready);
-    }
-
-    fn fail_for_waiters(mut self, message: String) {
-        self.clear_slot_and_finish(ConnectAttemptState::Failed(message));
     }
 }
 
@@ -214,11 +220,15 @@ impl TacacsClient {
                     }
                 }
                 SingleConnectionState::Negotiating => {
+                    let Some((id, origin)) = self.single_connection_state.active_negotiation()
+                    else {
+                        continue;
+                    };
                     if let Some(observation) = observation {
-                        observation.transport(self.shared_connection.current_transport_origin())?;
+                        observation.transport(origin)?;
                     }
                     self.single_connection_state
-                        .wait_while_negotiating(|| self.lifecycle.ensure_open(), deadline)
+                        .wait_for_negotiation(id, || self.lifecycle.ensure_open(), deadline)
                         .await?;
                     continue;
                 }
@@ -305,23 +315,22 @@ impl TacacsClient {
             if let Some(observation) = observation {
                 observation.pending(Arc::clone(&attempt.origin))?;
             }
-            let transport = match self
+            let setup_origin = origin.clone();
+            let cache = Arc::clone(&self.shared_connection);
+            let transport = self
                 .lifecycle
-                .establish(self.endpoint.clone(), deadline)
-                .await
-            {
-                Ok(transport) => transport,
-                Err(error) => {
-                    let caller_cancelled = deadline.is_some_and(|d| d.check().is_err())
-                        || self.lifecycle.ensure_open().is_err();
-                    if !caller_cancelled {
-                        guard.fail_for_waiters(format!("{error:#}"));
+                .establish(self.endpoint.clone(), deadline, move |result| match result {
+                    Ok(()) => setup_origin.connected(),
+                    Err(error) => {
+                        attempt.fail(error, || cache.record_transport_failure(&setup_origin))
                     }
-                    return Err(error);
-                }
-            };
+                })
+                .await;
+            if let Some(deadline) = deadline {
+                deadline.check()?;
+            }
 
-            let session = self.start_negotiating_session_with_transport(transport, origin)?;
+            let session = self.start_negotiating_session_with_transport(transport?, origin)?;
             guard.complete_ready();
             return Ok(session);
         }
@@ -357,7 +366,7 @@ impl TacacsClient {
     ) -> anyhow::Result<ClientSession> {
         let transport = self
             .lifecycle
-            .establish(self.endpoint.clone(), deadline)
+            .establish(self.endpoint.clone(), deadline, |_| {})
             .await?;
         self.start_negotiating_session_with_transport(
             transport,
@@ -370,7 +379,11 @@ impl TacacsClient {
         transport: BoxedTransport,
         origin: crate::TransportOrigin,
     ) -> anyhow::Result<ClientSession> {
-        let Some(publication) = self.begin_single_connection_negotiation() else {
+        let Some(publication) = FirstReplyPublication::begin(
+            Arc::clone(&self.shared_connection),
+            Arc::clone(&self.single_connection_state),
+            origin.clone(),
+        ) else {
             return Ok(ClientSession::dedicated(
                 self.create_dedicated_session_with_transport(transport),
             ));
@@ -394,13 +407,6 @@ impl TacacsClient {
 
     pub(super) fn single_connection_state(&self) -> SingleConnectionState {
         self.single_connection_state.snapshot()
-    }
-
-    fn begin_single_connection_negotiation(&self) -> Option<FirstReplyPublication> {
-        FirstReplyPublication::begin(
-            Arc::clone(&self.shared_connection),
-            Arc::clone(&self.single_connection_state),
-        )
     }
 
     pub(super) fn update_single_connection_state(&self, new_state: SingleConnectionState) {
@@ -460,7 +466,7 @@ impl TacacsClient {
     ) -> anyhow::Result<DedicatedSession> {
         let transport = self
             .lifecycle
-            .establish(self.endpoint.clone(), deadline)
+            .establish(self.endpoint.clone(), deadline, |_| {})
             .await?;
 
         Ok(self.create_dedicated_session_with_transport(transport))

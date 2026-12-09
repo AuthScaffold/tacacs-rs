@@ -423,7 +423,7 @@ async fn accounting_record_preserves_watchdog_body_and_reuses_the_client_connect
     let mut record = accounting().to_request();
     record.flags = TacacsAccountingFlags::WATCHDOG;
     let expected = record.to_bytes().unwrap();
-    bridge.execute_accounting_record(record).await.unwrap();
+    bridge.probe_accounting(record).await.unwrap();
     let bodies = primary.bodies.lock().await;
     assert_eq!(bodies[1], expected);
     assert_eq!(
@@ -1249,6 +1249,33 @@ async fn unsent_accounting_bind_failure_remains_retriable() {
         .unwrap_err();
     assert_eq!(error.facts.retry_advice(), tacacsrs_protocol::failure::RetryAdvice::AfterRecovery);
     assert_eq!(error.facts.delivery(), tacacsrs_protocol::failure::DeliveryState::NotSent);
+}
+
+#[tokio::test]
+async fn explicit_accounting_error_survives_a_later_connection_failure() {
+    let primary = Arc::new(ScriptedConnection {
+        accounting_status: TacacsAccountingStatus::TacPlusAcctStatusError,
+        ..ScriptedConnection::successful("primary:49")
+    });
+    let connector = Arc::new(OperationConnector::new(HashMap::from([(
+        ("primary:49".to_owned(), OperationKind::Accounting),
+        primary,
+    )])));
+    let bridge = bridge(Arc::clone(&connector), FailoverStrategy::OrderedSafeRetry);
+
+    let response = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap();
+
+    assert_eq!(response.status, AccountingResponseStatus::Error);
+    assert_eq!(response.server, "primary:49");
+    assert_eq!(
+        connector
+            .attempts("backup:49", OperationKind::Accounting)
+            .await,
+        1
+    );
 }
 
 #[tokio::test]

@@ -1,9 +1,10 @@
 //! Generation-fenced routing outcomes and preference commits.
 //!
 //! Failure transitions hold endpoint state before checking the transport origin.
-//! Preference commits lock origin trackers in address order, then route and
-//! request state. They use atomic generation fences rather than acquiring
-//! endpoint state under those locks, which would invert the failure lock order.
+//! Preference commits pin the current catalog, lock origin trackers in address
+//! order, then lock route and request state. They use atomic generation fences
+//! rather than acquiring endpoint state under those locks, which would invert
+//! the failure lock order.
 
 use std::sync::{Arc, Mutex};
 
@@ -33,6 +34,11 @@ pub(super) enum FailureKind {
     Operation,
     /// An established connection failed during I/O.
     Transport,
+}
+
+pub(super) enum CompletedCircuit {
+    Established,
+    Recovered,
 }
 
 impl<Connector: EndpointConnector> RoutedClient<Connector> {
@@ -280,12 +286,10 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         }
     }
 
-    /// Makes a recovered endpoint active when it is preferred, then retires unused alternatives.
+    /// Resolves recovery and updates the operation preference, then retires unused alternatives.
     ///
-    /// The active endpoint changes only when the recovered endpoint precedes
-    /// it in configuration order or the active endpoint has an open circuit.
-    /// Other endpoints in this operation's route keep their shared connection
-    /// only while another operation still routes to them.
+    /// Recovery belongs to the retained endpoint, not to a catalog revision.
+    /// Request-local rejections apply only to the route the request captured.
     pub(super) fn complete_request(
         &self,
         index: usize,
@@ -293,80 +297,88 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         generation: u64,
         request: &Mutex<AttemptState>,
         origin: &crate::TransportOrigin,
-        complete_recovery: impl FnOnce() -> bool,
+        complete_circuit: impl FnOnce() -> Option<CompletedCircuit>,
     ) {
-        if !Arc::ptr_eq(
-            &self.catalog,
-            &self
-                .catalog
-                .latest_retaining(&self.catalog.endpoints[index]),
-        ) {
+        let slot = &self.catalog.endpoints[index];
+        let preference = self.catalog.with_latest_retaining(slot, |catalog| {
+            let route = catalog.route(operation);
+            let captured = Arc::ptr_eq(catalog, &self.catalog);
+            let position = route.indices.iter().position(|candidate| {
+                if captured {
+                    *candidate == index
+                } else {
+                    Arc::ptr_eq(&catalog.endpoints[*candidate], slot)
+                }
+            })?;
+            let rejected = if captured {
+                request
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .rejected
+                    .clone()
+            } else {
+                Vec::new()
+            };
+            let origins = std::iter::once(origin.clone())
+                .chain(rejected.iter().map(|rejected| rejected.origin.clone()))
+                .collect::<Vec<_>>();
+            let active_index =
+                crate::transport_observation::with_current_origins(&origins, |current| {
+                    if !current[0] {
+                        return None;
+                    }
+                    let mut active = route.state();
+                    if !slot.is_current(generation) {
+                        return None;
+                    }
+                    let completion = complete_circuit()?;
+                    let mut current_rejection = false;
+                    let request = captured.then(|| {
+                        request
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    });
+                    let can_commit_request = request.as_ref().is_some_and(|request| {
+                        request.route_revision == active.revision
+                            && request.rejected.len() == rejected.len()
+                    });
+                    if can_commit_request {
+                        for (rejected, current) in rejected.iter().zip(&current[1..]) {
+                            let slot = &catalog.endpoints[rejected.index];
+                            if *current && slot.is_current(rejected.generation) {
+                                current_rejection |= slot
+                                    .operation(operation)
+                                    .circuit
+                                    .open_if_unchanged(rejected.revision);
+                            }
+                        }
+                    } else if matches!(completion, CompletedCircuit::Established) {
+                        return None;
+                    }
+                    let current_open = catalog.endpoints[route.indices[active.position]]
+                        .operation(operation)
+                        .circuit
+                        .is_open();
+                    if active.position != position
+                        && (position < active.position || current_open || current_rejection)
+                    {
+                        active.revision = active.revision.wrapping_add(1);
+                        active.position = position;
+                    }
+                    Some(route.indices[active.position])
+                })?;
+            Some((Arc::clone(catalog), active_index))
+        });
+        let Some((catalog, active_index)) = preference else {
             return;
-        }
-        let route = self.catalog.route(operation);
-        let Some(position) = route
+        };
+        for &other in catalog
+            .route(operation)
             .indices
             .iter()
-            .position(|candidate| *candidate == index)
-        else {
-            return;
-        };
-        let rejected = request
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .rejected
-            .clone();
-        let origins = std::iter::once(origin.clone())
-            .chain(rejected.iter().map(|rejected| rejected.origin.clone()))
-            .collect::<Vec<_>>();
-        let active_index =
-            crate::transport_observation::with_current_origins(&origins, |current| {
-                if !current[0] {
-                    return None;
-                }
-                let mut active = route.state();
-                let request = request
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if request.route_revision != active.revision
-                    || request.rejected.len() != rejected.len()
-                {
-                    return None;
-                }
-                let slot = &self.catalog.endpoints[index];
-                if !slot.is_current(generation) {
-                    return None;
-                }
-                if !complete_recovery() {
-                    return None;
-                }
-                let mut current_rejection = false;
-                for (rejected, current) in rejected.iter().zip(&current[1..]) {
-                    let slot = &self.catalog.endpoints[rejected.index];
-                    if *current && slot.generation() == rejected.generation {
-                        current_rejection = true;
-                        slot.operation(operation)
-                            .circuit
-                            .open_if_unchanged(rejected.revision);
-                    }
-                }
-                let current_open = self.catalog.endpoints[route.indices[active.position]]
-                    .operation(operation)
-                    .circuit
-                    .is_open();
-                if position < active.position || current_open || current_rejection {
-                    if active.position != position {
-                        active.revision = active.revision.wrapping_add(1);
-                    }
-                    active.position = position;
-                }
-                Some(route.indices[active.position])
-            });
-        let Some(active_index) = active_index else {
-            return;
-        };
-        for other in route.indices.iter().filter(|other| **other != active_index) {
-            self.retire_if_unused(*other);
+            .filter(|other| **other != active_index)
+        {
+            catalog.endpoints[other].schedule_unused(&catalog, &self.idle_timeout, false);
         }
     }
 }

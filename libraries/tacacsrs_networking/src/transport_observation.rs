@@ -3,10 +3,18 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tokio::time::Instant;
+
+#[derive(Debug, Default)]
+struct EpochProgress {
+    shared: AtomicBool,
+    connected_at: OnceLock<Instant>,
+}
+
 #[derive(Debug, Default)]
 struct EpochState {
     epoch: u64,
-    shared: Arc<AtomicBool>,
+    progress: Arc<EpochProgress>,
 }
 
 /// Monotonic transport identities owned by one reconnecting client.
@@ -25,7 +33,7 @@ impl TransportEpoch {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         TransportOrigin {
             epoch: Some(current.epoch),
-            shared: Some(Arc::clone(&current.shared)),
+            progress: Some(Arc::clone(&current.progress)),
             current: Some(Arc::clone(&self.current)),
         }
     }
@@ -38,10 +46,10 @@ impl TransportEpoch {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         current.epoch = current.epoch.wrapping_add(1);
-        current.shared = Arc::default();
+        current.progress = Arc::default();
         TransportOrigin {
             epoch: Some(current.epoch),
-            shared: Some(Arc::clone(&current.shared)),
+            progress: Some(Arc::clone(&current.progress)),
             current: Some(Arc::clone(&self.current)),
         }
     }
@@ -70,10 +78,10 @@ impl TransportEpoch {
             return Err(failed);
         }
         current.epoch = current.epoch.wrapping_add(1);
-        current.shared = Arc::default();
+        current.progress = Arc::default();
         Ok(TransportOrigin {
             epoch: Some(current.epoch),
-            shared: Some(Arc::clone(&current.shared)),
+            progress: Some(Arc::clone(&current.progress)),
             current: Some(Arc::clone(&self.current)),
         })
     }
@@ -84,7 +92,7 @@ impl TransportEpoch {
 pub struct TransportOrigin {
     epoch: Option<u64>,
     current: Option<Arc<Mutex<EpochState>>>,
-    shared: Option<Arc<AtomicBool>>,
+    progress: Option<Arc<EpochProgress>>,
 }
 
 impl TransportOrigin {
@@ -96,7 +104,7 @@ impl TransportOrigin {
         Self {
             epoch: shared_epoch,
             current: None,
-            shared: None,
+            progress: None,
         }
     }
 
@@ -104,17 +112,27 @@ impl TransportOrigin {
     #[must_use]
     pub fn shared_epoch(&self) -> Option<u64> {
         self.epoch.filter(|_| {
-            self.shared
+            self.progress
                 .as_ref()
-                .is_none_or(|shared| shared.load(Ordering::Acquire))
+                .is_none_or(|progress| progress.shared.load(Ordering::Acquire))
         })
     }
 
     /// Marks this originating transport as successfully negotiated for sharing.
     pub fn confirm_shared(&self) {
-        if let Some(shared) = &self.shared {
-            shared.store(true, Ordering::Release);
+        if let Some(progress) = &self.progress {
+            progress.shared.store(true, Ordering::Release);
         }
+    }
+
+    pub(crate) fn connected(&self) {
+        if let Some(progress) = &self.progress {
+            let _ = progress.connected_at.set(Instant::now());
+        }
+    }
+
+    fn connected_at(&self) -> Option<Instant> {
+        self.progress.as_ref()?.connected_at.get().copied()
     }
 
     pub(crate) fn with_current<Output>(&self, action: impl FnOnce() -> Output) -> Option<Output> {
@@ -144,6 +162,7 @@ enum Observation {
     #[default]
     Unbound,
     Pending(Arc<OnceLock<TransportOrigin>>),
+    DedicatedSetup,
     Transport(TransportOrigin),
     Session(TransportOrigin),
 }
@@ -166,10 +185,21 @@ pub struct ObservedTransport {
     pub phase: TransportPhase,
 }
 
+impl ObservedTransport {
+    /// Reports whether setup was still running when the deadline expired.
+    pub(crate) fn was_connecting_at(&self, deadline: crate::RequestDeadline) -> bool {
+        self.origin
+            .connected_at()
+            .map_or(self.phase == TransportPhase::Connecting, |connected| {
+                connected >= deadline.expires_at()
+            })
+    }
+}
+
 /// Captures the session, connection attempt, or failed transport for one routed exchange.
 ///
-/// Setup waiters share an attempt stamp. A created session seals its origin
-/// before any request is transmitted.
+/// Setup waiters share an origin and see when TCP or TLS setup completes, even
+/// before they resume. A created session seals its origin before transmission.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TransportObservation {
     state: Arc<Mutex<Observation>>,
@@ -186,7 +216,15 @@ impl TransportObservation {
         {
             Observation::Unbound => None,
             Observation::Pending(origin) => origin.get().cloned().map(|origin| ObservedTransport {
+                phase: if origin.connected_at().is_some() {
+                    TransportPhase::Connected
+                } else {
+                    TransportPhase::Connecting
+                },
                 origin,
+            }),
+            Observation::DedicatedSetup => Some(ObservedTransport {
+                origin: TransportOrigin::fixed(None),
                 phase: TransportPhase::Connecting,
             }),
             Observation::Transport(origin) | Observation::Session(origin) => {
@@ -199,26 +237,21 @@ impl TransportObservation {
     }
 
     pub(crate) fn pending(&self, origin: Arc<OnceLock<TransportOrigin>>) -> anyhow::Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        anyhow::ensure!(
-            !matches!(*state, Observation::Session(_)),
-            "Transport observation is already bound to a session"
-        );
-        *state = Observation::Pending(origin);
-        Ok(())
+        self.bind_setup(Observation::Pending(origin))
     }
 
     /// Records that a dedicated transport is being opened for this exchange.
     ///
     /// Dedicated sessions do not share a transport, so the origin carries no epoch.
     pub(crate) fn connecting_dedicated(&self) -> anyhow::Result<()> {
-        self.pending(Arc::new(OnceLock::from(TransportOrigin::fixed(None))))
+        self.bind_setup(Observation::DedicatedSetup)
     }
 
     pub(crate) fn transport(&self, origin: TransportOrigin) -> anyhow::Result<()> {
+        self.bind_setup(Observation::Transport(origin))
+    }
+
+    fn bind_setup(&self, setup: Observation) -> anyhow::Result<()> {
         let mut state = self
             .state
             .lock()
@@ -227,7 +260,7 @@ impl TransportObservation {
             !matches!(*state, Observation::Session(_)),
             "Transport observation is already bound to a session"
         );
-        *state = Observation::Transport(origin);
+        *state = setup;
         Ok(())
     }
 

@@ -47,8 +47,9 @@ impl FirstReplyPublication {
     pub(crate) fn begin(
         shared_connection: Arc<SharedConnectionCache>,
         state: Arc<NegotiationState>,
+        origin: crate::TransportOrigin,
     ) -> Option<Self> {
-        let epoch = state.begin()?;
+        let epoch = state.begin(origin)?;
         Some(Self {
             cache_generation: shared_connection.generation(),
             shared_connection,

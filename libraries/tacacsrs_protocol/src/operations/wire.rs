@@ -172,7 +172,7 @@ impl AuthorizationOperationResponse {
     ///
     /// # Errors
     ///
-    /// Returns an error for malformed authorization arguments.
+    /// Returns an error for malformed authorization arguments on replies other than `ERROR`.
     pub fn from_reply(
         server: impl Into<String>,
         reply: AuthorizationReply,
@@ -189,11 +189,15 @@ impl AuthorizationOperationResponse {
             status,
             server_message: reply.server_msg,
             data: reply.data,
-            args: reply
-                .args
-                .iter()
-                .map(|argument| AuthorizationArg::parse(argument))
-                .collect::<anyhow::Result<_>>()?,
+            args: if status == AuthorizationResponseStatus::Error {
+                Vec::new()
+            } else {
+                reply
+                    .args
+                    .iter()
+                    .map(|argument| AuthorizationArg::parse(argument))
+                    .collect::<anyhow::Result<_>>()?
+            },
         })
     }
 }

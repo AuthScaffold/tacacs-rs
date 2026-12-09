@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use anyhow::{Context, ensure};
 use tokio::sync::oneshot;
 
-use crate::{PreparedEndpoint, RequestDeadline};
+use crate::{DeadlineElapsed, PreparedEndpoint, RequestDeadline};
 use crate::connection::failure::record_failure;
 use crate::connection::task::DriverTask;
 use crate::transport::BoxedTransport;
@@ -74,6 +74,7 @@ impl ClientLifecycle {
         self: &Arc<Self>,
         endpoint: PreparedEndpoint,
         deadline: Option<RequestDeadline>,
+        observe_setup: impl FnOnce(Result<(), &anyhow::Error>) + Send + 'static,
     ) -> anyhow::Result<BoxedTransport> {
         let (sender, receiver) = oneshot::channel();
         let task = {
@@ -85,17 +86,41 @@ impl ClientLifecycle {
             state.setups.retain(|task| !task.is_finished());
             let lifecycle = Arc::downgrade(self);
             let task = Arc::new(DriverTask::spawn(async move {
-                let result = crate::establish::establish_stream_until(&endpoint, deadline)
-                    .await
-                    .with_context(|| {
-                        format!("Failed to connect to TACACS+ server {}", endpoint.address())
-                    })
-                    .and_then(|transport| {
+                let setup = crate::establish::establish_stream_until(&endpoint, deadline);
+                let completed = match deadline {
+                    Some(deadline) if deadline.check().is_err() => Err(DeadlineElapsed),
+                    Some(deadline) => {
+                        tokio::select! {
+                            biased;
+                            () = tokio::time::sleep_until(deadline.expires_at()) => Err(DeadlineElapsed),
+                            result = setup => Ok(result),
+                        }
+                    }
+                    None => Ok(setup.await),
+                };
+                let result = match completed {
+                    Err(elapsed) => Err(elapsed.into()),
+                    Ok(Ok(transport)) => {
+                        observe_setup(Ok(()));
                         lifecycle
                             .upgrade()
-                            .context("The TACACS+ client was dropped")?
-                            .register(transport)
-                    });
+                            .context("The TACACS+ client was dropped")
+                            .and_then(|lifecycle| lifecycle.register(transport))
+                    }
+                    Ok(Err(error)) => {
+                        let error = error.context(format!(
+                            "Failed to connect to TACACS+ server {}",
+                            endpoint.address()
+                        ));
+                        if lifecycle
+                            .upgrade()
+                            .is_some_and(|client| client.ensure_open().is_ok())
+                        {
+                            observe_setup(Err(&error));
+                        }
+                        Err(error)
+                    }
+                };
                 let _delivered = sender.send(result);
                 Ok(())
             }));

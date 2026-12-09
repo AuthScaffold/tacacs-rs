@@ -3,6 +3,7 @@ use num_enum::TryFromPrimitive;
 
 use crate::body::TacacsBodyTrait;
 use crate::enumerations::TacacsAuthorizationStatus;
+use crate::operations::AuthorizationArg;
 use crate::packet::{Packet, PacketTrait};
 use crate::wire_io::{WireArgIter, WireReader, validate_printable_ascii};
 
@@ -25,6 +26,16 @@ impl<'a> AuthorizationReplyWire<'a> {
     /// Returns a zero-allocation iterator over the validated printable US-ASCII arguments.
     pub fn args(&self) -> impl ExactSizeIterator<Item = &'a str> {
         WireArgIter::new(self.arg_lengths, self.args_payload)
+    }
+
+    pub(crate) fn validate_argument_syntax(&self) -> anyhow::Result<()> {
+        if self.status != TacacsAuthorizationStatus::TacPlusError {
+            for argument in self.args() {
+                AuthorizationArg::validate_wire(argument)
+                    .context("invalid TACACS+ authorization reply argument")?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -123,12 +134,16 @@ impl AuthorizationReply {
     /// contains invalid field values.
     pub fn from_bytes(data: &[u8]) -> anyhow::Result<Self> {
         let wire = Self::validate_wire(data)?;
-        Ok(Self {
+        Ok(Self::from_wire(wire, wire.args().map(str::to_owned).collect()))
+    }
+
+    pub(crate) fn from_wire(wire: AuthorizationReplyWire<'_>, args: Vec<String>) -> Self {
+        Self {
             status: wire.status,
             server_msg: wire.server_msg.to_owned(),
             data: wire.data.to_owned(),
-            args: wire.args().map(str::to_owned).collect(),
-        })
+            args,
+        }
     }
 }
 

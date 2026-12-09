@@ -21,6 +21,7 @@ pub enum Attempt<Value, Error> {
     /// The server returned a valid reply that reports a server error.
     ///
     /// The plan decides whether the next eligible server receives the request.
+    /// If later attempts are not sent, the executor returns this reply.
     Rejected(Value),
     /// The attempt did not produce a reply. The plan decides whether the next
     /// eligible server receives the request.
@@ -39,9 +40,9 @@ pub enum Attempt<Value, Error> {
 pub enum FailoverOutcome<Value, Error> {
     /// One attempt returned a final result.
     Accepted(Value),
-    /// The last permitted attempt returned a server error reply.
+    /// An attempt returned a server error reply and any later attempts were not sent.
     Rejected(Value),
-    /// Every permitted attempt failed without a reply.
+    /// An attempt failed and no validated reply remains available.
     Failed(Error),
     /// One attempt stopped the request before the plan was exhausted.
     Aborted(Error),
@@ -60,18 +61,17 @@ pub trait FailoverAttempt: Send {
     /// Runs one attempt. `attempt_index` starts at zero and is for log messages.
     async fn attempt(&mut self, attempt_index: usize) -> Attempt<Self::Value, Self::Error>;
 
-    /// Reports whether another endpoint remains before a validated reply is discarded.
+    /// Reports whether another endpoint might be available for a retry.
     fn can_retry(&self) -> bool {
         true
     }
 
-    /// Releases a value that the executor will not return.
+    /// Releases any upstream resources held by a rejected value before retry.
     ///
-    /// The executor calls this before it retries a [`Attempt::Rejected`] value.
-    /// An implementation that holds an open upstream session must close it here.
-    async fn discard(&mut self, value: Self::Value) {
-        drop(value);
-    }
+    /// The executor can still return the value if no later request is sent.
+    /// An implementation that holds an open upstream session must close it
+    /// without changing the reply.
+    async fn prepare_retry(&mut self, _value: &mut Self::Value) {}
 }
 
 /// Runs `attempt` until the plan stops permitting another server.
@@ -82,25 +82,31 @@ pub async fn run_with_failover<Runner>(
 where
     Runner: FailoverAttempt + ?Sized,
 {
+    let mut last_rejection = None;
     for attempt_index in 0..plan.max_attempts() {
         let completed_attempts = attempt_index + 1;
         match runner.attempt(attempt_index).await {
             Attempt::Accepted(value) => return FailoverOutcome::Accepted(value),
             Attempt::Aborted(error) => return FailoverOutcome::Aborted(error),
-            Attempt::Rejected(value) => {
+            Attempt::Rejected(mut value) => {
                 if plan.retry_after(completed_attempts, AttemptDisposition::ServerError)
                     && runner.can_retry()
                 {
-                    runner.discard(value).await;
+                    runner.prepare_retry(&mut value).await;
+                    last_rejection = Some(value);
                     continue;
                 }
                 return FailoverOutcome::Rejected(value);
             }
             Attempt::Failed { error, disposition } => {
+                if disposition != AttemptDisposition::NotSent {
+                    last_rejection = None;
+                }
                 if plan.retry_after(completed_attempts, disposition) && runner.can_retry() {
                     continue;
                 }
-                return FailoverOutcome::Failed(error);
+                return last_rejection
+                    .map_or(FailoverOutcome::Failed(error), FailoverOutcome::Rejected);
             }
         }
     }
@@ -114,7 +120,7 @@ mod tests {
 
     struct ScriptedRunner {
         scripted: Vec<Attempt<&'static str, &'static str>>,
-        discarded: Vec<&'static str>,
+        prepared: Vec<(usize, &'static str)>,
         attempts: usize,
     }
 
@@ -122,7 +128,7 @@ mod tests {
         fn new(scripted: Vec<Attempt<&'static str, &'static str>>) -> Self {
             Self {
                 scripted,
-                discarded: Vec::new(),
+                prepared: Vec::new(),
                 attempts: 0,
             }
         }
@@ -143,8 +149,8 @@ mod tests {
             self.scripted.remove(0)
         }
 
-        async fn discard(&mut self, value: Self::Value) {
-            self.discarded.push(value);
+        async fn prepare_retry(&mut self, value: &mut Self::Value) {
+            self.prepared.push((self.attempts, value));
         }
     }
 
@@ -153,7 +159,7 @@ mod tests {
         let mut runner = ScriptedRunner::new(vec![Attempt::Rejected("final server ERROR")]);
         let outcome = run_with_failover(FailoverPlan::new(3), &mut runner).await;
         assert!(matches!(outcome, FailoverOutcome::Rejected("final server ERROR")));
-        assert!(runner.discarded.is_empty());
+        assert!(runner.prepared.is_empty());
         assert_eq!(runner.attempts, 1);
     }
 
@@ -168,14 +174,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_attempt_is_discarded_before_the_next_server() {
+    async fn rejected_attempt_is_prepared_for_retry_before_an_alternative_accepts() {
         let mut runner =
             ScriptedRunner::new(vec![Attempt::Rejected("first"), Attempt::Accepted("second")]);
 
         let outcome = run_with_failover(FailoverPlan::new(2), &mut runner).await;
 
         assert!(matches!(outcome, FailoverOutcome::Accepted("second")));
-        assert_eq!(runner.discarded, vec!["first"]);
+        assert_eq!(runner.prepared, vec![(1, "first")]);
+    }
+
+    #[tokio::test]
+    async fn unsent_retries_preserve_the_latest_validated_rejection() {
+        let mut runner = ScriptedRunner::new(vec![
+            Attempt::Rejected("first server ERROR"),
+            Attempt::Rejected("second server ERROR"),
+            Attempt::Failed {
+                error: "never sent",
+                disposition: AttemptDisposition::NotSent,
+            },
+        ]);
+
+        let outcome = run_with_failover(FailoverPlan::new(4), &mut runner).await;
+
+        assert!(matches!(outcome, FailoverOutcome::Rejected("second server ERROR")));
+        assert_eq!(runner.prepared, vec![(1, "first server ERROR"), (2, "second server ERROR")]);
+        assert_eq!(runner.attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn definitive_errors_supersede_saved_rejections() {
+        for (attempt, aborted) in [
+            (Attempt::Aborted("invalid request"), true),
+            (
+                Attempt::Failed {
+                    error: "unknown outcome",
+                    disposition: AttemptDisposition::OutcomeUnknown,
+                },
+                false,
+            ),
+        ] {
+            let mut runner = ScriptedRunner::new(vec![
+                Attempt::Rejected("valid server ERROR"),
+                attempt,
+                Attempt::Accepted("must not execute"),
+            ]);
+
+            let outcome = run_with_failover(FailoverPlan::new(3), &mut runner).await;
+
+            if aborted {
+                assert!(matches!(outcome, FailoverOutcome::Aborted("invalid request")));
+            } else {
+                assert!(matches!(outcome, FailoverOutcome::Failed("unknown outcome")));
+            }
+            assert_eq!(runner.prepared, vec![(1, "valid server ERROR")]);
+            assert_eq!(runner.attempts, 2);
+        }
     }
 
     #[tokio::test]
@@ -185,7 +239,7 @@ mod tests {
         let outcome = run_with_failover(FailoverPlan::new(1), &mut runner).await;
 
         assert!(matches!(outcome, FailoverOutcome::Rejected("only")));
-        assert!(runner.discarded.is_empty());
+        assert!(runner.prepared.is_empty());
     }
 
     #[tokio::test]

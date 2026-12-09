@@ -70,6 +70,7 @@ impl PromptIdleWindow {
         match tokio::time::timeout(self.timeout, turn.next()).await {
             Ok(packet) => packet,
             Err(_) => {
+                turn.end();
                 let correlation =
                     tacacsrs_protocol::header::wire_correlation(downstream_session_id);
                 log::info!(
@@ -219,7 +220,7 @@ where
     Provider: ProxyConversationProvider,
 {
     type Value = (
-        Provider::Conversation,
+        Option<Provider::Conversation>,
         Packet,
         ReplyClassification,
         ExecutionBudget,
@@ -326,7 +327,7 @@ where
             Ok(outcome @ ReplyClassification::TerminalError) => {
                 conversation.note_server_error().await;
                 Attempt::Rejected((
-                    conversation,
+                    Some(conversation),
                     reply,
                     outcome,
                     server_budget,
@@ -339,7 +340,7 @@ where
                     conversation.note_success().await;
                 }
                 Attempt::Accepted((
-                    conversation,
+                    Some(conversation),
                     reply,
                     outcome,
                     server_budget,
@@ -358,14 +359,16 @@ where
         }
     }
 
-    async fn discard(&mut self, value: Self::Value) {
-        let (mut conversation, _reply, _outcome, _budget, server_turn, _sent_at) = value;
-        complete_conversation(
-            &mut conversation,
-            self.initial_turn.deadline(),
-            server_turn.deadline(),
-        )
-        .await;
+    async fn prepare_retry(&mut self, value: &mut Self::Value) {
+        let (conversation, _reply, _outcome, _budget, server_turn, _sent_at) = value;
+        if let Some(mut conversation) = conversation.take() {
+            complete_conversation(
+                &mut conversation,
+                self.initial_turn.deadline(),
+                server_turn.deadline(),
+            )
+            .await;
+        }
     }
 }
 
@@ -534,7 +537,9 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                     }
                 };
 
-            if reply_outcome == ReplyClassification::Challenge {
+            if let Some(conversation) = conversation.as_ref().filter(|_| {
+                reply_outcome == ReplyClassification::Challenge
+            }) {
                 conversation.note_intermediate_reply().await;
             }
             channel
@@ -561,7 +566,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
         .map_err(|elapsed| ProxyConnectionError::Upstream(elapsed.into()))??;
 
     let Some((
-        mut conversation,
+        conversation,
         admission_permit,
         mut state,
         reply_outcome,
@@ -579,12 +584,19 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
     match reply_outcome {
         ReplyClassification::TerminalDecision | ReplyClassification::TerminalError => {
             drop(admission_permit);
-            let cleanup_server = server_budget.start_turn().deadline();
-            complete_conversation(&mut conversation, deadline, cleanup_server).await;
+            if let Some(mut conversation) = conversation {
+                let cleanup_server = server_budget.start_turn().deadline();
+                complete_conversation(&mut conversation, deadline, cleanup_server).await;
+            }
             Ok(())
         }
         ReplyClassification::Challenge => {
             drop(admission_permit);
+            let Some(mut conversation) = conversation else {
+                return Err(ProxyConnectionError::Upstream(anyhow::anyhow!(
+                    "The TACACS+ challenge has no upstream conversation"
+                )));
+            };
             let idle_window =
                 PromptIdleWindow::new(provider.prompt_idle_timeout(&routing), turn_sent_at);
             let result = run_pinned_proxy_session(
