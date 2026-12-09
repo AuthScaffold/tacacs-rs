@@ -30,16 +30,16 @@ flowchart LR
     env["TACACSD_ environment"] --> parser["Environment parser"]
     redis[("CONFIG_DB (Redis DB 4)<br/>TACPLUS_SERVER rows")] -- "snapshot and keyspace notifications" --> datastore["KubeSonicConfigDb"]
     files["Mounted certificate, key, and CA files"] -- "file notifications" --> credentials["MountedCredentials"]
-    parser --> source["KubeSonicSource"]
+    parser --> source["add_kubesonic (SourceBundle)"]
     datastore --> source
     credentials --> source
     source --> agent["tacacsrs-agentd runtime"]
-    registrar["RegistrationComponent (optional)"] -. "loopback row" .-> redis
+    registrar["LoopbackRegistrar (optional)"] -. "loopback row" .-> redis
     clients["IPC and TACACS+ proxy clients"] --> agent
     agent -- "TLS 1.3 with client certificate" --> upstream["Upstream TACACS+ servers"]
 ```
 
-The environment parser validates all `TACACSD_` variables before the async runtime starts. It produces the canonical `tacacsrs:local-services` and `tacacsrs:runtime-policy` values, the source settings, the credential settings, and the process settings. The parser does not read files or connect to Redis. The `KubeSonicSource` component then supplies the read-only ConfigDB datastore, the mounted credential provider, and the local services to the [agent host](../libraries/tacacsrs_agent/README.md#component-host). The agent publishes each complete server list, resolves the credential references in it, and opens upstream connections.
+The environment parser validates all `TACACSD_` variables before the async runtime starts, producing the canonical `tacacsrs:local-services` and `tacacsrs:runtime-policy` values alongside source, credential, and process settings without reading files or connecting to Redis. `tacacsrs_kubesonic::add_kubesonic` then registers the read-only ConfigDB datastore, the mounted credential provider, and the local services as a `SourceBundle` on [`HostApplicationBuilder`](../libraries/tacacsrs_agent/README.md#host-application-builder). The agent publishes each complete server list, resolves its credential references, and opens upstream connections.
 
 ## Starting the daemon
 
@@ -127,7 +127,7 @@ The optional `TACACSD_REVOCATION_` variables set the global `tacacsrs:certificat
 | `TACACSD_REVOCATION_MAX_CRL_BYTES` | Maximum size of one fetched CRL | `16777216` | Canonical range |
 | `TACACSD_REVOCATION_CACHE_DIRECTORY` | Directory for the persistent CRL cache | Absent | Absolute path |
 
-The daemon always selects `RevocationComponent`, as described in [certificate revocation](agent.md#certificate-revocation), so these variables need no other switch. For example, the following settings enable soft-fail checks with one prefetched CRL and a persistent cache:
+The daemon always registers CRL revocation (`revocation::add_crl_revocation`), as described in [certificate revocation](agent.md#certificate-revocation), so these variables need no extra switch. For example, the following settings enable soft-fail checks with one prefetched CRL and a persistent cache:
 
 ```bash
 TACACSD_REVOCATION_ENFORCEMENT=soft-fail
@@ -245,14 +245,12 @@ The provider watches the parent directories of the certificate, the key, and the
 
 A rotated credential applies to new upstream handshakes. Existing sessions follow the normal retirement and drain rules. If a replacement is invalid, the agent keeps permitted known-good material, but it does not extend certificate validity or the credential stale timeout.
 
-## Components
+## Service registrations
 
-The profile calls `tacacsrs_kubesonic::components`, which returns the source components of the profile. The daemon adds them after its host-wide components, the runtime policy, and the certificate verification value. Certificate verification is always required in this profile. No component performs I/O before preparation.
+The KubeSONiC profile calls `tacacsrs_kubesonic::add_kubesonic` on `HostApplicationBuilder::services`, with required certificate verification and canonical runtime policy from the environment. Registration performs no I/O before startup:
 
-`components` returns these components:
-
-1. `KubeSonicSource` ("KubeSONiC source") registers the `kubesonic-configdb` datastore, the observed credential provider, and the local services. It never writes to ConfigDB.
-2. `RegistrationComponent` ("Loopback registration") is present only when `TACACSD_LOOPBACK_REGISTRATION_ENABLED=true`. It adds the loopback registrar as a hosted service, adds the host `application-readiness` check to the `kubesonic-registration-readiness` health group, and adds the `kubesonic-loopback-registration` member to the component health group.
+1. `add_kubesonic` registers a `SourceBundle` containing the `kubesonic-configdb` datastore, the observed mounted credential provider, and the bootstrap local services without writing to ConfigDB.
+2. When `TACACSD_LOOPBACK_REGISTRATION_ENABLED=true`, `add_kubesonic` also registers `LoopbackRegistrar` as a `HostedService`, registers `application-readiness` in the `kubesonic-registration-readiness` health group, and registers `RegistrationStatus` as the `kubesonic-loopback-registration` check in the `component` health group.
 
 ## Health, readiness, and reload
 

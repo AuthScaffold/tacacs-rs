@@ -1,38 +1,34 @@
-//! The SONiC ConfigDB source component.
+//! SONiC ConfigDB source registration for [`ServiceCollection`].
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
-
-use tacacsrs_composition::{Component, Composition};
+use tacacsrs_composition::ServiceCollection;
 use tacacsrs_config::local_services::LocalServicesPatch;
-use tacacsrs_provider::SourceDatastore;
+use tacacsrs_provider::SourceBundle;
 
 use crate::{SonicConfigDb, SonicConnection};
 
-/// Supplies the datastore, credentials, and local services of SONiC ConfigDB.
+/// Configures the datastore, credentials, and bootstrap local services for
+/// SONiC ConfigDB.
 ///
-/// The component does not read ConfigDB. It shares these values:
+/// [`Self::register`] does not read ConfigDB at startup. It registers a
+/// [`SourceBundle`] containing:
 ///
-/// - a [`SourceDatastore`] that reads the forwarder row with each
-///   configuration candidate and gives the local services of that row
+/// - a [`SonicConfigDb`] datastore that reads `TACPLUS_FORWARDER|global`
+///   alongside each configuration candidate
 /// - the SONiC [`CredentialProvider`](tacacsrs_provider::CredentialProvider)
-/// - the bootstrap SONiC [`LocalServices`](tacacsrs_config::tacacsrs::LocalServices),
-///   with the listener patch of the host and without a proxy endpoint
+/// - the bootstrap SONiC [`LocalServices`](tacacsrs_config::tacacsrs::LocalServices)
+///   with the host listener patch and without a proxy endpoint
 ///
-/// The client API and health serve at once. The proxy waits until a
-/// forwarder row gives its endpoint. When the forwarder row changes, the
-/// runtime moves the proxy to the new endpoint.
+/// The client API and health endpoints serve immediately while the proxy
+/// listener waits in `Pending` until a forwarder row supplies its endpoint.
 pub struct SonicSource {
     connection: SonicConnection,
     listener_patch: LocalServicesPatch,
 }
 
 impl SonicSource {
-    /// Stable component name.
-    pub const NAME: &'static str = "SONiC ConfigDB source";
-
-    /// Creates a source for `connection`.
+    /// Creates a source configuration for `connection`.
     #[must_use]
     pub fn new(connection: SonicConnection) -> Self {
         Self {
@@ -41,38 +37,45 @@ impl SonicSource {
         }
     }
 
-    /// Sets the host listener settings that apply to the forwarder row.
+    /// Applies host listener overrides to the SONiC forwarder local services.
     ///
-    /// The source checks the patch at once. If the patch sets a proxy
-    /// endpoint, the datastore rejects a forwarder row with a different
-    /// endpoint. See
+    /// If `patch` sets a proxy endpoint, the datastore rejects any forwarder
+    /// row with a different endpoint. See
     /// [`SonicForwarderSettings::local_services_with`](crate::SonicForwarderSettings::local_services_with).
     ///
     /// # Errors
-    /// Returns an error when the patch disables a local service, sets an
-    /// inline proxy shared secret, the proxy
-    /// endpoint is not a loopback address with a nonzero port, or another
-    /// patch value is invalid.
+    /// Returns an error when `patch` disables a local service, sets an inline
+    /// proxy shared secret, configures a non-loopback or zero-port proxy
+    /// endpoint, or violates local-service bounds.
     pub fn with_listener_patch(mut self, patch: LocalServicesPatch) -> anyhow::Result<Self> {
         crate::mapping::check_listener_patch(&patch)?;
         self.listener_patch = patch;
         Ok(self)
     }
-}
 
-#[async_trait]
-impl Component for SonicSource {
-    fn name(&self) -> &'static str {
-        Self::NAME
+    /// Builds the [`SourceBundle`] without connecting to ConfigDB.
+    ///
+    /// # Errors
+    /// Returns an error when the listener patch cannot produce valid bootstrap
+    /// local services.
+    pub fn into_source_bundle(self) -> anyhow::Result<SourceBundle> {
+        let (local_services, _) = crate::mapping::deferred_local_services(&self.listener_patch)?;
+        let credentials = crate::credentials(&self.connection);
+        let datastore =
+            Arc::new(SonicConfigDb::with_listener_patch(self.connection, self.listener_patch));
+        Ok(SourceBundle {
+            datastore,
+            credentials,
+            local_services,
+        })
     }
 
-    fn register(self: Box<Self>, composition: &mut Composition) -> anyhow::Result<()> {
-        let (local_services, _) = crate::mapping::deferred_local_services(&self.listener_patch)?;
-        composition.shared(Arc::new(crate::credentials(&self.connection)))?;
-        composition.shared(Arc::new(local_services))?;
-        composition.shared(Arc::new(SourceDatastore(Arc::new(SonicConfigDb::with_listener_patch(
-            self.connection,
-            self.listener_patch,
-        )))))
+    /// Registers the SONiC [`SourceBundle`] in `services`.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::into_source_bundle`].
+    pub fn register(self, services: &mut ServiceCollection) -> anyhow::Result<()> {
+        services.add_instance(self.into_source_bundle()?);
+        Ok(())
     }
 }

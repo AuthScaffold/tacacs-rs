@@ -9,7 +9,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::{DegradationReason, RuntimeHealth, RuntimeHealthSnapshot, RuntimeLifecycle};
-use tacacsrs_composition::{Component, Composition, Named};
+use tacacsrs_composition::ServiceCollection;
 use tacacsrs_lifecycle::{HostedService, ShutdownSignal};
 
 /// Selects how strictly the agent requires systemd.
@@ -23,43 +23,14 @@ pub enum SystemdMode {
     Required,
 }
 
-/// Sends readiness, status, and stopping notifications to systemd.
-///
-/// The component reads the process environment in `prepare`. In
-/// [`SystemdMode::Auto`] without `NOTIFY_SOCKET`, it registers nothing.
-pub struct SystemdComponent {
-    mode: SystemdMode,
-    selected: Option<SystemdIntegration>,
-}
-
-impl SystemdComponent {
-    /// Creates the component with the given mode.
-    #[must_use]
-    pub const fn new(mode: SystemdMode) -> Self {
-        Self {
-            mode,
-            selected: None,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Component for SystemdComponent {
-    fn name(&self) -> &'static str {
-        SystemdService::NAME
-    }
-
-    async fn prepare(&mut self) -> anyhow::Result<()> {
-        self.selected = SystemdIntegration::from_environment(self.mode)?;
-        Ok(())
-    }
-
-    fn register(self: Box<Self>, composition: &mut Composition) -> anyhow::Result<()> {
-        let Some(integration) = self.selected else {
-            return Ok(());
-        };
-        composition.hosted_service(SystemdService::builder(integration))
-    }
+/// Registers systemd readiness, status, and stopping notifications in `services`.
+pub fn add_systemd(
+    services: &mut ServiceCollection,
+    integration: SystemdIntegration,
+) -> &mut ServiceCollection {
+    services
+        .add_instance(integration)
+        .add_hosted_service::<SystemdService>()
 }
 
 /// Publishes agent health to systemd until shutdown.
@@ -67,12 +38,11 @@ impl Component for SystemdComponent {
 #[dill::scope(dill::Singleton)]
 #[dill::interface(dyn HostedService)]
 struct SystemdService {
-    #[component(explicit)]
-    integration: SystemdIntegration,
+    integration: Arc<SystemdIntegration>,
     health: Arc<RuntimeHealth>,
 }
 
-impl Named for SystemdService {
+impl SystemdService {
     const NAME: &'static str = "Host integration";
 }
 
@@ -83,7 +53,7 @@ impl HostedService for SystemdService {
     }
 
     async fn run(self: Arc<Self>, shutdown: ShutdownSignal) -> anyhow::Result<()> {
-        self.integration
+        (*self.integration)
             .clone()
             .run(self.health.subscribe(), shutdown)
             .await
@@ -131,9 +101,9 @@ impl SystemdCommand for ProcessSystemdCommand {
 /// without an unrelated health change. Cancellation never waits for a full retry period.
 const SYSTEMD_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
-/// Systemd notification state. Each run starts from a clone of the selected state.
+/// Prepared systemd notification configuration.
 #[derive(Clone)]
-pub(crate) struct SystemdIntegration {
+pub struct SystemdIntegration {
     command: Arc<dyn SystemdCommand>,
     strict: bool,
     ready_sent: bool,
@@ -142,15 +112,15 @@ pub(crate) struct SystemdIntegration {
 }
 
 impl SystemdIntegration {
-    /// Selects systemd integration from the mode and the process environment.
+    /// Selects systemd integration from `mode` and the process environment.
     ///
-    /// Returns `None` for auto mode without a notification socket. Auto mode
-    /// keeps the warn-and-continue helper behavior after it selects systemd.
+    /// Returns `Ok(None)` in [`SystemdMode::Auto`] when `NOTIFY_SOCKET` is
+    /// absent.
     ///
     /// # Errors
-    ///
-    /// When `NOTIFY_SOCKET` or the helper is unavailable, required mode fails.
-    fn from_environment(mode: SystemdMode) -> anyhow::Result<Option<Self>> {
+    /// Returns an error in [`SystemdMode::Required`] when `NOTIFY_SOCKET` or an
+    /// executable `systemd-notify` helper is unavailable.
+    pub fn from_environment(mode: SystemdMode) -> anyhow::Result<Option<Self>> {
         Self::select(
             mode,
             std::env::var_os("NOTIFY_SOCKET").is_some(),

@@ -208,12 +208,6 @@ mod tests {
         }
     }
 
-    impl tacacsrs_lifecycle::HealthMember<tacacsrs_lifecycle::ComponentHealth> for Waiting {
-        fn name(&self) -> &'static str {
-            "waiting"
-        }
-    }
-
     #[tokio::test]
     async fn reply_reports_the_current_snapshot_and_its_probe_results() {
         let health = RuntimeHealthPublisher::new(EnabledServices::CLIENT_API);
@@ -224,10 +218,10 @@ mod tests {
         health.set_degraded(DegradationReason::DatastoreStale, true);
         health.set_degraded(DegradationReason::RetainedAfterClear, true);
         health.set_listener(RuntimeService::ClientApi, ListenerState::Bound);
-        let member: Arc<dyn tacacsrs_lifecycle::HealthMember<tacacsrs_lifecycle::ComponentHealth>> =
-            Arc::new(Waiting);
-        let registry =
-            HealthRegistry::new(vec![tacacsrs_lifecycle::HealthRegistration::new(member)]).unwrap();
+        let registry = HealthRegistry::new(vec![tacacsrs_lifecycle::HealthRegistration::new(
+            "waiting", Waiting,
+        )])
+        .unwrap();
         let details = AgentHealthDetails {
             health: health.clone(),
             registry: Arc::new(registry),

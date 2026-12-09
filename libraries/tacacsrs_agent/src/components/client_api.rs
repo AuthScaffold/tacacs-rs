@@ -28,7 +28,7 @@ use crate::{
 };
 use super::health_details::AgentHealthDetails;
 use crate::host::{ClientApiAccess, ListenerFactory};
-use tacacsrs_composition::{Component, Composition, Named};
+use tacacsrs_composition::ServiceCollection;
 use tacacsrs_ipc::server::{self, HealthStatus, ListenerOptions, ListenerServices};
 use tacacsrs_lifecycle::HealthRegistry;
 use tacacsrs_protocol::operations::{
@@ -37,22 +37,12 @@ use tacacsrs_protocol::operations::{
 };
 use tacacsrs_protocol::failure::ServiceError;
 
-/// Adds the client API IPC listener to the agent runtime.
+/// Registers the client API IPC listener in `services`.
 ///
 /// The listener binds only while the active local services enable the client
 /// API.
-pub struct ClientApiComponent;
-
-impl Component for ClientApiComponent {
-    fn name(&self) -> &'static str {
-        ClientApiListenerFactory::NAME
-    }
-
-    fn register(self: Box<Self>, composition: &mut Composition) -> anyhow::Result<()> {
-        composition.member::<dyn ListenerFactory, ClientApiListenerFactory, _>(
-            <ClientApiListenerFactory as dill::Component>::builder(),
-        )
-    }
+pub fn add_client_api(services: &mut ServiceCollection) -> &mut ServiceCollection {
+    services.add_singleton_as::<dyn ListenerFactory, ClientApiListenerFactory>()
 }
 
 /// Creates the client API IPC listener for the agent service.
@@ -65,7 +55,7 @@ struct ClientApiListenerFactory {
     registry: Arc<HealthRegistry>,
 }
 
-impl Named for ClientApiListenerFactory {
+impl ClientApiListenerFactory {
     const NAME: &'static str = "Client API";
 }
 

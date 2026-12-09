@@ -4,123 +4,104 @@ Reusable building blocks for the central TACACS+ client service for local IPC co
 
 The crate owns configuration supervision, published routing generations, health, admission, shutdown, and the raw TACACS+ proxy. It also owns the component host and the standard host components. Networking owns upstream execution and conservative failover. The protocol crate owns transport-independent operations. The client API component serves the client API with the server transport from [`tacacsrs-ipc`](../tacacsrs_ipc/), which owns the protobuf contract. The runtime modules do not use the IPC bindings. Only the client API component uses them.
 
-## Component host
+## Host application builder
 
-The `host` module builds and runs an agent runtime from selectable components. A host process selects its components and calls `host::run_until`. The host code does not name a concrete source, credential provider, listener, or hosted service. To add a part, add a component. The executable gives settings to the components and selects them. It does not need to supply its own components.
+The `host` module builds and runs an agent application using `HostApplicationBuilder` and `AgentHost`, modeled on `HostApplicationBuilder` and `Microsoft.Extensions.DependencyInjection`. An executable parses its startup controls, configures the active configuration source and runtime policy on `HostApplicationBuilder`, registers listeners, background services, and health checks on `HostApplicationBuilder::services`, and calls `host::run_until`.
 
-### Bootstrap flow
+### Build and startup flow
 
-`host::bootstrap` uses these steps:
+`HostApplicationBuilder::build` runs these steps before any listener socket binds or any background service starts:
 
-1. Each component prepares in order with `prepare_all`. Preparation can do I/O. If shutdown is requested, `run_until` drops the bootstrap future.
-2. `declare` adds the host inputs, roles, and deferred values to a `Composition`. Then each component registers.
-3. `Composition::validate` checks the complete graph before any component is constructed.
-4. `PreparedHost::prepare` reads the inputs and calls `AgentRuntime::prepare`.
-5. The host supplies the deferred values and runs each `StartupCheck` in registration order.
-6. The host constructs the enabled listeners and the hosted services. Then it drops the graph.
+1. Resolve file-backed bootstrap configuration (`DatastoreSourceConfig`, `PolicyInput::File`, `StatisticsFile`, and `SystemdIntegration`) asynchronously. If shutdown is requested during `host::run_until`, the build future is dropped cleanly.
+2. Construct `AgentRuntime` synchronously from the registered `SourceBundle`, resolved runtime policy, certificate verification mode, and optional `UpstreamRevocation`. If `UpstreamWatchdogOptions` is registered, arm the upstream probe; if `StatisticsFile` is registered, protect its canonical path from Unix socket collisions.
+3. Register the runtime singletons (`DiagnosticsHandle`, `RuntimeHealth`, `ClientApiAccess`, `TacacsProxyAccess`, `UpstreamProbe`, `LocalServicesView`, `RuntimePolicyView`, `ApplicationReadiness`, and `ApplicationLifetime`) on `ServiceCollection`.
+4. Call `ServiceCollection::build` to validate missing dependencies, ambiguous single-value dependencies, singleton scopes, and dependency cycles, producing a `ServiceProvider`.
+5. Resolve all `ListenerFactory` and `HostedService` registrations from `ServiceProvider` and verify that every enabled bootstrap service has a listener.
 
-No listener binds and no hosted service starts before bootstrap is complete. `PreparedHost::run_until` then gives the listeners and services to `AgentRuntime::run_until`. The runtime starts them together with the configuration supervisor. It does not wait for the first configuration. The run stops when the stop future completes or a component stops the `ApplicationLifetime`. If the runtime stops without an error, the host returns the first `stop_with_error` error.
+`AgentHost::run_until` then starts the listeners, the `HostedService` instances, and the configuration supervisor together without waiting for the initial configuration snapshot. Execution stops when the stop future completes or when a service calls `ApplicationLifetime::stop` or `ApplicationLifetime::stop_with_error`.
 
 ### Inputs
 
-The components must supply exactly one value of each input type:
+A host registers one `SourceBundle` on `HostApplicationBuilder` (via `with_source_bundle`, `with_datastore_source`, or a provider helper such as `SonicSource::register` or `tacacsrs_kubesonic::add_kubesonic`) and configures `PolicyInput` and `CertificateVerification` on the builder.
 
-| Input | Usual supplier |
-| --- | --- |
-| `SourceDatastore` | The source component |
-| `CredentialProvider` | The source component |
-| `LocalServices` | The source component |
-| `PolicyInput` | The host process |
-| `CertificateVerification` | The host process |
+`UpstreamRevocation` is optional and holds a certificate revocation verifier together with its watch-channel senders. A host registers it with `services.add_instance(UpstreamRevocation::...)`; when absent, the builder defaults to `UpstreamRevocation::without_verifier()`, which refuses new certificate TLS connections whenever revocation enforcement is active. `tacacsrs-agentd` registers the CRL verifier from [`tacacsrs-revocation`](../tacacsrs_revocation/README.md).
 
-A component shares an input with `Composition::shared`. `tacacsrs_composition::Value` shares one value that needs no preparation.
+### Injected runtime singletons and services
 
-`UpstreamRevocation` is an optional input. It holds a certificate revocation verifier and the sender of its `RevocationSettings` watch channel. A host registers it with `composition.shared(Arc::new(UpstreamRevocation::new(verifier, sender)))`. Without this input, the host uses `UpstreamRevocation::without_verifier()`. The agent sends the revocation settings of each accepted configuration change through the channel. A settings change affects only new connections and retires no connection or server. While the active enforcement is not `disabled` and no verifier is present, the agent refuses new certificate TLS connections. `tacacsrs-agentd` supplies the CRL verifier of [`tacacsrs-revocation`](../tacacsrs_revocation/README.md).
+Services registered on `ServiceCollection` use constructor injection (`#[dill::component]` with `#[dill::scope(dill::Singleton)]`) and can inject `Arc<T>` for any registered option or runtime handle:
 
-### Roles
+- `DiagnosticsHandle` reads operational statistics snapshots.
+- `RuntimeHealth` subscribes to or reads runtime health snapshots.
+- `HealthRegistry` runs registered health checks across all groups or within a specific group.
+- `ClientApiAccess` provides the active local services view and `ClientApiHandle`.
+- `TacacsProxyAccess` creates the raw TACACS+ proxy listener.
+- `UpstreamProbe` executes one accounting `WATCHDOG` probe and updates runtime health.
+- `LocalServicesView` and `RuntimePolicyView` observe live local-service and runtime-policy updates.
+- `ApplicationReadiness` implements `HealthCheck` for host readiness.
+- `ApplicationLifetime` requests graceful shutdown via `stop` or `stop_with_error`.
 
-A component adds role members with `Composition::member`. Each member type has a unique `Named::NAME`.
-
-- `dyn StartupCheck` checks the prepared host before any listener binds. A failed check stops startup.
-- `dyn ListenerFactory` creates one runtime listener. A factory can return `None` when it has no listener to supply. The standard listeners always exist and follow the active local services.
-- `dyn HostedService` runs until shutdown. Use `Composition::hosted_service`.
-
-The following component adds a hosted service:
+Background tasks implement `tacacsrs_lifecycle::HostedService` and register with `services.add_hosted_service::<S>()`, while listeners implement `ListenerFactory` and register with `services.add_singleton_as::<dyn ListenerFactory, L>()`:
 
 ```rust,ignore
-struct AuditComponent;
+use std::sync::Arc;
+use dill::component;
+use tacacsrs_agent::DiagnosticsHandle;
+use tacacsrs_composition::ServiceCollection;
+use tacacsrs_lifecycle::{HostedService, ShutdownSignal};
 
-impl Component for AuditComponent {
-    fn name(&self) -> &'static str {
-        AuditService::NAME
-    }
+pub fn add_audit(services: &mut ServiceCollection) -> &mut ServiceCollection {
+    services.add_hosted_service::<AuditService>()
+}
 
-    fn register(self: Box<Self>, composition: &mut Composition) -> anyhow::Result<()> {
-        composition.hosted_service(<AuditService as dill::Component>::builder())
-    }
+#[component]
+#[dill::scope(dill::Singleton)]
+#[dill::interface(dyn HostedService)]
+struct AuditService {
+    diagnostics: Arc<DiagnosticsHandle>,
 }
 ```
 
-`AuditService` can inject the deferred values of the host, for example `Arc<DiagnosticsHandle>`.
+## Standard service registrations
 
-### Deferred values
+The `components` module provides provider-neutral configuration types and `ServiceCollection` registration functions. Provider crates such as [`tacacsrs-sonic`](../tacacsrs_sonic/README.md) and [`tacacsrs-kubesonic`](../tacacsrs_kubesonic/README.md) supply their own registration helpers.
 
-A component can inject these values. The host supplies them after it prepares the runtime:
-
-- `DiagnosticsHandle` reads operational statistics.
-- `RuntimeHealth` reads the runtime health snapshots.
-- `ClientApiAccess` gives the active local services and the request handle.
-- `TacacsProxyAccess` gives the TACACS+ proxy listener.
-- `UpstreamProbe` sends one accounting `WATCHDOG` record and publishes the result to runtime health.
-- `LocalServicesView` gives the active local services. Each change of the local services is visible to each clone.
-- `RuntimePolicyView` gives the accepted runtime policy as validated values. Each applied policy change is visible to each clone.
-- `ApplicationReadiness` is a health check that is healthy when the agent is ready.
-- `ApplicationLifetime` stops the application. `stop` gives a successful exit. `stop_with_error` gives a failed exit with the first recorded error.
-
-A value that injects a deferred value is constructed only after the host supplies it. If an input injects a deferred value, startup fails with an error that names the value. Only `ApplicationLifetime` gives a component the authority to stop the application. A stop request starts the same graceful shutdown as the stop signal of the host. Hosted services observe shutdown only through `ShutdownSignal`.
-
-## Standard components
-
-The `components` module contains the components that do not depend on a source provider. Each constructor takes plain settings values. No component reads the command line or the environment. Provider crates such as [`tacacsrs-sonic`](../tacacsrs_sonic/README.md) and [`tacacsrs-kubesonic`](../tacacsrs_kubesonic/README.md) supply their own source components.
-
-| Component | Function |
+| Item | Function |
 | --- | --- |
-| `DatastoreSourceComponent` | Shares a configuration datastore, an empty credential provider, and the local services. `LocalServicesInput` gives the local services as a fixed value, a YANG file, or a `LocalServicesPatch` on the defaults. Preparation does not read the datastore. The runtime applies the proxy loop and credential policy to each configuration candidate. |
-| `ClientApiComponent` | Serves the local client API over IPC while the active local services enable it. The socket moves when the local services change its path. |
-| `TacacsProxyComponent` | Serves the TACACS+ proxy listener while the active local services enable it. If the source gives the proxy endpoint later, the listener reports `Pending` until the endpoint is known. |
-| `StatisticsComponent` | Writes operational statistics to a JSON file once each second. |
-| `SystemdComponent` | Sends readiness, status, and watchdog notifications to systemd. `SystemdMode::Auto` registers nothing without `NOTIFY_SOCKET`. `SystemdMode::Required` stops startup without it. |
-| `UpstreamWatchdogComponent` | Sends periodic upstream accounting probes. |
-| `InvalidSourceShutdownComponent` | Stops the application when the source configuration cannot become valid. |
+| `DatastoreSourceConfig` / `add_source_bundle` | Resolves bootstrap local services (`LocalServicesInput` from a fixed value, YANG file, or `LocalServicesPatch`) and registers a `SourceBundle` without reading the datastore during build. |
+| `add_client_api` | Registers the local client API listener over IPC, moving sockets when local services change. |
+| `add_tacacs_proxy` | Registers the raw TACACS+ proxy listener, waiting in `Pending` when the proxy endpoint arrives later from the datastore. |
+| `add_statistics` / `StatisticsFile` | Prepares a canonical regular destination file, protects it from listener sockets, and writes operational statistics once per second. |
+| `add_systemd` / `SystemdIntegration` | Sends readiness, status, and stopping notifications to systemd (`SystemdMode::Auto` skips registration without `NOTIFY_SOCKET`; `SystemdMode::Required` fails build without it). |
+| `add_upstream_watchdog` / `UpstreamWatchdogOptions` | Arms upstream readiness gating and runs periodic accounting `WATCHDOG` probes. |
+| `add_invalid_source_shutdown` | Stops the application with an error when an immutable source configuration is rejected. |
 
 ### Upstream watchdog
 
-`UpstreamWatchdogComponent` is an optional component. Its `ArmUpstreamWatchdog` startup check arms the probe before the listeners bind, so readiness waits for the first probe. The hosted service calls `UpstreamProbe` after each new server set and then once in each interval. The probes run in sequence and cannot overlap.
-
-The watchdog acts as an in-process client. Each tick submits one accounting `WATCHDOG` record through `ClientApiHandle`. The watchdog uses accounting admission, deadlines, server selection, and networking recovery. The first valid reply ends the probe and proves connectivity, regardless of its status. If no accounting server is eligible, the probe fails. A failed probe withdraws readiness until a later probe succeeds. A probe failure never stops the service.
+When `UpstreamWatchdogOptions` is registered, `HostApplicationBuilder::build` arms the runtime probe before any listener binds so readiness waits for the first probe result of each server set. The `UpstreamWatchdog` hosted service probes sequentially after each server set publication and on every configured interval, submitting one accounting `WATCHDOG` record through `ClientApiHandle`. Any valid accounting reply proves connectivity; when no accounting server is eligible or all attempts fail, readiness is withdrawn until a subsequent probe succeeds.
 
 ### Invalid source shutdown
 
-`InvalidSourceShutdownComponent` is an optional component. Its hosted service waits for `DegradationReason::SourceConfigurationInvalid`. Then it calls `ApplicationLifetime::stop_with_error`. The host drains the runtime and returns the error. Without this component, the process stays alive and reports that it is not ready.
+`add_invalid_source_shutdown` registers a hosted service that waits for `DegradationReason::SourceConfigurationInvalid` and calls `ApplicationLifetime::stop_with_error`, causing the host to drain and exit with an error. Without this registration, the process remains running in a not-ready state.
 
 ### Host example
 
-The following host runs a source component and two standard components until the process receives a stop signal:
+The following example configures a SONiC source, listeners, systemd integration, and the upstream watchdog on `HostApplicationBuilder`:
 
 ```rust,ignore
-use tacacsrs_agent::components::{SystemdComponent, SystemdMode, UpstreamWatchdogComponent};
-use tacacsrs_agent::PolicyInput;
-use tacacsrs_composition::{Component, Value};
+use tacacsrs_agent::components::SystemdMode;
+use tacacsrs_agent::{ host, HostApplicationBuilder, PolicyInput };
 use tacacsrs_networking::CertificateVerification;
 
-let components: Vec<Box<dyn Component>> = vec![
-    Box::new(Value::new("Runtime policy", PolicyInput::Canonical(policy))),
-    Box::new(Value::new("Certificate verification", CertificateVerification::Required)),
-    Box::new(tacacsrs_sonic::SonicSource::new(connection)),
-    Box::new(SystemdComponent::new(SystemdMode::Auto)),
-    Box::new(UpstreamWatchdogComponent::new(watchdog_interval)?),
-];
-tacacsrs_agent::host::run_until(components, stop_signal()).await?;
+let mut builder = HostApplicationBuilder::new();
+tacacsrs_sonic::SonicSource::new(connection).register(builder.services())?;
+builder
+    .with_policy(PolicyInput::Canonical(policy))
+    .with_certificate_verification(CertificateVerification::Required)
+    .with_systemd(SystemdMode::Auto)
+    .add_client_api()
+    .add_tacacs_proxy()
+    .add_upstream_watchdog(watchdog_interval)?;
+host::run_until(builder, stop_signal()).await?;
 ```
 
 ## Embedding
@@ -713,7 +694,7 @@ This bounds graceful asynchronous waits. Arbitrary non-yielding Rust code or an 
 
 The same typed watch-backed snapshot drives startup, liveness, readiness, datastore freshness, upstream availability, standard gRPC health, host integration, and operator status. It contains only typed flags and counts. Configuration values, server identities, credential references, and raw errors stay outside the shared state.
 
-The client API component also serves this snapshot as detailed health. It adds the `AgentHealth.Details` route from [`proto/tacacsrs_agent_health.proto`](../tacacsrs_ipc/proto/tacacsrs_agent_health.proto) to the client API socket. The reply gives the lifecycle, the probe results, the datastore and listener states, the upstream availability, the watchdog state, the degradation reasons, and the revisions. Each mapping uses an exhaustive match. A new runtime state does not compile until the proto has a value for it. The reply also has a `components` list. The handler fills it from the `HealthRegistry` of the composition. That registry runs every member of every health group, including the `component` group. A component adds a check with `health_member` at registration, and the check then shows in the reply without a change to the handler.
+The client API listener also serves this snapshot as detailed health by adding the `AgentHealth.Details` route from [`proto/tacacsrs_agent_health.proto`](../tacacsrs_ipc/proto/tacacsrs_agent_health.proto) to the client API socket. The reply reports the lifecycle, probe states, datastore and listener states, upstream availability, watchdog state, degradation reasons, and revisions using exhaustive enum mappings. Its `components` list comes from the `HealthRegistry` in `ServiceProvider`, which runs every registered check across all groups so new checks appear automatically without modifying the gRPC handler.
 
 ## Configuration details
 
@@ -727,7 +708,7 @@ The client API component also serves this snapshot as detailed health. It adds t
 
 ### Upstream connection establishment
 
-Startup binds listeners without running a connection warm-up pass across configured TACACS+ servers. Upstream connections open on demand when client requests arrive, or when the optional `UpstreamWatchdogComponent` sends an accounting `WATCHDOG` probe. When `connect-preflight` is `accounting-watchdog`, opening a connection to an accounting-capable server also runs an accounting `WATCHDOG` preflight probe before caching the client.
+Startup binds listeners without running a connection warm-up pass across configured TACACS+ servers. Upstream connections open on demand when client requests arrive, or when the optional upstream watchdog (`add_upstream_watchdog`) sends an accounting `WATCHDOG` probe. When `connect-preflight` is `accounting-watchdog`, opening a connection to an accounting-capable server also runs an accounting `WATCHDOG` preflight probe before caching the client.
 
 Per-server reconnect attempts are serialized inside `UpstreamManager`. When concurrent requests target the same TACACS+ server, they share one in-flight connection attempt instead of opening duplicate TCP or TLS handshakes. If that attempt succeeds, waiting callers reuse the cached client; if it fails, they fail over according to the active failover policy.
 
@@ -751,6 +732,6 @@ The protocol and IPC crates own separate contracts:
 - Generate the Rust gRPC/protobuf bindings at build time in the IPC crate.
 - Keep domain-to-protobuf conversions and their focused tests in the IPC crate.
 
-Core routing and supervision use the protocol crate's domain operations, while `ClientApiComponent` adapts them to the IPC crate's server handler. The checked-in `.proto` defines the local IPC wire contract, and the build step generates Rust transport bindings from that contract.
+Core routing and supervision use the protocol crate's domain operations, while the client API listener (`add_client_api`) adapts them to the IPC crate's server handler. The checked-in `.proto` defines the local IPC wire contract, and the build step generates Rust transport bindings from that contract.
 
 There is no compatibility promise for this IPC protocol today. When the contract changes, the `.proto`, generated transport bindings, and domain-type conversions must change together in the same patch.

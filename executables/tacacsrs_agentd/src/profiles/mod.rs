@@ -1,20 +1,20 @@
 //! Registered application profiles.
 //!
-//! Each profile parses its controls before Tokio starts. Parsing selects the
-//! components of the process and makes no I/O. The host in
-//! `tacacsrs_agent::host` then prepares, registers, and runs the components.
+//! Each profile parses its CLI or environment controls before Tokio starts,
+//! performing no filesystem or network I/O, and configures a
+//! [`HostApplicationBuilder`] for [`tacacsrs_agent::host`].
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tacacsrs_agent::PolicyInput;
-use tacacsrs_composition::{Component, Value};
+use tacacsrs_agent::components::SystemdMode;
+use tacacsrs_agent::{HostApplicationBuilder, PolicyInput};
 use tacacsrs_config::tacacsrs::RuntimePolicy;
 use tacacsrs_networking::CertificateVerification;
 
-use crate::cli::Cli;
-use crate::components::{self, HostInputs};
+use crate::cli::{Cli, HostIntegrationMode};
 use crate::process::ProcessOptions;
+use crate::revocation;
 
 pub(crate) struct Registration {
     pub(crate) selector: &'static str,
@@ -47,45 +47,71 @@ fn select_registered(cli: Cli, registrations: &[Registration]) -> anyhow::Result
     (registration.parse)(cli)
 }
 
-/// The process options and the selected components of one profile.
+/// Host-wide process and optional feature settings.
+pub(crate) struct HostOptions {
+    pub(crate) process: ProcessOptions,
+    pub(crate) statistics_file: Option<PathBuf>,
+    pub(crate) upstream_watchdog_interval: Option<Duration>,
+    pub(crate) protected_inputs: Vec<PathBuf>,
+}
+
+/// Process options and the configured [`HostApplicationBuilder`] of one profile.
 pub(crate) struct SelectedProfile {
     pub(crate) process: ProcessOptions,
-    pub(crate) components: Vec<Box<dyn Component>>,
+    pub(crate) builder: HostApplicationBuilder,
 }
 
 impl SelectedProfile {
-    /// Selects the host-wide components, adds the host inputs, and then adds
-    /// the source components.
+    /// Configures [`HostApplicationBuilder`] with the source registration and
+    /// standard daemon services.
     ///
     /// # Errors
-    /// Returns a selection error.
+    /// Returns a source or option validation error.
     pub(crate) fn new(
-        host: HostInputs,
+        host: HostOptions,
         policy: PolicyInput,
         certificate_verification: CertificateVerification,
-        source: Vec<Box<dyn Component>>,
+        configure_source: impl FnOnce(&mut HostApplicationBuilder) -> anyhow::Result<()>,
     ) -> anyhow::Result<Self> {
-        let mut selected = components::select(&host)?;
-        selected.push(Box::new(Value::new("Runtime policy", policy)));
-        selected.push(Box::new(Value::new("Certificate verification", certificate_verification)));
-        selected.extend(source);
+        let mut builder = HostApplicationBuilder::new();
+        configure_source(&mut builder)?;
+        builder
+            .with_policy(policy)
+            .with_certificate_verification(certificate_verification)
+            .add_client_api()
+            .add_tacacs_proxy()
+            .add_invalid_source_shutdown();
+        match host.process.host_integration {
+            HostIntegrationMode::None => {}
+            HostIntegrationMode::Auto => {
+                builder.with_systemd(SystemdMode::Auto);
+            }
+            HostIntegrationMode::Systemd => {
+                builder.with_systemd(SystemdMode::Required);
+            }
+        }
+        revocation::add_crl_revocation(builder.services());
+        if let Some(path) = host.statistics_file {
+            builder.add_statistics_file(path, host.protected_inputs);
+        }
+        if let Some(interval) = host.upstream_watchdog_interval {
+            builder.add_upstream_watchdog(interval)?;
+        }
         Ok(Self {
             process: host.process,
-            components: selected,
+            builder,
         })
     }
 
-    /// Selects the components of a profile that the command line configures.
-    ///
-    /// `source` returns the source components.
+    /// Configures a CLI-driven profile using `configure_source`.
     ///
     /// # Errors
-    /// Returns a source or selection error.
+    /// Returns a source or option validation error.
     pub(crate) fn from_cli(
         cli: Cli,
-        source: impl FnOnce(&Cli) -> anyhow::Result<Vec<Box<dyn Component>>>,
+        configure_source: impl FnOnce(&Cli, &mut HostApplicationBuilder) -> anyhow::Result<()>,
     ) -> anyhow::Result<Self> {
-        let host = HostInputs {
+        let host = HostOptions {
             process: ProcessOptions::from_cli(&cli),
             statistics_file: cli.statistics_file.clone(),
             upstream_watchdog_interval: cli
@@ -102,8 +128,7 @@ impl SelectedProfile {
         } else {
             CertificateVerification::Required
         };
-        let source = source(&cli)?;
-        Self::new(host, policy, certificate_verification, source)
+        Self::new(host, policy, certificate_verification, |builder| configure_source(&cli, builder))
     }
 }
 
@@ -137,18 +162,18 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
 
+    use tacacsrs_agent::components::{DatastoreSourceConfig, LocalServicesInput};
     use tacacsrs_config::source::ConfigDatastore;
-    use tacacsrs_config::tacacsrs::LocalServices;
-    use tacacsrs_config::{
-        TacacsPlus, TacacsPlusBuilder, TacacsPlusServerBuilder, TacacsPlusServerType,
-    };
     use tacacsrs_config::source::{
         ChangeNotificationMode, ConfigChange, ConfigChangeEvent, ConfigDelta, ConfigObservation,
         SourceBehavior,
     };
+    use tacacsrs_config::tacacsrs::LocalServices;
+    use tacacsrs_config::{
+        TacacsPlus, TacacsPlusBuilder, TacacsPlusServerBuilder, TacacsPlusServerType,
+    };
 
     use super::*;
-    use tacacsrs_agent::components::{DatastoreSourceComponent, LocalServicesInput};
 
     struct NotificationSource;
 
@@ -221,9 +246,8 @@ mod tests {
     #[tokio::test]
     async fn added_registration_drives_background_notifications_through_shared_startup() {
         fn parse(cli: Cli) -> anyhow::Result<SelectedProfile> {
-            SelectedProfile::from_cli(cli, |_| {
-                Ok(vec![Box::new(DatastoreSourceComponent::new(
-                    "Notification fixture",
+            SelectedProfile::from_cli(cli, |_, builder| {
+                builder.with_datastore_source(DatastoreSourceConfig::new(
                     Arc::new(NotificationSource),
                     LocalServicesInput::Fixed(LocalServices {
                         client_api_enabled: false,
@@ -231,7 +255,8 @@ mod tests {
                         tacacs_proxy_endpoint: Some("127.0.0.1:0".to_owned()),
                         ..LocalServices::default()
                     }),
-                ))])
+                ));
+                Ok(())
             })
         }
         let registration = Registration {
@@ -249,9 +274,7 @@ mod tests {
         .unwrap();
         let profile =
             select_registered(Cli::from_arg_matches(&matches).unwrap(), &[registration]).unwrap();
-        let host = tacacsrs_agent::host::bootstrap(profile.components)
-            .await
-            .unwrap();
+        let host = profile.builder.build().await.unwrap();
         let service = host.runtime().service().clone();
         let cancellation = CancellationToken::new();
         let stop = cancellation.clone();
@@ -320,39 +343,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_drops_pending_profile_preparation_before_listener_binding() {
+    async fn cancellation_drops_pending_profile_build_before_listener_binding() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         struct Preparation(Arc<AtomicBool>);
         impl Drop for Preparation {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Release);
-            }
-        }
-
-        struct PendingSource {
-            _owner: Preparation,
-            entered: Option<tokio::sync::oneshot::Sender<()>>,
-        }
-
-        #[async_trait]
-        impl Component for PendingSource {
-            fn name(&self) -> &'static str {
-                "Pending source"
-            }
-
-            async fn prepare(&mut self) -> anyhow::Result<()> {
-                if let Some(entered) = self.entered.take() {
-                    entered.send(()).unwrap();
-                }
-                std::future::pending().await
-            }
-
-            fn register(
-                self: Box<Self>,
-                _composition: &mut tacacsrs_composition::Composition,
-            ) -> anyhow::Result<()> {
-                unreachable!("Preparation never completes")
             }
         }
 
@@ -376,16 +373,18 @@ mod tests {
         let dropped = Arc::new(AtomicBool::new(false));
         let owner = Preparation(dropped.clone());
         let (entered, started) = tokio::sync::oneshot::channel();
-        let profile = SelectedProfile::from_cli(cli, |_| {
-            Ok(vec![Box::new(PendingSource {
-                _owner: owner,
-                entered: Some(entered),
-            })])
+        let profile = SelectedProfile::from_cli(cli, move |_, builder| {
+            builder.with_source_loader(async move {
+                let _owner = owner;
+                entered.send(()).unwrap();
+                std::future::pending().await
+            });
+            Ok(())
         })
         .unwrap();
         let cancellation = CancellationToken::new();
         let stop = cancellation.clone();
-        let task = tokio::spawn(tacacsrs_agent::host::run_until(profile.components, async move {
+        let task = tokio::spawn(tacacsrs_agent::host::run_until(profile.builder, async move {
             stop.cancelled().await;
             Ok(())
         }));
