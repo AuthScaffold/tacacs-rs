@@ -9,7 +9,7 @@ use tacacsrs_protocol::exchange::authorization::AuthorizationExchange;
 
 use super::UpstreamBridge;
 use super::routed::RoutedOperation;
-use crate::upstream::{OperationKind, UpstreamConnection, UpstreamRequestError};
+use crate::upstream::{OperationKind, UpstreamAttempt, UpstreamRequestError};
 
 struct AuthorizationRoute;
 
@@ -22,14 +22,14 @@ impl RoutedOperation for AuthorizationRoute {
     const NAME: &'static str = "authorization";
     const DISPLAY_NAME: &'static str = "Authorization";
     const OPERATION: OperationKind = OperationKind::Authorization;
-    async fn send<Connection: UpstreamConnection + ?Sized>(
-        connection: &Connection,
+    async fn send<Attempt: UpstreamAttempt + ?Sized>(
+        attempt: &Attempt,
         exchange: &Self::Exchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<Self::Response, UpstreamRequestError> {
-        let reply = connection.send_authorization(exchange, deadline).await?;
-        AuthorizationOperationResponse::from_reply(connection.server_address(), reply)
-            .map_err(UpstreamRequestError::protocol_error)
+        let reply = attempt.send_authorization(exchange, deadline).await?;
+        AuthorizationOperationResponse::from_reply(attempt.server_address(), reply)
+            .map_err(UpstreamRequestError::invalid_reply)
     }
 
     fn is_server_error(response: &Self::Response) -> bool {
@@ -45,7 +45,7 @@ impl RoutedOperation for AuthorizationRoute {
 
 impl<Connector: tacacsrs_networking::routed::EndpointConnector> UpstreamBridge<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     /// Runs one IPC authorization request against the selected TACACS+ server.
     ///

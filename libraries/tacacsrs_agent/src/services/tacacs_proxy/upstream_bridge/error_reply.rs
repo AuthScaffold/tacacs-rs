@@ -13,6 +13,11 @@ use tacacsrs_protocol::body::TacacsBodyTrait;
 
 /// Builds a local `ERROR` reply to the request that `request` describes.
 pub(super) fn local_error_reply(request: &Header, message: &str) -> anyhow::Result<Packet> {
+    let sequence = request
+        .seq_no
+        .checked_add(1)
+        .filter(|sequence| sequence.is_multiple_of(2))
+        .ok_or_else(|| anyhow::anyhow!("No valid TACACS+ error reply sequence for this request"))?;
     let body = match request.tacacs_type {
         TacacsType::TacPlusAuthentication => AuthenticationReply {
             status: TacacsAuthenticationStatus::TacPlusAuthenStatusError,
@@ -35,10 +40,6 @@ pub(super) fn local_error_reply(request: &Header, message: &str) -> anyhow::Resu
         }
         .to_bytes()?,
     };
-    let sequence = request
-        .seq_no
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("TACACS+ error reply sequence exceeds 255"))?;
     let length = u32::try_from(body.len())?;
     Packet::new(
         Header {
@@ -52,4 +53,36 @@ pub(super) fn local_error_reply(request: &Header, message: &str) -> anyhow::Resu
         },
         body,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use tacacsrs_protocol::enumerations::{TacacsMajorVersion, TacacsMinorVersion};
+    use tacacsrs_protocol::packet::PacketTrait;
+
+    use super::*;
+
+    #[test]
+    fn local_error_requires_an_available_server_sequence() {
+        let mut request = Header {
+            major_version: TacacsMajorVersion::TacacsPlusMajor1,
+            minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+            tacacs_type: TacacsType::TacPlusAccounting,
+            seq_no: 253,
+            flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+            session_id: 17,
+            length: 0,
+        };
+        assert_eq!(
+            local_error_reply(&request, "Invalid request")
+                .unwrap()
+                .header()
+                .seq_no,
+            254
+        );
+        for sequence in [0, 2, 254, 255] {
+            request.seq_no = sequence;
+            assert!(local_error_reply(&request, "Invalid request").is_err());
+        }
+    }
 }

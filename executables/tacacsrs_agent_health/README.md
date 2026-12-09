@@ -57,6 +57,28 @@ JSON output is the RFC 7951 operational subtree under
 The `tacacsrs:diagnostics` augmentation describes new observations. Counter64 and
 uint64 values use decimal JSON strings to preserve their full range.
 
+### Understanding connection and recovery policy
+
+The `connection-policy` section explains whether a cold connection attempt is eligible, why it is blocked, and how long the effective delay remains. `connection-backoff` follows an actual connection failure; `refresh-cooldown` limits replacement after aggregate operation failure; `endpoint-retired` means that owner no longer accepts new work. These are policy facts. A countdown reaching zero does not schedule a reconnect: a later request or recovery trial must initiate it.
+
+```text
+Connection policy (eligibility, not a scheduled reconnect):
+  Client generation: 9
+  Cache state: absent
+  Cold reconnect allowed: false
+  Cold reconnect blocked by: connection-backoff
+  Reconnect eligible in (ms): 18000
+  Last retirement reason: transport-failure
+```
+
+`cache-state` describes the cached client owner as `absent`, `preferred`, `bound`, `warm-idle`, or `draining`. The owner can exist before a transport opens, so use the established-connection gauges and connection rows for actual TCP/TLS state. Captured binding counts include draining generations of the same endpoint. `idle-evict-in-milliseconds` appears only while unused retention is armed. The last-retirement fields identify the generation, cause, and age of retirement initiation; they do not claim that socket closure has completed.
+
+Each operation's routing row reports eligibility, preference, circuit revision, whether scheduled or last-resort recovery holds a trial, and the remaining scheduled recovery delay. A due recovery countdown does not bypass an active trial or endpoint-wide cold backoff. Fresh failure evidence identifies `server-error` or `server-timeout`, its age, and its remaining validity. Unobserved or expired evidence is omitted. A completed non-`ERROR` result clears aggregate failure evidence; `last-completed-operation` and its result age explain that reset, including successful accounting while authentication and authorization return `ERROR`.
+
+All relative durations use the monotonic clock and round up to milliseconds. Zero means eligible or due now. An absent value means that observation or timer does not apply or has not been observed; absence is never represented as a made-up zero. `observed-at` is the wall-clock sample time. Client generation, shared transport epoch, circuit revision, runtime generation, and counter epoch identify different lifetimes; their values are local to the running process.
+
+Reading these fields does not start a connection, acquire a recovery trial, renew backoff, postpone idle eviction, or change readiness/liveness. JSON returns the same fields under `tacacsrs:diagnostics`. Text output shows `Connection policy: unavailable` when the queried agent does not supply the optional policy snapshot.
+
 ### Measurement Semantics
 
 - Connection opens count attempts. Successful connections have a separate
@@ -68,8 +90,10 @@ uint64 values use decimal JSON strings to preserve their full range.
     not the difference between sent and received packet totals.
 - AAA counters count per-server attempts and validated terminal responses.
     Authentication challenges are not terminal responses. Denials do not become
-    transport failures or trigger a different retry policy. Consecutive failure
-    counts use local completion order and reset on a successful terminal reply.
+    transport failures or trigger a different retry policy. `invalid-replies`
+    counts replies that failed message validation; the agent never resends
+    those requests. Consecutive failure counts include invalid replies, use
+    local completion order, and reset on a successful terminal reply.
 - Active connections have separate IDs and negotiated TLS metadata. At most
     32 active detail rows are retained per server; `connections-omitted` reports
     additional active transports. Aggregate connection gauges remain complete.
@@ -92,10 +116,7 @@ uint64 values use decimal JSON strings to preserve their full range.
     of the prepared DER leaf client certificate. The JSON leaf is absent for
     TCP, TLS-PSK, and TLS without a client certificate, and text output shows
     `unknown` when the leaf is absent.
-- Runtime generation identifies the captured server set. Counter epoch and
-    discontinuity time identify counter lifetime. Unchanged endpoints retain their
-    counters across reloads; replacements begin new epochs. Each server's sample
-    is coherent, but servers are not sampled in one global atomic transaction.
+- Runtime generation identifies the captured server set. Counter epoch and discontinuity time identify counter lifetime. Unchanged endpoints retain counters across reloads; replacements begin new epochs. Counters come from one native counter snapshot. Routing and connection policy have their own generation-scoped observation time; the report is not one global atomic transaction.
 
 ### Limits And Unsupported Observations
 
@@ -104,7 +125,7 @@ Oversized results fail explicitly; use the server filter. Metadata limits apply
 before copying, and byte limits apply during serialization. Public provider
 errors use fixed messages rather than arbitrary exception text.
 
-Per-server connection diagnostics have no idle-disconnect policy or per-connection watchdog timer, so those capabilities and packet counters since an idle or watchdog timer event are listed as unsupported. Daemon-level periodic upstream watchdog probes (`--upstream-watchdog-interval-seconds`) appear in `tacacsrs-agent-health details` instead, while optional per-connection accounting-watchdog preflights report attempt, success, failure, and since-reset counters in `statistics` without diagnostics enabling them. FIPS mode is not inferred from cipher names and is reported as unknown. Missing observations never appear as invented zero counters, and cleartext connections explicitly report `tls-enabled: false`.
+The unsupported `idle-timeout` token refers to unmeasured peer-controlled transport idle disconnects. Locally configured unused-cache retention is measured under `connection-policy`. Per-connection watchdog timers and packet counters since peer idle or watchdog timer events remain unsupported. Daemon-level periodic upstream watchdog probes (`--upstream-watchdog-interval-seconds`) appear in `tacacsrs-agent-health details`, while optional accounting-watchdog preflights report attempt, success, failure, and since-reset counters in `statistics` without diagnostics enabling them. FIPS mode is not inferred from cipher names and is reported as unknown. Missing observations never appear as invented zero counters, and cleartext connections explicitly report `tls-enabled: false`.
 
 This report contains no passwords, shared secrets, PSK identities or values,
 private keys, commands, or packet payloads. Server names and addresses are
@@ -119,13 +140,15 @@ operator metadata. Text output escapes control characters in returned strings.
 | Packets sent and received | Complete codec I/O, not byte counts |
 | Expected replies | Request-lifetime guards, including queued requests |
 | Alive / connected / on hold | Explicit transport state and operation-specific routing circuit state |
+| Preference, recovery trials, reconnect backoff, and aggregate failure evidence | Read-only generation-scoped networking policy snapshots |
+| Local warm-cache retention and retirement cause | Owned cache deadlines and recorded generation retirement initiation |
 | Single-connect, family, last attempt | Configured policy, first reply, observed peer address, setup timestamp |
-| Authentication/authorization failure streaks | Validated terminal replies in local completion order |
+| Authentication/authorization failure streaks and invalid replies | Validated terminal replies and rejected invalid replies in local completion order |
 | TLS version, cipher, client certificate SHA-256, and successful handshakes | Prepared DER client certificate digest and native established streams before transport erasure |
 | TLS errors, revoked certificates and untrusted issuers | Structured native verification results and error codes |
 | Reset reasons and packets since reset | First observed connection close cause and endpoint event counters |
 | Accounting-watchdog preflights | Existing configured preflight attempts, successes, failures, and since-reset count |
-| Idle policy, per-connection watchdog timer, and FIPS mode | Explicitly unsupported or unknown in `statistics`; daemon-level periodic probes appear in `details`, and diagnostics create no traffic |
+| Peer idle-disconnect policy, per-connection watchdog timer, and FIPS mode | Explicitly unsupported or unknown in `statistics`; daemon-level periodic probes appear in `details`, and diagnostics create no traffic |
 
 The corresponding invariants are tested in networking statistics, managed
 transport and native certificate fixtures, agent snapshot tests, IPC bounds

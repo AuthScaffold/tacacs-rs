@@ -170,20 +170,25 @@ Each canonical runtime policy leaf maps to a `TACACSD_POLICY_` variable. To form
 | `TACACSD_POLICY_CREDENTIAL_STALE_TIMEOUT_SECONDS` | `300` |
 | `TACACSD_POLICY_CREDENTIAL_REFRESH_INTERVAL_SECONDS` | `60` |
 | `TACACSD_POLICY_FAILOVER_RECOVERY_INTERVAL_SECONDS` | `30` |
+| `TACACSD_POLICY_UPSTREAM_CONNECTION_IDLE_TIMEOUT_SECONDS` | `60` |
 | `TACACSD_POLICY_MAX_UPSTREAM_PACKETS_PER_SECOND` | `512` |
 | `TACACSD_POLICY_MAX_PACKET_BODY_LENGTH` | `65536` |
 | `TACACSD_POLICY_MAX_PROXY_SESSIONS_PER_CONNECTION` | `64` |
 | `TACACSD_POLICY_PROXY_FRAME_READ_TIMEOUT_SECONDS` | `15` |
-| `TACACSD_POLICY_CLIENT_API_FAILOVER_STRATEGY` | `deferred-failover` |
-| `TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY` | `deferred-failover` |
+| `TACACSD_POLICY_CLIENT_API_FAILOVER_STRATEGY` | `ordered-safe-retry` |
+| `TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY` | `ordered-safe-retry` |
 | `TACACSD_POLICY_CONNECT_PREFLIGHT` | `disabled` |
 | `TACACSD_POLICY_CANDIDATE_PREPARATION_TIMEOUT_SECONDS` | `30` |
 | `TACACSD_POLICY_CANDIDATE_PREPARATION_MAX_RESOLUTION_REQUESTS` | `256` |
 | `TACACSD_POLICY_CANDIDATE_PREPARATION_MAX_RETAINED_MATERIAL_BYTES` | `67108864` |
 
-The failover strategies accept `deferred-failover` or `ordered-safe-retry`. With lazy upstream connections, a failed TLS handshake while opening a proxy session can use the only attempt under deferred failover. A later request can select the next server. Ordered safe retry can try another server for the same first packet after that pre-transmission failure, within the request budget. Both strategies require mutual TLS for every KubeSONiC upstream.
+Both services default to `ordered-safe-retry`, which permits another eligible upstream for the same request after a validated `ERROR` or a failure before transmission. Completed execution on an alternative establishes that server as preferred for the operation. An all-error request returns an error without changing preference, allowing the downstream client to apply its own local fallback policy. The explicit `deferred-failover` option permits one attempt; an `ERROR` alone does not promote an alternative. Both strategies require mutual TLS for every KubeSONiC upstream.
 
-For a raw proxy deployment that needs same-request failover across its ordered upstreams, set `TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY=ordered-safe-retry` in the daemon's environment. This setting applies to the raw proxy. It does not change the Client API strategy or allow replay after uncertain delivery, such as a connection closing before the proxy receives an accounting reply.
+Safe retry does not permit replay after uncertain delivery, such as a connection closing before an accounting reply, or after an authentication challenge. A normal denial ends retries. An unexpected shared transport failure moves affected operations to alternatives, while clean idle closure reconnects on demand. Earlier servers receive real recovery trials after `TACACSD_POLICY_FAILOVER_RECOVERY_INTERVAL_SECONDS`.
+
+The same recovery interval bounds aggregate failure evidence and reconnect backoff. A shared connection retires after recent errors or genuine server timeouts across every supported operation type, with at least two types and no intervening completed result. Successful accounting therefore keeps a connection reusable when AuthN and AuthZ return `ERROR` for a local account. Optional watchdog rejections do not count. A later request can make one immediate replacement trial if no healthy alternative remains; subsequent replacements and failed connection attempts observe shared backoff. Last resort can reuse a warm connection but cannot bypass that cold reconnect backoff. See [aggregate failure and last-resort connections](agent.md#aggregate-operation-failure).
+
+`TACACSD_POLICY_UPSTREAM_CONNECTION_IDLE_TIMEOUT_SECONDS` keeps reusable upstream connections warm for 60 seconds after they have no active bindings and no operation prefers their server. Zero evicts unused connections immediately. Reuse starts a fresh idle period after the connection becomes unused again. Preferred connections remain cached. This setting requires upstream single-connect negotiation for socket reuse; dedicated sessions still close their own sockets.
 
 Connect preflight accepts `disabled` or `accounting-watchdog`. The `TACACSD_POLICY_AUTHENTICATION_`, `TACACSD_POLICY_AUTHORIZATION_`, and `TACACSD_POLICY_ACCOUNTING_` families accept these suffixes (`PROMPT_IDLE_TIMEOUT_SECONDS` applies to authentication only):
 

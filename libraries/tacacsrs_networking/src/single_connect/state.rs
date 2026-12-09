@@ -1,5 +1,7 @@
 //! Single-connection capability state.
 
+use crate::TransportOrigin;
+
 /// State of single-connection mode negotiation with the server.
 ///
 /// The `TAC_PLUS_SINGLE_CONNECT_FLAG` in a response indicates whether the
@@ -26,14 +28,24 @@ pub(crate) enum SingleConnectionState {
 }
 
 pub(crate) struct NegotiationState {
-    inner: std::sync::Mutex<(SingleConnectionState, u64)>,
+    inner: std::sync::Mutex<Capability>,
     settled: tokio::sync::Notify,
+}
+
+struct Capability {
+    state: SingleConnectionState,
+    id: u64,
+    origin: Option<TransportOrigin>,
 }
 
 impl NegotiationState {
     pub(crate) fn new(state: SingleConnectionState) -> Self {
         Self {
-            inner: std::sync::Mutex::new((state, 0)),
+            inner: std::sync::Mutex::new(Capability {
+                state,
+                id: 0,
+                origin: None,
+            }),
             settled: tokio::sync::Notify::new(),
         }
     }
@@ -42,23 +54,32 @@ impl NegotiationState {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0
+            .state
     }
 
-    pub(crate) fn begin(&self) -> Option<u64> {
+    pub(crate) fn active_negotiation(&self) -> Option<(u64, TransportOrigin)> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some((state.id, state.origin.clone()?))
+    }
+
+    pub(crate) fn begin(&self, origin: TransportOrigin) -> Option<u64> {
         let mut state = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(
-            state.0,
+            state.state,
             SingleConnectionState::Negotiating | SingleConnectionState::NotSupported
         ) {
             return None;
         }
-        state.1 = state.1.wrapping_add(1);
-        state.0 = SingleConnectionState::Negotiating;
-        Some(state.1)
+        state.id = state.id.wrapping_add(1);
+        state.state = SingleConnectionState::Negotiating;
+        state.origin = Some(origin);
+        Some(state.id)
     }
 
     pub(crate) fn update(&self, value: SingleConnectionState) {
@@ -67,8 +88,9 @@ impl NegotiationState {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.1 = state.1.wrapping_add(1);
-            state.0 = value;
+            state.id = state.id.wrapping_add(1);
+            state.state = value;
+            state.origin = None;
             value != SingleConnectionState::Negotiating
         };
         if notify {
@@ -82,8 +104,9 @@ impl NegotiationState {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.1 == epoch && state.0 == SingleConnectionState::Negotiating {
-                state.0 = SingleConnectionState::Initial;
+            if state.id == epoch && state.state == SingleConnectionState::Negotiating {
+                state.state = SingleConnectionState::Initial;
+                state.origin = None;
                 true
             } else {
                 false
@@ -100,13 +123,14 @@ impl NegotiationState {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.1 == epoch && state.0 == SingleConnectionState::Negotiating {
+            if state.id == epoch && state.state == SingleConnectionState::Negotiating {
                 publish();
-                state.0 = if supported {
+                state.state = if supported {
                     SingleConnectionState::Supported
                 } else {
                     SingleConnectionState::NotSupported
                 };
+                state.origin = None;
                 true
             } else {
                 false
@@ -121,8 +145,9 @@ impl NegotiationState {
         self.settled.notify_waiters();
     }
 
-    pub(crate) async fn wait_while_negotiating(
+    pub(crate) async fn wait_for_negotiation(
         &self,
+        id: u64,
         is_open: impl Fn() -> anyhow::Result<()>,
         deadline: Option<crate::RequestDeadline>,
     ) -> anyhow::Result<()> {
@@ -131,7 +156,14 @@ impl NegotiationState {
             tokio::pin!(notified);
             notified.as_mut().enable();
             is_open()?;
-            if self.snapshot() != SingleConnectionState::Negotiating {
+            let is_current = {
+                let state = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.id == id && state.state == SingleConnectionState::Negotiating
+            };
+            if !is_current {
                 return Ok(());
             }
             match deadline {
@@ -150,10 +182,10 @@ mod tests {
     fn abandoned_or_stale_probes_cannot_overwrite_newer_results() {
         for supported in [false, true] {
             let state = NegotiationState::new(SingleConnectionState::Initial);
-            let previous_epoch = state.begin().unwrap();
+            let previous_epoch = state.begin(TransportOrigin::fixed(None)).unwrap();
             state.abandon(previous_epoch);
             assert_eq!(state.snapshot(), SingleConnectionState::Initial);
-            let current = state.begin().unwrap();
+            let current = state.begin(TransportOrigin::fixed(None)).unwrap();
             state.abandon(previous_epoch);
             state.settle(previous_epoch, true, || panic!("stale probes must not publish"));
             assert_eq!(state.snapshot(), SingleConnectionState::Negotiating);

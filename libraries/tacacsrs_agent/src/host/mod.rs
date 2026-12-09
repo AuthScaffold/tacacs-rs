@@ -160,6 +160,27 @@ impl PreparedHost {
     /// without an error, returns the first error of
     /// [`ApplicationLifetime::stop_with_error`].
     pub async fn run_until(self, stop: impl Future<Output = ()> + Send) -> anyhow::Result<()> {
+        self.run_until_with_shutdown(stop, |_| async {}).await
+    }
+
+    /// Runs the agent and invokes `on_shutdown` within the captured shutdown deadline.
+    ///
+    /// The callback runs after listeners and hosted services stop. Its future is
+    /// dropped when the overall shutdown deadline expires.
+    ///
+    /// # Errors
+    /// Returns the error of [`AgentRuntime::run_until_with_shutdown`]. If the
+    /// runtime stops without an error, returns the first error of
+    /// [`ApplicationLifetime::stop_with_error`].
+    pub async fn run_until_with_shutdown<OnShutdown, Shutdown>(
+        self,
+        stop: impl Future<Output = ()> + Send,
+        on_shutdown: OnShutdown,
+    ) -> anyhow::Result<()>
+    where
+        OnShutdown: FnOnce(tokio::time::Instant) -> Shutdown + Send,
+        Shutdown: Future<Output = ()> + Send,
+    {
         let stopping = self.lifetime.stopping();
         let stop = async move {
             tokio::select! {
@@ -168,7 +189,7 @@ impl PreparedHost {
             }
         };
         self.runtime
-            .run_until(stop, self.listeners, self.services)
+            .run_until_with_shutdown(stop, self.listeners, self.services, on_shutdown)
             .await?;
         self.lifetime.take_error().map_or(Ok(()), Err)
     }
@@ -248,6 +269,26 @@ pub async fn run_until(
     components: Vec<Box<dyn Component>>,
     stop: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
+    run_until_with_shutdown(components, stop, |_| async {}).await
+}
+
+/// Bootstraps the components and runs the agent until `stop` completes, then
+/// invokes `on_shutdown` within the daemon's captured shutdown deadline.
+///
+/// If `stop` completes during bootstrap, the callback is not invoked because
+/// runtime shutdown has not started.
+///
+/// # Errors
+/// Returns the error of `stop`, bootstrap, or the agent runtime.
+pub async fn run_until_with_shutdown<OnShutdown, Shutdown>(
+    components: Vec<Box<dyn Component>>,
+    stop: impl Future<Output = anyhow::Result<()>>,
+    on_shutdown: OnShutdown,
+) -> anyhow::Result<()>
+where
+    OnShutdown: FnOnce(tokio::time::Instant) -> Shutdown + Send,
+    Shutdown: Future<Output = ()> + Send,
+{
     let cancellation = CancellationToken::new();
     let _cancel_on_drop = cancellation.clone().drop_guard();
     let application = async {
@@ -256,7 +297,8 @@ pub async fn run_until(
             () = cancellation.cancelled() => return Ok(()),
             prepared = bootstrap(components) => prepared?,
         };
-        host.run_until(cancellation.cancelled()).await
+        host.run_until_with_shutdown(cancellation.cancelled(), on_shutdown)
+            .await
     };
     tokio::pin!(application);
     tokio::select! {

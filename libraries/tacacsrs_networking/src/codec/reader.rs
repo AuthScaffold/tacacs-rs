@@ -272,6 +272,8 @@ impl PacketReader {
 
         if let Some(counters) = &self.counters {
             counters.record(crate::statistics::CounterEvent::MessageReceived);
+            // This wire counter uses framing and status, not caller-specific
+            // text rules. Typed callers may still reject an opaque ERROR body.
             if crate::statistics::reply_classification(&packet)
                 .is_some_and(tacacsrs_protocol::proxy_session::ReplyClassification::is_error)
             {
@@ -327,6 +329,35 @@ mod tests {
             assert!(!output.contains(&format!("{sentinel:?}")), "Debug exposed key bytes");
             assert!(!output.contains(&format!("{sentinel:#?}")), "Debug exposed key bytes");
         }
+    }
+
+    #[tokio::test]
+    async fn wire_error_counter_accepts_opaque_contents_but_requires_complete_framing() {
+        let counters = crate::ServerCounters::default();
+        let reader = PacketReader::new(None).with_counters(Some(counters.clone()));
+        for body in [
+            vec![7, 0, 0, 1, 0, 1, b'\r', 0xff],
+            vec![7, 0, 0, 1, 0, 1, b'\r'],
+            vec![7, 0, 0, 1, 0, 1, b'\r', 0xff, 0],
+        ] {
+            let mut header = create_test_header(
+                1,
+                u32::try_from(body.len()).unwrap(),
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+            );
+            header.seq_no = 2;
+            let packet = Packet::new(header, body).unwrap();
+            assert!(matches!(
+                reader
+                    .read_packet(&mut Cursor::new(packet.to_bytes()))
+                    .await,
+                PacketReadResult::Success(_)
+            ));
+        }
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.messages_received, 3);
+        assert_eq!(snapshot.errors_received, 1);
+        assert_eq!(snapshot.diagnostics.authentication.errors, 0);
     }
 
     #[tokio::test]

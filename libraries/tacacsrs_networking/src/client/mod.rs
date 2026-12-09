@@ -33,7 +33,7 @@
 //! requests immediate cleanup; retained conversations do not extend its transport
 //! lifetime.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::connection::failure::combine_results;
 use crate::endpoint::PreparedEndpoint;
@@ -48,7 +48,7 @@ mod selection;
 mod tests;
 
 use lifecycle::ClientLifecycle;
-use selection::ConnectAttempt;
+use crate::transport_observation::PendingConnect;
 
 /// A configured TACACS+ client that selects a dedicated or shared connection.
 ///
@@ -69,7 +69,8 @@ pub struct TacacsClient {
     shared_connection: Arc<SharedConnectionCache>,
     single_connection_state: Arc<NegotiationState>,
     /// Coalesces concurrent transport establishment attempts before negotiation begins.
-    pending_connect: Mutex<Option<Arc<ConnectAttempt>>>,
+    pending_connect: Arc<PendingConnect>,
+    report_transport_failure: bool,
 }
 
 impl Drop for TacacsClient {
@@ -94,7 +95,8 @@ impl TacacsClient {
                     SingleConnectionState::NotSupported
                 },
             )),
-            pending_connect: Mutex::new(None),
+            pending_connect: Arc::default(),
+            report_transport_failure: false,
         }
     }
 
@@ -112,6 +114,29 @@ impl TacacsClient {
         let connection = Self::from_prepared(endpoint);
         connection.run_preflight().await?;
         Ok(connection)
+    }
+
+    /// Leaves setup failures and shared-transport reconnect decisions to routing.
+    #[must_use]
+    pub fn with_routed_failover(mut self) -> Self {
+        self.report_transport_failure = true;
+        self
+    }
+
+    /// Returns the origin of the most recently recorded setup or shared-driver failure.
+    ///
+    /// The origin can refer to an earlier transport if this client has reconnected.
+    #[must_use]
+    pub fn transport_failure_origin(&self) -> Option<crate::TransportOrigin> {
+        self.shared_connection.transport_failure_origin()
+    }
+
+    /// Identifies the negotiated shared transport, excluding dedicated sessions.
+    #[must_use]
+    pub fn shared_transport_epoch(&self) -> Option<u64> {
+        let epoch = self.shared_connection.transport_epoch();
+        (self.single_connection_state() == SingleConnectionState::Supported && epoch != 0)
+            .then_some(epoch)
     }
 
     /// Stops the cached shared connection from accepting new sessions.

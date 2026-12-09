@@ -62,16 +62,17 @@ mod session;
 mod single_connect;
 mod transport;
 mod statistics;
+mod transport_observation;
 
 pub use client::TacacsClient;
 pub use statistics::{
     ConnectionDetails, DiagnosticsSnapshot, DisconnectReason, OperationStatistics, ServerCounters,
     StatisticsSnapshot, TlsDetails,
 };
-pub use deadline::{ActiveTurn, DeadlineElapsed, ExecutionBudget, RequestDeadline};
+pub use deadline::{ActiveTurn, DeadlineElapsed, ExchangeDeadline, ExecutionBudget, RequestDeadline};
 pub use codec::{
-    DecodedFrame, FrameDecoder, FramePolicy, PacketBodyLimit, PacketReadResult, PacketReader,
-    PacketWriteResult, PacketWriter, WireObfuscation,
+    DecodedFrame, FrameBodyLengthExceeded, FrameDecoder, FramePolicy, PacketBodyLimit,
+    PacketReadResult, PacketReader, PacketWriteResult, PacketWriter, WireObfuscation,
 };
 pub use endpoint::{ConnectionGuard, PreparedEndpoint};
 pub use preparation_payload::{PreparationPayload, PreparationPayloadLedger};
@@ -87,6 +88,8 @@ pub use revocation::{
 };
 pub use transport::tls_psk::{PskClientConfig, PskHash, PskDheGroup};
 pub use establish::{ConnectOptions, ConnectPreflight, PreparedTransport};
-pub use exchange_error::{FixedExchangeError, TransmissionState};
+pub use exchange_error::{FixedExchangeError, PacketNotSent, TransmissionState};
 pub use connection::failure::ConnectionFailure;
 pub use session::{ClientConversation, InvalidConversationRequest};
+pub use transport_observation::{ObservedTransport, TransportEpoch, TransportOrigin, TransportPhase};
+pub(crate) use transport_observation::TransportObservation;

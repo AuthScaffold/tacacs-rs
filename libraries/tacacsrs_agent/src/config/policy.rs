@@ -18,11 +18,11 @@ pub(crate) fn default_in_flight_request_limit() -> usize {
 /// Failover behavior for one local service.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub enum FailoverStrategy {
-    /// Record a failure and let the next request use the next server.
-    #[default]
+    /// Allow one attempt without promoting an untried alternative after `ERROR`.
     DeferredFailover,
     /// Try the next eligible server during the current request when replay is safe.
     /// Unknown outcomes stop immediately for every operation kind.
+    #[default]
     OrderedSafeRetry,
 }
 
@@ -220,6 +220,7 @@ pub struct RuntimePolicy {
     max_proxy_sessions_per_connection: usize,
     proxy_frame_read_timeout: Duration,
     failover_recovery_interval: Duration,
+    upstream_connection_idle_timeout: Duration,
     shutdown_timeout: Duration,
     source_stale_timeout: Duration,
     credential_stale_timeout: Duration,
@@ -288,6 +289,9 @@ impl RuntimePolicy {
             failover_recovery_interval: Duration::from_secs(u64::from(
                 policy.failover_recovery_interval_seconds,
             )),
+            upstream_connection_idle_timeout: Duration::from_secs(u64::from(
+                policy.upstream_connection_idle_timeout_seconds,
+            )),
             shutdown_timeout: Duration::from_secs(u64::from(policy.shutdown_timeout_seconds)),
             source_stale_timeout: Duration::from_secs(u64::from(
                 policy.source_stale_timeout_seconds,
@@ -351,6 +355,9 @@ impl RuntimePolicy {
                 defaults.proxy_frame_read_timeout_seconds,
             )),
             failover_recovery_interval,
+            upstream_connection_idle_timeout: Duration::from_secs(u64::from(
+                defaults.upstream_connection_idle_timeout_seconds,
+            )),
             shutdown_timeout: Duration::from_secs(u64::from(
                 tacacsrs_config::tacacsrs::RuntimePolicy::default().shutdown_timeout_seconds,
             )),
@@ -523,6 +530,12 @@ impl RuntimePolicy {
         self.failover_recovery_interval
     }
 
+    /// Returns how long an unbound, non-preferred upstream connection stays cached.
+    #[must_use]
+    pub const fn upstream_connection_idle_timeout(&self) -> Duration {
+        self.upstream_connection_idle_timeout
+    }
+
     /// Returns the graceful teardown budget captured when shutdown starts.
     #[must_use]
     pub const fn shutdown_timeout(&self) -> Duration {
@@ -616,12 +629,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_policy_uses_safe_limits_and_deferred_failover() {
+    fn default_policy_uses_safe_limits_and_ordered_retry() {
         let policy = RuntimePolicy::default();
 
         assert_eq!(
             policy.failover_strategy(PolicyService::ClientApi),
-            FailoverStrategy::DeferredFailover
+            FailoverStrategy::OrderedSafeRetry
         );
         assert_eq!(
             policy
@@ -757,7 +770,7 @@ mod tests {
         );
         assert_eq!(
             prepared.failover_strategy(PolicyService::TacacsProxy),
-            FailoverStrategy::DeferredFailover
+            FailoverStrategy::OrderedSafeRetry
         );
         assert_eq!(prepared.failover_recovery_interval(), Duration::from_secs(30));
         assert_eq!(

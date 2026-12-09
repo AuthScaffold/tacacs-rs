@@ -101,7 +101,8 @@ module tacacsrs {
     type enumeration {
       enum deferred-failover {
         description
-          "Record a failed attempt and let the next request select the next server.";
+          "Allow one operation attempt. Return a valid ERROR without retrying
+           or changing preference solely because of that reply.";
       }
       enum ordered-safe-retry {
         description
@@ -168,7 +169,8 @@ module tacacsrs {
     leaf passed { type yang:counter64; description "Validated terminal success replies."; }
     leaf denied { type yang:counter64; description "Validated authentication failures or authorization denials."; }
     leaf errors { type yang:counter64; description "Other validated terminal replies."; }
-    leaf consecutive-failures { type uint64; description "Consecutive terminal non-success replies; success resets this gauge."; }
+    leaf invalid-replies { type yang:counter64; description "Replies whose header matched the outstanding request but whose body, status, or arguments failed validation. The request fails without replay. A mismatched reply header counts as a malformed disconnect instead."; }
+    leaf consecutive-failures { type uint64; description "Consecutive non-success outcomes, including invalid replies; success resets this gauge."; }
   }
 
   augment "/sys:system/sys-tcs-plus:tacacs-plus/sys-tcs-plus:server/sys-tcs-plus:statistics" {
@@ -201,10 +203,41 @@ module tacacsrs {
       container last-connection { presence "A connection completed establishment."; description "Last established connection, which may no longer be active."; uses diagnostic-connection; }
       list routing {
         key operation;
-        description "Configured operation eligibility and current circuit hold state.";
+        description "Operation preference, recovery admission, and recent failure evidence at observation time.";
         leaf operation { type enumeration { enum authentication; enum authorization; enum accounting; } }
         leaf eligible { type boolean; }
         leaf on-hold { type boolean; }
+        leaf preferred { type boolean; description "This endpoint is the captured catalog preference for the operation."; }
+        leaf circuit-revision { type uint64; description "Process-local operation circuit revision."; }
+        leaf recovery-trial-in-progress { type boolean; description "A scheduled or last-resort trial currently holds admission."; }
+        leaf recovery-eligible-in-milliseconds { type uint64; units "milliseconds"; description "Remaining scheduled recovery delay. Zero means due; absent when no eligible circuit is on hold. Does not schedule a request or bypass active trial admission."; }
+        leaf recent-failure { type enumeration { enum server-error; enum server-timeout; } description "Fresh evidence on this transport generation. Absent for unobserved, cleared, or expired evidence."; }
+        leaf recent-failure-age-milliseconds { type uint64; units "milliseconds"; }
+        leaf failure-evidence-expires-in-milliseconds { type uint64; units "milliseconds"; }
+      }
+      container connection-policy {
+        presence "A networking policy snapshot was sampled.";
+        description
+          "Generation-scoped cache and cold reconnect policy. Relative durations are
+           rounded up to milliseconds at observation time and use a monotonic clock.
+           Eligibility never implies a scheduled reconnect. Reading has no routing side effects.";
+        leaf observed-at { type yang:date-and-time; description "Wall-clock observation time; countdowns use a monotonic clock."; }
+        leaf generation { type uint64; description "Latest cached-client connection attempt identity. Absent before any attempt."; }
+        leaf shared-transport-epoch { type uint64; description "Most recently negotiated shared transport of the cached client. Absent before negotiation or for dedicated sessions. Physical transport state is reported separately."; }
+        leaf cache-state { type enumeration { enum absent; enum preferred; enum bound; enum warm-idle; enum draining; } description "Cached client-owner retention state, distinct from established TCP or TLS transport state."; }
+        leaf bindings { type uint64; description "Captured bindings across current and draining generations of this endpoint."; }
+        leaf cold-reconnect-allowed { type boolean; description "Endpoint policy permits a new cold attempt; does not override request exclusions, operation trials, or deadlines."; }
+        leaf cold-reconnect-blocked-by { type enumeration { enum connection-backoff; enum refresh-cooldown; enum endpoint-retired; } description "The effective cold connection blocker. Absent when eligible."; }
+        leaf reconnect-eligible-in-milliseconds { type uint64; units "milliseconds"; description "Remaining effective cold reconnect delay. Zero means eligible now; absent for terminal retirement."; }
+        leaf refresh-required { type boolean; description "Aggregate operation failure retired a generation and requires replacement."; }
+        leaf replacement-eligible-in-milliseconds { type uint64; units "milliseconds"; description "Remaining error-driven replacement cooldown, even when the cached client is still usable. Absent before a replacement allowance was used."; }
+        leaf idle-evict-in-milliseconds { type uint64; units "milliseconds"; description "Remaining armed unused-connection retention. Absent when preferred, bound, uncached, or not yet armed."; }
+        leaf retirement-cutoff-in-milliseconds { type uint64; units "milliseconds"; description "Remaining terminal endpoint retirement budget, when configured."; }
+        leaf last-retired-generation { type uint64; description "The cached client generation whose retirement was most recently initiated."; }
+        leaf last-retirement-reason { type enumeration { enum aggregate-failure; enum transport-failure; enum idle-expiry; enum configuration-removed; } }
+        leaf last-retirement-age-milliseconds { type uint64; units "milliseconds"; description "Time since retirement initiation, not physical socket closure."; }
+        leaf last-completed-operation { type enumeration { enum authentication; enum authorization; enum accounting; } description "Most recent completed non-ERROR operation on this generation, including a normal denial."; }
+        leaf last-completed-result-age-milliseconds { type uint64; units "milliseconds"; }
       }
       leaf handshake-attempts { type yang:counter64; description "TLS handshake attempts."; }
       leaf handshake-successes { type yang:counter64; description "TLS handshakes with completed required verification."; }
@@ -577,6 +610,16 @@ module tacacsrs {
            operation, the agent uses the failed server without
            waiting.";
       }
+      leaf upstream-connection-idle-timeout-seconds {
+        type uint32;
+        units "seconds";
+        default 60;
+        description
+          "Retention period for an upstream connection with no active binding
+           and no operation preferring its server. Reuse starts a new idle
+           period after the connection becomes unused again.
+           Zero evicts an unused connection immediately.";
+      }
       leaf max-upstream-packets-per-second {
         type uint32 { range "1..max"; }
         units "packets-per-second";
@@ -611,13 +654,13 @@ module tacacsrs {
       }
       leaf client-api-failover-strategy {
         type failover-strategy;
-        default deferred-failover;
+        default ordered-safe-retry;
         description
           "Failover policy for requests received through the local client API.";
       }
       leaf tacacs-proxy-failover-strategy {
         type failover-strategy;
-        default deferred-failover;
+        default ordered-safe-retry;
         description
           "Failover policy for initial requests received through the TACACS+ proxy.";
       }

@@ -496,7 +496,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.ensure_open()?;
         let generation = current.generation.wrapping_add(1);
-        Ok(self.publication.publish_policy(revision, generation, || {
+        let update = self.publication.publish_policy(revision, generation, || {
             current.admission.update(&runtime_policy);
             *current = Arc::new(RuntimeRoutingSnapshot {
                 generation,
@@ -507,7 +507,14 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 runtime_policy: Arc::new(runtime_policy),
                 credential_lifetime: current.credential_lifetime,
             });
-        }))
+        });
+        if matches!(update, crate::PolicyUpdate::Applied(_)) {
+            current
+                .server_set
+                .client
+                .set_idle_timeout(current.runtime_policy.upstream_connection_idle_timeout())?;
+        }
+        Ok(update)
     }
 
     pub(crate) fn publish_initial_health(&self, applied: bool) {

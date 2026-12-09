@@ -17,7 +17,7 @@ use crate::runtime::{
 };
 use crate::services::ListenerOptions;
 use crate::upstream::manager::UpstreamManager;
-use crate::upstream::UpstreamConnection;
+use crate::upstream::UpstreamAttempt;
 use tacacsrs_networking::routed::EndpointConnector;
 
 /// Owns the raw TACACS+ proxy runtime dependencies.
@@ -39,7 +39,7 @@ impl<Connector: EndpointConnector> Clone for TacacsProxyService<Connector> {
 
 impl<Connector: EndpointConnector> TacacsProxyService<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     /// Creates a raw TACACS+ proxy service with shared runtime state.
     pub(crate) fn new(
@@ -75,7 +75,7 @@ where
 
 impl<Connector: EndpointConnector + 'static> ListenerInstances for TacacsProxyService<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     type Target = (ListenerEndpoint, ListenerOptions);
 
@@ -135,7 +135,7 @@ impl<Connector: EndpointConnector> TacacsProxyListener<Connector> {
 impl<Connector: EndpointConnector + 'static> RuntimeListenerService
     for TacacsProxyListener<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     fn name(&self) -> &'static str {
         "TACACS+ proxy"

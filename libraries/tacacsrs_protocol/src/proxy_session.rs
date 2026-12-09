@@ -1,23 +1,29 @@
-//! Zero-allocation RFC 8907 validation and state machine for raw TACACS+ proxy sessions.
+//! Zero-allocation framing validation and state machine for raw TACACS+ proxy sessions.
 //!
 //! [`ProxySessionState`] validates initial requests, continuing authentication
-//! packets, and upstream `ERROR` replies directly over borrowed packet byte
-//! slices without allocating intermediate strings or buffers.
+//! packets, and upstream replies directly over borrowed packet byte
+//! slices without allocating intermediate strings or buffers. Variable-length
+//! field contents remain opaque and are forwarded without text or AV-pair checks.
+//!
+//! This is an intentional interoperability boundary: deployed peers can exchange
+//! non-RFC text. Enforcing ASCII or UTF-8 here can reject working authentication,
+//! authorization, or accounting flows. The proxy does not police that content.
+//! Keep framing, fixed fields, resource limits, and conversation checks strict;
+//! typed operations that interpret payloads retain their own content validation.
 
 use anyhow::{Context, bail, ensure};
 
-use crate::accounting::{reply::AccountingReply, request::AccountingRequest};
-use crate::authentication::{
-    continue_packet::AuthenticationContinue, reply::AuthenticationReply, start::AuthenticationStart,
-};
-use crate::authorization::{reply::AuthorizationReply, request::AuthorizationRequest};
+use crate::accounting::reply::AccountingReply;
+use crate::authentication::reply::AuthenticationReply;
+use crate::authorization::reply::AuthorizationReply;
 use crate::enumerations::{
-    TacacsAccountingStatus, TacacsAuthenticationAction, TacacsAuthenticationContinueFlags,
-    TacacsAuthenticationStatus, TacacsAuthenticationType, TacacsAuthorizationStatus,
-    TacacsMajorVersion, TacacsMinorVersion, TacacsType,
+    TacacsAccountingFlags, TacacsAccountingStatus, TacacsAuthenticationAction,
+    TacacsAuthenticationContinueFlags, TacacsAuthenticationStatus, TacacsAuthenticationType,
+    TacacsAuthorizationStatus, TacacsMajorVersion, TacacsMinorVersion, TacacsType,
 };
-use crate::operations::AuthorizationArg;
 use crate::packet::{Packet, PacketTrait};
+
+mod framing;
 
 /// Classification of a validated TACACS+ server reply packet.
 ///
@@ -47,19 +53,6 @@ impl ReplyClassification {
     }
 }
 
-/// How a raw proxy session should proceed after inspecting an upstream reply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxyReplyOutcome {
-    /// The reply status requests another client `CONTINUE` packet.
-    Challenge,
-    /// The reply completes the session with a non-`ERROR` terminal status.
-    TerminalDecision,
-    /// The reply completes the session with a validated `ERROR` status.
-    TerminalError,
-    /// The reply status is outside RFC 8907 or invalid for this session kind.
-    Unsupported(u8),
-}
-
 /// Validated metadata for one downstream authentication `CONTINUE` packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxyContinuation {
@@ -77,8 +70,9 @@ enum Phase {
 /// Tracks sequence progression and exchange rules for one proxied TACACS+ session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxySessionState {
-    tacacs_type: TacacsType,
+    identity: (TacacsType, TacacsMinorVersion),
     interactive_allowed: bool,
+    accounting_watchdog: bool,
     phase: Phase,
 }
 
@@ -87,7 +81,7 @@ impl ProxySessionState {
     ///
     /// # Errors
     /// Returns an error if the header version, sequence number, minor version,
-    /// privilege level, accounting flag combination, argument syntax, or exact
+    /// privilege level, accounting flag combination, or exact
     /// body framing violates RFC 8907.
     pub fn start(packet: &Packet) -> anyhow::Result<Self> {
         let header = packet.header();
@@ -101,6 +95,7 @@ impl ProxySessionState {
             header.seq_no
         );
 
+        let mut accounting_watchdog = false;
         let interactive_allowed = match header.tacacs_type {
             TacacsType::TacPlusAuthentication => {
                 validate_authentication_start(header.minor_version, packet.body())?
@@ -110,46 +105,50 @@ impl ProxySessionState {
                 false
             }
             TacacsType::TacPlusAccounting => {
-                validate_accounting_request(header.minor_version, packet.body())?;
+                let flags = validate_accounting_request(header.minor_version, packet.body())?;
+                accounting_watchdog = flags.contains(TacacsAccountingFlags::WATCHDOG);
                 false
             }
         };
 
         Ok(Self {
-            tacacs_type: header.tacacs_type,
+            identity: (header.tacacs_type, header.minor_version),
             interactive_allowed,
+            accounting_watchdog,
             phase: Phase::AwaitingReply { reply_seq: 2 },
         })
     }
 
     /// Validates an upstream reply against the current session state and advances the phase.
     ///
-    /// Complete body framing is enforced whenever the reply status indicates
-    /// `ERROR` so a truncated or trailing-byte `ERROR` frame is never treated
-    /// as a valid server rejection for retry replay.
+    /// Every reply must pass exact body framing and status validation for its
+    /// packet type. Variable-length field contents are opaque. A malformed reply is
+    /// never forwarded to the client or treated as a server rejection for
+    /// retry replay.
     ///
     /// # Errors
-    /// Returns an error if the session is not awaiting a reply or an `ERROR`
-    /// reply body fails exact wire validation.
-    pub fn on_reply(&mut self, packet: &Packet) -> anyhow::Result<ProxyReplyOutcome> {
+    /// Returns an error if the session is not awaiting a reply, the version
+    /// or type differs from the request, the reply sequence is unexpected, or
+    /// the body is invalid.
+    /// The upstream transport owns session ID validation because the proxy can
+    /// use a different session ID on each side.
+    pub fn on_reply(&mut self, packet: &Packet) -> anyhow::Result<ReplyClassification> {
         let Phase::AwaitingReply { reply_seq } = self.phase else {
             bail!("TACACS+ proxy session received a reply while not awaiting one");
         };
-        let is_error =
-            is_validated_error_reply(packet).context("Invalid TACACS+ upstream ERROR reply")?;
-        if is_error {
-            self.phase = Phase::Completed;
-            return Ok(ProxyReplyOutcome::TerminalError);
-        }
-
-        let outcome = classify_non_error_reply(packet, self.interactive_allowed);
+        ensure!(
+            crate::conversation::matches_reply_header(packet.header(), self.identity, reply_seq),
+            "unexpected TACACS+ proxy response header"
+        );
+        let outcome = classify_validated_reply(packet, self.interactive_allowed)
+            .context("Invalid TACACS+ upstream reply")?;
         self.phase = match outcome {
-            ProxyReplyOutcome::Challenge => Phase::AwaitingContinue {
+            ReplyClassification::Challenge => Phase::AwaitingContinue {
                 next_client_seq: reply_seq.checked_add(1).filter(|&seq| seq < u8::MAX),
             },
-            ProxyReplyOutcome::TerminalDecision
-            | ProxyReplyOutcome::TerminalError
-            | ProxyReplyOutcome::Unsupported(_) => Phase::Completed,
+            ReplyClassification::TerminalDecision | ReplyClassification::TerminalError => {
+                Phase::Completed
+            }
         };
         Ok(outcome)
     }
@@ -158,6 +157,12 @@ impl ProxySessionState {
     /// discards a rejected first-packet `ERROR` reply and tries the next server.
     pub fn reset_for_first_packet_retry(&mut self) {
         self.phase = Phase::AwaitingReply { reply_seq: 2 };
+    }
+
+    /// Reports whether this session carries an accounting `WATCHDOG` record.
+    #[must_use]
+    pub const fn is_accounting_watchdog(&self) -> bool {
+        self.accounting_watchdog
     }
 
     /// Validates a continuing client authentication packet without heap allocation.
@@ -191,11 +196,10 @@ impl ProxySessionState {
         let reply_seq = expected
             .checked_add(1)
             .context("TACACS+ conversation sequence exhausted")?;
-        let wire = AuthenticationContinue::validate_wire(packet.body())
+        let flags = framing::authentication_continue(packet.body())
             .context("invalid TACACS+ authentication continue body")?;
-        let is_abort = wire
-            .flags
-            .contains(TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT);
+        let is_abort =
+            flags.contains(TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT);
         self.phase = if is_abort {
             Phase::Completed
         } else {
@@ -216,21 +220,21 @@ pub fn is_validated_error_reply(packet: &Packet) -> anyhow::Result<bool> {
             if AccountingReply::status_from_packet(packet)
                 == Some(TacacsAccountingStatus::TacPlusAcctStatusError as u8) =>
         {
-            AccountingReply::validate_wire(packet.body())?;
+            framing::accounting_reply(packet.body())?;
             Ok(true)
         }
         TacacsType::TacPlusAuthorisation
             if AuthorizationReply::status_from_packet(packet)
                 == Some(TacacsAuthorizationStatus::TacPlusError as u8) =>
         {
-            AuthorizationReply::validate_wire(packet.body())?;
+            framing::authorization_reply(packet.body())?;
             Ok(true)
         }
         TacacsType::TacPlusAuthentication
             if AuthenticationReply::status_from_packet(packet)
                 == Some(TacacsAuthenticationStatus::TacPlusAuthenStatusError as u8) =>
         {
-            AuthenticationReply::validate_wire(packet.body())?;
+            framing::authentication_reply(packet.body())?;
             Ok(true)
         }
         _ => Ok(false),
@@ -238,120 +242,67 @@ pub fn is_validated_error_reply(packet: &Packet) -> anyhow::Result<bool> {
 }
 
 /// Classifies a valid server reply packet without heap allocation.
+///
+/// Returns `None` for an odd sequence number or a reply that fails the same
+/// validation as [`ProxySessionState::on_reply`] for an interactive session.
 #[must_use]
 pub fn classify_reply_packet(packet: &Packet) -> Option<ReplyClassification> {
     if !packet.header().seq_no.is_multiple_of(2) {
         return None;
     }
-    match packet.header().tacacs_type {
-        TacacsType::TacPlusAuthentication => {
-            let reply = AuthenticationReply::validate_wire(packet.body()).ok()?;
-            let class = match reply.status {
-                TacacsAuthenticationStatus::TacPlusAuthenStatusGetdata
-                | TacacsAuthenticationStatus::TacPlusAuthenStatusGetuser
-                | TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass => {
-                    ReplyClassification::Challenge
-                }
-                TacacsAuthenticationStatus::TacPlusAuthenStatusError => {
-                    ReplyClassification::TerminalError
-                }
-                TacacsAuthenticationStatus::TacPlusAuthenStatusPass
-                | TacacsAuthenticationStatus::TacPlusAuthenStatusFail
-                | TacacsAuthenticationStatus::TacPlusAuthenStatusRestart
-                | TacacsAuthenticationStatus::TacPlusAuthenStatusFollow => {
-                    ReplyClassification::TerminalDecision
-                }
-            };
-            Some(class)
-        }
+    classify_validated_reply(packet, true).ok()
+}
+
+fn classify_validated_reply(
+    packet: &Packet,
+    interactive_allowed: bool,
+) -> anyhow::Result<ReplyClassification> {
+    let outcome = match packet.header().tacacs_type {
+        TacacsType::TacPlusAccounting => match framing::accounting_reply(packet.body())? {
+            TacacsAccountingStatus::TacPlusAcctStatusError => ReplyClassification::TerminalError,
+            TacacsAccountingStatus::TacPlusAcctStatusSuccess
+            | TacacsAccountingStatus::TacPlusAcctStatusFollow => {
+                ReplyClassification::TerminalDecision
+            }
+        },
         TacacsType::TacPlusAuthorisation => {
-            let reply = AuthorizationReply::validate_wire(packet.body()).ok()?;
-            Some(if reply.status == TacacsAuthorizationStatus::TacPlusError {
+            let status = framing::authorization_reply(packet.body())?;
+            if status == TacacsAuthorizationStatus::TacPlusError {
                 ReplyClassification::TerminalError
             } else {
                 ReplyClassification::TerminalDecision
-            })
+            }
         }
-        TacacsType::TacPlusAccounting => {
-            let reply = AccountingReply::validate_wire(packet.body()).ok()?;
-            Some(if reply.status == TacacsAccountingStatus::TacPlusAcctStatusError {
+        TacacsType::TacPlusAuthentication => match framing::authentication_reply(packet.body())? {
+            status @ (TacacsAuthenticationStatus::TacPlusAuthenStatusGetdata
+            | TacacsAuthenticationStatus::TacPlusAuthenStatusGetuser
+            | TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass) => {
+                ensure!(
+                        interactive_allowed,
+                        "TACACS+ server requested {status:?} in a single-exchange authentication session"
+                    );
+                ReplyClassification::Challenge
+            }
+            TacacsAuthenticationStatus::TacPlusAuthenStatusError => {
                 ReplyClassification::TerminalError
-            } else {
+            }
+            TacacsAuthenticationStatus::TacPlusAuthenStatusPass
+            | TacacsAuthenticationStatus::TacPlusAuthenStatusFail
+            | TacacsAuthenticationStatus::TacPlusAuthenStatusRestart
+            | TacacsAuthenticationStatus::TacPlusAuthenStatusFollow => {
                 ReplyClassification::TerminalDecision
-            })
-        }
-    }
-}
-
-/// Classifies the reply status byte of `packet` without validating non-status fields.
-#[must_use]
-pub fn classify_proxy_reply_status(packet: &Packet) -> ProxyReplyOutcome {
-    classify_non_error_reply(packet, true)
-}
-
-fn classify_non_error_reply(packet: &Packet, interactive_allowed: bool) -> ProxyReplyOutcome {
-    match packet.header().tacacs_type {
-        TacacsType::TacPlusAccounting => {
-            let status = AccountingReply::status_from_packet(packet).unwrap_or_default();
-            match TacacsAccountingStatus::try_from(status) {
-                Ok(TacacsAccountingStatus::TacPlusAcctStatusError) => {
-                    ProxyReplyOutcome::TerminalError
-                }
-                Ok(
-                    TacacsAccountingStatus::TacPlusAcctStatusSuccess
-                    | TacacsAccountingStatus::TacPlusAcctStatusFollow,
-                ) => ProxyReplyOutcome::TerminalDecision,
-                Err(_) => ProxyReplyOutcome::Unsupported(status),
             }
-        }
-        TacacsType::TacPlusAuthorisation => {
-            let status = AuthorizationReply::status_from_packet(packet).unwrap_or_default();
-            match TacacsAuthorizationStatus::try_from(status) {
-                Ok(TacacsAuthorizationStatus::TacPlusError) => ProxyReplyOutcome::TerminalError,
-                Ok(
-                    TacacsAuthorizationStatus::TacPlusPassAdd
-                    | TacacsAuthorizationStatus::TacPlusPassRepl
-                    | TacacsAuthorizationStatus::TacPlusFail
-                    | TacacsAuthorizationStatus::TacPlusFollow,
-                ) => ProxyReplyOutcome::TerminalDecision,
-                Err(_) => ProxyReplyOutcome::Unsupported(status),
-            }
-        }
-        TacacsType::TacPlusAuthentication => {
-            let status = AuthenticationReply::status_from_packet(packet).unwrap_or_default();
-            match TacacsAuthenticationStatus::try_from(status) {
-                Ok(
-                    TacacsAuthenticationStatus::TacPlusAuthenStatusGetdata
-                    | TacacsAuthenticationStatus::TacPlusAuthenStatusGetuser
-                    | TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass,
-                ) => {
-                    if interactive_allowed {
-                        ProxyReplyOutcome::Challenge
-                    } else {
-                        ProxyReplyOutcome::Unsupported(status)
-                    }
-                }
-                Ok(TacacsAuthenticationStatus::TacPlusAuthenStatusError) => {
-                    ProxyReplyOutcome::TerminalError
-                }
-                Ok(
-                    TacacsAuthenticationStatus::TacPlusAuthenStatusPass
-                    | TacacsAuthenticationStatus::TacPlusAuthenStatusFail
-                    | TacacsAuthenticationStatus::TacPlusAuthenStatusRestart
-                    | TacacsAuthenticationStatus::TacPlusAuthenStatusFollow,
-                ) => ProxyReplyOutcome::TerminalDecision,
-                Err(_) => ProxyReplyOutcome::Unsupported(status),
-            }
-        }
-    }
+        },
+    };
+    Ok(outcome)
 }
 
 fn validate_authentication_start(
     minor_version: TacacsMinorVersion,
     body: &[u8],
 ) -> anyhow::Result<bool> {
-    let start = AuthenticationStart::validate_wire(body)
-        .context("invalid TACACS+ authentication start body")?;
+    let start =
+        framing::authentication_start(body).context("invalid TACACS+ authentication start body")?;
     if start.action == TacacsAuthenticationAction::TacPlusAuthenSendauth {
         bail!("TACACS+ authentication SENDAUTH action is deprecated in RFC 8907");
     }
@@ -408,34 +359,25 @@ fn validate_authorization_request(
         minor_version == TacacsMinorVersion::TacacsPlusMinorVerDefault,
         "TACACS+ authorization requires minor version 0"
     );
-    let request = AuthorizationRequest::validate_wire(body)
-        .context("invalid TACACS+ authorization request body")?;
-    ensure!(
-        request.args().len() > 0,
-        "TACACS+ authorization request requires at least one argument"
-    );
-    for argument in request.args() {
-        AuthorizationArg::validate_wire(argument)
-            .context("invalid TACACS+ authorization argument")?;
-    }
-    Ok(())
+    framing::authorization_request(body).context("invalid TACACS+ authorization request body")
 }
 
 fn validate_accounting_request(
     minor_version: TacacsMinorVersion,
     body: &[u8],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<TacacsAccountingFlags> {
     ensure!(
         minor_version == TacacsMinorVersion::TacacsPlusMinorVerDefault,
         "TACACS+ accounting requires minor version 0"
     );
-    let request = AccountingRequest::validate_wire(body)
-        .context("invalid TACACS+ accounting request body")?;
-    request.validate_semantics()
+    framing::accounting_request(body).context("invalid TACACS+ accounting request body")
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::accounting::request::AccountingRequest;
+    use crate::authentication::{continue_packet::AuthenticationContinue, start::AuthenticationStart};
+    use crate::authorization::request::AuthorizationRequest;
     use crate::body::TacacsBodyTrait;
     use crate::enumerations::{
         TacacsAccountingFlags, TacacsAuthenticationMethod, TacacsAuthenticationReplyFlags,
@@ -506,7 +448,7 @@ mod tests {
                     err_reply.clone()
                 ))
                 .unwrap(),
-            ProxyReplyOutcome::TerminalError
+            ReplyClassification::TerminalError
         );
         assert_eq!(
             classify_reply_packet(&packet(
@@ -527,6 +469,17 @@ mod tests {
         }
         .to_bytes()
         .unwrap();
+        for (kind, minor, seq) in [
+            (TacacsType::TacPlusAccounting, TacacsMinorVersion::TacacsPlusMinorVerDefault, 2),
+            (TacacsType::TacPlusAuthentication, TacacsMinorVersion::TacacsPlusMinorVerOne, 2),
+            (TacacsType::TacPlusAuthentication, TacacsMinorVersion::TacacsPlusMinorVerDefault, 4),
+        ] {
+            let reply = packet(kind, minor, seq, challenge.clone());
+            assert_eq!(
+                state.on_reply(&reply).unwrap_err().to_string(),
+                "unexpected TACACS+ proxy response header"
+            );
+        }
         assert_eq!(
             state
                 .on_reply(&packet(
@@ -536,7 +489,7 @@ mod tests {
                     challenge
                 ))
                 .unwrap(),
-            ProxyReplyOutcome::Challenge
+            ReplyClassification::Challenge
         );
 
         let cont = AuthenticationContinue {
@@ -568,6 +521,31 @@ mod tests {
     }
 
     #[test]
+    fn pap_proxy_distinguishes_space_only_username_from_empty() {
+        let mut start = AuthenticationStart {
+            action: TacacsAuthenticationAction::TacPlusAuthenLogin,
+            priv_lvl: PrivilegeLevel::USER,
+            authen_type: TacacsAuthenticationType::TacPlusAuthenTypePap,
+            authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+            user: "   ".to_owned(),
+            port: String::new(),
+            rem_address: String::new(),
+            data: b"pw".to_vec(),
+        };
+        let pap_packet = |start: &AuthenticationStart| {
+            packet(
+                TacacsType::TacPlusAuthentication,
+                TacacsMinorVersion::TacacsPlusMinorVerOne,
+                1,
+                start.to_bytes().unwrap(),
+            )
+        };
+        assert!(ProxySessionState::start(&pap_packet(&start)).is_ok());
+        start.user.clear();
+        assert!(ProxySessionState::start(&pap_packet(&start)).is_err());
+    }
+
+    #[test]
     fn single_exchange_pap_rejects_challenge_reply() {
         let pap = AuthenticationStart {
             action: TacacsAuthenticationAction::TacPlusAuthenLogin,
@@ -596,23 +574,18 @@ mod tests {
         }
         .to_bytes()
         .unwrap();
-        assert_eq!(
-            state
-                .on_reply(&packet(
-                    TacacsType::TacPlusAuthentication,
-                    TacacsMinorVersion::TacacsPlusMinorVerOne,
-                    2,
-                    challenge
-                ))
-                .unwrap(),
-            ProxyReplyOutcome::Unsupported(
-                TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass as u8
-            )
-        );
+        assert!(state
+            .on_reply(&packet(
+                TacacsType::TacPlusAuthentication,
+                TacacsMinorVersion::TacacsPlusMinorVerOne,
+                2,
+                challenge
+            ))
+            .is_err());
     }
 
     #[test]
-    fn authorization_and_accounting_reject_invalid_flags_or_args() {
+    fn accounting_rejects_invalid_flags_and_authorization_accepts_opaque_args() {
         let bad_acct = AccountingRequest {
             flags: TacacsAccountingFlags::START | TacacsAccountingFlags::STOP,
             authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodNone,
@@ -652,7 +625,84 @@ mod tests {
             1,
             bad_authz
         ))
-        .is_err());
+        .is_ok());
+    }
+
+    #[test]
+    fn malformed_non_error_replies_are_rejected() {
+        let request = AuthorizationRequest {
+            authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
+            priv_lvl: PrivilegeLevel::USER,
+            authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+            authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+            user: "alice".to_owned(),
+            port: "tty0".to_owned(),
+            rem_address: "192.0.2.1".to_owned(),
+            args: vec!["service=shell".to_owned()],
+        }
+        .to_bytes()
+        .unwrap();
+        let state = ProxySessionState::start(&packet(
+            TacacsType::TacPlusAuthorisation,
+            TacacsMinorVersion::TacacsPlusMinorVerDefault,
+            1,
+            request,
+        ))
+        .unwrap();
+        let reply = |args: &[&str]| {
+            AuthorizationReply {
+                status: TacacsAuthorizationStatus::TacPlusPassAdd,
+                server_msg: String::new(),
+                data: String::new(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            }
+            .to_bytes()
+            .unwrap()
+        };
+        let valid = reply(&["priv-lvl=15"]);
+        let mut truncated = valid.clone();
+        truncated.pop();
+        let mut unknown_status = valid.clone();
+        unknown_status[crate::authorization::reply::AUTHORIZATION_REPLY_STATUS_OFFSET] = 0xff;
+        let mut error = reply(&["missing-separator"]);
+        error[crate::authorization::reply::AUTHORIZATION_REPLY_STATUS_OFFSET] =
+            TacacsAuthorizationStatus::TacPlusError as u8;
+        assert_eq!(
+            state
+                .clone()
+                .on_reply(&packet(
+                    TacacsType::TacPlusAuthorisation,
+                    TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    2,
+                    error
+                ))
+                .unwrap(),
+            ReplyClassification::TerminalError
+        );
+
+        assert_eq!(
+            state
+                .clone()
+                .on_reply(&packet(
+                    TacacsType::TacPlusAuthorisation,
+                    TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    2,
+                    valid
+                ))
+                .unwrap(),
+            ReplyClassification::TerminalDecision
+        );
+        for body in [truncated, unknown_status] {
+            assert!(state
+                .clone()
+                .on_reply(&packet(
+                    TacacsType::TacPlusAuthorisation,
+                    TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    2,
+                    body
+                ))
+                .is_err());
+        }
     }
 
     #[test]
@@ -687,9 +737,9 @@ mod tests {
     }
 
     #[test]
-    fn invalid_argument_errors_omit_sensitive_argument_contents() {
+    fn malformed_body_errors_omit_sensitive_argument_contents() {
         for bad_arg in ["enable-secret-sentinel", "=secret-sentinel"] {
-            let authz_body = AuthorizationRequest {
+            let mut authz_body = AuthorizationRequest {
                 authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
                 priv_lvl: PrivilegeLevel::USER,
                 authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
@@ -701,6 +751,7 @@ mod tests {
             }
             .to_bytes()
             .unwrap();
+            authz_body.push(0);
             let authz_err = ProxySessionState::start(&packet(
                 TacacsType::TacPlusAuthorisation,
                 TacacsMinorVersion::TacacsPlusMinorVerDefault,
@@ -710,7 +761,7 @@ mod tests {
             .unwrap_err();
             assert!(!format!("{authz_err:#} {authz_err:?}").contains("secret-sentinel"));
 
-            let acct_body = AccountingRequest {
+            let mut acct_body = AccountingRequest {
                 flags: TacacsAccountingFlags::STOP,
                 authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
                 priv_lvl: PrivilegeLevel::USER,
@@ -723,6 +774,7 @@ mod tests {
             }
             .to_bytes()
             .unwrap();
+            acct_body.push(0);
             let acct_err = ProxySessionState::start(&packet(
                 TacacsType::TacPlusAccounting,
                 TacacsMinorVersion::TacacsPlusMinorVerDefault,
@@ -732,6 +784,126 @@ mod tests {
             .unwrap_err();
             assert!(!format!("{acct_err:#} {acct_err:?}").contains("secret-sentinel"));
         }
+    }
+
+    #[test]
+    fn proxy_accepts_opaque_fields_but_rejects_incomplete_or_trailing_payloads() {
+        const OPAQUE: &[u8] = b"\xff\0\r\n\xc3\xa9";
+        let payload = |mut header: Vec<u8>, fields: usize, arguments: bool| {
+            for _ in 0..fields {
+                header.extend_from_slice(OPAQUE);
+            }
+            if arguments {
+                header.extend_from_slice(b"raw");
+            }
+            header
+        };
+        let auth_start = payload(vec![1, 1, 2, 1, 6, 6, 6, 6], 4, false);
+        let auth_reply = payload(vec![1, 1, 0, 6, 0, 6], 2, false);
+        let author_request = payload(vec![6, 1, 1, 1, 6, 6, 6, 3, 0, 6, 3], 4, true);
+        let author_reply = payload(vec![1, 3, 0, 6, 0, 6, 0, 6, 3], 3, true);
+        let acct_request = payload(vec![8, 6, 1, 1, 1, 6, 6, 6, 3, 0, 6, 3], 4, true);
+        let acct_reply = payload(vec![0, 6, 0, 6, 1], 2, false);
+
+        assert!(AuthenticationStart::from_bytes(&auth_start).is_err());
+        assert!(AuthenticationReply::from_bytes(&auth_reply).is_err());
+        assert!(AuthorizationRequest::from_bytes(&author_request).is_err());
+        assert!(AuthorizationReply::from_bytes(&author_reply).is_err());
+        assert!(AccountingRequest::from_bytes(&acct_request).is_err());
+        assert!(AccountingReply::from_bytes(&acct_reply).is_err());
+
+        for (kind, minor, request, reply) in [
+            (
+                TacacsType::TacPlusAuthentication,
+                TacacsMinorVersion::TacacsPlusMinorVerOne,
+                auth_start.clone(),
+                auth_reply.clone(),
+            ),
+            (
+                TacacsType::TacPlusAuthorisation,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                author_request,
+                author_reply,
+            ),
+            (
+                TacacsType::TacPlusAccounting,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                acct_request,
+                acct_reply,
+            ),
+        ] {
+            let state = ProxySessionState::start(&packet(kind, minor, 1, request.clone())).unwrap();
+            assert_eq!(state.is_accounting_watchdog(), kind == TacacsType::TacPlusAccounting);
+            assert_eq!(
+                state
+                    .clone()
+                    .on_reply(&packet(kind, minor, 2, reply.clone()))
+                    .unwrap(),
+                ReplyClassification::TerminalDecision
+            );
+            for length in 0..request.len() {
+                assert!(ProxySessionState::start(&packet(
+                    kind,
+                    minor,
+                    1,
+                    request[..length].to_vec()
+                ))
+                .is_err());
+            }
+            for length in 0..reply.len() {
+                assert!(state
+                    .clone()
+                    .on_reply(&packet(kind, minor, 2, reply[..length].to_vec()))
+                    .is_err());
+            }
+            let mut trailing = request;
+            trailing.push(0);
+            assert!(ProxySessionState::start(&packet(kind, minor, 1, trailing)).is_err());
+            let mut trailing = reply;
+            trailing.push(0);
+            assert!(state
+                .clone()
+                .on_reply(&packet(kind, minor, 2, trailing))
+                .is_err());
+        }
+
+        let mut ascii = auth_start;
+        ascii[2] = TacacsAuthenticationType::TacPlusAuthenTypeAscii as u8;
+        let minor = TacacsMinorVersion::TacacsPlusMinorVerDefault;
+        let kind = TacacsType::TacPlusAuthentication;
+        let mut state = ProxySessionState::start(&packet(kind, minor, 1, ascii)).unwrap();
+        let mut challenge = auth_reply;
+        challenge[0] = TacacsAuthenticationStatus::TacPlusAuthenStatusGetuser as u8;
+        state.on_reply(&packet(kind, minor, 2, challenge)).unwrap();
+        let continuation = payload(vec![0, 6, 0, 6, 0], 2, false);
+        assert!(AuthenticationContinue::from_bytes(&continuation).is_err());
+        for length in 0..continuation.len() {
+            assert!(state
+                .clone()
+                .on_continue(&packet(kind, minor, 3, continuation[..length].to_vec()))
+                .is_err());
+        }
+        let mut trailing = continuation.clone();
+        trailing.push(0);
+        assert!(state
+            .clone()
+            .on_continue(&packet(kind, minor, 3, trailing))
+            .is_err());
+        assert!(
+            !state
+                .clone()
+                .on_continue(&packet(kind, minor, 3, continuation.clone()))
+                .unwrap()
+                .is_abort
+        );
+        let mut abort = continuation;
+        abort[4] = TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT.bits();
+        assert!(
+            state
+                .on_continue(&packet(kind, minor, 3, abort))
+                .unwrap()
+                .is_abort
+        );
     }
 
     #[test]
@@ -766,13 +938,14 @@ mod tests {
                     status: TacacsAuthenticationStatus::TacPlusAuthenStatusError,
                     flags: TacacsAuthenticationReplyFlags::empty(),
                     server_msg: "ok".to_owned(),
-                    data: vec![1, 2, 3],
+                    data: b"log".to_vec(),
                 }
                 .to_bytes()
                 .unwrap(),
                 crate::authentication::reply::AUTHENTICATION_REPLY_STATUS_OFFSET,
             ),
         ] {
+            *body.last_mut().unwrap() = 0xff;
             let valid =
                 packet(ptype, TacacsMinorVersion::TacacsPlusMinorVerDefault, 2, body.clone());
             assert!(is_validated_error_reply(&valid).unwrap());
@@ -795,13 +968,13 @@ mod tests {
 
             body[status_offset] = 0xff;
             assert_eq!(
-                classify_proxy_reply_status(&packet(
+                classify_reply_packet(&packet(
                     ptype,
                     TacacsMinorVersion::TacacsPlusMinorVerDefault,
                     2,
                     body
                 )),
-                ProxyReplyOutcome::Unsupported(0xff)
+                None
             );
         }
     }

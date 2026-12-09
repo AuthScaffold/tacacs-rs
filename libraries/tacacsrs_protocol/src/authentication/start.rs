@@ -8,9 +8,16 @@ use crate::enumerations::{
 };
 use crate::packet::{Packet, PacketTrait};
 use crate::privilege::PrivilegeLevel;
-use crate::wire_io::WireReader;
+use crate::wire_io::{WireReader, validate_printable_ascii};
 
 const AUTHENTICATION_START_MIN_LENGTH: usize = 8;
+
+fn validate_start_data(authen_type: TacacsAuthenticationType, data: &[u8]) -> anyhow::Result<()> {
+    if authen_type == TacacsAuthenticationType::TacPlusAuthenTypePap {
+        validate_printable_ascii(data, "PAP password")?;
+    }
+    Ok(())
+}
 
 /// Borrowed, validated view over an authentication `START` body without heap allocation.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,10 +119,11 @@ impl AuthenticationStart {
             AUTHENTICATION_START_MIN_LENGTH + user_len + port_len + rem_addr_len + data_len;
         reader.ensure_exact_length(expected, "authentication start")?;
 
-        let user = reader.read_str(user_len, "failed to read user")?;
-        let port = reader.read_str(port_len, "failed to read port")?;
-        let rem_address = reader.read_str(rem_addr_len, "failed to read rem_address")?;
+        let user = reader.read_ascii(user_len, "authentication start user")?;
+        let port = reader.read_ascii(port_len, "authentication start port")?;
+        let rem_address = reader.read_ascii(rem_addr_len, "authentication start rem_address")?;
         let payload = reader.read_bytes(data_len, "failed to read data")?;
+        validate_start_data(authen_type, payload)?;
         reader.finish("authentication start")?;
 
         Ok(AuthenticationStartWire {
@@ -169,6 +177,10 @@ impl TacacsBodyTrait for AuthenticationStart {
             .context("authentication start rem_address field exceeds 255 bytes")?;
         let data_len = u8::try_from(self.data.len())
             .context("authentication start data field exceeds 255 bytes")?;
+        validate_printable_ascii(self.user.as_bytes(), "authentication start user")?;
+        validate_printable_ascii(self.port.as_bytes(), "authentication start port")?;
+        validate_printable_ascii(self.rem_address.as_bytes(), "authentication start rem_address")?;
+        validate_start_data(self.authen_type, &self.data)?;
 
         let total = AUTHENTICATION_START_MIN_LENGTH
             + self.user.len()
@@ -207,7 +219,7 @@ mod tests {
             priv_lvl: PrivilegeLevel::MAX,
             authen_type: TacacsAuthenticationType::TacPlusAuthenTypePap,
             authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
-            user: "admin".to_owned(),
+            user: "  Alice  Smith ".to_owned(),
             port: "tty1".to_owned(),
             rem_address: "192.0.2.10".to_owned(),
             data: b"password".to_vec(),
@@ -219,6 +231,59 @@ mod tests {
         let mut trailing = start.to_bytes().unwrap();
         trailing.push(0);
         assert!(AuthenticationStart::from_bytes(&trailing).is_err());
+    }
+
+    #[test]
+    fn authentication_start_validates_pap_password_but_preserves_chap_bytes() {
+        let mut start = AuthenticationStart {
+            action: TacacsAuthenticationAction::TacPlusAuthenLogin,
+            priv_lvl: PrivilegeLevel::MAX,
+            authen_type: TacacsAuthenticationType::TacPlusAuthenTypeChap,
+            authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+            user: "admin".to_owned(),
+            port: String::new(),
+            rem_address: String::new(),
+            data: vec![0xff; 18],
+        };
+        let mut body = start.to_bytes().unwrap();
+        assert_eq!(AuthenticationStart::from_bytes(&body).unwrap(), start);
+
+        start.authen_type = TacacsAuthenticationType::TacPlusAuthenTypePap;
+        body[2] = start.authen_type as u8;
+        for error in [
+            start.to_bytes().unwrap_err(),
+            AuthenticationStart::from_bytes(&body).unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "PAP password must contain only printable US-ASCII");
+        }
+    }
+
+    #[test]
+    fn authentication_start_rejects_non_printable_ascii_username() {
+        let mut start = AuthenticationStart {
+            action: TacacsAuthenticationAction::TacPlusAuthenLogin,
+            priv_lvl: PrivilegeLevel::MAX,
+            authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+            authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+            user: "ab".to_owned(),
+            port: String::new(),
+            rem_address: String::new(),
+            data: Vec::new(),
+        };
+        let mut body = start.to_bytes().unwrap();
+        for invalid in ["a\t", "\u{e9}"] {
+            body[8..10].copy_from_slice(invalid.as_bytes());
+            start.user = invalid.to_owned();
+            for error in [
+                start.to_bytes().unwrap_err(),
+                AuthenticationStart::from_bytes(&body).unwrap_err(),
+            ] {
+                assert_eq!(
+                    error.to_string(),
+                    "authentication start user must contain only printable US-ASCII"
+                );
+            }
+        }
     }
 
     #[test]

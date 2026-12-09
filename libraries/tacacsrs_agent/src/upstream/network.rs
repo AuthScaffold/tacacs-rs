@@ -9,9 +9,10 @@ use tacacsrs_protocol::accounting::reply::AccountingReply;
 use tacacsrs_protocol::authentication::reply::AuthenticationReply;
 use tacacsrs_protocol::authorization::reply::AuthorizationReply;
 use tacacsrs_protocol::exchange::FixedExchange;
-use tacacsrs_networking::{PreparedEndpoint, TacacsClient};
+use tacacsrs_networking::{ExchangeDeadline, PreparedEndpoint, TacacsClient};
+use tacacsrs_networking::routed::{EndpointAttempt, NativeAttempt};
 
-use super::connection::UpstreamConnection;
+use super::connection::{UpstreamAttempt, UpstreamConnection};
 #[cfg(test)]
 use super::connection::UpstreamConnector;
 use super::{OperationKind, UpstreamRequestError, UpstreamRevocation};
@@ -53,9 +54,23 @@ impl NetworkUpstreamConnector {
 #[async_trait]
 impl tacacsrs_networking::routed::EndpointConnector for NetworkUpstreamConnector {
     type Connection = TacacsUpstreamConnection;
+    type Attempt = TacacsUpstreamAttempt;
 
     async fn retire(&self, connection: &Self::Connection) {
+        connection.close();
         connection.stop_accepting_new_sessions().await;
+    }
+    fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+        Arc::new(connection.attempt())
+    }
+    fn transport_failure_origin(
+        &self,
+        connection: &Self::Connection,
+    ) -> Option<tacacsrs_networking::TransportOrigin> {
+        connection.transport_failure_origin()
+    }
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
+        connection.shared_transport_epoch()
     }
     fn close(&self, connection: &Self::Connection) {
         connection.close();
@@ -90,11 +105,13 @@ impl tacacsrs_networking::routed::EndpointConnector for NetworkUpstreamConnector
             .revocation
             .attach(endpoint.with_connection_guard(self.proxy_loop_guard.clone()))
             .with_context(|| format!("Refused a new connection to {address}"))?;
-        let connection = TacacsClient::connect_prepared(endpoint).await?;
+        let connection = TacacsClient::connect_prepared(endpoint)
+            .await?
+            .with_routed_failover();
 
         Ok(Arc::new(TacacsUpstreamConnection {
             server_address: address,
-            connection,
+            connection: Arc::new(connection),
         }))
     }
 }
@@ -108,7 +125,21 @@ pub(crate) struct TacacsUpstreamConnection {
     /// The `host:port` address of the TACACS+ server.
     server_address: String,
     /// The adaptive client connection.
-    connection: TacacsClient,
+    connection: Arc<TacacsClient>,
+}
+
+impl TacacsUpstreamConnection {
+    fn attempt(&self) -> TacacsUpstreamAttempt {
+        TacacsUpstreamAttempt {
+            server_address: self.server_address.clone(),
+            connection: NativeAttempt::new(Arc::clone(&self.connection)),
+        }
+    }
+}
+
+pub(crate) struct TacacsUpstreamAttempt {
+    server_address: String,
+    connection: NativeAttempt,
 }
 
 #[cfg(test)]
@@ -118,9 +149,23 @@ struct ErasedNetworkConnector(NetworkUpstreamConnector);
 #[async_trait]
 impl tacacsrs_networking::routed::EndpointConnector for ErasedNetworkConnector {
     type Connection = dyn UpstreamConnection;
+    type Attempt = dyn UpstreamAttempt;
 
     async fn retire(&self, connection: &Self::Connection) {
+        connection.close();
         connection.stop_accepting_new_sessions().await;
+    }
+    fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+        Arc::clone(connection).start_attempt()
+    }
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
+        connection.shared_transport_epoch()
+    }
+    fn transport_failure_origin(
+        &self,
+        connection: &Self::Connection,
+    ) -> Option<tacacsrs_networking::TransportOrigin> {
+        connection.transport_failure_origin()
     }
     fn close(&self, connection: &Self::Connection) {
         connection.close();
@@ -146,8 +191,17 @@ impl tacacsrs_networking::routed::EndpointConnector for ErasedNetworkConnector {
 
 #[async_trait]
 impl UpstreamConnection for TacacsUpstreamConnection {
-    fn server_address(&self) -> &str {
-        &self.server_address
+    #[cfg(test)]
+    fn start_attempt(self: Arc<Self>) -> Arc<dyn UpstreamAttempt> {
+        Arc::new(self.attempt())
+    }
+
+    fn shared_transport_epoch(&self) -> Option<u64> {
+        self.connection.shared_transport_epoch()
+    }
+
+    fn transport_failure_origin(&self) -> Option<tacacsrs_networking::TransportOrigin> {
+        self.connection.transport_failure_origin()
     }
 
     async fn stop_accepting_new_sessions(&self) {
@@ -164,10 +218,26 @@ impl UpstreamConnection for TacacsUpstreamConnection {
     ) -> anyhow::Result<()> {
         self.connection.close_and_join(deadline).await
     }
+}
 
-    async fn open_conversation(&self) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
+impl EndpointAttempt for TacacsUpstreamAttempt {
+    fn observed_transport(&self) -> Option<tacacsrs_networking::ObservedTransport> {
+        self.connection.observed_transport()
+    }
+}
+
+#[async_trait]
+impl UpstreamAttempt for TacacsUpstreamAttempt {
+    fn server_address(&self) -> &str {
+        &self.server_address
+    }
+
+    async fn open_conversation(
+        &self,
+        deadline: ExchangeDeadline,
+    ) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
         self.connection
-            .open_conversation()
+            .open_conversation(deadline)
             .await
             .with_context(|| format!("Failed to open a session on {}", self.server_address))
     }
@@ -175,7 +245,7 @@ impl UpstreamConnection for TacacsUpstreamConnection {
     async fn send_accounting(
         &self,
         exchange: &AccountingExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: ExchangeDeadline,
     ) -> Result<AccountingReply, UpstreamRequestError> {
         log_session_start(
             "accounting",
@@ -213,7 +283,7 @@ impl UpstreamConnection for TacacsUpstreamConnection {
     async fn authenticate_pap(
         &self,
         exchange: &PapAuthenticationExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: ExchangeDeadline,
     ) -> Result<AuthenticationReply, UpstreamRequestError> {
         self.connection
             .execute_classified_until(exchange, deadline)
@@ -229,7 +299,7 @@ impl UpstreamConnection for TacacsUpstreamConnection {
     async fn send_authorization(
         &self,
         exchange: &AuthorizationExchange,
-        deadline: tacacsrs_networking::RequestDeadline,
+        deadline: ExchangeDeadline,
     ) -> Result<AuthorizationReply, UpstreamRequestError> {
         log_session_start(
             "authorization",

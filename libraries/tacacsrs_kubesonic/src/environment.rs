@@ -193,6 +193,7 @@ const POLICY_NUMBERS: &[&str] = &[
     "credential-stale-timeout-seconds",
     "credential-refresh-interval-seconds",
     "failover-recovery-interval-seconds",
+    "upstream-connection-idle-timeout-seconds",
     "max-upstream-packets-per-second",
     "max-packet-body-length",
     "max-proxy-sessions-per-connection",
@@ -568,6 +569,21 @@ mod tests {
         assert_eq!(input.runtime_policy, expected);
         assert_eq!(input.local_services.unix_socket_mode, 0o600);
         assert_eq!(input.source.retry_initial, Duration::from_millis(125));
+    }
+
+    #[test]
+    fn idle_retention_environment_uses_canonical_zero_and_range_rules() {
+        let input = parse(&[("POLICY_UPSTREAM_CONNECTION_IDLE_TIMEOUT_SECONDS", "0")]).unwrap();
+        assert_eq!(
+            input
+                .runtime_policy
+                .upstream_connection_idle_timeout_seconds,
+            0
+        );
+        assert!(
+            parse(&[("POLICY_UPSTREAM_CONNECTION_IDLE_TIMEOUT_SECONDS", "4294967296")]).is_err()
+        );
+        assert!(parse(&[("POLICY_UPSTREAM_CONNECTION_IDLE_TIMEOUT_SECONDS", "-1")]).is_err());
     }
 
     #[test]

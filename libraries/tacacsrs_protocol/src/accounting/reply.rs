@@ -5,7 +5,7 @@ use crate::body::TacacsBodyTrait;
 use crate::constants::TACACS_ACCOUNTING_REPLY_MIN_LENGTH;
 use crate::enumerations::TacacsAccountingStatus;
 use crate::packet::{Packet, PacketTrait};
-use crate::wire_io::WireReader;
+use crate::wire_io::{WireReader, validate_printable_ascii};
 
 // 1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8  1 2 3 4 5 6 7 8
 // +----------------+----------------+----------------+----------------+
@@ -67,8 +67,8 @@ impl AccountingReply {
         let expected = TACACS_ACCOUNTING_REPLY_MIN_LENGTH + server_msg_len + data_len;
         reader.ensure_exact_length(expected, "accounting reply")?;
 
-        let server_msg = reader.read_str(server_msg_len, "failed to read server_msg")?;
-        let data = reader.read_str(data_len, "failed to read data")?;
+        let server_msg = reader.read_ascii(server_msg_len, "accounting reply server_msg")?;
+        let data = reader.read_ascii(data_len, "accounting reply data")?;
         reader.finish("accounting reply")?;
 
         Ok(AccountingReplyWire {
@@ -108,6 +108,8 @@ impl TacacsBodyTrait for AccountingReply {
             .context("accounting reply server_msg exceeds 65535 bytes")?;
         let data_len =
             u16::try_from(self.data.len()).context("accounting reply data exceeds 65535 bytes")?;
+        validate_printable_ascii(self.server_msg.as_bytes(), "accounting reply server_msg")?;
+        validate_printable_ascii(self.data.as_bytes(), "accounting reply data")?;
 
         let total = TACACS_ACCOUNTING_REPLY_MIN_LENGTH + self.server_msg.len() + self.data.len();
 

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 
 use crate::{PreparedEndpoint, RequestDeadline, TacacsClient};
 
-use super::OperationKind;
+use super::{EndpointAttempt, NativeAttempt, OperationKind};
 
 /// Supplies shared endpoint connections and their retirement behavior.
 ///
@@ -17,6 +17,9 @@ use super::OperationKind;
 pub trait EndpointConnector: Send + Sync + 'static {
     /// Shared connection handle used by the caller's exchange implementation.
     type Connection: Send + Sync + ?Sized + 'static;
+
+    /// Attempt-scoped I/O and its originating transport identity.
+    type Attempt: EndpointAttempt + ?Sized;
 
     /// Establishes a connection from prepared transport inputs.
     ///
@@ -31,8 +34,31 @@ pub trait EndpointConnector: Send + Sync + 'static {
         operation: OperationKind,
     ) -> anyhow::Result<Arc<Self::Connection>>;
 
+    /// Creates one attempt for a binding using the captured connection owner.
+    ///
+    /// The attempt must capture the origin of its own I/O before reporting an
+    /// outcome. It must not infer the origin from a later connection.
+    fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt>;
+
     /// Retires cached sessions while allowing existing sessions to finish.
     async fn retire(&self, connection: &Self::Connection);
+
+    /// Returns the recorded failure's origin, or `None` when no failure is recorded.
+    ///
+    /// Reconnecting owners must retain the origin of the failed transport.
+    /// Sampling the owner's current transport can attribute an old failure to
+    /// a replacement. This method can run while the origin is locked, so it
+    /// must not acquire or advance the origin's tracker.
+    fn transport_failure_origin(
+        &self,
+        connection: &Self::Connection,
+    ) -> Option<crate::TransportOrigin>;
+
+    /// Identifies the current reusable transport, or excludes dedicated sessions.
+    ///
+    /// Owners that reconnect internally must change this epoch for each transport.
+    /// Return `None` when sessions do not share one transport.
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64>;
 
     /// Permanently rejects new work on this connection owner.
     fn close(&self, connection: &Self::Connection);
@@ -89,6 +115,7 @@ impl std::fmt::Debug for NativeConnector {
 #[async_trait]
 impl EndpointConnector for NativeConnector {
     type Connection = TacacsClient;
+    type Attempt = NativeAttempt;
 
     async fn connect(
         &self,
@@ -99,11 +126,29 @@ impl EndpointConnector for NativeConnector {
             Some(verifier) => endpoint.with_revocation_verifier(Arc::clone(verifier)),
             None => endpoint,
         };
-        TacacsClient::connect_prepared(endpoint).await.map(Arc::new)
+        TacacsClient::connect_prepared(endpoint)
+            .await
+            .map(|client| Arc::new(client.with_routed_failover()))
     }
 
     async fn retire(&self, connection: &Self::Connection) {
+        connection.close();
         connection.stop_accepting_new_sessions().await;
+    }
+
+    fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+        Arc::new(NativeAttempt::new(Arc::clone(connection)))
+    }
+
+    fn transport_failure_origin(
+        &self,
+        connection: &Self::Connection,
+    ) -> Option<crate::TransportOrigin> {
+        connection.transport_failure_origin()
+    }
+
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
+        connection.shared_transport_epoch()
     }
 
     fn close(&self, connection: &Self::Connection) {

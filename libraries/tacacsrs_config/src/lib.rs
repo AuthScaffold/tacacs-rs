@@ -73,7 +73,7 @@ pub use generated::tacacsrs::PskDheKeSupportedGroup;
 pub use generated::{crypto_types, keystore, YangConfigRoot};
 
 pub use statistics::{
-    ConnectionStatistics, OperationCounters, RoutingStatus, ServerDiagnostics, ServerStatistics,
-    ServerOperationalStatistics, OperationalStatistics,
+    ConnectionPolicyDiagnostics, ConnectionStatistics, OperationCounters, RoutingStatus,
+    ServerDiagnostics, ServerStatistics, ServerOperationalStatistics, OperationalStatistics,
 };
 pub use serde_helpers::YangEmpty;

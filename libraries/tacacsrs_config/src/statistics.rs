@@ -1,7 +1,9 @@
 //! Operational YANG snapshots and their RFC 7951 serialization.
 
 mod diagnostics;
-pub use diagnostics::{ConnectionStatistics, OperationCounters, RoutingStatus, ServerDiagnostics};
+mod routing;
+pub use diagnostics::{ConnectionStatistics, OperationCounters, ServerDiagnostics};
+pub use routing::{ConnectionPolicyDiagnostics, RoutingStatus};
 
 /// Runtime statistics counters for a TACACS+ server.
 ///

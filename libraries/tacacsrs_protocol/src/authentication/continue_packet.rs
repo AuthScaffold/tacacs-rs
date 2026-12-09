@@ -3,9 +3,19 @@ use anyhow::Context;
 use crate::body::TacacsBodyTrait;
 use crate::enumerations::TacacsAuthenticationContinueFlags;
 use crate::packet::{Packet, PacketTrait};
-use crate::wire_io::WireReader;
+use crate::wire_io::{WireReader, validate_printable_ascii};
 
 const AUTHENTICATION_CONTINUE_MIN_LENGTH: usize = 5;
+
+fn validate_continue_data(
+    flags: TacacsAuthenticationContinueFlags,
+    data: &[u8],
+) -> anyhow::Result<()> {
+    if flags.contains(TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT) {
+        validate_printable_ascii(data, "authentication abort message")?;
+    }
+    Ok(())
+}
 
 /// Borrowed, validated view over an authentication `CONTINUE` body without heap allocation.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,8 +76,9 @@ impl AuthenticationContinue {
         let expected = AUTHENTICATION_CONTINUE_MIN_LENGTH + user_msg_len + data_len;
         reader.ensure_exact_length(expected, "authentication continue")?;
 
-        let user_msg = reader.read_str(user_msg_len, "failed to read user_msg")?;
+        let user_msg = reader.read_ascii(user_msg_len, "authentication continue user_msg")?;
         let payload = reader.read_bytes(data_len, "failed to read data")?;
+        validate_continue_data(flags, payload)?;
         reader.finish("authentication continue")?;
 
         Ok(AuthenticationContinueWire {
@@ -107,6 +118,8 @@ impl TacacsBodyTrait for AuthenticationContinue {
             .context("authentication continue user_msg exceeds 65535 bytes")?;
         let data_len = u16::try_from(self.data.len())
             .context("authentication continue data exceeds 65535 bytes")?;
+        validate_printable_ascii(self.user_msg.as_bytes(), "authentication continue user_msg")?;
+        validate_continue_data(self.flags, &self.data)?;
 
         let total = AUTHENTICATION_CONTINUE_MIN_LENGTH + self.user_msg.len() + self.data.len();
 
@@ -142,6 +155,30 @@ mod tests {
         let mut trailing = continue_packet.to_bytes().unwrap();
         trailing.push(0);
         assert!(AuthenticationContinue::from_bytes(&trailing).is_err());
+    }
+
+    #[test]
+    fn authentication_continue_checks_user_message_and_abort_text() {
+        let mut packet = AuthenticationContinue {
+            user_msg: "ok".to_owned(),
+            data: b"\xc3\xa9".to_vec(),
+            flags: TacacsAuthenticationContinueFlags::empty(),
+        };
+        let body = packet.to_bytes().unwrap();
+        assert_eq!(AuthenticationContinue::from_bytes(&body).unwrap(), packet);
+
+        let mut invalid_user = body.clone();
+        invalid_user[5..7].copy_from_slice(&packet.data);
+        packet.user_msg = "\u{e9}".to_owned();
+        assert!(packet.to_bytes().is_err());
+        assert!(AuthenticationContinue::from_bytes(&invalid_user).is_err());
+
+        let mut invalid_abort = body;
+        packet.user_msg = "ok".to_owned();
+        packet.flags = TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT;
+        invalid_abort[4] = packet.flags.bits();
+        assert!(packet.to_bytes().is_err());
+        assert!(AuthenticationContinue::from_bytes(&invalid_abort).is_err());
     }
 
     #[test]

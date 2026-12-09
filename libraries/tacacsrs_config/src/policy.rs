@@ -47,6 +47,9 @@ pub fn parse_runtime_policy(bytes: &[u8]) -> anyhow::Result<RuntimePolicy> {
 /// Returns an error for zero intervals or concurrency limits, or body limits
 /// outside the supported TACACS+ range.
 pub fn validate_runtime_policy(policy: &RuntimePolicy) -> anyhow::Result<()> {
+    tacacsrs_networking::RequestDeadline::after(std::time::Duration::from_secs(u64::from(
+        policy.upstream_connection_idle_timeout_seconds,
+    )))?;
     let candidate = policy.candidate_preparation.clone().unwrap_or_default();
     for (name, value) in [
         ("timeout-seconds", candidate.timeout_seconds),
@@ -149,6 +152,16 @@ pub fn validate_runtime_policy(policy: &RuntimePolicy) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn idle_retention_accepts_zero_and_uint32_values_but_rejects_overflow() {
+        for value in [0_u64, 1, 60, u64::from(u32::MAX)] {
+            let input = serde_json::json!({"tacacsrs:runtime-policy":{"upstream-connection-idle-timeout-seconds":value}});
+            let policy = super::parse_runtime_policy(&serde_json::to_vec(&input).unwrap()).unwrap();
+            assert_eq!(u64::from(policy.upstream_connection_idle_timeout_seconds), value);
+        }
+        assert!(super::parse_runtime_policy(br#"{"tacacsrs:runtime-policy":{"upstream-connection-idle-timeout-seconds":4294967296}}"#).is_err());
+    }
+
     #[test]
     fn candidate_policy_defaults_ranges_and_source_absence() {
         let absent = super::parse_runtime_policy(br#"{"tacacsrs:runtime-policy":{}}"#).unwrap();

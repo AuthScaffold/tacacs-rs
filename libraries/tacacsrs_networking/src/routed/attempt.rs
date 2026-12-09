@@ -1,0 +1,90 @@
+//! Attempt-scoped access to an endpoint's transport.
+
+use std::sync::Arc;
+
+use tacacsrs_protocol::exchange::FixedExchange;
+
+use crate::{ClientConversation, ExchangeDeadline, FixedExchangeError, ObservedTransport, TacacsClient};
+
+/// A routed attempt that identifies its session, setup, or failed transport.
+///
+/// The origin may be absent until transport setup actually starts. Implementations
+/// must retain the originating identity after an internal reconnect. Each binding
+/// creates a separate attempt for its exchange.
+///
+/// The phase and completion time decide how an elapsed server deadline is
+/// recorded. Native setup settles its own outcome while a poll is active.
+/// Authoritative setup expiry is an endpoint-wide connection failure. Expiry
+/// after timely transport setup before the attempt holds a session opens only
+/// the operation's circuit without adding aggregate evidence, regardless of
+/// whether setup published before or after the deadline. Expiry in
+/// [`crate::TransportPhase::Session`] is a session timeout that can contribute
+/// aggregate failure evidence.
+pub trait EndpointAttempt: Send + Sync + 'static {
+    /// Returns the captured session, started attempt, or recorded transport-failure origin and its phase.
+    fn observed_transport(&self) -> Option<ObservedTransport>;
+}
+
+/// A native client attempt whose sessions capture their transport origin.
+pub struct NativeAttempt {
+    client: Arc<TacacsClient>,
+    observation: crate::TransportObservation,
+}
+
+impl NativeAttempt {
+    /// Creates an attempt over a shared native client owner.
+    #[must_use]
+    pub fn new(client: Arc<TacacsClient>) -> Self {
+        Self {
+            client,
+            observation: crate::TransportObservation::default(),
+        }
+    }
+
+    /// Executes one fixed exchange within an absolute deadline.
+    ///
+    /// A bare request deadline limits the caller. Pass an [`ExchangeDeadline`]
+    /// to identify a server deadline that can affect routing.
+    ///
+    /// # Errors
+    /// Returns a classified setup, I/O, deadline, or response validation failure.
+    pub async fn execute_classified_until<Exchange: FixedExchange>(
+        &self,
+        exchange: &Exchange,
+        deadline: impl Into<ExchangeDeadline>,
+    ) -> Result<Exchange::Reply, FixedExchangeError> {
+        self.client
+            .execute_classified_observed_until(exchange, deadline.into(), &self.observation)
+            .await
+    }
+
+    /// Opens a raw conversation within the exchange budget and captures its transport origin.
+    ///
+    /// Pass the budget supplied by the routed exchange so setup can report a
+    /// server deadline before releasing the pending dial slot.
+    ///
+    /// ```compile_fail
+    /// use tacacsrs_networking::routed::NativeAttempt;
+    ///
+    /// async fn open_without_budget(attempt: &NativeAttempt) {
+    ///     let _conversation = attempt.open_conversation().await;
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns an error if session creation fails or the deadline expires.
+    pub async fn open_conversation(
+        &self,
+        deadline: ExchangeDeadline,
+    ) -> anyhow::Result<ClientConversation> {
+        self.client
+            .open_conversation_observed(&self.observation, deadline)
+            .await
+    }
+}
+
+impl EndpointAttempt for NativeAttempt {
+    fn observed_transport(&self) -> Option<ObservedTransport> {
+        self.observation.observed()
+    }
+}

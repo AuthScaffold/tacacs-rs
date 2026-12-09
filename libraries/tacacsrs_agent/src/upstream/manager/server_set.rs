@@ -7,7 +7,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use tacacsrs_config::{TacacsPlusServer, TacacsPlusServerExt};
-use tacacsrs_networking::routed::{BoundEndpoint, EndpointConnector, ExchangeFailure, RoutedClient};
+use tacacsrs_networking::routed::{
+    AttemptOutcome, BoundEndpoint, EndpointConnector, ExchangeFailure, RoutedClient,
+};
 use tacacsrs_networking::retry::FailoverPlan;
 use tacacsrs_networking::{ActiveTurn, ExecutionBudget, RequestDeadline};
 
@@ -42,9 +44,18 @@ pub(crate) struct RoutingLease<
     budget: ExecutionBudget,
     initial_turn: ActiveTurn,
     prompt_idle_timeout: Duration,
+    pub(super) request: tacacsrs_networking::routed::RoutedRequest<Connector>,
 }
 
 impl<Connector: EndpointConnector> RoutingLease<Connector> {
+    pub(crate) fn has_untried(&self) -> bool {
+        self.request.has_untried()
+    }
+
+    pub(crate) fn exclude_operation_health(&self) {
+        self.request.exclude_operation_health();
+    }
+
     pub(super) fn new(
         runtime: Arc<RuntimeRoutingSnapshot<Connector>>,
         service: PolicyService,
@@ -60,6 +71,7 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         );
         let initial_turn = budget.start_turn_at(captured_at);
         let prompt_idle_timeout = runtime.runtime_policy.authentication_prompt_idle_timeout();
+        let request = runtime.server_set.client.request(operation);
         Self {
             runtime,
             operation,
@@ -67,6 +79,7 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
             budget,
             initial_turn,
             prompt_idle_timeout,
+            request,
         }
     }
 
@@ -204,6 +217,7 @@ pub(crate) struct ServiceConnector(pub(crate) Arc<UpstreamConnector>);
 #[async_trait]
 impl EndpointConnector for ServiceConnector {
     type Connection = dyn UpstreamConnection;
+    type Attempt = dyn crate::upstream::UpstreamAttempt;
 
     async fn connect(
         &self,
@@ -214,7 +228,22 @@ impl EndpointConnector for ServiceConnector {
     }
 
     async fn retire(&self, connection: &Self::Connection) {
-        connection.stop_accepting_new_sessions().await;
+        self.0.retire(connection).await;
+    }
+
+    fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+        self.0.start_attempt(connection)
+    }
+
+    fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
+        self.0.shared_transport_epoch(connection)
+    }
+
+    fn transport_failure_origin(
+        &self,
+        connection: &Self::Connection,
+    ) -> Option<tacacsrs_networking::TransportOrigin> {
+        self.0.transport_failure_origin(connection)
     }
 
     fn close(&self, connection: &Self::Connection) {
@@ -240,17 +269,28 @@ pub(crate) struct BoundServer<
     pub(super) binding: BoundEndpoint<Connector>,
     /// Index in the service server list.
     pub(crate) index: usize,
-    /// Server connection for this request.
-    pub(crate) connection: Arc<Connector::Connection>,
 }
 
 impl<Connector: EndpointConnector> BoundServer<Connector> {
-    /// Records failure for this binding's connection generation and operation.
-    pub(crate) async fn note_server_failure(&self) {
-        self.binding.note_server_failure().await;
+    pub(crate) fn attempt(&self) -> &Connector::Attempt {
+        self.binding.attempt()
     }
 
-    /// Completes this binding's recovery trial after a successful request.
+    #[cfg(test)]
+    pub(crate) fn connection_generation(&self) -> u64 {
+        self.binding.connection_generation()
+    }
+
+    pub(crate) fn report_outcome(&self, outcome: AttemptOutcome) {
+        self.binding.report_outcome(outcome);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn note_operation_failure(&self) {
+        self.binding.note_operation_failure().await;
+    }
+
+    #[cfg(test)]
     pub(crate) async fn note_success(&self) {
         self.binding.note_success().await;
     }
@@ -261,7 +301,7 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
         caller_deadline: tacacsrs_networking::RequestDeadline,
         server_deadline: tacacsrs_networking::RequestDeadline,
         classify_error: impl FnOnce(&Error) -> ExchangeFailure,
-        make_exchange: impl FnOnce(tacacsrs_networking::RequestDeadline) -> Fut,
+        make_exchange: impl FnOnce(tacacsrs_networking::ExchangeDeadline) -> Fut,
     ) -> Result<Result<Output, Error>, tacacsrs_networking::DeadlineElapsed>
     where
         Fut: std::future::Future<Output = Result<Output, Error>>,

@@ -29,7 +29,7 @@ use tacacsrs_protocol::enumerations::{
     TacacsMinorVersion, TacacsType,
 };
 use tacacsrs_protocol::header::Header;
-use tacacsrs_protocol::packet::{Packet, PacketTrait};
+use tacacsrs_protocol::packet::Packet;
 
 use super::upstream::{self, Fault, Kind, Plan, SingleConnect, Upstream};
 use super::{
@@ -43,6 +43,170 @@ const AUTHENTICATION_RESTART: u8 = TacacsAuthenticationStatus::TacPlusAuthenStat
 
 // No TACACS+ reply type defines this status value.
 const UNKNOWN_STATUS: u8 = 0x7f;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aggregate_failure_refresh_is_bounded_and_a_shutdown_server_obeys_reconnect_backoff() {
+    let upstream = Upstream::start(SingleConnect::Accept).await;
+    let address = upstream.address();
+    upstream.set_plan(Arc::new(|request| match request.kind {
+        Kind::Authentication | Kind::Authorization => Fault::Error,
+        Kind::Accounting => Fault::None,
+    }));
+    let daemon = Daemon::start(
+        address,
+        Options {
+            policy: serde_json::json!({"failover-recovery-interval-seconds": 2}),
+            ..Options::default()
+        },
+    )
+    .await;
+    for _ in 0..3 {
+        for kind in Kind::ALL {
+            let reply = single_request(daemon.port, kind, "local-account").await;
+            assert!(matches!(reply, Outcome::Reply { status, .. }
+                if status == if kind == Kind::Accounting { Status::Success } else { Status::Error }));
+        }
+    }
+    assert_eq!(upstream.connections_accepted(), 1);
+    upstream.set_plan(Arc::new(|_| Fault::Error));
+    for _ in 0..2 {
+        for kind in Kind::ALL {
+            assert!(matches!(
+                single_request(daemon.port, kind, "all-operations-error").await,
+                Outcome::Reply {
+                    status: Status::Error,
+                    ..
+                }
+            ));
+        }
+        wait_until("aggregate-failed connection to drain", || upstream.open_connections() == 0)
+            .await;
+    }
+    assert_eq!(upstream.connections_accepted(), 2);
+    for _ in 0..5 {
+        let _reply = single_request(daemon.port, Kind::Authorization, "cooldown").await;
+    }
+    assert_eq!(upstream.connections_accepted(), 2);
+    drop(upstream);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let failed = single_request(daemon.port, Kind::Accounting, "server-shutdown").await;
+    assert!(!succeeded(&failed));
+    let restarted = Upstream::start_on(SingleConnect::Accept, address).await;
+    let held = single_request(daemon.port, Kind::Accounting, "before-recovery").await;
+    assert!(!succeeded(&held));
+    assert_eq!(restarted.connections_accepted(), 0);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert!(succeeded(&single_request(daemon.port, Kind::Accounting, "recovered").await));
+    assert_eq!(restarted.connections_accepted(), 1);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watchdog_rejections_do_not_complete_the_aggregate_failure_set() {
+    let upstream = Upstream::start(SingleConnect::Accept).await;
+    upstream.set_plan(Arc::new(|_| Fault::Error));
+    let daemon = Daemon::start(
+        upstream.address(),
+        Options {
+            upstream_watchdog_interval_seconds: Some(1),
+            policy: serde_json::json!({"failover-recovery-interval-seconds": 5}),
+            ..Options::default()
+        },
+    )
+    .await;
+    for kind in [Kind::Authentication, Kind::Authorization] {
+        let _reply = single_request(daemon.port, kind, "local-account").await;
+    }
+    wait_until("two optional watchdog rejections", || upstream.received(Kind::Accounting) >= 2)
+        .await;
+    assert_eq!(upstream.connections_accepted(), 1);
+    assert_eq!(upstream.open_connections(), 1);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_validated_error_survives_an_unreachable_preferred_server() {
+    let backup = Upstream::start(SingleConnect::Accept).await;
+    backup.set_plan(Arc::new(|_| Fault::Error));
+    let daemon = Daemon::start(
+        SocketAddr::from(([127, 0, 0, 1], super::unused_port())),
+        Options {
+            backup_servers: vec![backup.address()],
+            ..Options::default()
+        },
+    )
+    .await;
+    let reply = single_request(daemon.port, Kind::Authorization, "last-validated-error").await;
+    assert!(
+        matches!(reply, Outcome::Reply { status: Status::Error, ref server_msg }
+        if server_msg == "last-validated-error"),
+        "{reply:?}"
+    );
+    assert_eq!(backup.received(Kind::Authorization), 1);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_errors_reuse_warm_connections_and_idle_backups_close_without_traffic() {
+    let primary = Upstream::start(SingleConnect::Accept).await;
+    let backup = Upstream::start(SingleConnect::Accept).await;
+    primary.set_plan(Arc::new(|_| Fault::Error));
+    backup.set_plan(Arc::new(|_| Fault::Error));
+    let daemon = Daemon::start(
+        primary.address(),
+        Options {
+            backup_servers: vec![backup.address()],
+            policy: serde_json::json!({
+                "upstream-connection-idle-timeout-seconds": 2,
+                "failover-recovery-interval-seconds": 1,
+            }),
+            ..Options::default()
+        },
+    )
+    .await;
+
+    for index in 0..12 {
+        let reply =
+            single_request(daemon.port, Kind::Authorization, &format!("warm-{index}")).await;
+        assert!(
+            matches!(
+                reply,
+                Outcome::Reply {
+                    status: Status::Error,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+    }
+    assert_eq!(primary.received(Kind::Authorization), 12);
+    assert_eq!(backup.received(Kind::Authorization), 12);
+    assert_eq!(primary.connections_accepted(), 1);
+    assert_eq!(backup.connections_accepted(), 1);
+    wait_until("unused error-only backup to close without further requests", || {
+        backup.open_connections() == 0
+    })
+    .await;
+    assert_eq!(primary.open_connections(), 1);
+
+    backup.set_plan(upstream::healthy());
+    assert!(succeeded(&single_request(daemon.port, Kind::Authorization, "promote-backup").await));
+    let primary_before = primary.received(Kind::Authorization);
+    assert!(succeeded(&single_request(daemon.port, Kind::Authorization, "use-backup").await));
+    assert_eq!(primary.received(Kind::Authorization), primary_before);
+    assert_eq!(backup.connections_accepted(), 2);
+
+    primary.set_plan(upstream::healthy());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(succeeded(&single_request(daemon.port, Kind::Authorization, "recover-primary").await));
+    assert_eq!(primary.received(Kind::Authorization), primary_before + 1);
+    assert_eq!(primary.connections_accepted(), 1);
+    wait_until("recovered backup connection to expire without traffic", || {
+        backup.open_connections() == 0
+    })
+    .await;
+    daemon.stop().await;
+}
 
 fn request_packet(session_id: u32, seq_no: u8, body: Vec<u8>) -> anyhow::Result<Packet> {
     request_packet_with_minor(
@@ -382,15 +546,19 @@ async fn follow_and_restart_replies_are_forwarded_unchanged() {
     daemon.stop().await;
 }
 
-/// Checks that an unknown status reaches the client and does not disable the only server.
+/// Checks that an unknown status becomes a local `ERROR` and does not disable the only server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unknown_reply_status_is_forwarded_and_the_only_server_stays_usable() {
+async fn unknown_reply_status_is_rejected_and_the_only_server_stays_usable() {
     let upstream = Upstream::start(SingleConnect::Accept).await;
     let daemon = Daemon::start(upstream.address(), Options::default()).await;
     upstream.set_plan(once(Kind::Authentication, Fault::Status(UNKNOWN_STATUS)));
     let user = format!("{USER_PREFIX}unknown");
     let reply = raw_authentication(daemon.port, &user).await.unwrap();
-    assert_eq!(reply.body().first().copied(), Some(UNKNOWN_STATUS));
+    assert_eq!(
+        AuthenticationReply::status_from_packet(&reply),
+        Some(TacacsAuthenticationStatus::TacPlusAuthenStatusError as u8),
+        "the proxy must replace an invalid reply with a local ERROR"
+    );
     for kind in [Kind::Authorization, Kind::Accounting] {
         upstream.set_plan(once(kind, Fault::Status(UNKNOWN_STATUS)));
         let failed = single_request(daemon.port, kind, &format!("{USER_PREFIX}unknown")).await;
@@ -566,6 +734,7 @@ async fn configuration_reload_under_traffic_moves_servers_without_loss() {
                 "authentication": { "request-timeout-seconds": 5 },
                 "authorization": { "request-timeout-seconds": 5 },
                 "accounting": { "request-timeout-seconds": 5 },
+                "upstream-connection-idle-timeout-seconds": 1,
             }),
             config: Some(server_config(&[first.address()])),
             ..Options::default()

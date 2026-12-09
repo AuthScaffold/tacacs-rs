@@ -4,6 +4,29 @@ use std::sync::Arc;
 
 use tacacsrs_protocol::failure::FailureCategory;
 
+/// A packet rejected before the shared connection writer accepted it.
+///
+/// This error applies only to the packet that the call tried to send, not to
+/// earlier packets in the same conversation.
+#[derive(Debug)]
+pub struct PacketNotSent {
+    reason: &'static str,
+}
+
+impl PacketNotSent {
+    pub(crate) const fn new(reason: &'static str) -> Self {
+        Self { reason }
+    }
+}
+
+impl std::fmt::Display for PacketNotSent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.reason)
+    }
+}
+
+impl std::error::Error for PacketNotSent {}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ProtocolFailure {
     source: Arc<anyhow::Error>,
@@ -47,6 +70,11 @@ pub enum TransmissionState {
     NotSent,
     /// The request was submitted, but no valid reply established its outcome.
     OutcomeUnknown,
+    /// The server returned a correctly framed reply that failed operation validation.
+    ///
+    /// The reply proves delivery, but not the result of the request, so a
+    /// replay can still duplicate its side effects.
+    InvalidReply,
 }
 
 /// Fixed-exchange error with conservative transmission state.
@@ -71,8 +99,23 @@ impl FixedExchangeError {
         }
     }
 
+    pub(crate) fn from_round_trip(source: anyhow::Error) -> Self {
+        if source.is::<PacketNotSent>() {
+            Self::not_sent(source)
+        } else {
+            Self::outcome_unknown(source)
+        }
+    }
+
     pub(crate) fn protocol_outcome_unknown(source: impl Into<anyhow::Error>) -> Self {
         Self::outcome_unknown(protocol_failure(source))
+    }
+
+    pub(crate) fn invalid_reply(source: impl Into<anyhow::Error>) -> Self {
+        Self {
+            state: TransmissionState::InvalidReply,
+            source: protocol_failure(source),
+        }
     }
 
     /// Returns the conservative transmission state.
@@ -93,6 +136,18 @@ impl FixedExchangeError {
     #[must_use]
     pub fn is_timeout(&self) -> bool {
         crate::routed::is_anyhow_timeout(&self.source)
+    }
+
+    /// Classifies this error for routed failure reporting.
+    #[must_use]
+    pub fn exchange_failure(&self) -> crate::routed::ExchangeFailure {
+        if self.state == TransmissionState::InvalidReply {
+            crate::routed::ExchangeFailure::InvalidReply
+        } else if self.is_timeout() {
+            crate::routed::ExchangeFailure::TimedOut
+        } else {
+            crate::routed::ExchangeFailure::Upstream
+        }
     }
 
     /// Converts this classified error to its detailed error chain.

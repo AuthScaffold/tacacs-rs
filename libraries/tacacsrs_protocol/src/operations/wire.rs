@@ -45,7 +45,7 @@ impl AccountingOperation {
     /// Describes this accounting exchange without opening a connection.
     ///
     /// # Errors
-    /// Returns an error if a field exceeds the codec limits.
+    /// Returns an error if the operation cannot form a valid accounting request.
     pub fn exchange(&self) -> anyhow::Result<AccountingExchange> {
         AccountingExchange::new(self.to_request())
     }
@@ -137,7 +137,7 @@ impl PapAuthenticationOperation {
     ///
     /// # Errors
     ///
-    /// Returns an error if the logical request is invalid.
+    /// Returns an error if the operation cannot form a valid PAP request.
     pub fn exchange(&self) -> anyhow::Result<PapAuthenticationExchange> {
         PapAuthenticationExchange::new(
             self.user.clone(),
@@ -172,7 +172,7 @@ impl AuthorizationOperationResponse {
     ///
     /// # Errors
     ///
-    /// Returns an error for malformed authorization arguments.
+    /// Returns an error for malformed authorization arguments on replies other than `ERROR`.
     pub fn from_reply(
         server: impl Into<String>,
         reply: AuthorizationReply,
@@ -189,11 +189,15 @@ impl AuthorizationOperationResponse {
             status,
             server_message: reply.server_msg,
             data: reply.data,
-            args: reply
-                .args
-                .iter()
-                .map(|argument| AuthorizationArg::parse(argument))
-                .collect::<anyhow::Result<_>>()?,
+            args: if status == AuthorizationResponseStatus::Error {
+                Vec::new()
+            } else {
+                reply
+                    .args
+                    .iter()
+                    .map(|argument| AuthorizationArg::parse(argument))
+                    .collect::<anyhow::Result<_>>()?
+            },
         })
     }
 }

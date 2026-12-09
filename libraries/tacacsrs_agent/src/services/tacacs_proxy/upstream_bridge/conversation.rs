@@ -9,14 +9,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tacacsrs_networking::retry::FailoverPlan;
-use tacacsrs_networking::routed::{EndpointConnector, classify_anyhow_exchange_error};
+use tacacsrs_networking::routed::{AttemptOutcome, EndpointConnector, classify_anyhow_exchange_error};
 use tacacsrs_networking::{ActiveTurn, ClientConversation, ExecutionBudget, RequestDeadline};
 use tacacsrs_protocol::packet::Packet;
 
 use crate::upstream::manager::BoundServer;
 use crate::upstream::{
     AdmissionError, AdmissionPermit, OperationKind, OperationRouter, RequestRouting,
-    UpstreamConnection,
+    UpstreamAttempt,
 };
 
 /// One upstream conversation. Implementations bound each round trip.
@@ -27,8 +27,9 @@ pub(super) trait ProxyConversation: Send + Sync {
     async fn send_abort(&mut self, packet: Packet) -> anyhow::Result<()>;
     async fn complete(&mut self);
     fn set_deadlines(&mut self, _caller: RequestDeadline, _server: RequestDeadline) {}
-    async fn note_success(&self) {}
-    async fn note_server_failure(&self) {}
+    fn report_outcome(&self, _outcome: AttemptOutcome) {}
+    /// Records an invalid server reply, fails the operation, and completes the conversation.
+    async fn reject_reply(&mut self, _reply: &Packet) {}
 }
 
 /// Supplies captured routing, admission, and conversations.
@@ -69,6 +70,10 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
         deadline: RequestDeadline,
     ) -> Result<Option<AdmissionPermit>, AdmissionError>;
     fn failover_plan(&self, request: &Self::Request) -> FailoverPlan;
+    fn can_retry(&self, _request: &Self::Request) -> bool {
+        true
+    }
+    fn exclude_operation_health(&self, _request: &Self::Request) {}
     fn max_packet_body_length(&self) -> std::num::NonZeroU32;
     fn max_sessions_per_connection(&self) -> usize;
 }
@@ -98,11 +103,19 @@ pub(super) struct ManagedProxyConversation<
 impl<Connector: EndpointConnector> ProxyConversationProvider
     for UpstreamConversationProvider<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     type Conversation = ManagedProxyConversation<Connector>;
     type Request = RequestRouting<Connector>;
     type Reservation = tacacsrs_networking::admission::AdmissionReservation;
+
+    fn can_retry(&self, request: &Self::Request) -> bool {
+        request.has_untried()
+    }
+
+    fn exclude_operation_health(&self, request: &Self::Request) {
+        request.exclude_operation_health();
+    }
 
     fn reserve(
         &self,
@@ -140,13 +153,12 @@ where
     ) -> anyhow::Result<Self::Conversation> {
         let bound_server = request.bind().await?;
         let attempt_server_deadline = server_deadline.capped(bound_server.timeout_duration());
-        let connection = &bound_server.connection;
         let conversation = bound_server
             .run_exchange_deadlines(
                 caller_deadline,
                 attempt_server_deadline,
                 classify_anyhow_exchange_error,
-                |_| connection.open_conversation(),
+                |deadline| bound_server.attempt().open_conversation(deadline),
             )
             .await??;
         Ok(ManagedProxyConversation {
@@ -240,11 +252,97 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
         self.server_deadline = server;
     }
 
-    async fn note_success(&self) {
-        self.bound_server.note_success().await;
+    fn report_outcome(&self, outcome: AttemptOutcome) {
+        self.bound_server.report_outcome(outcome);
     }
 
-    async fn note_server_failure(&self) {
-        self.bound_server.note_server_failure().await;
+    async fn reject_reply(&mut self, reply: &Packet) {
+        self.report_outcome(AttemptOutcome::OperationFailure);
+        let _rejected = self
+            .caller_deadline
+            .capped(self.bound_server.timeout_duration())
+            .run(self.conversation.reject_reply(reply))
+            .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+    use crate::config::{EnabledServices, PolicyService};
+    use crate::runtime::{ProxyLoopGuard, REQUIRED_SERVER_TYPES, RuntimeHealthPublisher};
+    use crate::upstream::NetworkUpstreamConnector;
+    use crate::upstream::manager::UpstreamManager;
+
+    #[tokio::test]
+    async fn proxy_setup_counts_server_expiry_but_not_earlier_caller_expiry() {
+        for server_first in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = listener.local_addr().unwrap();
+            let server = tacacsrs_config::TacacsPlusServerBuilder::new(
+                "stalled-peer",
+                REQUIRED_SERVER_TYPES,
+                endpoint.ip().to_string(),
+                endpoint.port(),
+            )
+            .with_single_connection(true)
+            .with_timeout(60)
+            .with_tls13_epsk_psk_only("test-client", vec![7; 32])
+            .build();
+            let manager = Arc::new(UpstreamManager::new(
+                vec![server],
+                NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default())
+                    .erased(),
+                Duration::from_secs(60),
+                RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+            ));
+            let provider = UpstreamConversationProvider::new(OperationRouter::new(
+                Arc::clone(&manager),
+                PolicyService::TacacsProxy,
+            ));
+            let request = provider.capture_request(OperationKind::Accounting);
+            let early = RequestDeadline::after(Duration::from_secs(10)).unwrap();
+            let late = RequestDeadline::after(Duration::from_secs(20)).unwrap();
+            let (caller_deadline, server_deadline) = if server_first {
+                (late, early)
+            } else {
+                (early, late)
+            };
+            let opening = provider.open_conversation(&request, caller_deadline, server_deadline);
+            tokio::pin!(opening);
+            let mut peer = tokio::select! {
+                result = &mut opening => panic!("unexpected setup result: {}", result.is_ok()),
+                result = async {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        let (mut peer, _) = listener.accept().await.unwrap();
+                        assert!(peer.read(&mut [0; 1]).await.unwrap() > 0);
+                        peer
+                    }).await.unwrap()
+                } => result,
+            };
+
+            tokio::time::pause();
+            tokio::time::advance(early.remaining()).await;
+            let error = opening
+                .await
+                .err()
+                .expect("stalled upstream setup must expire");
+            assert!(error.is::<tacacsrs_networking::DeadlineElapsed>());
+            tokio::time::resume();
+            tokio::time::timeout(Duration::from_secs(5), peer.read_to_end(&mut Vec::new()))
+                .await
+                .unwrap()
+                .unwrap();
+            let snapshot = manager.statistics();
+            let counters = &snapshot.servers[0].statistics;
+            assert_eq!(counters.connection_opens, 1);
+            assert_eq!(counters.connection_failures, 1);
+            assert_eq!(counters.connection_timeouts, u64::from(server_first));
+            assert_eq!(counters.messages_sent, 0);
+        }
     }
 }

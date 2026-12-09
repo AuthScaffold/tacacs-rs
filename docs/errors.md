@@ -20,6 +20,8 @@ The KubeSONiC profile of `tacacsrs-agentd` configures logging differently. It re
 
 A build of `tacacsrs-agentd` with the `console` feature and `RUSTFLAGS="--cfg tokio_unstable"` replaces the logger with the Tokio Console subscriber. Without the `tokio_unstable` flag, the `console` feature prints a notice and uses the standard logger.
 
+`tacacsrs-agentd` never writes log records on a runtime thread. The daemon runs one Tokio worker by default, so a slow stderr consumer, such as a full journal pipe, would otherwise stall every client connection. The logger places each formatted record in a queue of 1024 records, and a dedicated `log-writer` thread writes the queue to standard error. If the queue is full, the logger discards the record. The next record that the thread writes is preceded by `tacacsrs-agentd: dropped N log records because the log queue was full`, so a gap in the log is always visible. On an orderly shutdown, the agent writes every queued record before the process exits. Records logged after that point are discarded.
+
 Secret-bearing types redact their values in debug output, so `debug` and `trace` logs do not contain shared secrets, passwords, or key material from TACACS-rs. Legacy clients behind the proxy have their own debug options, which can log passwords. See [behavioral differences](legacy-clients.md#behavioral-differences).
 
 ## Error reporting surfaces
@@ -128,6 +130,9 @@ The following counters are most useful when you debug a server:
 - `handshake-failures`, `cert-errors`, `tls-certificate-errors`, `tls-untrusted-ca`, `tls-expired-certificates`, `tls-protocol-mismatches`, `tls-cipher-mismatches`, and `tls-other-errors` show why TLS connections fail.
 - `tls-revoked-certificates`, `revocation-evidence-waits`, `revocation-unverified-accepts`, and `revocation-pinned-skips` show the effect of CRL checks.
 - `connection-successes` compared with the connection attempts shows whether connections fail before they complete transport setup and TLS verification.
+- `invalid-replies` for each operation shows replies that the agent rejected because they failed [message validation](agent.md#message-validation). The agent does not resend those requests, and later requests for the operation move to the next server.
+
+For a server that is connected but not receiving an operation, inspect that operation's `preferred`, `on-hold`, and `recovery-trial-in-progress` values. For a disconnected server, inspect `connection-policy/cold-reconnect-blocked-by` and `reconnect-eligible-in-milliseconds`. These report eligibility rather than a scheduled reconnect. `connection-backoff` follows an actual failed attempt, while `refresh-cooldown` limits replacements after aggregate failure. The last retirement reason and recent per-operation failure evidence explain why the shared generation was removed. Use the same command repeatedly to observe countdowns; reading does not renew them or initiate a connection. [Diagnosing failover and connection reuse](agent.md#diagnosing-failover-and-connection-reuse) maps common symptoms to these fields.
 
 ## Troubleshooting by symptom
 

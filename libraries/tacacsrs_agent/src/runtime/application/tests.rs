@@ -841,7 +841,7 @@ async fn client_api_serves_upstreams_and_reports_listening_while_proxy_waits_for
         .unwrap();
 
         let response = handle
-            .accounting_record(tacacsrs_protocol::accounting::request::AccountingRequest {
+            .probe_accounting(tacacsrs_protocol::accounting::request::AccountingRequest {
                 flags: tacacsrs_protocol::enumerations::TacacsAccountingFlags::WATCHDOG,
                 authen_method:
                     tacacsrs_protocol::enumerations::TacacsAuthenticationMethod::TacPlusAuthenMethodNotSet,

@@ -9,7 +9,6 @@ pub use diagnostics::{
     ConnectionDetails, DiagnosticsSnapshot, DisconnectReason, OperationStatistics, TlsDetails,
 };
 pub(crate) use diagnostics::{CertificateVerificationCode, ReplyWait, RevocationEvent};
-use diagnostics::authentication_outcome;
 
 /// A coherent snapshot of counters for one prepared endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +26,7 @@ pub struct StatisticsSnapshot {
     pub connection_timeouts: u64,
     pub messages_sent: u64,
     pub messages_received: u64,
+    /// Framing-valid wire `ERROR` replies, even if a typed caller rejects their contents.
     pub errors_received: u64,
     pub sessions: u64,
     pub cert_errors: u64,
@@ -133,7 +133,7 @@ pub(crate) struct ConnectionAttempt {
     connected: bool,
     tls: bool,
     peer: Option<std::net::SocketAddr>,
-    deadline: Option<crate::RequestDeadline>,
+    setup_origin: Option<crate::TransportOrigin>,
 }
 
 impl ConnectionAttempt {
@@ -145,7 +145,7 @@ impl ConnectionAttempt {
             connected: false,
             tls: false,
             peer: None,
-            deadline: None,
+            setup_origin: None,
         }
     }
     pub(crate) fn connected(&mut self) {
@@ -154,12 +154,26 @@ impl ConnectionAttempt {
     pub(crate) fn peer(&mut self, peer: Option<std::net::SocketAddr>) {
         self.peer = peer;
     }
-    pub(crate) fn with_deadline(mut self, deadline: Option<crate::RequestDeadline>) -> Self {
-        self.deadline = deadline;
+    pub(crate) fn with_setup_origin(mut self, origin: Option<crate::TransportOrigin>) -> Self {
+        self.setup_origin = origin;
         self
     }
-    pub(crate) fn peer_address(&self) -> Option<std::net::SocketAddr> {
-        self.peer
+
+    pub(crate) fn complete_transport(
+        &mut self,
+        transport: crate::transport::BoxedTransport,
+    ) -> crate::transport::BoxedTransport {
+        self.succeeded();
+        let counters = self
+            .counters
+            .for_connection(self.peer, transport.tls_details());
+        transport.with_counters(counters)
+    }
+
+    fn setup_expired(&self) -> bool {
+        self.setup_origin
+            .as_ref()
+            .is_some_and(crate::TransportOrigin::setup_expired)
     }
     pub(crate) fn handshake(&mut self) {
         self.tls = true;
@@ -175,7 +189,10 @@ impl ConnectionAttempt {
         if self.tls && !self.finished {
             self.counters.tls_failure(error);
         }
-        self.failed(error.is::<tokio::time::error::Elapsed>(), error.is::<CertificateFailure>());
+        self.failed(
+            self.setup_expired() || error.is::<tokio::time::error::Elapsed>(),
+            error.is::<CertificateFailure>(),
+        );
     }
     pub(crate) fn succeeded(&mut self) {
         if !self.finished {
@@ -223,11 +240,7 @@ impl ConnectionAttempt {
 
 impl Drop for ConnectionAttempt {
     fn drop(&mut self) {
-        self.failed(
-            self.deadline
-                .is_some_and(|deadline| deadline.check().is_err()),
-            false,
-        );
+        self.failed(self.setup_expired(), false);
     }
 }
 
@@ -291,24 +304,6 @@ mod tests {
         assert_eq!(snapshot.connection_successes, 1);
         assert_eq!(snapshot.connection_failures, 1);
         assert_eq!(snapshot.connection_timeouts, 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn setup_cancellation_distinguishes_deadline_expiry() {
-        let counters = ServerCounters::default();
-        let deadline = crate::RequestDeadline::after(std::time::Duration::from_secs(1)).unwrap();
-        let mut expired = ConnectionAttempt::new(counters.clone()).with_deadline(Some(deadline));
-        expired.connected();
-        expired.handshake();
-        let cancelled = ConnectionAttempt::new(counters.clone());
-        drop(cancelled);
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        drop(expired);
-        let snapshot = counters.snapshot();
-        assert_eq!(snapshot.connection_failures, 2);
-        assert_eq!(snapshot.connection_timeouts, 1);
-        assert_eq!(snapshot.diagnostics.handshake_failures, 1);
-        assert_eq!(snapshot.diagnostics.connecting, 0);
     }
 
     #[test]

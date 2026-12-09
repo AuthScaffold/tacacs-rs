@@ -88,6 +88,53 @@ impl std::fmt::Display for DeadlineElapsed {
 
 impl std::error::Error for DeadlineElapsed {}
 
+/// Absolute exchange deadline and whether its expiry is evidence about the server.
+#[derive(Debug, Clone, Copy)]
+pub struct ExchangeDeadline {
+    deadline: RequestDeadline,
+    server: bool,
+}
+
+impl ExchangeDeadline {
+    /// Caps upstream work at the earlier deadline. Equal deadlines use the server budget.
+    #[must_use]
+    pub fn earliest(caller: RequestDeadline, server: RequestDeadline) -> Self {
+        if caller.expires_at() < server.expires_at() {
+            caller.into()
+        } else {
+            Self {
+                deadline: server,
+                server: true,
+            }
+        }
+    }
+
+    /// Returns the absolute expiry used to bound execution.
+    #[must_use]
+    pub const fn deadline(self) -> RequestDeadline {
+        self.deadline
+    }
+
+    /// Returns the deadline if the server budget bounds execution.
+    #[must_use]
+    pub const fn server_deadline(self) -> Option<RequestDeadline> {
+        if self.server {
+            Some(self.deadline)
+        } else {
+            None
+        }
+    }
+}
+
+impl From<RequestDeadline> for ExchangeDeadline {
+    fn from(deadline: RequestDeadline) -> Self {
+        Self {
+            deadline,
+            server: false,
+        }
+    }
+}
+
 /// One active execution turn started from an [`ExecutionBudget`].
 #[derive(Debug, Clone, Copy)]
 pub struct ActiveTurn {

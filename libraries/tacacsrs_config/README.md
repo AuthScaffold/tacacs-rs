@@ -213,6 +213,7 @@ This crate exposes grouped modules alongside curated crate-root exports:
 - `source` — observation contracts and their backends (`StaticDatastore`, `CliFileDatastore`, and runtime-policy observation)
 - `input` — parsed CLI inputs, PEM/DER normalization, and YANG file loading
 - `validation`, `policy`, `local_services`, `proxy_policy` — validation and resource preparation
+- `statistics` — RFC 7951 operational counters, routing evidence, and cache/reconnect policy projections; these values are never desired configuration
 
 The crate root re-exports the common parsing, enumeration, builder, statistics, and generated types directly. Most callers use those root exports:
 
@@ -236,7 +237,9 @@ The generated `tacacsrs::RuntimePolicy` retains absent operation containers as `
 Consumers use their generated defaults when preparing runtime behavior without changing the source value.
 `policy::validate_runtime_policy` also validates programmatically constructed generated values.
 
-The YANG defaults are 30 recovery seconds, deferred failover, `connect-preflight` set to `disabled`, and 64 concurrent requests per operation. Authentication defaults to a 4096-byte body limit, while authorization and accounting default to 16384 bytes. The runtime derives these defaults from generated types rather than independent constants.
+The YANG defaults are 30 recovery seconds, 60 unused-connection retention seconds, ordered safe retry for both local services, `connect-preflight` set to `disabled`, and 64 concurrent requests per operation. Authentication defaults to a 4096-byte body limit, while authorization and accounting default to 16384 bytes. The runtime derives these defaults from generated types rather than independent constants.
+
+`upstream-connection-idle-timeout-seconds` is an unsigned 32-bit value. It applies only when no operation prefers the server and no session or binding holds its connection. Zero requests immediate unused eviction. Live updates recalculate pending idle deadlines from the original unused-since instant. Validated request-level `ERROR` replies permit safe retry without closing reusable connections; preference changes only after completed execution on an alternative. See [agent failover](../../docs/agent.md#failover-behavior) for selection and recovery.
 
 `connect-preflight` accepts `disabled` or `accounting-watchdog`. When set to `accounting-watchdog`, opening a connection to an accounting-capable upstream server sends a TACACS+ accounting `WATCHDOG` preflight probe before caching the client; servers that do not support accounting skip the probe.
 

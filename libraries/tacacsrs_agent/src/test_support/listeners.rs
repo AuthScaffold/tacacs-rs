@@ -27,7 +27,7 @@ use crate::runtime::{
     RuntimeService, ShutdownReceiver,
 };
 use crate::services::client_api::UpstreamBridge;
-use crate::upstream::UpstreamConnection;
+use crate::upstream::UpstreamAttempt;
 use crate::upstream::manager::UpstreamManager;
 
 /// Forwards decoded IPC operations to the shared upstream bridge.
@@ -38,7 +38,7 @@ struct TestClientApiHandler<Connector: EndpointConnector> {
 #[async_trait]
 impl<Connector: EndpointConnector + 'static> server::Handler for TestClientApiHandler<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     async fn authenticate_pap(
         &self,
@@ -73,7 +73,7 @@ pub(crate) struct TestClientApiListener<Connector: EndpointConnector> {
 
 impl<Connector: EndpointConnector + 'static> TestClientApiListener<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     /// Creates a boxed client API listener over the shared upstream manager.
     pub(crate) fn boxed(
@@ -95,7 +95,7 @@ where
 impl<Connector: EndpointConnector + 'static> RuntimeListenerService
     for TestClientApiListener<Connector>
 where
-    Connector::Connection: UpstreamConnection,
+    Connector::Attempt: UpstreamAttempt,
 {
     fn name(&self) -> &'static str {
         "test client API"

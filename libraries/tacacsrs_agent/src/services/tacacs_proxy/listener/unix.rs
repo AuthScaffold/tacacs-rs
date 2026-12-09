@@ -17,7 +17,7 @@ pub(super) async fn serve<Connector: tacacsrs_networking::routed::EndpointConnec
     bound: BindSignal,
 ) -> anyhow::Result<()>
 where
-    Connector::Connection: crate::upstream::UpstreamConnection,
+    Connector::Attempt: crate::upstream::UpstreamAttempt,
 {
     let (listener, socket_guard) = prepare_unix_listener(path, options.socket_mode()).await?;
     bound.mark_bound();
