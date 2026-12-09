@@ -3,9 +3,7 @@
 use async_trait::async_trait;
 use tokio::sync::watch;
 
-use tacacsrs_lifecycle::{
-    HealthCheck, HealthCheckContext, HealthCheckResult, HealthGroupKind, HealthMember,
-};
+use tacacsrs_lifecycle::{HealthCheck, HealthCheckContext, HealthCheckResult};
 
 use super::{RuntimeHealthPublisher, RuntimeHealthSnapshot};
 
@@ -74,11 +72,5 @@ impl HealthCheck for AgentReadinessCheck {
             HealthCheckResult::new(context.failure_status())
                 .with_description("The agent is not ready")
         })
-    }
-}
-
-impl<G: HealthGroupKind> HealthMember<G> for AgentReadinessCheck {
-    fn name(&self) -> &'static str {
-        Self::NAME
     }
 }

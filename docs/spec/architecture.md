@@ -34,7 +34,7 @@ The IPC server converts protobuf requests into shared protocol-domain operations
 
 ### Raw proxy path
 
-[`TacacsProxyComponent`](../../libraries/tacacsrs_agent/src/components/tacacs_proxy.rs) adds a listener that follows the active local-service configuration. Downstream transport settings are represented by [`ProxyTransportSettings`](../../libraries/tacacsrs_agent/src/upstream/proxy_transport.rs). They are distinct from the upstream transport settings. Review this path separately from typed IPC because its inputs are TACACS+ packets and conversations rather than protobuf operations.
+[`add_tacacs_proxy`](../../libraries/tacacsrs_agent/src/components/tacacs_proxy.rs) registers a listener that follows the active local-service configuration. Downstream transport settings are represented by [`ProxyTransportSettings`](../../libraries/tacacsrs_agent/src/upstream/proxy_transport.rs). They are distinct from the upstream transport settings. Review this path separately from typed IPC because its inputs are TACACS+ packets and conversations rather than protobuf operations.
 
 In the KubeSONiC deployment, PAM, auditd, and the native SONiC Bash client use the unobfuscated raw TCP listener. The [connection handler](../../libraries/tacacsrs_agent/src/services/tacacs_proxy/upstream_bridge/mod.rs) selects downstream single-connect or dedicated mode from the first request. The [session bridge](../../libraries/tacacsrs_agent/src/services/tacacs_proxy/upstream_bridge/session.rs) maps each downstream session to an upstream conversation. The proxy closes a dedicated socket when the session finishes. Several dedicated sessions can share one negotiated upstream connection. The [proxy contracts](proxy-contracts.md) describe the decisions from listener bind through reply and retirement.
 
@@ -42,7 +42,7 @@ The deployment uses three priority-ordered mTLS servers and sets `TACACSD_POLICY
 
 ## Configuration and runtime ownership
 
-The daemon's [`registered_sources`](../../executables/tacacsrs_agentd/src/source_registry.rs) macro registers the inline, file, SONiC, and KubeSONiC profiles. [`select_registered`](../../executables/tacacsrs_agentd/src/profiles/mod.rs) selects exactly one profile. Profiles select components and provide settings; [`PreparedHost::prepare`](../../libraries/tacacsrs_agent/src/host/mod.rs) constructs the runtime and its listeners and hosted services from the validated composition graph.
+The daemon's [`registered_sources`](../../executables/tacacsrs_agentd/src/source_registry.rs) macro registers the inline, file, SONiC, and KubeSONiC profiles. [`select_registered`](../../executables/tacacsrs_agentd/src/profiles/mod.rs) selects one profile and configures [`HostApplicationBuilder`](../../libraries/tacacsrs_agent/src/host/mod.rs), whose `build` method validates the `ServiceCollection` and constructs the runtime, listeners, and hosted services.
 
 [`ConfigDatastore`](../../libraries/tacacsrs_config/src/source.rs) supplies canonical TACACS+ configuration. Each `ConfigChange` carries a complete snapshot, with a delta describing changes. Optional local-service and runtime-policy values identify additional settings the source owns. Credential resolution and prepared networking endpoints are separate stages; do not treat a prepared endpoint or a cached credential as the authoritative configuration.
 

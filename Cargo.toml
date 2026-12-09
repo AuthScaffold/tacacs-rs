@@ -48,7 +48,7 @@ exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2021"
-# Dill 0.17 needs Rust 1.91, because it calls `TypeId::of` in a const context.
+# Dill needs Rust 1.91, because it calls `TypeId::of` in a const context.
 rust-version = "1.91"
 license = "MIT"
 repository = "https://github.com/AuthScaffold/tacacs-rs"

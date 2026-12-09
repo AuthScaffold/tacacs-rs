@@ -1,21 +1,21 @@
-//! The standard components of the agent host.
+//! Standard service registrations and configuration types for
+//! [`HostApplicationBuilder`](crate::host::HostApplicationBuilder).
 //!
-//! An executable selects components from this module, gives each one its
-//! settings, and passes them to [`run_until`](crate::host::run_until). The
-//! components cover these concerns:
+//! Each helper registers its runtime services and options on a
+//! [`ServiceCollection`](tacacsrs_composition::ServiceCollection):
 //!
-//! - [`DatastoreSourceComponent`]: a configuration datastore and the local
-//!   services.
-//! - [`ClientApiComponent`]: the local client API over IPC.
-//! - [`TacacsProxyComponent`]: the raw TACACS+ proxy.
-//! - [`StatisticsComponent`]: a periodic operational statistics file.
-//! - [`SystemdComponent`]: readiness and status for systemd.
-//! - [`UpstreamWatchdogComponent`]: periodic upstream accounting probes.
-//! - [`InvalidSourceShutdownComponent`]: a stop when the configuration
-//!   cannot become valid.
-//!
-//! Provider crates supply other source components, for example SONiC and
-//! KubeSONiC.
+//! - [`DatastoreSourceConfig`] and [`add_source_bundle`]: configuration
+//!   datastore and bootstrap local services.
+//! - [`add_client_api`]: local client API listener over IPC.
+//! - [`add_tacacs_proxy`]: raw TACACS+ proxy listener.
+//! - [`add_statistics`] and [`StatisticsFile`]: periodic operational statistics
+//!   JSON file publication.
+//! - [`add_systemd`], [`SystemdIntegration`], and [`SystemdMode`]: readiness,
+//!   status, and stopping notifications for systemd.
+//! - [`add_upstream_watchdog`] and [`UpstreamWatchdogOptions`]: periodic
+//!   upstream accounting probes.
+//! - [`add_invalid_source_shutdown`]: graceful error exit when an immutable
+//!   source configuration is invalid.
 
 mod client_api;
 mod health_details;
@@ -26,10 +26,10 @@ mod systemd;
 mod tacacs_proxy;
 mod watchdog;
 
-pub use client_api::ClientApiComponent;
-pub use source::{DatastoreSourceComponent, LocalServicesInput};
-pub use source_guard::InvalidSourceShutdownComponent;
-pub use statistics::StatisticsComponent;
-pub use systemd::{SystemdComponent, SystemdMode};
-pub use tacacs_proxy::TacacsProxyComponent;
-pub use watchdog::UpstreamWatchdogComponent;
+pub use client_api::add_client_api;
+pub use source::{add_source_bundle, DatastoreSourceConfig, LocalServicesInput};
+pub use source_guard::add_invalid_source_shutdown;
+pub use statistics::{add_statistics, StatisticsFile};
+pub use systemd::{add_systemd, SystemdIntegration, SystemdMode};
+pub use tacacs_proxy::add_tacacs_proxy;
+pub use watchdog::{add_upstream_watchdog, UpstreamWatchdogOptions};

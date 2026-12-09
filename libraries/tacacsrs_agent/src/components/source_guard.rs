@@ -5,29 +5,21 @@ use std::sync::Arc;
 use dill::component;
 
 use crate::{DegradationReason, RuntimeHealth};
-use tacacsrs_composition::{Component, Composition, Named};
+use tacacsrs_composition::ServiceCollection;
 use tacacsrs_lifecycle::{ApplicationLifetime, HostedService, ShutdownSignal};
 
-/// Selects the invalid source shutdown.
+/// Registers a background service that stops the application when the source
+/// configuration cannot become valid.
 ///
 /// The runtime sets [`DegradationReason::SourceConfigurationInvalid`] when it
 /// rejects the initial configuration of a datastore without change
-/// notifications. This component then stops the application with an error, so
-/// the process exits with a failure status. Without this component, the
-/// process stays alive and reports that it is not ready.
-pub struct InvalidSourceShutdownComponent;
-
-impl Component for InvalidSourceShutdownComponent {
-    fn name(&self) -> &'static str {
-        InvalidSourceShutdown::NAME
-    }
-
-    fn register(self: Box<Self>, composition: &mut Composition) -> anyhow::Result<()> {
-        composition.hosted_service(<InvalidSourceShutdown as dill::Component>::builder())
-    }
+/// notifications. This service then stops the application with an error so the
+/// process exits with a failure status.
+pub fn add_invalid_source_shutdown(services: &mut ServiceCollection) -> &mut ServiceCollection {
+    services.add_hosted_service::<InvalidSourceShutdown>()
 }
 
-/// Watches runtime health for the final source rejection.
+/// Watches runtime health for a final source rejection.
 #[component]
 #[dill::scope(dill::Singleton)]
 #[dill::interface(dyn HostedService)]
@@ -36,7 +28,7 @@ struct InvalidSourceShutdown {
     lifetime: Arc<ApplicationLifetime>,
 }
 
-impl Named for InvalidSourceShutdown {
+impl InvalidSourceShutdown {
     const NAME: &'static str = "Invalid source shutdown";
 }
 

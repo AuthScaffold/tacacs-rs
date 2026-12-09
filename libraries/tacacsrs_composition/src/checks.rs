@@ -1,44 +1,9 @@
-//! Ledger checks that run before construction.
+//! Graph validation checks executed during [`ServiceCollection::build`](crate::ServiceCollection::build).
 
 use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Context;
-use dill::{BuilderExt, Catalog};
-
-use crate::composition::{Cardinality, Role};
-
-/// Rejects a role implementation that a helper did not register.
-pub(crate) fn check_roles(catalog: &Catalog, roles: &HashMap<TypeId, Role>) -> anyhow::Result<()> {
-    for builder in catalog.builders() {
-        let implementation = builder.instance_type();
-        for (interface, role) in roles {
-            anyhow::ensure!(
-                !builder.interfaces_contain_type_id(interface)
-                    || role.implementations.contains(&implementation.id),
-                "{} provides a {} but is not registered as one",
-                implementation.name,
-                role.label
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Makes sure that exactly one registration provides each required type.
-pub(crate) fn check_required(
-    catalog: &Catalog,
-    required: &[(TypeId, &'static str)],
-) -> anyhow::Result<()> {
-    for (interface, name) in required {
-        let count = providers(catalog, *interface).len();
-        anyhow::ensure!(
-            count == 1,
-            "The host requires one {name}, but {count} registrations provide it"
-        );
-    }
-    Ok(())
-}
+use dill::{BuilderExt, Catalog, CatalogWeakRef};
 
 fn providers(catalog: &Catalog, interface: TypeId) -> Vec<TypeId> {
     catalog
@@ -51,38 +16,43 @@ fn providers(catalog: &Catalog, interface: TypeId) -> Vec<TypeId> {
         .collect()
 }
 
-/// Checks each dependency form against the allowed forms.
-///
-/// The `registry` builder is exempt. It reads every health group, and its
-/// dependencies must not let other consumers inject a group.
-pub(crate) fn check_dependencies(
-    catalog: &Catalog,
-    allowed: &HashMap<TypeId, Cardinality>,
-    registry: TypeId,
-) -> anyhow::Result<()> {
-    for builder in catalog
-        .builders()
-        .filter(|builder| builder.instance_type().id != registry)
-    {
+/// Validates dependency forms and single-value cardinality across all builders.
+pub(crate) fn check_dependencies(catalog: &Catalog) -> anyhow::Result<()> {
+    for builder in catalog.builders() {
         let consumer = builder.instance_type().name;
         for dependency in builder.dependencies_get_all() {
             anyhow::ensure!(
                 !dependency.is_bound,
-                "{consumer} binds an opaque dependency for {}",
+                "{consumer} binds an opaque dependency override for {}",
                 dependency.iface.name
             );
-            let cardinality = allowed.get(&dependency.spec.id).with_context(|| {
-                format!(
-                    "{consumer} uses the dependency form {}, which no registration allows",
-                    dependency.spec.name
-                )
-            })?;
-            if *cardinality == Cardinality::One {
-                let count = providers(catalog, dependency.iface.id).len();
+            anyhow::ensure!(
+                dependency.iface.id != TypeId::of::<Catalog>()
+                    && dependency.iface.id != TypeId::of::<CatalogWeakRef>(),
+                "{consumer} injects {} directly; inject concrete dependencies instead",
+                dependency.iface.name
+            );
+            let spec = dependency.spec.name;
+            if spec.starts_with("dill::specs::AllOf<") {
+                continue;
+            }
+            let count = providers(catalog, dependency.iface.id).len();
+            if spec.starts_with("dill::specs::Maybe<dill::specs::OneOf<") {
+                anyhow::ensure!(
+                    count <= 1,
+                    "{consumer} accepts at most one {}, but {count} registrations provide it",
+                    dependency.iface.name
+                );
+            } else if spec.starts_with("dill::specs::OneOf<") {
                 anyhow::ensure!(
                     count == 1,
                     "{consumer} requires one {}, but {count} registrations provide it",
                     dependency.iface.name
+                );
+            } else {
+                anyhow::bail!(
+                    "{consumer} uses unsupported dependency specification {}",
+                    dependency.spec.name
                 );
             }
         }
@@ -90,6 +60,7 @@ pub(crate) fn check_dependencies(
     Ok(())
 }
 
+/// Rejects dependency cycles across all registered builders.
 pub(crate) fn check_cycles(catalog: &Catalog) -> anyhow::Result<()> {
     let edges: HashMap<TypeId, (&'static str, Vec<TypeId>)> = catalog
         .builders()
@@ -121,7 +92,7 @@ fn visit(
     let Some((name, targets)) = edges.get(&node) else {
         return Ok(());
     };
-    anyhow::ensure!(!path.contains(&node), "Component {name} has a dependency cycle");
+    anyhow::ensure!(!path.contains(&node), "Service {name} has a dependency cycle");
     path.push(node);
     for target in targets {
         visit(*target, edges, path, finished)?;
@@ -129,31 +100,4 @@ fn visit(
     path.pop();
     finished.insert(node);
     Ok(())
-}
-
-/// Returns the first unsupplied deferred value that resolving `start` needs.
-pub(crate) fn pending_dependency(
-    catalog: &Catalog,
-    start: TypeId,
-    pending: &HashMap<TypeId, &'static str>,
-) -> Option<&'static str> {
-    let mut stack = providers(catalog, start);
-    let mut seen = HashSet::new();
-    while let Some(node) = stack.pop() {
-        if !seen.insert(node) {
-            continue;
-        }
-        if let Some(name) = pending.get(&node) {
-            return Some(name);
-        }
-        for builder in catalog
-            .builders()
-            .filter(|builder| builder.instance_type().id == node)
-        {
-            for dependency in builder.dependencies_get_all() {
-                stack.extend(providers(catalog, dependency.iface.id));
-            }
-        }
-    }
-    None
 }

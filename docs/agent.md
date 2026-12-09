@@ -50,7 +50,7 @@ flowchart LR
 
 **Health.** The source, the listeners, and the upstream watchdog feed one runtime health state. The agent publishes that state to the gRPC health service, to systemd, and to the logs. For the health names and the probe tool, see [health and probes](#health-and-probes) and [host integration](#host-integration).
 
-**Hosted services and components.** The daemon assembles its sources, listeners, startup checks, and background services from components. Each component registers what it contributes, and the host checks the complete set before it starts any work. For the component contract and the standard components, see [components and composition](#components-and-composition).
+**Hosted services and dependency injection.** The daemon configures its configuration source, listeners, health checks, and background services on `HostApplicationBuilder` and `ServiceCollection`, validating all dependencies on build before starting any work. For the builder contract and standard registrations, see [host builder and service registration](#host-builder-and-service-registration).
 
 **Shutdown.** On shutdown, the agent reports `NOT_SERVING`, closes admission, stops its listeners, and drains active work within a bounded deadline. For the deadlines and cleanup rules, see [retirement and shutdown](#retirement-and-shutdown).
 
@@ -202,7 +202,7 @@ Configured CA trust and exact end-entity trust are now separate. Empty explicit 
 
 The daemon checks upstream server certificates against certificate revocation lists (CRLs). The global `tacacsrs:certificate-revocation` YANG container configures the policy. The daemon has no command-line flags for revocation. In KubeSONiC mode, the `TACACSD_REVOCATION_` environment variables set the same container. See [certificate revocation](configuration.md#certificate-revocation) for the leaves and an example.
 
-Both the static or SONiC profile and the KubeSONiC profile select `RevocationComponent`. The component creates the `CrlVerifier` of [`tacacsrs-revocation`](../libraries/tacacsrs_revocation/README.md) and gives it to the agent. It also runs the "CRL revocation refresh" hosted service, which prefetches and refreshes allowed CRLs until shutdown. While `enforcement` is `disabled`, the component does no work.
+Every profile registers `revocation::add_crl_revocation` on `ServiceCollection`. That helper creates the `CrlVerifier` from [`tacacsrs-revocation`](../libraries/tacacsrs_revocation/README.md), registers `UpstreamRevocation`, and runs the `"CRL revocation refresh"` hosted service to prefetch and refresh allowed CRLs until shutdown. While `enforcement` is `disabled`, the refresh service performs no network fetches.
 
 The `enforcement` leaf selects one of these policies:
 
@@ -369,105 +369,81 @@ Expiry before upstream transmission is classified as not sent. An expired exchan
 
 If the request expires before any bytes of the reply are written, the proxy ends that session and can send one local `ERROR` with a separate write deadline. If sequence space or queue capacity is unavailable, the proxy skips the fallback. Other sessions can continue on the same socket. If a partial write expires, the proxy closes the connection to protect framing. The writer opens a new client turn only after it writes a full authentication prompt. A packet sent out of turn closes the connection; the read loop does not wait for any session to accept a packet.
 
-## Components and composition
+## Host builder and service registration
 
-This section explains how the daemon is assembled from components. A component is a unit that selects one feature, such as a configuration source, a listener, or a background service. If you embed the agent in another host or add a feature to the daemon, you add a component and leave the host code unchanged. You learn the component contract, the inputs and roles that the host defines, the standard components, and how the daemon selects them.
+This section explains how the daemon and embedded hosts assemble an agent application using `HostApplicationBuilder` and `ServiceCollection`, modeled on `HostApplicationBuilder` and `Microsoft.Extensions.DependencyInjection`. Startup resolves bootstrap configuration first, registers runtime services, listeners, health checks, and background tasks on `ServiceCollection`, validates the dependency graph on build, and runs the resulting `AgentHost`.
 
-### Component contract
+### ServiceCollection and build validation
 
-The [`tacacsrs-composition`](../libraries/tacacsrs_composition/README.md) crate defines the `Component` trait. A component has a name, an optional asynchronous `prepare` step, and a `register` step:
+The [`tacacsrs-composition`](../libraries/tacacsrs_composition/README.md) crate provides `ServiceCollection` and `ServiceProvider` on top of Dill:
 
-- `fn name(&self) -> &'static str` returns a unique name for error messages.
-- `async fn prepare(&mut self) -> anyhow::Result<()>` does fallible I/O, such as reading a file or checking command-line values. The default does nothing. The host drops this future if shutdown is requested during preparation.
-- `fn register(self: Box<Self>, composition: &mut Composition) -> anyhow::Result<()>` adds values, dependencies, and role members to the `Composition`. Registration must not start work or bind resources.
+- `add_instance` and `add_shared` register resolved configuration values and shared runtime handles for `Arc<T>` injection.
+- `add_singleton` and `add_singleton_as` register constructor-injected `#[dill::component]` singletons.
+- `add_hosted_service` registers background `HostedService` implementations.
+- `add_health_check`, `add_health_check_service`, and `add_health_check_service_in_group` add checks to the application `HealthRegistry`.
 
-The `Composition` wraps a Dill dependency catalog with checked registration methods. For example, `shared` adds a prepared value, `provide` supplies a declared input, `member` adds a member to a declared role, `hosted_service` adds a background service, and `health_member` adds a health check. Every registration is a singleton, and each type can be registered once. `Composition::validate` checks the complete catalog and returns a `Graph`. Validation rejects a missing or ambiguous dependency, a required input without exactly one provider, a dependency cycle, a role member that bypasses its role, and an invalid health group. The host therefore finds wiring faults before any listener binds or any service starts.
+`ServiceCollection::build` validates all registrations before any service constructor runs, rejecting non-singleton scopes, duplicate concrete registrations, missing dependencies, ambiguous single-value dependencies, opaque dependency overrides, and dependency cycles.
 
-The host bootstraps the components in this order:
+`HostApplicationBuilder::build` executes this sequence:
 
 ```mermaid
 flowchart LR
-    prepare["prepare_all<br/>component I/O"] --> declare["declare<br/>inputs, roles, deferred values"]
-    declare --> register["register_all"]
-    register --> validate["validate<br/>checked Graph"]
-    validate --> runtime["Prepare runtime<br/>supply deferred values"]
-    runtime --> checks["Startup checks"]
-    checks --> listeners["Build listeners"]
-    listeners --> run["Run hosted services"]
+    resolve["Resolve bootstrap config<br/>files and environment"] --> runtime["Construct AgentRuntime<br/>register runtime singletons"]
+    runtime --> build["ServiceCollection::build<br/>ValidateOnBuild"]
+    build --> listeners["Resolve listeners<br/>and HostedServices"]
+    listeners --> run["AgentHost::run_until"]
 ```
 
-If a stop is requested during bootstrap, the host drops the bootstrap. No listener binds and no hosted service starts before bootstrap completes.
+If shutdown is requested while `host::run_until` awaits `HostApplicationBuilder::build`, the build future is dropped before any listener binds or any hosted service starts.
 
-### Host inputs, roles, and deferred values
+### Host inputs and injected runtime singletons
 
-The `tacacsrs_agent::host` module declares what the agent needs from its components. Exactly one component must provide each of these inputs:
+`HostApplicationBuilder` requires one `SourceBundle` registration (combining `ConfigDatastore`, `CredentialProvider`, and bootstrap `LocalServices`) along with `PolicyInput` and `CertificateVerification`. `UpstreamRevocation` is optional; without it, the agent defaults to `UpstreamRevocation::without_verifier()` and refuses new certificate TLS connections whenever revocation enforcement is active.
 
-| Input | Purpose |
-| --- | --- |
-| `SourceDatastore` | The configuration datastore that the runtime supervises. |
-| `CredentialProvider` | The credential provider for credential references. |
-| `LocalServices` | The bootstrap local services: Client API and proxy endpoints and their modes. |
-| `PolicyInput` | The initial runtime policy. |
-| `CertificateVerification` | The certificate verification mode for upstream TLS. |
+Before calling `ServiceCollection::build`, `HostApplicationBuilder` registers these runtime singletons for constructor injection: `RuntimeHealth`, `DiagnosticsHandle`, `HealthRegistry`, `ClientApiAccess`, `TacacsProxyAccess`, `UpstreamProbe`, `LocalServicesView`, `RuntimePolicyView`, `ApplicationReadiness`, and `ApplicationLifetime`. A `ListenerFactory` constructs the listener for one runtime service, and each enabled bootstrap service requires one registered listener.
 
-`UpstreamRevocation` is optional. Without it, the agent has no revocation verifier and rejects new certificate-based TLS connections while revocation enforcement is not `disabled`.
+### Standard registrations
 
-The host declares two roles. A `ListenerFactory` builds the listener for one runtime service, and each enabled service needs exactly one listener. A `StartupCheck` runs after the runtime is prepared and before any listener binds, in registration order. Hosted services use `Composition::hosted_service`.
+The `tacacsrs_agent::components` module, the source crates, and the daemon provide these registrations:
 
-Some values exist only after the runtime is prepared. The host declares them as deferred values, and a component can depend on them in its constructors. The deferred values include `RuntimeHealth`, `DiagnosticsHandle`, `ClientApiAccess`, `TacacsProxyAccess`, `UpstreamProbe`, `LocalServicesView`, `RuntimePolicyView`, `ApplicationReadiness`, and `ApplicationLifetime`.
-
-### Standard components
-
-The `tacacsrs_agent::components` module contains the standard components, and the source crates and the daemon add the rest. The following table lists the components that `tacacsrs-agentd` can select:
-
-| Component | Crate | Role | Contribution |
-| --- | --- | --- | --- |
-| `DatastoreSourceComponent` | `tacacsrs-agent` | Source | Provides a file or inline datastore, no credential provider, and the bootstrap local services from a fixed value, a `tacacsrs:local-services` file, or a command-line patch. |
-| `SonicSource` | `tacacsrs-sonic` | Source | Provides the SONiC ConfigDB datastore, its credentials, and the bootstrap local services. |
-| `tacacsrs_kubesonic::components` | `tacacsrs-kubesonic` | Source | Returns `KubeSonicSource` and, when loopback registration is enabled, a registration component with its own hosted service and health check. |
-| `ClientApiComponent` | `tacacsrs-agent` | Listener | Serves the Client API, `Diagnostics`, `AgentHealth`, and standard gRPC health on the Client API socket. |
-| `TacacsProxyComponent` | `tacacsrs-agent` | Listener | Serves the raw TACACS+ proxy. The listener stays pending until an endpoint is configured. |
-| `StatisticsComponent` | `tacacsrs-agent` | Hosted service, startup check | Writes the [operational statistics](#operational-statistics) file once each second. |
-| `SystemdComponent` | `tacacsrs-agent` | Hosted service | Sends readiness, status, and stopping notifications to systemd. |
-| `UpstreamWatchdogComponent` | `tacacsrs-agent` | Hosted service, startup check | Sends periodic accounting probes that gate readiness. |
-| `InvalidSourceShutdownComponent` | `tacacsrs-agent` | Hosted service | Stops the process with an error when a static source configuration is rejected. |
-| `RevocationComponent` | `tacacsrs-agentd` | Optional input, hosted service | Provides the CRL verifier and refreshes CRLs. See [certificate revocation](#certificate-revocation). |
-
-The `RevocationComponent` is internal to the daemon. It runs the CRL refresh service, which restarts its refresh task after 5 seconds if the task exits unexpectedly.
+| Registration | Crate | Contribution |
+| --- | --- | --- |
+| `DatastoreSourceConfig` / `add_source_bundle` | `tacacsrs-agent` | Resolves bootstrap local services (`LocalServicesInput` from a fixed value, a `tacacsrs:local-services` file, or a CLI patch) and registers a `SourceBundle` without reading the datastore at build time. |
+| `SonicSource::register` | `tacacsrs-sonic` | Registers the SONiC ConfigDB datastore, its credential provider, and the bootstrap local services. |
+| `tacacsrs_kubesonic::add_kubesonic` | `tacacsrs-kubesonic` | Registers the KubeSONiC `SourceBundle` and, when loopback registration is enabled, registers `LoopbackRegistrar` and its readiness and status health checks. |
+| `add_client_api` | `tacacsrs-agent` | Registers the listener serving the Client API, `Diagnostics`, `AgentHealth`, and standard gRPC health on the Client API socket. |
+| `add_tacacs_proxy` | `tacacsrs-agent` | Registers the raw TACACS+ proxy listener, waiting in `Pending` until an endpoint is configured. |
+| `add_statistics` / `StatisticsFile` | `tacacsrs-agent` | Protects the canonical statistics path from listener sockets and writes the [operational statistics](#operational-statistics) file once each second. |
+| `add_systemd` / `SystemdIntegration` | `tacacsrs-agent` | Sends readiness, status, and stopping notifications to systemd. |
+| `add_upstream_watchdog` / `UpstreamWatchdogOptions` | `tacacsrs-agent` | Arms readiness gating and sends periodic accounting `WATCHDOG` probes. |
+| `add_invalid_source_shutdown` | `tacacsrs-agent` | Stops the process with an error when an immutable static source configuration is rejected. |
+| `revocation::add_crl_revocation` | `tacacsrs-agentd` | Registers the CRL verifier and supervises background CRL refreshes, restarting after 5 seconds if the refresh task exits unexpectedly. See [certificate revocation](#certificate-revocation). |
 
 ### Hosted services
 
-A hosted service is a background task that the host starts after bootstrap and stops at shutdown. The [`tacacsrs-lifecycle`](../libraries/tacacsrs_lifecycle/README.md) crate defines the `HostedService` trait with `fn name(&self) -> &'static str` and `async fn run(self: Arc<Self>, shutdown: ShutdownSignal) -> anyhow::Result<()>`. Construction of a hosted service must not do I/O or spawn tasks.
+A hosted service is a background task that `AgentHost` starts after build and joins during shutdown. The [`tacacsrs-lifecycle`](../libraries/tacacsrs_lifecycle/README.md) crate defines `HostedService` with `fn name(&self) -> &'static str` and `async fn run(self: Arc<Self>, shutdown: ShutdownSignal) -> anyhow::Result<()>`. Service constructors must stay synchronous and free of I/O or spawned tasks.
 
-The host interprets the result of `run` as follows:
+`AgentHost` handles `HostedService::run` outcomes matching .NET `BackgroundService` semantics:
 
-- If `run` returns `Ok(())` before shutdown, only that service ends. The other services and the listeners continue.
-- If `run` returns an error or panics, the host stops.
-- If a service finds a fault that it cannot recover from, it returns an error or calls `ApplicationLifetime::stop_with_error`. The process then exits with a failure status.
-- If a service is degraded but can recover, it reports the state through a health check and keeps running.
+- Returning `Ok(())` before shutdown ends only that service while listeners and other services continue running.
+- Returning `Err(...)` or panicking initiates host shutdown and returns an error.
+- Calling `ApplicationLifetime::stop_with_error` initiates graceful host shutdown and returns the recorded error once teardown finishes.
+- Degraded services that remain operational report their state through `HealthRegistry` checks.
 
-At the shutdown deadline, the host can abort a service that has not returned.
+At the shutdown deadline, the host aborts any service that has not yet returned.
 
-The following sketch shows a component that registers one hosted service. The service depends on the deferred `RuntimeHealth` value and logs each readiness change until shutdown:
+The following example registers a constructor-injected `HostedService` that logs readiness transitions until shutdown:
 
 ```rust
 use std::sync::Arc;
 
 use dill::component;
 use tacacsrs_agent::RuntimeHealth;
-use tacacsrs_composition::{Component, Composition, Named};
+use tacacsrs_composition::ServiceCollection;
 use tacacsrs_lifecycle::{HostedService, ShutdownSignal};
 
-pub struct ReadinessLogComponent;
-
-impl Component for ReadinessLogComponent {
-    fn name(&self) -> &'static str {
-        ReadinessLog::NAME
-    }
-
-    fn register(self: Box<Self>, composition: &mut Composition) -> anyhow::Result<()> {
-        composition.hosted_service(<ReadinessLog as dill::Component>::builder())
-    }
+pub fn add_readiness_log(services: &mut ServiceCollection) -> &mut ServiceCollection {
+    services.add_hosted_service::<ReadinessLog>()
 }
 
 #[component]
@@ -477,14 +453,10 @@ struct ReadinessLog {
     health: Arc<RuntimeHealth>,
 }
 
-impl Named for ReadinessLog {
-    const NAME: &'static str = "Readiness log";
-}
-
 #[async_trait::async_trait]
 impl HostedService for ReadinessLog {
     fn name(&self) -> &'static str {
-        Self::NAME
+        "Readiness log"
     }
 
     async fn run(self: Arc<Self>, shutdown: ShutdownSignal) -> anyhow::Result<()> {
@@ -508,28 +480,18 @@ impl HostedService for ReadinessLog {
 
 For more detail on embedding the agent, see the [`tacacsrs-agent` README](../libraries/tacacsrs_agent/README.md).
 
-### Profile selection in the daemon
+### Profile configuration in the daemon
 
-`tacacsrs-agentd` converts its command-line arguments into a profile before the Tokio runtime starts. Profile parsing does no I/O. Exactly one source option must be present, and that option selects the source components:
+`tacacsrs-agentd` parses its command-line or environment inputs into a `SelectedProfile` before starting the Tokio runtime, performing no I/O during parsing. One source selector is required:
 
-| Option | Source components |
+| Option | Source registration |
 | --- | --- |
-| `--server-addr` | `DatastoreSourceComponent` named "Inline server source" |
-| `--config` | `DatastoreSourceComponent` named "YANG file source" |
-| `--sonic` | `SonicSource` |
-| `--kubesonic` | `tacacsrs_kubesonic::components` |
+| `--server-addr` | `DatastoreSourceConfig` over inline CLI servers |
+| `--config` | `DatastoreSourceConfig` over a YANG JSON file |
+| `--sonic` | `SonicSource::register` |
+| `--kubesonic` | `tacacsrs_kubesonic::add_kubesonic` |
 
-The profile also adds the runtime policy and the certificate verification mode as prepared values. The daemon then adds its host components in this order:
-
-1. `SystemdComponent`, unless `--host-integration none` is set. In `auto` mode without `NOTIFY_SOCKET`, the component registers nothing.
-2. `RevocationComponent`, always.
-3. `StatisticsComponent`, when `--statistics-file` is set.
-4. `ClientApiComponent`, always.
-5. `TacacsProxyComponent`, always.
-6. `UpstreamWatchdogComponent`, when `--upstream-watchdog-interval-seconds` is set.
-7. `InvalidSourceShutdownComponent`, always.
-
-The Client API and proxy components are always present because the published local services decide whether each listener is enabled. The revocation component does no work while revocation enforcement is `disabled`.
+`SelectedProfile::new` configures the runtime policy and certificate verification mode on `HostApplicationBuilder`, registers `add_client_api`, `add_tacacs_proxy`, `add_invalid_source_shutdown`, and `revocation::add_crl_revocation`, and conditionally adds `with_systemd`, `add_statistics_file`, and `add_upstream_watchdog` based on the profile options. Both listener factories are always registered because the active local services control whether each listener binds at runtime, and the CRL refresh service stays idle while revocation enforcement is `disabled`.
 
 ## Local IPC API
 
@@ -622,7 +584,7 @@ The agent advises `AFTER_RECOVERY` only when the delivery state is `NOT_SENT` an
 
 ### Optional read-only routes
 
-The IPC listener can serve read-only routes next to the Client API on the same socket. `ListenerServices` collects these optional routes, and `serve_unix_with_services` passes them to the listener. `ListenerServices::with_diagnostics` adds a `DiagnosticsProvider` for `Diagnostics.Statistics`, and `ListenerServices::with_health_details` adds a `HealthDetailsProvider` for `AgentHealth.Details`. If no diagnostics provider is set, `Statistics` returns `UNIMPLEMENTED`. If no health details provider is set, the listener does not add the `AgentHealth` route, and gRPC returns `UNIMPLEMENTED`. A new optional route adds a builder method to `ListenerServices` and leaves the listener signature unchanged. The daemon's `ClientApiComponent` enables both routes.
+The IPC listener can serve read-only routes next to the Client API on the same socket. `ListenerServices` collects these optional routes, and `serve_unix_with_services` passes them to the listener. `ListenerServices::with_diagnostics` adds a `DiagnosticsProvider` for `Diagnostics.Statistics`, and `ListenerServices::with_health_details` adds a `HealthDetailsProvider` for `AgentHealth.Details`. If no diagnostics provider is set, `Statistics` returns `UNIMPLEMENTED`. If no health details provider is set, the listener does not add the `AgentHealth` route, and gRPC returns `UNIMPLEMENTED`. A new optional route adds a builder method to `ListenerServices` and leaves the listener signature unchanged. The daemon's client API listener (`add_client_api`) enables both routes.
 
 ### Compatibility policy
 

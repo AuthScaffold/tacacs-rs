@@ -1,13 +1,9 @@
-//! The CRL revocation verifier for upstream TLS connections.
+//! CRL revocation verifier registration for upstream TLS connections.
 //!
-//! The component creates one [`CrlVerifier`] and gives it to the agent as an
-//! [`UpstreamRevocation`] input. The agent publishes the YANG
-//! `certificate-revocation` policy to the verifier through a watch channel.
-//! A hosted service runs the verifier's prefetch and refresh loop until
+//! [`add_crl_revocation`] creates one [`CrlVerifier`], registers
+//! [`UpstreamRevocation`] in [`ServiceCollection`], and registers a background
+//! [`HostedService`] that runs prefetching and periodic CRL refresh until
 //! shutdown.
-//!
-//! The verifier checks revocation only when a connection is established. It
-//! never closes an established connection.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +13,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use tacacsrs_agent::UpstreamRevocation;
-use tacacsrs_composition::{Component, Composition, Named};
+use tacacsrs_composition::ServiceCollection;
 use tacacsrs_lifecycle::{HostedService, ShutdownSignal};
 use tacacsrs_networking::{RevocationNetwork, RevocationSettings, RevocationVerifier};
 use tacacsrs_revocation::CrlVerifier;
@@ -25,26 +21,25 @@ use tacacsrs_revocation::CrlVerifier;
 /// Delay before restarting the background CRL refresh task after an unexpected exit.
 const REFRESH_RESTART_DELAY: Duration = Duration::from_secs(5);
 
-/// Supplies the CRL verifier and runs its refresh loop.
-pub(crate) struct RevocationComponent;
+struct CrlRefreshConfig {
+    verifier: CrlVerifier,
+    network: watch::Receiver<RevocationNetwork>,
+}
 
-impl Component for RevocationComponent {
-    fn name(&self) -> &'static str {
-        CrlRefresh::NAME
-    }
-
-    fn register(self: Box<Self>, composition: &mut Composition) -> anyhow::Result<()> {
-        let (sender, receiver) = watch::channel(RevocationSettings::default());
-        let (network_sender, network_receiver) = watch::channel(RevocationNetwork::default());
-        let verifier = CrlVerifier::new(receiver);
-        let shared: Arc<dyn RevocationVerifier> = Arc::new(verifier.clone());
-        composition.shared(Arc::new(UpstreamRevocation::with_network(
-            shared,
-            sender,
-            network_sender,
-        )))?;
-        composition.hosted_service(CrlRefresh::builder(verifier, network_receiver))
-    }
+/// Registers the CRL revocation verifier and its background refresh service in
+/// `services`.
+pub(crate) fn add_crl_revocation(services: &mut ServiceCollection) -> &mut ServiceCollection {
+    let (sender, receiver) = watch::channel(RevocationSettings::default());
+    let (network_sender, network_receiver) = watch::channel(RevocationNetwork::default());
+    let verifier = CrlVerifier::new(receiver);
+    let shared: Arc<dyn RevocationVerifier> = Arc::new(verifier.clone());
+    services
+        .add_instance(UpstreamRevocation::with_network(shared, sender, network_sender))
+        .add_instance(CrlRefreshConfig {
+            verifier,
+            network: network_receiver,
+        })
+        .add_hosted_service::<CrlRefresh>()
 }
 
 /// Prefetches and refreshes the allowed CRLs until shutdown.
@@ -52,13 +47,10 @@ impl Component for RevocationComponent {
 #[dill::scope(dill::Singleton)]
 #[dill::interface(dyn HostedService)]
 struct CrlRefresh {
-    #[component(explicit)]
-    verifier: CrlVerifier,
-    #[component(explicit)]
-    network: watch::Receiver<RevocationNetwork>,
+    config: Arc<CrlRefreshConfig>,
 }
 
-impl Named for CrlRefresh {
+impl CrlRefresh {
     const NAME: &'static str = "CRL revocation refresh";
 }
 
@@ -70,7 +62,11 @@ impl HostedService for CrlRefresh {
 
     async fn run(self: Arc<Self>, shutdown: ShutdownSignal) -> anyhow::Result<()> {
         supervise_refresh_until(
-            || self.verifier.spawn_refresh_observed(self.network.clone()),
+            || {
+                self.config
+                    .verifier
+                    .spawn_refresh_observed(self.config.network.clone())
+            },
             shutdown,
             REFRESH_RESTART_DELAY,
         )

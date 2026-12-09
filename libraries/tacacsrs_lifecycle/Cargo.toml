@@ -1,6 +1,6 @@
 [package]
 name = "tacacsrs-lifecycle"
-description = "Shutdown, application lifetime, hosted-service, and health-group contracts for TACACS+ agent components."
+description = "Shutdown, application lifetime, hosted-service, and health-check contracts for TACACS+ agent services."
 version = "0.0.0-dev"
 edition.workspace = true
 rust-version.workspace = true

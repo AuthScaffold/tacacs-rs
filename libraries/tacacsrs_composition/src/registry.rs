@@ -1,57 +1,86 @@
-//! The application health registry as a Dill registration.
-//!
-//! [`Composition::health_member`](crate::Composition::health_member) records
-//! one collector for each health group. Validation adds one builder that
-//! provides [`HealthRegistry`]. The builder declares each group as a
-//! dependency, so the cycle and deferred-value checks include the members.
-//! A consumer injects `Arc<HealthRegistry>` and needs no list of components.
+//! Dill singleton builder for the application [`HealthRegistry`].
 
-use std::any::{Any, TypeId};
+use std::any::Any;
 use std::sync::{Arc, Mutex};
 
 use dill::{
-    AllOf, Builder, Catalog, CatalogBuilder, DependencyInfo, DependencySpec, InjectionContext,
-    InjectionError, Singleton, TypeInfo, TypedBuilder,
+    Builder, Catalog, CatalogBuilder, DependencyInfo, DependencySpec, InjectionContext,
+    InjectionError, OneOf, Singleton, TypeInfo, TypedBuilder,
 };
 
-use tacacsrs_lifecycle::{HealthGroupKind, HealthMember, HealthRegistration, HealthRegistry};
+use tacacsrs_lifecycle::{HealthCheck, HealthRegistration, HealthRegistry};
 
-type Collect = fn(&Catalog, &InjectionContext) -> Result<Vec<HealthRegistration>, InjectionError>;
+type ResolveCheck = fn(
+    &Catalog,
+    &InjectionContext,
+    &'static str,
+    &'static str,
+) -> Result<HealthRegistration, InjectionError>;
 
-/// Constructs the members of one health group for the registry.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+enum Source {
+    Static(HealthRegistration),
+    Service {
+        dependency: DependencyInfo,
+        resolve: ResolveCheck,
+    },
+}
+
+/// Resolves one registered health check when [`HealthRegistry`] is constructed.
+#[derive(Clone)]
 pub(crate) struct Collector {
     pub(crate) group: &'static str,
-    pub(crate) interface: TypeId,
-    dependency: DependencyInfo,
-    collect: Collect,
+    pub(crate) name: &'static str,
+    source: Source,
 }
 
 impl Collector {
-    pub(crate) fn of<G: HealthGroupKind>() -> Self {
+    pub(crate) const fn from_registration(registration: HealthRegistration) -> Self {
         Self {
-            group: G::NAME,
-            interface: TypeId::of::<dyn HealthMember<G>>(),
-            dependency: DependencyInfo::of::<dyn HealthMember<G>, AllOf<dyn HealthMember<G>>>(),
-            collect: |catalog, ctx| {
-                let ctx = ctx.push_resolve::<AllOf<dyn HealthMember<G>>>();
-                Ok(AllOf::<dyn HealthMember<G>>::get(catalog, &ctx)?
-                    .into_iter()
-                    .map(HealthRegistration::new)
-                    .collect())
+            group: registration.group(),
+            name: registration.name(),
+            source: Source::Static(registration),
+        }
+    }
+
+    pub(crate) fn for_service<C: HealthCheck + 'static>(
+        group: &'static str,
+        name: &'static str,
+    ) -> Self {
+        Self {
+            group,
+            name,
+            source: Source::Service {
+                dependency: DependencyInfo::of::<C, OneOf<C>>(),
+                resolve: |catalog, ctx, group, name| {
+                    let ctx = ctx.push_resolve::<OneOf<C>>();
+                    let check: Arc<dyn HealthCheck> = OneOf::<C>::get(catalog, &ctx)?;
+                    Ok(HealthRegistration::from_arc(name, check).with_group(group))
+                },
             },
+        }
+    }
+
+    fn resolve(
+        &self,
+        catalog: &Catalog,
+        ctx: &InjectionContext,
+    ) -> Result<HealthRegistration, InjectionError> {
+        match &self.source {
+            Source::Static(registration) => Ok(registration.clone()),
+            Source::Service { resolve, .. } => resolve(catalog, ctx, self.group, self.name),
         }
     }
 }
 
-/// The singleton builder of the [`HealthRegistry`].
+/// Singleton Dill builder that constructs [`HealthRegistry`].
 pub(crate) struct RegistryBuilder {
     collectors: Vec<Collector>,
     value: Mutex<Option<Arc<HealthRegistry>>>,
 }
 
 impl RegistryBuilder {
-    pub(crate) fn new(collectors: Vec<Collector>) -> Self {
+    pub(crate) const fn new(collectors: Vec<Collector>) -> Self {
         Self {
             collectors,
             value: Mutex::new(None),
@@ -71,11 +100,10 @@ impl RegistryBuilder {
             return Ok(registry.clone());
         }
         let ctx = ctx.push_build(self);
-        let mut registrations = Vec::new();
+        let mut registrations = Vec::with_capacity(self.collectors.len());
         for collector in &self.collectors {
-            registrations.extend((collector.collect)(catalog, &ctx)?);
+            registrations.push(collector.resolve(catalog, &ctx)?);
         }
-        // Validation already rejects duplicate group and member names.
         let registry = Arc::new(
             HealthRegistry::new(registrations)
                 .map_err(|_| InjectionError::ambiguous::<HealthRegistry>(&ctx))?,
@@ -98,8 +126,10 @@ impl Builder for RegistryBuilder {
 
     fn dependencies(&self, clb: &mut dyn FnMut(&DependencyInfo) -> bool) {
         for collector in &self.collectors {
-            if !clb(&collector.dependency) {
-                return;
+            if let Source::Service { dependency, .. } = &collector.source {
+                if !clb(dependency) {
+                    return;
+                }
             }
         }
     }

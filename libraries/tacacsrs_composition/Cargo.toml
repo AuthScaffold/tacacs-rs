@@ -1,6 +1,6 @@
 [package]
 name = "tacacsrs-composition"
-description = "Dill composition ledger, selectable components, and validated bootstrap graphs for TACACS+ agent hosts."
+description = "ServiceCollection and validated ServiceProvider over Dill for TACACS+ agent hosts."
 version = "0.0.0-dev"
 edition.workspace = true
 rust-version.workspace = true
@@ -9,11 +9,11 @@ repository.workspace = true
 
 [dependencies]
 anyhow = "1"
-async-trait = "0.1"
-dill = { version = "0.17.2", default-features = false }
+dill = { version = "0.18.0", default-features = false }
 tacacsrs-lifecycle = { path = "../tacacsrs_lifecycle" }
 
 [dev-dependencies]
+async-trait = "0.1"
 tokio = { version = "1.52.3", features = ["macros", "rt"] }
 
 [lints]

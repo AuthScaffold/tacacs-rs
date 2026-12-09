@@ -24,9 +24,9 @@ The [`mapping`] module implements parsing and field mapping as pure functions
 and fully unit-tests them without a live Redis. The Redis client only handles
 I/O.
 
-## Source component
+## Service registration
 
-`SonicSource` is the source component for the [agent host](../tacacsrs_agent/README.md#component-host). The component does not read ConfigDB at startup. It shares the datastore, the SONiC credential provider, and the SONiC local services without a proxy endpoint. The client API and health serve at once. Each ConfigDB change gives the local services of the `TACPLUS_FORWARDER|global` row. The proxy listener reports `Pending` until the datastore reads a valid row. A later change to the row moves the proxy at runtime, and a removed row stops the proxy. An invalid row rejects the candidate, and the active listeners stay. `SonicSource::with_listener_patch` applies host listener settings to the SONiC local services. The patch must keep both local services. If the patch sets a proxy endpoint, the forwarder row must have the same endpoint.
+`SonicSource::register` adds the SONiC `SourceBundle` to a `ServiceCollection` for [`HostApplicationBuilder`](../tacacsrs_agent/README.md#host-application-builder) without reading ConfigDB at startup. The bundle contains the ConfigDB datastore, the SONiC credential provider, and the bootstrap SONiC local services without a proxy endpoint. The client API and health endpoints serve immediately, while each ConfigDB snapshot supplies the local services from `TACPLUS_FORWARDER|global`. The proxy listener reports `Pending` until the datastore reads a valid forwarder row, moves to new endpoints when the row changes, and stops if the row is removed. An invalid forwarder row rejects the candidate while keeping the active listeners running. `SonicSource::with_listener_patch` applies host listener overrides to the SONiC local services; both local services must remain enabled, and if the patch sets a proxy endpoint, the forwarder row must match it.
 
 ## Observation Ownership
 

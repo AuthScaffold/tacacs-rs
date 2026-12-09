@@ -9,4 +9,4 @@ pub mod credentials;
 pub mod registration;
 mod source;
 
-pub use source::{components, KubeSonicSource, RegistrationComponent};
+pub use source::{add_kubesonic, LOOPBACK_REGISTRATION_HEALTH_CHECK};

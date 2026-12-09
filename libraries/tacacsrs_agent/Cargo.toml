@@ -11,7 +11,7 @@ readme = "README.md"
 [dependencies]
 anyhow = { version = "1.0.102", features = ["backtrace"] }
 async-trait = "0.1.89"
-dill = { version = "0.17.2", default-features = false }
+dill = { version = "0.18.0", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 if-addrs = "0.15.0"
 log = "0.4.30"

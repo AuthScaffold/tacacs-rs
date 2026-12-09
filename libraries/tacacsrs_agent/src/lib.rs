@@ -30,6 +30,7 @@ pub use config::{
     EnabledServices, FailoverStrategy, OperationPolicies, PolicyService, PreparedProxyPolicy,
     RequestLimits, RuntimePolicy, RuntimeCandidateLimits, ServiceConfig,
 };
+pub use host::{AgentHost, HostApplicationBuilder};
 pub use upstream::{OperationKind, UpstreamRevocation};
 pub use runtime::{
     ActiveLocalServices, AgentReadinessCheck, AgentRuntime, ConfigView, LocalServicesView,
