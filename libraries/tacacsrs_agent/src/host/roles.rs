@@ -1,17 +1,15 @@
-//! Listener roles and the client API facet.
+//! Listener factory contract and runtime facets injected into listeners.
 
 use std::sync::Arc;
-
-use async_trait::async_trait;
 
 use crate::runtime::LocalServicesView;
 use crate::{ClientApiHandle, RuntimeListenerService, TacacsClientService};
 
-/// Creates one owned listener for the agent runtime without I/O.
+/// Creates one owned listener for the agent runtime without performing I/O.
 ///
 /// The listener binds its endpoint in `serve`.
 pub trait ListenerFactory: Send + Sync {
-    /// Returns a stable, secret-free name that is unique among listeners.
+    /// Returns a stable, secret-free diagnostic name.
     fn name(&self) -> &'static str;
 
     /// Creates the listener, or returns `None` when the prepared runtime
@@ -19,23 +17,20 @@ pub trait ListenerFactory: Send + Sync {
     fn listener(&self) -> Option<Box<dyn RuntimeListenerService>>;
 }
 
-/// The client API of the prepared agent runtime.
+/// Client API facet of the prepared agent runtime.
 ///
-/// The host supplies this value after it prepares the runtime. The value
-/// serves requests. It cannot stop the agent.
+/// [`HostApplicationBuilder`](super::HostApplicationBuilder) registers this
+/// singleton so the client API listener can serve IPC operations without owning
+/// shutdown authority.
 #[derive(Clone)]
 pub struct ClientApiAccess {
-    /// The active local services. They select the client API socket and its
-    /// settings.
+    /// Active local services view controlling the client API socket and limits.
     pub local_services: LocalServicesView,
-    /// The handle that sends client API operations to the agent.
+    /// Handle that submits client API operations to the runtime.
     pub handle: ClientApiHandle,
 }
 
-/// The raw TACACS+ proxy of the prepared agent runtime.
-///
-/// The host supplies this value after it prepares the runtime. The value
-/// creates the proxy listener. It cannot stop the agent.
+/// Raw TACACS+ proxy facet of the prepared agent runtime.
 #[derive(Clone)]
 pub struct TacacsProxyAccess {
     service: Arc<TacacsClientService>,
@@ -46,43 +41,9 @@ impl TacacsProxyAccess {
         Self { service }
     }
 
-    /// Creates the proxy listener.
-    ///
-    /// The listener follows the active local services. It reports `Disabled`
-    /// while the local services disable the proxy.
+    /// Creates the proxy listener following the active local services.
     #[must_use]
     pub fn listener(&self) -> Box<dyn RuntimeListenerService> {
         self.service.tacacs_proxy_listener()
     }
-}
-
-/// Registers protected output files on the prepared service.
-#[derive(Clone)]
-pub(crate) struct ListenerPathGuard {
-    service: Arc<TacacsClientService>,
-}
-
-impl ListenerPathGuard {
-    pub(crate) fn new(service: Arc<TacacsClientService>) -> Self {
-        Self { service }
-    }
-
-    pub(crate) fn protect(&self, path: impl Into<std::path::PathBuf>) -> anyhow::Result<()> {
-        self.service.protect_listener_path(path)
-    }
-}
-
-/// Checks a prepared host before any listener binds or service starts.
-///
-/// A check can read deferred values. A failed check stops startup.
-#[async_trait]
-pub trait StartupCheck: Send + Sync {
-    /// Returns a stable, secret-free name that is unique among checks.
-    fn name(&self) -> &'static str;
-
-    /// Runs the check.
-    ///
-    /// # Errors
-    /// Returns an error that stops startup.
-    async fn check(&self) -> anyhow::Result<()>;
 }

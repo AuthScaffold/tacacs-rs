@@ -136,16 +136,19 @@ session-wrapper -> tacacsrs-ipc
 - `tacacsrs-unix-socket` owns trusted-directory binding, advisory locks, and owned-path cleanup.
 - `tacacsrs-agent` owns source supervision, revision-fenced publication, health,
   domain operation ingress, raw proxying, and coordinated shutdown. Its `host`
-  module declares the host inputs, roles, and deferred values, and runs
-  `AgentRuntime` from components. Its `components` module holds the standard
-  components: datastore source, client API over IPC, statistics, systemd,
-  upstream watchdog, and invalid-source shutdown. A host injects a revocation
-  verifier through `UpstreamRevocation`.
-- `tacacsrs-lifecycle` owns `HostedService`, `ShutdownSignal`, and typed
-  `HealthGroup` contracts over `health-checks`. It has no workspace dependencies.
-- `tacacsrs-composition` owns the `Component` contract and the checked Dill
-  `Composition` and `Graph`. Only `tacacsrs-composition`, `tacacsrs-agent`, and
-  the source component crates use Dill.
+  module provides `HostApplicationBuilder` and `AgentHost`, modeled on .NET
+  `HostApplicationBuilder`, and its `components` module provides standard
+  `ServiceCollection` registrations for datastore sources, the client API over
+  IPC, the raw proxy, statistics, systemd, the upstream watchdog, and
+  invalid-source shutdown. A host registers a revocation verifier through
+  `UpstreamRevocation`.
+- `tacacsrs-lifecycle` owns `HostedService`, `ShutdownSignal`,
+  `ApplicationLifetime`, `ApplicationReadiness`, and tagged `HealthRegistry`
+  contracts over `health-checks`. It has no workspace dependencies.
+- `tacacsrs-composition` owns `ServiceCollection` and `ServiceProvider` on top
+  of Dill with `ValidateOnBuild` dependency and cycle checks. Only
+  `tacacsrs-composition`, `tacacsrs-agent`, the source crates, and the daemon
+  use Dill.
 - `tacacsrs-config` contains generated RFC 7951/YANG JSON model types,
   builders, validation options, server enumeration, and credential reference
   validation for `ietf-system-tacacs-plus`.
@@ -158,9 +161,10 @@ session-wrapper -> tacacsrs-ipc
   mode inject it into the networking stack.
 - `tacacsrs-sonic` maps SONiC ConfigDB `TACPLUS` / `TACPLUS_SERVER` data into
   the YANG model and implements SONiC-backed configuration loading and watching.
-  `SonicSource` is its source component.
+  `SonicSource::register` adds its `SourceBundle` to `ServiceCollection`.
 - `tacacsrs-kubesonic` maps `TACACSD_` environment variables, Redis server rows,
-  and mounted credentials. `components` returns its source and registration components.
+  and mounted credentials. `add_kubesonic` registers its `SourceBundle`, health
+  checks, and optional `LoopbackRegistrar` on `ServiceCollection`.
 - `tacacsrs-agent-ipc-emulator` provides OPA/Rego-driven local IPC emulation for
   integration and scenario testing.
 - `tacacsrs-testkit` provides shared test PKI/CRL generation, TLS 1.3 PSK server
@@ -177,12 +181,12 @@ session-wrapper -> tacacsrs-ipc
   Its man page is generated from clap definitions in `executables/tacon/src/cli.rs`.
 - `tacacsrs-agentd` is the local central agent daemon. It can load static JSON or
   SONiC ConfigDB-backed configuration and proxies IPC operations to upstream
-  TACACS+ servers. Its profiles convert arguments to component settings and
-  select components, and `tacacsrs_agent::host` runs them. The only component
-  of the daemon is `RevocationComponent`, which injects the CRL verifier and
-  runs the CRL refresh service. Add sources, startup checks,
-  listeners, hosted services, and health members as components, not as
-  host code changes.
+  TACACS+ servers. Its profiles parse CLI or environment controls into a
+  configured `HostApplicationBuilder`, and `tacacsrs_agent::host` builds and
+  runs the host. `revocation::add_crl_revocation` registers the daemon's CRL
+  verifier and refresh service on `ServiceCollection`. Add new sources,
+  listeners, hosted services, and health checks as `ServiceCollection`
+  registrations rather than changing core host code.
 - `tacacsrs-agent-ipc-emulatord` runs the OPA/Rego-driven IPC emulator as a process.
 - `session-wrapper` is a Linux x86_64 login session wrapper proof of concept.
   When you change it on Windows, use the session-wrapper WSL testing instructions.

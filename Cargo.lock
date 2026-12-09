@@ -474,9 +474,9 @@ dependencies = [
 
 [[package]]
 name = "dill"
-version = "0.17.2"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4272a93f270a733668a9dec7561ad7f93bfe22276f6a7cbc3dfc1d31c84d87e0"
+checksum = "f74404d83c5e523977137b0149841f456af10fdb5f529aa5d86e923dd00e1bb7"
 dependencies = [
  "dill-impl",
  "indoc",
@@ -486,9 +486,9 @@ dependencies = [
 
 [[package]]
 name = "dill-impl"
-version = "0.17.2"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e3963d78af173edbaa11af052331b5ab2f3798d3f5cc4117464c94f89042baf"
+checksum = "c1597964c8a3c036931708671137b62502a392eed593f2bf21e952fd4f1bf696"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-agent"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-agent-health"
-version = "2026.1209.0"
+version = "2026.1209.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2255,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-agent-ipc-emulator"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "log",
@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-agentd"
-version = "2026.1209.0"
+version = "2026.1209.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2320,7 +2320,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-bash-plugin"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-composition"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2342,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-config"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2372,7 +2372,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-credential-resolution"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "futures-core",
@@ -2383,7 +2383,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-ipc"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2406,7 +2406,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-kubesonic"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-lifecycle"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-networking"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2467,7 +2467,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-protocol"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -2479,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-provider"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "tacacsrs-config",
@@ -2488,7 +2488,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-revocation"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2507,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-secrets"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-sonic"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2564,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-unix-socket"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "log",
@@ -2574,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "tacon"
-version = "2026.1209.0"
+version = "2026.1209.1"
 dependencies = [
  "anyhow",
  "clap",

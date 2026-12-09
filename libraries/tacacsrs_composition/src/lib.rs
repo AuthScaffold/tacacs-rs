@@ -1,14 +1,11 @@
 #![doc = include_str!("../README.md")]
 
 mod checks;
-mod component;
-mod composition;
-mod deferred;
-mod graph;
+mod collection;
+mod provider;
 mod registry;
 #[cfg(test)]
 mod tests;
 
-pub use component::{check_names, prepare_all, register_all, Component, Value};
-pub use composition::{Composition, Named};
-pub use graph::Graph;
+pub use collection::ServiceCollection;
+pub use provider::ServiceProvider;

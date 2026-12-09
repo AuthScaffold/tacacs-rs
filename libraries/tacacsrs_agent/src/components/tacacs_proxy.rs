@@ -12,21 +12,11 @@ use dill::component;
 
 use crate::host::{ListenerFactory, TacacsProxyAccess};
 use crate::RuntimeListenerService;
-use tacacsrs_composition::{Component, Composition, Named};
+use tacacsrs_composition::ServiceCollection;
 
-/// Adds the raw TACACS+ proxy listener to the agent runtime.
-pub struct TacacsProxyComponent;
-
-impl Component for TacacsProxyComponent {
-    fn name(&self) -> &'static str {
-        TacacsProxyListenerFactory::NAME
-    }
-
-    fn register(self: Box<Self>, composition: &mut Composition) -> anyhow::Result<()> {
-        composition.member::<dyn ListenerFactory, TacacsProxyListenerFactory, _>(
-            <TacacsProxyListenerFactory as dill::Component>::builder(),
-        )
-    }
+/// Registers the raw TACACS+ proxy listener in `services`.
+pub fn add_tacacs_proxy(services: &mut ServiceCollection) -> &mut ServiceCollection {
+    services.add_singleton_as::<dyn ListenerFactory, TacacsProxyListenerFactory>()
 }
 
 /// Creates the raw TACACS+ proxy listener for the agent service.
@@ -37,7 +27,7 @@ struct TacacsProxyListenerFactory {
     access: Arc<TacacsProxyAccess>,
 }
 
-impl Named for TacacsProxyListenerFactory {
+impl TacacsProxyListenerFactory {
     const NAME: &'static str = "TACACS+ proxy";
 }
 

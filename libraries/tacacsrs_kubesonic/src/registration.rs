@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use dill::component;
 use tokio::time::Instant;
 
 use tacacsrs_lifecycle::{
-    EmptyGroup, HealthCheckResult, HealthGroup, HealthGroupKind, HostedService, ShutdownSignal,
-    POLL_INTERVAL,
+    async_trait, BoxError, HealthCheck, HealthCheckContext, HealthCheckResult, HealthRegistry,
+    HostedService, ShutdownSignal, POLL_INTERVAL,
 };
 
 use tacacsrs_config::tacacsrs::LocalServices;
@@ -19,16 +20,9 @@ use crate::environment::{Environment, LoopbackSettings, SourceSettings};
 
 const KEY: &str = "TACPLUS_SERVER|127.0.0.1";
 
-/// Health group that must be healthy before the registrar creates the row.
-///
-/// The group rejects an empty member list, so the host must contribute at
-/// least one readiness check when it enables registration.
-pub struct RegistrationReadiness;
-
-impl HealthGroupKind for RegistrationReadiness {
-    const NAME: &'static str = "kubesonic-registration-readiness";
-    const EMPTY: EmptyGroup = EmptyGroup::Reject;
-}
+/// Health check group that must be healthy before [`LoopbackRegistrar`] writes
+/// the loopback server row.
+pub const REGISTRATION_READINESS_GROUP: &str = "kubesonic-registration-readiness";
 
 /// The latest outcome of the loopback registrar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +90,13 @@ impl RegistrationStatus {
     }
 }
 
+#[async_trait]
+impl HealthCheck for RegistrationStatus {
+    async fn check(&self, _: &HealthCheckContext) -> Result<HealthCheckResult, BoxError> {
+        Ok(self.health())
+    }
+}
+
 /// Validated inputs for the optional loopback registrar.
 #[derive(Clone, Debug)]
 pub struct RegistrarSettings {
@@ -153,41 +154,34 @@ pub(crate) fn registration_port(
 /// Hosted service that owns the optional loopback row.
 ///
 /// Construction is inert. The service removes a stale row once, then creates
-/// the row after [`RegistrationReadiness`] becomes healthy. At shutdown, it
-/// removes only the row that it created. It writes each outcome to its
+/// the row after [`REGISTRATION_READINESS_GROUP`] becomes healthy. At shutdown,
+/// it removes only the row that it created and writes each outcome to
 /// [`RegistrationStatus`].
+#[component]
+#[dill::scope(dill::Singleton)]
+#[dill::interface(dyn HostedService)]
 pub struct LoopbackRegistrar {
-    settings: RegistrarSettings,
-    readiness: HealthGroup<RegistrationReadiness>,
+    settings: Arc<RegistrarSettings>,
+    health: Arc<HealthRegistry>,
     status: Arc<RegistrationStatus>,
 }
 
 impl LoopbackRegistrar {
     /// Diagnostic name of the registrar.
     pub const NAME: &'static str = "Loopback registration";
-
-    /// Creates an inert registrar.
-    #[must_use]
-    pub fn new(
-        settings: RegistrarSettings,
-        readiness: HealthGroup<RegistrationReadiness>,
-        status: Arc<RegistrationStatus>,
-    ) -> Self {
-        Self {
-            settings,
-            readiness,
-            status,
-        }
-    }
 }
 
-#[async_trait::async_trait]
+#[async_trait]
 impl HostedService for LoopbackRegistrar {
     fn name(&self) -> &'static str {
         Self::NAME
     }
 
     async fn run(self: Arc<Self>, shutdown: ShutdownSignal) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.health.has_group(REGISTRATION_READINESS_GROUP),
+            "Health group {REGISTRATION_READINESS_GROUP} requires at least one check"
+        );
         let settings = &self.settings;
         let mut row =
             LoopbackRegistration::new(settings.source.clone(), settings.priority, settings.port);
@@ -198,7 +192,7 @@ impl HostedService for LoopbackRegistrar {
             let assessment = tokio::select! {
                 biased;
                 () = shutdown.requested() => break,
-                assessment = self.readiness.assess() => assessment,
+                assessment = self.health.assess_group(REGISTRATION_READINESS_GROUP) => assessment,
             };
             let ready = assessment.is_healthy();
             if previous != Some(ready) {

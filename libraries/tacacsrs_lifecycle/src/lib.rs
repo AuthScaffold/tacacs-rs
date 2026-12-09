@@ -7,12 +7,12 @@ mod service;
 mod shutdown;
 
 pub use health::{
-    validate_member_names, ComponentHealth, EmptyGroup, GroupAssessment, HealthEntry, HealthGroup,
-    HealthGroupKind, HealthMember, HealthRegistration, HealthRegistry, CHECK_TIMEOUT,
-    FAILED_CHECK_DESCRIPTION, POLL_INTERVAL,
+    GroupAssessment, HealthEntry, HealthRegistration, HealthRegistry, CHECK_TIMEOUT,
+    COMPONENT_HEALTH_GROUP, FAILED_CHECK_DESCRIPTION, POLL_INTERVAL,
 };
 pub use health_checks::{
-    async_trait, BoxError, HealthCheck, HealthCheckContext, HealthCheckResult, HealthStatus,
+    async_trait, AsyncFnCheck, BoxError, FnCheck, HealthCheck, HealthCheckContext,
+    HealthCheckResult, HealthStatus,
 };
 pub use lifetime::ApplicationLifetime;
 pub use readiness::ApplicationReadiness;

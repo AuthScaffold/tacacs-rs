@@ -9,87 +9,25 @@ use anyhow::{Context, ensure};
 use dill::component;
 use tokio::io::AsyncWriteExt;
 
-use tacacsrs_composition::{Component, Composition, Named};
+use tacacsrs_composition::ServiceCollection;
 use tacacsrs_lifecycle::{HostedService, ShutdownSignal};
 
 use crate::DiagnosticsHandle;
-use crate::host::{ListenerPathGuard, StartupCheck};
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
-/// Publishes operational statistics to a file.
+/// Registers periodic operational statistics file publication in `services`.
 ///
-/// The component replaces the file atomically once each second. Startup stops
-/// when the file path is equal to a protected input file or a bootstrap
-/// listener socket path, and live local-services reloads that target the file
-/// path are rejected.
-pub struct StatisticsComponent {
-    path: PathBuf,
-    protected_inputs: Vec<PathBuf>,
-    file: Option<StatisticsFile>,
-}
-
-impl StatisticsComponent {
-    /// Creates the component for the file at `path`.
-    ///
-    /// The component never writes to a path in `protected_inputs`. A host
-    /// gives its configuration and credential input files here.
-    #[must_use]
-    pub fn new(path: impl Into<PathBuf>, protected_inputs: Vec<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            protected_inputs,
-            file: None,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl Component for StatisticsComponent {
-    fn name(&self) -> &'static str {
-        StatisticsService::NAME
-    }
-
-    async fn prepare(&mut self) -> anyhow::Result<()> {
-        let protected: Vec<_> = self.protected_inputs.iter().map(PathBuf::as_path).collect();
-        self.file = Some(StatisticsFile::new(&self.path, &protected).await?);
-        Ok(())
-    }
-
-    fn register(self: Box<Self>, composition: &mut Composition) -> anyhow::Result<()> {
-        let file = self.file.context("Statistics file is not prepared")?;
-        composition.member::<dyn StartupCheck, ListenerProtection, _>(
-            ListenerProtection::builder(file.clone()),
-        )?;
-        composition.hosted_service(StatisticsService::builder(file))
-    }
-}
-
-/// Protects the statistics file from bootstrap and reloaded listener sockets.
-///
-/// The host runs this check before any listener binds.
-#[component]
-#[dill::scope(dill::Singleton)]
-#[dill::interface(dyn StartupCheck)]
-struct ListenerProtection {
-    #[component(explicit)]
+/// [`HostApplicationBuilder`](crate::host::HostApplicationBuilder) also protects
+/// [`StatisticsFile::path`] so neither bootstrap nor live-reloaded Unix sockets
+/// can overwrite the file.
+pub fn add_statistics(
+    services: &mut ServiceCollection,
     file: StatisticsFile,
-    guard: Arc<ListenerPathGuard>,
-}
-
-impl Named for ListenerProtection {
-    const NAME: &'static str = "Statistics listener protection";
-}
-
-#[async_trait::async_trait]
-impl StartupCheck for ListenerProtection {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-
-    async fn check(&self) -> anyhow::Result<()> {
-        self.guard.protect(self.file.path())
-    }
+) -> &mut ServiceCollection {
+    services
+        .add_instance(file)
+        .add_hosted_service::<StatisticsService>()
 }
 
 /// Publishes operational statistics once each second until shutdown.
@@ -97,12 +35,11 @@ impl StartupCheck for ListenerProtection {
 #[dill::scope(dill::Singleton)]
 #[dill::interface(dyn HostedService)]
 struct StatisticsService {
-    #[component(explicit)]
-    file: StatisticsFile,
+    file: Arc<StatisticsFile>,
     diagnostics: Arc<DiagnosticsHandle>,
 }
 
-impl Named for StatisticsService {
+impl StatisticsService {
     const NAME: &'static str = "Operational statistics";
 }
 
@@ -117,13 +54,20 @@ impl HostedService for StatisticsService {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct StatisticsFile {
+/// Validated destination file for operational statistics publication.
+#[derive(Clone, Debug)]
+pub struct StatisticsFile {
     path: PathBuf,
 }
 
 impl StatisticsFile {
-    pub(crate) async fn new(path: &Path, protected: &[&Path]) -> anyhow::Result<Self> {
+    /// Canonicalizes `path` and verifies that it is a regular file distinct
+    /// from every path in `protected`.
+    ///
+    /// # Errors
+    /// Returns an error when `path` has no parent or file name, resolves to a
+    /// symlink or non-regular file, or aliases an entry in `protected`.
+    pub async fn prepare(path: &Path, protected: &[&Path]) -> anyhow::Result<Self> {
         let absolute = if path.is_absolute() {
             path.to_owned()
         } else {
@@ -188,7 +132,9 @@ impl StatisticsFile {
         Ok(())
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    /// Returns the canonical destination path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
@@ -257,13 +203,12 @@ mod tests {
         ));
         tokio::fs::create_dir_all(&directory).await.unwrap();
         let input = directory.join("config.json");
-        let error = StatisticsFile::new(&input, &[input.as_path()])
+        let error = StatisticsFile::prepare(&input, &[input.as_path()])
             .await
-            .err()
-            .expect("an absent input is protected");
+            .expect_err("an absent input is protected");
         assert!(error.to_string().contains("configuration input"));
         let other = directory.join("statistics.json");
-        StatisticsFile::new(&other, &[input.as_path()])
+        StatisticsFile::prepare(&other, &[input.as_path()])
             .await
             .unwrap();
         tokio::fs::remove_dir_all(&directory).await.unwrap();

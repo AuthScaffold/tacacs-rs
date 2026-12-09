@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tacacsrs_agent::components::DatastoreSourceComponent;
+use tacacsrs_agent::components::DatastoreSourceConfig;
 
 use tacacsrs_config::input::{CliConfigSource, CliDatastoreInput};
 use tacacsrs_config::source::CliFileDatastore;
@@ -12,7 +12,7 @@ use crate::cli::Cli;
 use crate::local_services;
 
 pub(crate) fn parse(cli: Cli) -> anyhow::Result<SelectedProfile> {
-    SelectedProfile::from_cli(cli, |cli| {
+    SelectedProfile::from_cli(cli, |cli, builder| {
         let path = cli
             .config
             .clone()
@@ -21,10 +21,10 @@ pub(crate) fn parse(cli: Cli) -> anyhow::Result<SelectedProfile> {
             CliConfigSource::YangFile { path },
             "file",
         )));
-        Ok(vec![Box::new(DatastoreSourceComponent::from_file_datastore(
-            "YANG file source",
+        builder.with_datastore_source(DatastoreSourceConfig::from_file_datastore(
             datastore,
             local_services::input(cli)?,
-        ))])
+        ));
+        Ok(())
     })
 }

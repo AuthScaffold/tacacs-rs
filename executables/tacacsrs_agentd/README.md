@@ -10,46 +10,38 @@ Use `tacacsrs-agentd --kubesonic` for the environment-only KubeSONiC profile. It
 
 The profile defaults to both local services, mounted kubelet identity, explicit mounted CA trust, and disabled loopback registration. See the [KubeSONiC guide](../../libraries/tacacsrs_kubesonic/README.md) for the full input inventory, clear-list policy, registration ownership, and migration rules.
 
-## Source registration and ownership
+## Source registration and host builder
 
-The [source registry](src/source_registry.rs) lists inline CLI, YANG file, SONiC, and KubeSONiC profiles. That list supplies source selectors, profile parsers, and arguments for the generated man page. Every profile returns a `SelectedProfile` with process controls and a list of [components](../../libraries/tacacsrs_composition/README.md). The [agent host](../../libraries/tacacsrs_agent/README.md#component-host) prepares, validates, and runs these components. The daemon does not select providers by concrete type. The daemon has one component of its own, `RevocationComponent`. For the other components, it converts its arguments to settings for the library components.
+The [source registry](src/source_registry.rs) lists the inline CLI, YANG file, SONiC, and KubeSONiC profiles, supplying source selectors, profile parsers, and CLI arguments for the generated man page. Each profile parses its startup controls before Tokio starts without performing I/O and returns a `SelectedProfile` containing process controls and a configured [`HostApplicationBuilder`](../../libraries/tacacsrs_agent/README.md#host-application-builder).
 
-A profile parses its startup inputs before Tokio starts. `SelectedProfile::new` puts the components in this order:
+`SelectedProfile::new` configures the builder and its [`ServiceCollection`](../../libraries/tacacsrs_composition/README.md):
 
-1. The host components from `HOST_COMPONENTS`. These are `RevocationComponent` and the [standard components](../../libraries/tacacsrs_agent/README.md#standard-components) of `tacacsrs-agent`, for example systemd, statistics, and the client API.
-2. The runtime policy and the certificate verification values.
-3. The source components.
+1. The selected profile registers its `SourceBundle` (via `DatastoreSourceConfig` for inline and YANG file modes, `SonicSource::register` for SONiC, or `tacacsrs_kubesonic::add_kubesonic` for KubeSONiC).
+2. The profile configures the bootstrap `PolicyInput` and `CertificateVerification` mode on `HostApplicationBuilder`.
+3. The daemon registers its standard listeners and background services: `add_client_api`, `add_tacacs_proxy`, `add_invalid_source_shutdown`, optional systemd integration (`with_systemd`), CRL revocation (`revocation::add_crl_revocation`), optional statistics publication (`add_statistics_file`), and optional upstream watchdog probes (`add_upstream_watchdog`).
 
-The source components supply the datastore, the credential provider, and the local services. The SONiC and KubeSONiC sources come from their provider crates. The inline and YANG file profiles use `DatastoreSourceComponent` from `tacacsrs-agent`.
+To add a configuration source:
 
-To add a source:
+1. Implement a `SourceBundle` registration helper in a provider crate, or reuse `DatastoreSourceConfig`.
+2. Add a profile module under [profiles](src/profiles/) that configures `HostApplicationBuilder` and returns `SelectedProfile`.
+3. Add its selector, CLI arguments, and module name to [source_registry.rs](src/source_registry.rs).
 
-1. Implement a source component in a provider crate, or reuse `DatastoreSourceComponent`.
-2. Implement a profile module under [profiles](src/profiles/) that returns `SelectedProfile`.
-3. Add its selector, CLI arguments, and module name to the source registry.
+Keep vendor parsing and I/O in the provider crate and keep CLI argument handling in the profile module. Datastore observation owns baseline loading, notifications, and background workers: observation starts before the baseline read, cancelling an observation poll preserves pending work, and dropping the session stops notification delivery and cancels its workers. Credential providers use their independent change-source contract so credential refresh does not depend on ConfigDB changes.
 
-Keep vendor parsing and I/O in the provider crate. Keep executable argument handling in the profile module.
+## Registered runtime services
 
-Datastore observation owns the baseline, notifications, and any background workers. Observation must start before the baseline read. Cancelling an observation poll must preserve pending work. Dropping the session must stop notification delivery and cancel its workers. Credential providers use their independent change-source contract, so credential refresh does not depend on ConfigDB changes.
+`SelectedProfile::new` wires the daemon's host-wide services onto `HostApplicationBuilder`:
 
-## Components
+- `with_systemd` configures systemd notifications (`--host-integration auto` selects `SystemdMode::Auto`, `systemd` selects `SystemdMode::Required`, and `none` skips registration).
+- `add_statistics_file` prepares the canonical statistics file when `--statistics-file` is set and protects that path from listener sockets.
+- `add_client_api` and `add_tacacs_proxy` register the local client API and raw TACACS+ proxy listener factories, which bind whenever the active local services enable them.
+- `add_upstream_watchdog` arms readiness gating and schedules periodic accounting `WATCHDOG` probes when an interval is configured.
+- `add_invalid_source_shutdown` stops the daemon with an error when the runtime reports `SourceConfigurationInvalid`.
+- `revocation::add_crl_revocation` creates the CRL verifier from [`tacacsrs-revocation`](../../libraries/tacacsrs_revocation/README.md), registers `UpstreamRevocation`, and runs the `"CRL revocation refresh"` hosted service.
 
-A component adds inputs, credential layers, local services overlays, startup checks, listeners, hosted services, or health members. The host code does not know the concrete component types. The daemon has one component of its own, `RevocationComponent`. Its [selection list](src/components/mod.rs) selects that component and converts the arguments to settings for these [standard components](../../libraries/tacacsrs_agent/README.md#standard-components) of `tacacsrs-agent`:
+The inline and file profiles convert listener arguments into a `LocalServicesPatch` for `DatastoreSourceConfig`. The SONiC profile passes that patch to `SonicSource::with_listener_patch`, while the SONiC forwarder row supplies the proxy endpoint at runtime.
 
-- `SystemdComponent` sends systemd notifications. `--host-integration auto` selects `SystemdMode::Auto`, and `systemd` selects `SystemdMode::Required`. `none` selects no component.
-- `StatisticsComponent` writes the statistics file. Its startup check protects the statistics file from the listener paths. The daemon selects it when `--statistics-file` is set.
-- `ClientApiComponent` adds the listener factory for the client API. The factory returns no listener when the client API is disabled.
-- `TacacsProxyComponent` adds the listener factory for the TACACS+ proxy. The factory returns no listener when the proxy is disabled.
-- `UpstreamWatchdogComponent` sends periodic upstream probes when a watchdog interval is set.
-- `InvalidSourceShutdownComponent` stops the daemon with an error when the runtime reports `SourceConfigurationInvalid`. The daemon always selects it.
-
-The daemon always selects `RevocationComponent` for all profiles. The component creates the CRL verifier of [`tacacsrs-revocation`](../../libraries/tacacsrs_revocation/README.md) and registers it as `UpstreamRevocation`. It also runs the "CRL revocation refresh" hosted service. See [certificate revocation](#certificate-revocation).
-
-The inline and file profiles convert the listener arguments to a `LocalServicesPatch` for `DatastoreSourceComponent`. The SONiC profile gives the same patch to `SonicSource::with_listener_patch`, which applies it to the SONiC local services. The SONiC forwarder row supplies the proxy endpoint later.
-
-To add a host component, implement it in a library crate. Then add a selection function to `HOST_COMPONENTS` that gives the component its settings. A source returns its components from its profile. Do not change the host code. The [agent host guide](../../libraries/tacacsrs_agent/README.md#component-host) shows how a component registers a hosted service and which deferred values it can inject.
-
-All hosted services share one captured shutdown budget with domain drain. A service must finish its cleanup before it returns after shutdown. At the deadline, the agent aborts and joins pending services and awaits the domain's forced listener and upstream cleanup. Forced cancellation can interrupt external cleanup. Providers must not leave detached workers or child processes outside their ownership. Datastore and credential observations retain their own drop-based worker cancellation contracts.
+All hosted services share one captured shutdown budget with domain drain. Each service finishes its cleanup before returning after shutdown; at the deadline, the agent aborts and joins pending services and completes forced listener and upstream cleanup.
 
 ## Health and Host Integration
 
@@ -71,9 +63,9 @@ Either signal cancels startup or requests listener drain through the signal-free
 An unavailable bootstrap dependency does not prevent signal handling. Requested shutdown exits successfully after cleanup.
 Unexpected host or configuration task exit is fatal, but the daemon still requests service drain and joins its other tasks.
 
-Startup uses the agent-owned `AgentRuntime`. It constructs the service and retains one `ConfigSupervisor` for the initial configuration and all later server updates. The listeners, the hosted services, and the configuration supervisor start together. An unavailable source does not stop the daemon. The daemon binds its listeners, reports that it is not ready, and retries the source with capped backoff. A request that arrives before the first configuration receives a retryable unavailable error. Bootstrap reads only the command line and the local services. It does not read the configuration datastore. If the runtime rejects a static server configuration, `InvalidSourceShutdownComponent` stops the daemon with an error.
+Startup uses the agent-owned `AgentRuntime`, constructing the service and retaining one `ConfigSupervisor` for the initial configuration and all subsequent server updates. The listeners, hosted services, and configuration supervisor start together. An unavailable source does not stop the daemon: the daemon binds its listeners, reports that it is not ready, and retries the source with capped backoff, returning retryable unavailable errors to requests arriving before the first configuration. Bootstrap resolves only CLI arguments and local-service settings without reading the configuration datastore. If the runtime rejects an immutable static configuration, the `InvalidSourceShutdown` hosted service stops the daemon with an error.
 
-A static source has no change notifications, so a rejected static configuration cannot become valid. For this source, the runtime adds the final `SourceConfigurationInvalid` degradation reason and stops its retries. `InvalidSourceShutdownComponent` then stops the daemon through the injected `ApplicationLifetime`. The daemon drains its listeners and exits with a failure status. A credential resolver failure does not stop the daemon, because the resolver can recover. A source with change notifications, for example SONiC ConfigDB, keeps its retries.
+Because a static source has no change notifications, a rejected static configuration cannot recover on its own. The runtime sets the final `SourceConfigurationInvalid` degradation reason and stops retrying, and the `InvalidSourceShutdown` service calls `ApplicationLifetime::stop_with_error` so the daemon drains its listeners and exits with a failure status. Credential resolver failures remain recoverable and do not trigger this exit, and dynamic sources such as SONiC ConfigDB continue retrying.
 
 Runtime health reports this state. The gRPC health service, the `tacacsrs-agent-health` probe, and the systemd status show it. The host or the orchestrator decides what to do when the daemon stays not ready, for example restart the daemon.
 

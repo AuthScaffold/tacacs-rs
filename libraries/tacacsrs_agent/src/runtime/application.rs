@@ -52,6 +52,23 @@ pub struct AgentRuntime {
     policy_observation: Option<FilePolicyObservation>,
 }
 
+impl PolicyInput {
+    pub(crate) async fn resolve(
+        self,
+    ) -> anyhow::Result<(RuntimePolicy, Option<FilePolicyObservation>)> {
+        match self {
+            Self::Canonical(policy) => Ok((RuntimePolicy::try_from(&policy)?, None)),
+            Self::File(path) => {
+                let mut observation = PolicyFile::new(&path)?.observe().await?;
+                let Some(PolicyChange::Changed(policy)) = observation.next().await? else {
+                    anyhow::bail!("Initial runtime policy was rejected");
+                };
+                Ok((RuntimePolicy::try_from(policy.as_ref())?, Some(observation)))
+            }
+        }
+    }
+}
+
 impl AgentRuntime {
     /// Prepares canonical inputs without binding listeners or starting services.
     ///
@@ -66,16 +83,23 @@ impl AgentRuntime {
             certificate_verification,
             revocation,
         } = inputs;
-        let (runtime_policy, policy_observation) = match policy {
-            PolicyInput::Canonical(policy) => (RuntimePolicy::try_from(&policy)?, None),
-            PolicyInput::File(path) => {
-                let mut observation = PolicyFile::new(&path)?.observe().await?;
-                let Some(PolicyChange::Changed(policy)) = observation.next().await? else {
-                    anyhow::bail!("Initial runtime policy was rejected");
-                };
-                (RuntimePolicy::try_from(policy.as_ref())?, Some(observation))
-            }
-        };
+        let (runtime_policy, policy_observation) = policy.resolve().await?;
+        Self::from_resolved(
+            source,
+            runtime_policy,
+            policy_observation,
+            certificate_verification,
+            revocation,
+        )
+    }
+
+    pub(crate) fn from_resolved(
+        source: SourceBundle,
+        runtime_policy: RuntimePolicy,
+        policy_observation: Option<FilePolicyObservation>,
+        certificate_verification: CertificateVerification,
+        revocation: crate::UpstreamRevocation,
+    ) -> anyhow::Result<Self> {
         let config = ServiceConfig {
             local_services: source.local_services,
             validation_options: source.datastore.validation_options(),

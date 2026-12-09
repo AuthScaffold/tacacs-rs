@@ -12,13 +12,13 @@ use clap::Parser;
 use tokio::time::Instant;
 
 mod cli;
-mod components;
 mod local_services;
 mod log_writer;
+mod process;
+mod profiles;
+mod revocation;
 mod signals;
 mod source_registry;
-mod profiles;
-mod process;
 
 use crate::cli::Cli;
 
@@ -38,7 +38,7 @@ fn main() -> anyhow::Result<()> {
         .context("Failed to build the Tokio runtime")?;
     let log_output = Arc::new(Mutex::new(profile.process.logging.initialize()?));
 
-    let result = runtime.block_on(run(profile.components, Arc::clone(&log_output)));
+    let result = runtime.block_on(run(profile.builder, Arc::clone(&log_output)));
     runtime.block_on(shutdown_log_output_if_needed(
         &log_output,
         Instant::now() + FALLBACK_LOG_SHUTDOWN_TIMEOUT,
@@ -62,11 +62,11 @@ fn shutdown_log_output_if_needed(
 }
 
 async fn run(
-    components: Vec<Box<dyn tacacsrs_composition::Component>>,
+    builder: tacacsrs_agent::HostApplicationBuilder,
     log_output: Arc<Mutex<Option<log_writer::LogWriterGuard>>>,
 ) -> anyhow::Result<()> {
     let signals = signals::ProcessSignals::register()?;
-    tacacsrs_agent::host::run_until_with_shutdown(components, signals.wait(), move |deadline| {
+    tacacsrs_agent::host::run_until_with_shutdown(builder, signals.wait(), move |deadline| {
         shutdown_log_output_if_needed(&log_output, deadline)
     })
     .await

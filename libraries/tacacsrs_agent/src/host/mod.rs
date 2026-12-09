@@ -1,177 +1,305 @@
-//! Composes the agent runtime from selected components.
+//! `HostApplicationBuilder` and `AgentHost` for dependency-injected agent applications.
 //!
-//! A host passes a list of [`Component`] values to [`run_until`]. Each
-//! component prepares its input without side effects and then registers
-//! values and roles in a [`Composition`]. The host checks the graph, builds the
-//! [`AgentRuntime`], supplies the deferred values, runs each [`StartupCheck`],
-//! and then starts the listeners and the hosted services.
-//!
-//! The crate [`components`](crate::components) module contains the standard
-//! components. An executable selects the components and gives them settings.
+//! Modeled on `HostApplicationBuilder` and `Microsoft.Extensions.DependencyInjection`,
+//! an application configures its bootstrap source and policy on
+//! [`HostApplicationBuilder`], registers listeners, background services, and
+//! health checks on [`HostApplicationBuilder::services`], builds a validated
+//! [`AgentHost`] with [`HostApplicationBuilder::build`], and runs it with
+//! [`AgentHost::run_until`] or [`run_until`].
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
+use futures_util::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
-use crate::runtime::{LocalServicesView, RuntimePolicyView};
-use crate::{
-    AgentReadinessCheck, AgentRuntime, DiagnosticsHandle, PolicyInput, RuntimeHealth,
-    RuntimeInputs, UpstreamProbe,
+use crate::components::{
+    self, DatastoreSourceConfig, StatisticsFile, SystemdIntegration, SystemdMode,
+    UpstreamWatchdogOptions,
 };
-use tacacsrs_composition::{prepare_all, register_all, Component, Composition, Graph};
-use tacacsrs_config::tacacsrs::LocalServices;
+use crate::{AgentReadinessCheck, AgentRuntime, PolicyInput};
+use tacacsrs_composition::{ServiceCollection, ServiceProvider};
 use tacacsrs_lifecycle::{ApplicationLifetime, ApplicationReadiness, HostedService};
 use tacacsrs_networking::CertificateVerification;
-use tacacsrs_provider::{CredentialProvider, SourceBundle, SourceDatastore};
+use tacacsrs_provider::SourceBundle;
 
 mod roles;
 #[cfg(test)]
 mod tests;
 
-pub use roles::{ClientApiAccess, ListenerFactory, StartupCheck, TacacsProxyAccess};
-pub(crate) use roles::ListenerPathGuard;
+pub use roles::{ClientApiAccess, ListenerFactory, TacacsProxyAccess};
 
-/// Declares the inputs, roles, and deferred values of the agent host.
+/// Configures bootstrap inputs and runtime services before building an
+/// [`AgentHost`].
 ///
-/// Components must provide exactly one value of each input type:
-/// [`SourceDatastore`], [`CredentialProvider`], [`LocalServices`],
-/// [`PolicyInput`], and [`CertificateVerification`]. The [`LocalServices`]
-/// value is the bootstrap value. A datastore change can replace it at runtime.
-/// A component can also provide one [`UpstreamRevocation`](crate::UpstreamRevocation).
-/// Without that value, the agent rejects new certificate TLS connections while
-/// the configured revocation enforcement is not `disabled`.
-///
-/// Components can inject these deferred values. The host supplies them after
-/// it prepares the agent runtime: [`DiagnosticsHandle`], [`RuntimeHealth`],
-/// [`ClientApiAccess`], [`TacacsProxyAccess`], [`UpstreamProbe`],
-/// [`LocalServicesView`], [`RuntimePolicyView`], [`ApplicationReadiness`], and
-/// [`ApplicationLifetime`].
-///
-/// # Errors
-/// Returns an error when a component already registered one of the deferred
-/// types.
-pub fn declare(composition: &mut Composition) -> anyhow::Result<()> {
-    composition.require::<SourceDatastore>();
-    composition.require::<CredentialProvider>();
-    composition.require::<LocalServices>();
-    composition.require::<PolicyInput>();
-    composition.require::<CertificateVerification>();
-    composition.role::<dyn ListenerFactory>("listener");
-    composition.role::<dyn StartupCheck>("startup check");
-    composition.deferred::<DiagnosticsHandle>()?;
-    composition.deferred::<RuntimeHealth>()?;
-    composition.deferred::<ClientApiAccess>()?;
-    composition.deferred::<TacacsProxyAccess>()?;
-    composition.deferred::<ListenerPathGuard>()?;
-    composition.deferred::<UpstreamProbe>()?;
-    composition.deferred::<LocalServicesView>()?;
-    composition.deferred::<RuntimePolicyView>()?;
-    composition.deferred::<ApplicationReadiness>()?;
-    composition.deferred::<ApplicationLifetime>()?;
-    Ok(())
+/// Callers supply one [`SourceBundle`] (directly via [`Self::with_source_bundle`],
+/// asynchronously via [`Self::with_datastore_source`], or through a provider
+/// registration helper on [`Self::services`]) and register optional listeners,
+/// [`HostedService`] implementations, and health checks on [`Self::services`].
+/// Calling [`Self::build`] resolves file-backed bootstrap configuration,
+/// registers the core runtime singletons, validates the [`ServiceCollection`],
+/// and constructs the listeners and hosted services without binding sockets or
+/// starting background work.
+pub struct HostApplicationBuilder {
+    services: ServiceCollection,
+    source_loader: Option<BoxFuture<'static, anyhow::Result<SourceBundle>>>,
+    policy: PolicyInput,
+    certificate_verification: CertificateVerification,
+    systemd_mode: Option<SystemdMode>,
+    statistics_loader: Option<(PathBuf, Vec<PathBuf>)>,
 }
 
-/// A prepared agent runtime with its constructed listeners and services.
-///
-/// No listener is bound and no hosted service runs.
-pub struct PreparedHost {
-    runtime: AgentRuntime,
-    listeners: Vec<Box<dyn crate::RuntimeListenerService>>,
-    services: Vec<Arc<dyn HostedService>>,
-    lifetime: ApplicationLifetime,
+impl Default for HostApplicationBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-impl PreparedHost {
-    /// Prepares the agent runtime from a validated graph.
-    ///
-    /// The host reads the inputs and prepares the runtime. Then it supplies
-    /// the deferred values and runs the startup checks in registration order.
-    /// Last, it constructs the enabled listeners and the hosted services, and
-    /// drops the graph.
-    ///
-    /// Each runtime service can have at most one selected listener. A service
-    /// that the bootstrap local services enable must have one.
+impl HostApplicationBuilder {
+    /// Creates a builder with an empty [`ServiceCollection`], default canonical
+    /// runtime policy, and required server certificate verification.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            services: ServiceCollection::new(),
+            source_loader: None,
+            policy: PolicyInput::Canonical(tacacsrs_config::tacacsrs::RuntimePolicy::default()),
+            certificate_verification: CertificateVerification::Required,
+            systemd_mode: None,
+            statistics_loader: None,
+        }
+    }
+
+    /// Returns the [`ServiceCollection`] for registering singletons,
+    /// [`HostedService`] implementations, and health checks.
+    pub fn services(&mut self) -> &mut ServiceCollection {
+        &mut self.services
+    }
+
+    /// Registers a prepared [`SourceBundle`].
+    pub fn with_source_bundle(&mut self, source: SourceBundle) -> &mut Self {
+        components::add_source_bundle(&mut self.services, source);
+        self
+    }
+
+    /// Configures a [`DatastoreSourceConfig`] resolved during [`Self::build`].
+    pub fn with_datastore_source(&mut self, source: DatastoreSourceConfig) -> &mut Self {
+        self.with_source_loader(source.resolve())
+    }
+
+    /// Configures an asynchronous bootstrap loader returning the
+    /// [`SourceBundle`] during [`Self::build`].
+    pub fn with_source_loader<F>(&mut self, loader: F) -> &mut Self
+    where
+        F: Future<Output = anyhow::Result<SourceBundle>> + Send + 'static,
+    {
+        self.source_loader = Some(Box::pin(loader));
+        self
+    }
+
+    /// Sets the bootstrap runtime policy input.
+    pub fn with_policy(&mut self, policy: PolicyInput) -> &mut Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Sets the upstream server certificate verification policy.
+    pub fn with_certificate_verification(
+        &mut self,
+        verification: CertificateVerification,
+    ) -> &mut Self {
+        self.certificate_verification = verification;
+        self
+    }
+
+    /// Configures systemd integration resolved during [`Self::build`].
+    pub fn with_systemd(&mut self, mode: SystemdMode) -> &mut Self {
+        self.systemd_mode = Some(mode);
+        self
+    }
+
+    /// Registers the client API IPC listener.
+    pub fn add_client_api(&mut self) -> &mut Self {
+        components::add_client_api(&mut self.services);
+        self
+    }
+
+    /// Registers the raw TACACS+ proxy listener.
+    pub fn add_tacacs_proxy(&mut self) -> &mut Self {
+        components::add_tacacs_proxy(&mut self.services);
+        self
+    }
+
+    /// Registers automatic shutdown when an immutable source configuration is
+    /// rejected.
+    pub fn add_invalid_source_shutdown(&mut self) -> &mut Self {
+        components::add_invalid_source_shutdown(&mut self.services);
+        self
+    }
+
+    /// Registers operational statistics publication using a prepared
+    /// [`StatisticsFile`].
+    pub fn add_statistics(&mut self, file: StatisticsFile) -> &mut Self {
+        components::add_statistics(&mut self.services, file);
+        self
+    }
+
+    /// Configures operational statistics publication to `path`, canonicalizing
+    /// and checking `protected_inputs` during [`Self::build`].
+    pub fn add_statistics_file(
+        &mut self,
+        path: impl Into<PathBuf>,
+        protected_inputs: Vec<PathBuf>,
+    ) -> &mut Self {
+        self.statistics_loader = Some((path.into(), protected_inputs));
+        self
+    }
+
+    /// Validates `interval` and registers the upstream accounting watchdog.
     ///
     /// # Errors
-    /// Returns an input, runtime, startup check, or construction error. Also
-    /// returns an error when a runtime service has more than one listener, or
-    /// when an enabled service has no listener.
-    pub async fn prepare(graph: Graph) -> anyhow::Result<Self> {
-        let inputs = read_inputs(&graph)?;
-        let runtime = AgentRuntime::prepare(inputs).await?;
-        let service = runtime.service();
-        graph.supply(Arc::new(service.diagnostics_handle()))?;
-        graph.supply(Arc::new(runtime.health()))?;
-        graph.supply(Arc::new(ClientApiAccess {
-            local_services: service.local_services(),
-            handle: service.client_api_handle(),
-        }))?;
-        graph.supply(Arc::new(TacacsProxyAccess::new(Arc::clone(service))))?;
-        graph.supply(Arc::new(ListenerPathGuard::new(Arc::clone(service))))?;
-        graph.supply(Arc::new(service.upstream_probe()))?;
-        graph.supply(Arc::new(runtime.local_services()))?;
-        graph.supply(Arc::new(runtime.runtime_policy()))?;
-        graph.supply(Arc::new(ApplicationReadiness::new(AgentReadinessCheck::new(
-            runtime.health(),
-        ))))?;
-        let lifetime = ApplicationLifetime::new();
-        graph.supply(Arc::new(lifetime.clone()))?;
-        for check in graph.members::<dyn StartupCheck>(|check| check.name())? {
-            check
-                .check()
-                .await
-                .with_context(|| format!("The startup check {} failed", check.name()))?;
+    /// Returns the validation errors of [`UpstreamWatchdogOptions::new`].
+    pub fn add_upstream_watchdog(&mut self, interval: Duration) -> anyhow::Result<&mut Self> {
+        let options = UpstreamWatchdogOptions::new(interval)?;
+        components::add_upstream_watchdog(&mut self.services, options);
+        Ok(self)
+    }
+
+    /// Resolves bootstrap configuration, registers core runtime singletons,
+    /// validates the [`ServiceCollection`], and constructs the [`AgentHost`].
+    ///
+    /// No listener socket binds and no background service starts during
+    /// [`Self::build`].
+    ///
+    /// # Errors
+    /// Returns an error when bootstrap configuration loading fails, no
+    /// [`SourceBundle`] is registered, runtime preparation fails, dependency
+    /// validation fails, or an enabled local service has no registered listener.
+    pub async fn build(mut self) -> anyhow::Result<AgentHost> {
+        if let Some(loader) = self.source_loader.take() {
+            let bundle = loader.await?;
+            components::add_source_bundle(&mut self.services, bundle);
         }
-        let listeners: Vec<_> = graph
-            .members::<dyn ListenerFactory>(|factory| factory.name())?
+        if let Some(mode) = self.systemd_mode.take() {
+            if let Some(integration) = SystemdIntegration::from_environment(mode)? {
+                components::add_systemd(&mut self.services, integration);
+            }
+        }
+        if let Some((path, protected_inputs)) = self.statistics_loader.take() {
+            let protected: Vec<_> = protected_inputs.iter().map(PathBuf::as_path).collect();
+            let file = StatisticsFile::prepare(&path, &protected).await?;
+            components::add_statistics(&mut self.services, file);
+        }
+        let (runtime_policy, policy_observation) = self.policy.resolve().await?;
+        let source = (*self
+            .services
+            .get_instance::<SourceBundle>()
+            .context("Host requires a SourceBundle registration")?)
+        .clone();
+        let revocation = self
+            .services
+            .get_instance::<crate::UpstreamRevocation>()
+            .map_or_else(crate::UpstreamRevocation::without_verifier, |value| (*value).clone());
+        let runtime = AgentRuntime::from_resolved(
+            source,
+            runtime_policy,
+            policy_observation,
+            self.certificate_verification,
+            revocation,
+        )?;
+        if self.services.contains::<UpstreamWatchdogOptions>() {
+            runtime.service().upstream_probe().arm();
+        }
+        if let Some(statistics) = self.services.get_instance::<StatisticsFile>() {
+            runtime.service().protect_listener_path(statistics.path())?;
+        }
+
+        let service = runtime.service();
+        let lifetime = ApplicationLifetime::new();
+        self.services
+            .add_instance(service.diagnostics_handle())
+            .add_instance(runtime.health())
+            .add_instance(ClientApiAccess {
+                local_services: service.local_services(),
+                handle: service.client_api_handle(),
+            })
+            .add_instance(TacacsProxyAccess::new(Arc::clone(service)))
+            .add_instance(service.upstream_probe())
+            .add_instance(runtime.local_services())
+            .add_instance(runtime.runtime_policy())
+            .add_instance(ApplicationReadiness::new(AgentReadinessCheck::new(runtime.health())))
+            .add_instance(lifetime.clone());
+
+        let provider = self.services.build()?;
+        let listeners: Vec<_> = provider
+            .get_all::<dyn ListenerFactory>()?
             .iter()
             .filter_map(|factory| factory.listener())
             .collect();
         check_listeners(&runtime, &listeners)?;
-        let services = graph.hosted_services()?;
-        graph.finish()?;
-        Ok(Self {
+        let hosted_services = provider.hosted_services()?;
+        Ok(AgentHost {
             runtime,
+            services: provider,
             listeners,
-            services,
+            hosted_services,
             lifetime,
         })
     }
+}
 
+/// Built agent host with a validated [`ServiceProvider`], prepared runtime,
+/// listeners, and hosted services.
+///
+/// No listener is bound and no hosted service runs until [`Self::run_until`] is
+/// called.
+pub struct AgentHost {
+    runtime: AgentRuntime,
+    services: ServiceProvider,
+    listeners: Vec<Box<dyn crate::RuntimeListenerService>>,
+    hosted_services: Vec<Arc<dyn HostedService>>,
+    lifetime: ApplicationLifetime,
+}
+
+impl AgentHost {
     /// Returns the prepared agent runtime.
     #[must_use]
     pub fn runtime(&self) -> &AgentRuntime {
         &self.runtime
     }
 
-    /// Returns the application lifetime that the components can inject.
+    /// Returns the validated [`ServiceProvider`].
+    #[must_use]
+    pub fn services(&self) -> &ServiceProvider {
+        &self.services
+    }
+
+    /// Returns the [`ApplicationLifetime`] injected into services.
     #[must_use]
     pub fn lifetime(&self) -> &ApplicationLifetime {
         &self.lifetime
     }
 
     /// Runs the agent with its listeners and hosted services until `stop`
-    /// completes or a component stops the application.
+    /// completes or a service stops [`ApplicationLifetime`].
     ///
     /// # Errors
     /// Returns the error of [`AgentRuntime::run_until`]. If the runtime stops
-    /// without an error, returns the first error of
-    /// [`ApplicationLifetime::stop_with_error`].
+    /// cleanly after [`ApplicationLifetime::stop_with_error`], returns the
+    /// recorded error.
     pub async fn run_until(self, stop: impl Future<Output = ()> + Send) -> anyhow::Result<()> {
         self.run_until_with_shutdown(stop, |_| async {}).await
     }
 
-    /// Runs the agent and invokes `on_shutdown` within the captured shutdown deadline.
-    ///
-    /// The callback runs after listeners and hosted services stop. Its future is
-    /// dropped when the overall shutdown deadline expires.
+    /// Runs the agent and invokes `on_shutdown` within the captured shutdown
+    /// deadline after listeners and hosted services stop.
     ///
     /// # Errors
-    /// Returns the error of [`AgentRuntime::run_until_with_shutdown`]. If the
-    /// runtime stops without an error, returns the first error of
-    /// [`ApplicationLifetime::stop_with_error`].
+    /// Returns the error of [`AgentRuntime::run_until_with_shutdown`], or the
+    /// first error recorded on [`ApplicationLifetime::stop_with_error`].
     pub async fn run_until_with_shutdown<OnShutdown, Shutdown>(
         self,
         stop: impl Future<Output = ()> + Send,
@@ -181,17 +309,24 @@ impl PreparedHost {
         OnShutdown: FnOnce(tokio::time::Instant) -> Shutdown + Send,
         Shutdown: Future<Output = ()> + Send,
     {
-        let stopping = self.lifetime.stopping();
+        let Self {
+            runtime,
+            services: _services,
+            listeners,
+            hosted_services,
+            lifetime,
+        } = self;
+        let stopping = lifetime.stopping();
         let stop = async move {
             tokio::select! {
                 () = stop => {}
                 () = stopping.requested() => {}
             }
         };
-        self.runtime
-            .run_until_with_shutdown(stop, self.listeners, self.services, on_shutdown)
+        runtime
+            .run_until_with_shutdown(stop, listeners, hosted_services, on_shutdown)
             .await?;
-        self.lifetime.take_error().map_or(Ok(()), Err)
+        lifetime.take_error().map_or(Ok(()), Err)
     }
 }
 
@@ -210,78 +345,43 @@ fn check_listeners(
             .count();
         anyhow::ensure!(
             count <= 1,
-            "The components supply {count} {label} listeners. Select at most one listener component for each service"
+            "Services supply {count} {label} listeners; register at most one listener for each service"
         );
         anyhow::ensure!(
             count == 1 || !is_enabled,
-            "The configuration enables the {label}, but no component supplies its listener. \
-             Select one listener component for each enabled service"
+            "The configuration enables the {label}, and no service supplies its listener"
         );
     }
     Ok(())
 }
 
-fn read_inputs(graph: &Graph) -> anyhow::Result<RuntimeInputs> {
-    let datastore = graph.one::<SourceDatastore>()?.0.clone();
-    let credentials = (*graph.one::<CredentialProvider>()?).clone();
-    let local_services = (*graph.one::<LocalServices>()?).clone();
-    Ok(RuntimeInputs {
-        source: SourceBundle {
-            datastore,
-            credentials,
-            local_services,
-        },
-        policy: (*graph.one::<PolicyInput>()?).clone(),
-        certificate_verification: *graph.one::<CertificateVerification>()?,
-        revocation: if graph.contains::<crate::UpstreamRevocation>() {
-            (*graph.one::<crate::UpstreamRevocation>()?).clone()
-        } else {
-            crate::UpstreamRevocation::without_verifier()
-        },
-    })
-}
-
-/// Prepares the components and the agent runtime.
+/// Builds `builder` and runs the resulting [`AgentHost`] until `stop`
+/// completes.
 ///
-/// The components prepare in order. Then the host declares its inputs, the
-/// components register, and the host validates the composition and calls
-/// [`PreparedHost::prepare`].
+/// If `stop` completes while [`HostApplicationBuilder::build`] is still
+/// running, the build future is dropped before any listener binds.
 ///
 /// # Errors
-/// Returns a preparation, registration, validation, or runtime error.
-pub async fn bootstrap(mut components: Vec<Box<dyn Component>>) -> anyhow::Result<PreparedHost> {
-    prepare_all(&mut components).await?;
-    let mut composition = Composition::default();
-    declare(&mut composition)?;
-    register_all(components, &mut composition)?;
-    PreparedHost::prepare(composition.validate()?).await
-}
-
-/// Bootstraps the components and runs the agent until `stop` completes.
-///
-/// If `stop` completes during bootstrap, the host drops the bootstrap future
-/// and returns the result of `stop`. No listener binds and no hosted service
-/// starts before bootstrap is complete.
-///
-/// # Errors
-/// Returns the error of `stop`, bootstrap, or the agent runtime.
+/// Returns the error of `stop`, [`HostApplicationBuilder::build`], or the
+/// agent runtime.
 pub async fn run_until(
-    components: Vec<Box<dyn Component>>,
+    builder: HostApplicationBuilder,
     stop: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    run_until_with_shutdown(components, stop, |_| async {}).await
+    run_until_with_shutdown(builder, stop, |_| async {}).await
 }
 
-/// Bootstraps the components and runs the agent until `stop` completes, then
-/// invokes `on_shutdown` within the daemon's captured shutdown deadline.
+/// Builds `builder`, runs the [`AgentHost`] until `stop` completes, and
+/// invokes `on_shutdown` within the captured shutdown deadline.
 ///
-/// If `stop` completes during bootstrap, the callback is not invoked because
-/// runtime shutdown has not started.
+/// If `stop` completes during [`HostApplicationBuilder::build`], `on_shutdown`
+/// is not called because runtime execution has not started.
 ///
 /// # Errors
-/// Returns the error of `stop`, bootstrap, or the agent runtime.
+/// Returns the error of `stop`, [`HostApplicationBuilder::build`], or the
+/// agent runtime.
 pub async fn run_until_with_shutdown<OnShutdown, Shutdown>(
-    components: Vec<Box<dyn Component>>,
+    builder: HostApplicationBuilder,
     stop: impl Future<Output = anyhow::Result<()>>,
     on_shutdown: OnShutdown,
 ) -> anyhow::Result<()>
@@ -295,7 +395,7 @@ where
         let host = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Ok(()),
-            prepared = bootstrap(components) => prepared?,
+            built = builder.build() => built?,
         };
         host.run_until_with_shutdown(cancellation.cancelled(), on_shutdown)
             .await

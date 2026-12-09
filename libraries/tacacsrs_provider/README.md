@@ -1,11 +1,9 @@
 # tacacsrs-provider
 
-This crate defines the source contracts that the agent runtime consumes. The runtime gets a `SourceBundle` with a canonical datastore, credential capabilities, and canonical local services.
+This crate defines the source contracts that the agent runtime consumes. A configuration source supplies one `SourceBundle` containing a canonical `ConfigDatastore`, a `CredentialProvider`, and bootstrap `LocalServices`, and registers that bundle in `ServiceCollection` for [`HostApplicationBuilder`](../tacacsrs_agent/README.md#host-application-builder). This crate has no dependency on a dependency injection container.
 
-A source component supplies these inputs as separate values to the [agent host](../tacacsrs_agent/README.md#component-host). The source shares `SourceDatastore`, `CredentialProvider`, and `LocalServices`. This crate has no dependency on a dependency injection container.
+When a datastore snapshot includes local services, the runtime replaces the active local services and starts, stops, or moves the client API and proxy listeners. A source that discovers the proxy endpoint after startup enables the proxy without an endpoint so the listener waits in `Pending` until a snapshot supplies the endpoint.
 
-A datastore change can contain local services. In that case, the runtime replaces the active local services and starts, stops, or moves the client API and proxy listeners. A source that gives the proxy endpoint after startup enables the proxy without an endpoint, and the proxy waits until a change supplies the endpoint.
+`CredentialProvider` pairs a credential resolver with its optional change notification source. Neither `CredentialProvider` nor `SourceBundle` formats credential material through `Debug`.
 
-`CredentialProvider` keeps a resolver paired with its optional change source. The type does not expose credential material through `Debug`.
-
-Provider preparation owns its local resources. A caller can cancel preparation when it drops the future. Preparation must not change external state. A provider that changes external state during the application run supplies a `HostedService` from `tacacsrs-lifecycle`. The host registers that service as a separate component.
+Provider bootstrap owns only local resources so callers can cancel bootstrap by dropping the future without mutating external state. Providers that manage external state during the application run register a `HostedService` from `tacacsrs-lifecycle` alongside `SourceBundle`.

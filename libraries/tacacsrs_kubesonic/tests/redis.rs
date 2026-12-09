@@ -11,12 +11,12 @@ use tacacsrs_config::source::{ConfigChangeEvent, ConfigDatastore};
 use tacacsrs_kubesonic::datastore::KubeSonicConfigDb;
 use tacacsrs_kubesonic::environment::{Environment, SourceSettings};
 use tacacsrs_kubesonic::registration::{
-    registration_settings, LoopbackRegistrar, LoopbackRegistration, RegistrationReadiness,
-    RegistrationState, RegistrationStatus,
+    registration_settings, LoopbackRegistrar, LoopbackRegistration, RegistrationState,
+    RegistrationStatus, REGISTRATION_READINESS_GROUP,
 };
 use tacacsrs_lifecycle::{
-    async_trait, BoxError, HealthCheck, HealthCheckContext, HealthCheckResult, HealthGroup,
-    HealthMember, HostedService, ShutdownRequester,
+    async_trait, BoxError, HealthCheck, HealthCheckContext, HealthCheckResult, HealthRegistration,
+    HealthRegistry, HostedService, ShutdownRequester,
 };
 
 struct Flag(Arc<AtomicBool>);
@@ -32,19 +32,18 @@ impl HealthCheck for Flag {
     }
 }
 
-impl HealthMember<RegistrationReadiness> for Flag {
-    fn name(&self) -> &'static str {
-        "flag"
-    }
-}
-
 fn registrar(
     input: &Environment,
     ready: Arc<AtomicBool>,
     status: Arc<RegistrationStatus>,
 ) -> Arc<LoopbackRegistrar> {
-    let settings = registration_settings(input).unwrap().unwrap();
-    let readiness = HealthGroup::new(vec![Arc::new(Flag(ready))]).unwrap();
+    let settings = Arc::new(registration_settings(input).unwrap().unwrap());
+    let readiness = Arc::new(
+        HealthRegistry::new(vec![
+            HealthRegistration::new("flag", Flag(ready)).with_group(REGISTRATION_READINESS_GROUP)
+        ])
+        .unwrap(),
+    );
     Arc::new(LoopbackRegistrar::new(settings, readiness, status))
 }
 

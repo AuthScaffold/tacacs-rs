@@ -6,9 +6,8 @@ use tacacsrs_agent::PolicyInput;
 use tacacsrs_kubesonic::environment::Environment;
 use tacacsrs_networking::CertificateVerification;
 
-use super::SelectedProfile;
+use super::{HostOptions, SelectedProfile};
 use crate::cli::{Cli, HostIntegrationMode};
-use crate::components::HostInputs;
 use crate::process::{Logging, ProcessOptions};
 
 pub(crate) fn parse(_cli: Cli) -> anyhow::Result<SelectedProfile> {
@@ -22,7 +21,7 @@ fn from_environment(input: Environment) -> anyhow::Result<SelectedProfile> {
             .map_err(|_| anyhow::anyhow!("Invalid KubeSONiC host integration mode"))?,
         logging: Logging::explicit(input.process.log_filter.clone(), &input.process.log_style)?,
     };
-    let host = HostInputs {
+    let host = HostOptions {
         process,
         statistics_file: input.process.statistics_file.clone(),
         upstream_watchdog_interval: input.process.upstream_watchdog_interval,
@@ -38,6 +37,6 @@ fn from_environment(input: Environment) -> anyhow::Result<SelectedProfile> {
         host,
         policy,
         CertificateVerification::Required,
-        tacacsrs_kubesonic::components(input)?,
+        |builder| tacacsrs_kubesonic::add_kubesonic(builder.services(), input),
     )
 }

@@ -1,33 +1,33 @@
-//! Supplies a configuration datastore and the local services of the host.
+//! Datastore source configuration and registration helpers.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
 
-use tacacsrs_composition::{Component, Composition};
+use tacacsrs_composition::ServiceCollection;
 use tacacsrs_config::input::{immutable_cli_tacacs_plus, CliDatastoreInput};
 use tacacsrs_config::local_services::{parse_local_services, LocalServicesPatch};
 use tacacsrs_config::source::{CliFileDatastore, ConfigDatastore};
 use tacacsrs_config::tacacsrs::LocalServices;
-use tacacsrs_provider::{CredentialProvider, SourceDatastore};
+use tacacsrs_provider::{CredentialProvider, SourceBundle};
 
-/// The origin of the local services of a [`DatastoreSourceComponent`].
+/// Origin of the bootstrap local services for a [`DatastoreSourceConfig`].
 #[derive(Debug, Clone)]
 pub enum LocalServicesInput {
-    /// Uses the given value.
+    /// Uses the given value directly.
     Fixed(LocalServices),
-    /// Reads a `tacacsrs:local-services` YANG JSON resource from the file.
+    /// Reads a `tacacsrs:local-services` YANG JSON resource from disk.
     File(PathBuf),
     /// Applies the patch to the default local services.
     Patch(LocalServicesPatch),
 }
 
 impl LocalServicesInput {
-    /// Resolves the local services.
+    /// Resolves the bootstrap local services.
     ///
     /// # Errors
-    /// Returns an error for an unreadable file or an invalid result.
+    /// Returns an error for an unreadable file or an invalid configuration.
     pub async fn resolve(&self) -> anyhow::Result<LocalServices> {
         match self {
             Self::Fixed(services) => Ok(services.clone()),
@@ -42,78 +42,66 @@ impl LocalServicesInput {
     }
 }
 
-/// Supplies a datastore, no source credentials, and the local services.
-///
-/// Preparation rejects invalid command-line server values and reads the local
-/// services. Preparation does not read the datastore. The configuration
-/// supervisor reads the datastore after startup, and runtime health reports
-/// each rejected configuration.
-pub struct DatastoreSourceComponent {
-    name: &'static str,
-    datastore: Arc<dyn ConfigDatastore>,
-    cli_input: Option<CliDatastoreInput>,
-    local_services_input: LocalServicesInput,
-    local_services: Option<LocalServices>,
+/// Registers a resolved [`SourceBundle`] in `services`.
+pub fn add_source_bundle(
+    services: &mut ServiceCollection,
+    source: SourceBundle,
+) -> &mut ServiceCollection {
+    services.add_instance(source)
 }
 
-impl DatastoreSourceComponent {
-    /// Creates a source for any datastore.
+/// Bootstrap configuration for a [`ConfigDatastore`] without external
+/// credential resolution.
+///
+/// Resolving [`DatastoreSourceConfig`] validates inline CLI server settings and
+/// loads file-backed [`LocalServicesInput`] without reading the datastore
+/// itself. Runtime health reports datastore rejections after startup.
+pub struct DatastoreSourceConfig {
+    datastore: Arc<dyn ConfigDatastore>,
+    cli_input: Option<CliDatastoreInput>,
+    local_services: LocalServicesInput,
+}
+
+impl DatastoreSourceConfig {
+    /// Creates a source configuration for any datastore.
     #[must_use]
-    pub fn new(
-        name: &'static str,
-        datastore: Arc<dyn ConfigDatastore>,
-        local_services: LocalServicesInput,
-    ) -> Self {
+    pub fn new(datastore: Arc<dyn ConfigDatastore>, local_services: LocalServicesInput) -> Self {
         Self {
-            name,
             datastore,
             cli_input: None,
-            local_services_input: local_services,
-            local_services: None,
+            local_services,
         }
     }
 
-    /// Creates a source for a file datastore with command-line server values.
-    ///
-    /// Preparation validates the command-line server values.
+    /// Creates a source configuration for a CLI or YANG file datastore.
     #[must_use]
     pub fn from_file_datastore(
-        name: &'static str,
         datastore: Arc<CliFileDatastore>,
         local_services: LocalServicesInput,
     ) -> Self {
         Self {
-            name,
             cli_input: Some(datastore.input().clone()),
             datastore,
-            local_services_input: local_services,
-            local_services: None,
+            local_services,
         }
     }
-}
 
-#[async_trait::async_trait]
-impl Component for DatastoreSourceComponent {
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    async fn prepare(&mut self) -> anyhow::Result<()> {
+    /// Resolves the bootstrap [`SourceBundle`] without reading the datastore.
+    ///
+    /// # Errors
+    /// Returns an error when inline CLI server flags or local-service inputs
+    /// are invalid.
+    pub async fn resolve(self) -> anyhow::Result<SourceBundle> {
         if let Some(input) = &self.cli_input {
             immutable_cli_tacacs_plus(input)
                 .context("The command-line server configuration is invalid")?;
         }
-        self.local_services = Some(self.local_services_input.resolve().await?);
-        Ok(())
-    }
-
-    fn register(self: Box<Self>, composition: &mut Composition) -> anyhow::Result<()> {
-        let local_services = self
-            .local_services
-            .context("The local services are not prepared")?;
-        composition.shared(Arc::new(SourceDatastore(self.datastore)))?;
-        composition.shared(Arc::new(CredentialProvider::none()))?;
-        composition.shared(Arc::new(local_services))
+        let local_services = self.local_services.resolve().await?;
+        Ok(SourceBundle {
+            datastore: self.datastore,
+            credentials: CredentialProvider::none(),
+            local_services,
+        })
     }
 }
 
@@ -144,13 +132,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preparation_does_not_read_the_datastore() {
+    async fn resolve_does_not_read_the_datastore() {
         use tacacsrs_config::input::{
             CertKeyIdentity, CliConfigSource, CliSecurity, CliSecurityMode, CliServerInput,
         };
         use tacacsrs_config::tacacsrs::ProxyCredentialSource;
 
-        let component = |address: &str| {
+        let config = |address: &str| {
             let input = CliDatastoreInput::new(
                 CliConfigSource::Inline {
                     servers: vec![CliServerInput::new("upstream", address)],
@@ -166,8 +154,7 @@ mod tests {
                 },
                 "inline",
             );
-            DatastoreSourceComponent::from_file_datastore(
-                "Inline fixture",
+            DatastoreSourceConfig::from_file_datastore(
                 Arc::new(CliFileDatastore::new(input)),
                 LocalServicesInput::Fixed(LocalServices {
                     tacacs_proxy_enabled: true,
@@ -178,9 +165,7 @@ mod tests {
             )
         };
 
-        // The runtime rejects the looping server after startup. Runtime health
-        // reports the rejection.
-        component("127.0.0.1:9049").prepare().await.unwrap();
-        component("192.0.2.20:9049").prepare().await.unwrap();
+        config("127.0.0.1:9049").resolve().await.unwrap();
+        config("192.0.2.20:9049").resolve().await.unwrap();
     }
 }
