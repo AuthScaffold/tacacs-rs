@@ -314,10 +314,9 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             return false;
         }
         self.catalog.route(operation).indices.iter().any(|index| {
-            let slot = &self.catalog.endpoints[*index];
-            if attempted.contains(index) || slot.lifecycle.ensure_open().is_err() {
+            let Some(slot) = self.untried_endpoint(*index, attempted) else {
                 return false;
-            }
+            };
             if slot.operation(operation).circuit.trial_active() {
                 return true;
             }
@@ -326,12 +325,21 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         })
     }
 
+    pub(super) fn untried_endpoint(
+        &self,
+        index: usize,
+        attempted: &[usize],
+    ) -> Option<&EndpointSlot<Connector>> {
+        let slot = &self.catalog.endpoints[index];
+        (!attempted.contains(&index) && slot.lifecycle.ensure_open().is_ok()).then_some(slot)
+    }
+
     pub(super) async fn bind_attempt(
         &self,
         operation: OperationKind,
         recovery_interval: Duration,
         request: Arc<Mutex<AttemptState>>,
-    ) -> anyhow::Result<BoundEndpoint<Connector>> {
+    ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
         #[derive(Clone, Copy)]
         enum SelectionPass {
             ScheduledRecovery,
@@ -363,13 +371,9 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     }
                 };
                 let index = route.indices[position];
-                if attempted.contains(&index) {
+                let Some(slot) = self.untried_endpoint(index, &attempted) else {
                     continue;
-                }
-                let slot = &self.catalog.endpoints[index];
-                if slot.lifecycle.ensure_open().is_err() {
-                    continue;
-                }
+                };
                 let circuit = &slot.operation(operation).circuit;
                 let recovery = match pass {
                     SelectionPass::ScheduledRecovery => {
@@ -410,14 +414,14 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     .await
                 {
                     Ok(Some(cached)) => {
-                        return Ok(self.binding(
+                        return Ok(Some(self.binding(
                             index,
                             operation,
                             cached,
                             recovery,
                             revision,
                             Arc::clone(&request),
-                        ));
+                        )));
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -438,7 +442,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 }
             }
         }
-        bail!("No TACACS+ server is available for {}", operation.name())
+        Ok(None)
     }
 
     fn binding(

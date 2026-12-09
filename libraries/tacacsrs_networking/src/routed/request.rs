@@ -65,14 +65,13 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .recovery_interval = recovery_interval;
-        let mut error = match self
+        if let Some(binding) = self
             .client
             .bind_attempt(self.operation, recovery_interval, Arc::clone(&self.state))
-            .await
+            .await?
         {
-            Ok(binding) => return Ok(binding),
-            Err(error) => error,
-        };
+            return Ok(binding);
+        }
 
         loop {
             let attempted = self.attempted();
@@ -83,10 +82,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
                 .indices
                 .iter()
                 .filter_map(|&index| {
-                    let slot = &self.client.catalog.endpoints[index];
-                    if attempted.contains(&index) || slot.lifecycle.ensure_open().is_err() {
-                        return None;
-                    }
+                    let slot = self.client.untried_endpoint(index, &attempted)?;
                     // `notify_waiters` reaches this notification from creation,
                     // even if the trial ends before the scan returns.
                     let changed = slot.operation(self.operation).circuit.trial_changed();
@@ -100,18 +96,22 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
                 })
                 .collect::<Vec<_>>();
             if waiters.is_empty() {
-                return Err(error);
+                break;
             }
-            error = match self
+            if let Some(binding) = self
                 .client
                 .bind_attempt(self.operation, recovery_interval, Arc::clone(&self.state))
-                .await
+                .await?
             {
-                Ok(binding) => return Ok(binding),
-                Err(error) => error,
-            };
-            let attempted = self.attempted();
-            waiters.retain(|(index, _)| !attempted.contains(index));
+                return Ok(binding);
+            }
+            {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                waiters.retain(|(index, _)| !state.attempted.contains(index));
+            }
             let retry = poll_fn(|cx| {
                 let mut trial_active = false;
                 for (index, waiter) in &mut waiters {
@@ -129,12 +129,17 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
             })
             .await;
             if !retry {
-                return Err(error);
+                break;
             }
         }
+        anyhow::bail!("No TACACS+ server is available for {}", self.operation.name())
     }
 
-    /// Reports whether an unvisited endpoint can be tried now or after its active recovery trial.
+    /// Reports whether a retry is worth attempting.
+    ///
+    /// This check claims no endpoint or recovery trial. [`Self::bind`] makes
+    /// the selection. Another request or a reload can change eligibility
+    /// between the check and selection.
     #[must_use]
     pub fn has_untried(&self) -> bool {
         self.client.has_untried(self.operation, &self.attempted())
