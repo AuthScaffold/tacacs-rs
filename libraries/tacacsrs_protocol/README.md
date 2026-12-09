@@ -40,6 +40,14 @@ The networking package executes exchanges and owns connection lifetimes.
 The local IPC package owns protobuf conversion through `From` and `TryFrom`.
 Neither adapter defines a second logical operation model.
 
+## Wire text encoding
+
+Every TACACS+ text field accepts only printable US-ASCII (`0x20` through `0x7E`). Encoding and decoding reject invalid text without replacing characters.
+
+The same text check applies to usernames in authentication `START`, authorization `REQUEST`, accounting `REQUEST`, and authentication `CONTINUE` answers to `GETUSER`. The codecs preserve case and all spaces, including leading, trailing, and repeated spaces. A field containing only spaces remains distinct from an empty field. This implementation uses printable US-ASCII for compatibility with ASCII-only servers and does not implement the RFC 8265 UsernameCasePreserved profile specified by RFC 8907.
+
+Authentication data can carry binary bytes, such as CHAP challenges. The codecs preserve those bytes and apply the text rule when the protocol defines the data as text: the password in a PAP `START`, the reason in a `CONTINUE` with the abort flag set, and the diagnostic message in an `ERROR` reply.
+
 ## Build an operation
 
 ```rust

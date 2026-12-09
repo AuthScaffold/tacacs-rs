@@ -7,7 +7,7 @@ use crate::enumerations::{
 };
 use crate::packet::{Packet, PacketTrait};
 use crate::privilege::PrivilegeLevel;
-use crate::wire_io::{WireArgIter, WireReader};
+use crate::wire_io::{WireArgIter, WireReader, validate_printable_ascii};
 
 const AUTHORIZATION_REQUEST_MIN_LENGTH: usize = 8;
 
@@ -26,7 +26,7 @@ pub struct AuthorizationRequestWire<'a> {
 }
 
 impl<'a> AuthorizationRequestWire<'a> {
-    /// Returns a zero-allocation iterator over the validated UTF-8 arguments.
+    /// Returns a zero-allocation iterator over the validated printable US-ASCII arguments.
     pub fn args(&self) -> impl ExactSizeIterator<Item = &'a str> {
         WireArgIter::new(self.arg_lengths, self.args_payload)
     }
@@ -113,15 +113,15 @@ impl AuthorizationRequest {
             + args_total_len;
         reader.ensure_exact_length(expected, "authorization request")?;
 
-        let user = reader.read_str(user_len, "failed to read user")?;
-        let port = reader.read_str(port_len, "failed to read port")?;
-        let rem_address = reader.read_str(rem_addr_len, "failed to read rem_address")?;
+        let user = reader.read_ascii(user_len, "authorization request user")?;
+        let port = reader.read_ascii(port_len, "authorization request port")?;
+        let rem_address = reader.read_ascii(rem_addr_len, "authorization request rem_address")?;
         let args_payload = reader.read_bytes(args_total_len, "failed to read args")?;
         reader.finish("authorization request")?;
 
         let mut arg_reader = WireReader::new(args_payload);
         for &arg_len in arg_lengths {
-            arg_reader.read_str(usize::from(arg_len), "failed to read authorization argument")?;
+            arg_reader.read_ascii(usize::from(arg_len), "authorization request argument")?;
         }
         arg_reader.finish("authorization arguments")?;
 
@@ -177,6 +177,9 @@ impl TacacsBodyTrait for AuthorizationRequest {
             .context("authorization request rem_address field exceeds 255 bytes")?;
         let arg_cnt = u8::try_from(self.args.len())
             .context("authorization request args count exceeds 255")?;
+        validate_printable_ascii(self.user.as_bytes(), "authorization request user")?;
+        validate_printable_ascii(self.port.as_bytes(), "authorization request port")?;
+        validate_printable_ascii(self.rem_address.as_bytes(), "authorization request rem_address")?;
 
         let total = AUTHORIZATION_REQUEST_MIN_LENGTH
             + self.args.len()
@@ -198,6 +201,7 @@ impl TacacsBodyTrait for AuthorizationRequest {
         for arg in &self.args {
             let arg_len = u8::try_from(arg.len())
                 .context("authorization request arg field exceeds 255 bytes")?;
+            validate_printable_ascii(arg.as_bytes(), "authorization request argument")?;
             data.push(arg_len);
         }
 
@@ -223,7 +227,7 @@ mod tests {
             priv_lvl: PrivilegeLevel::MAX,
             authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
             authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
-            user: "admin".to_owned(),
+            user: "  Alice  Smith ".to_owned(),
             port: "pts/0".to_owned(),
             rem_address: "192.0.2.10".to_owned(),
             args: vec!["service=shell".to_owned(), "cmd=show".to_owned()],

@@ -20,7 +20,7 @@ impl PapAuthenticationExchange {
     /// Creates a PAP login exchange.
     ///
     /// # Errors
-    /// Returns an error for an empty user, invalid privilege, or codec field limits.
+    /// Returns an error for an empty user, invalid privilege, or a field that fails wire encoding.
     pub fn new(
         user: impl Into<String>,
         password: SecretBytes,

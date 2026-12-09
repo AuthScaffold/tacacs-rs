@@ -4,7 +4,7 @@ use num_enum::TryFromPrimitive;
 use crate::body::TacacsBodyTrait;
 use crate::enumerations::TacacsAuthorizationStatus;
 use crate::packet::{Packet, PacketTrait};
-use crate::wire_io::{WireArgIter, WireReader};
+use crate::wire_io::{WireArgIter, WireReader, validate_printable_ascii};
 
 const AUTHORIZATION_REPLY_MIN_LENGTH: usize = 6;
 
@@ -22,7 +22,7 @@ pub struct AuthorizationReplyWire<'a> {
 }
 
 impl<'a> AuthorizationReplyWire<'a> {
-    /// Returns a zero-allocation iterator over the validated UTF-8 arguments.
+    /// Returns a zero-allocation iterator over the validated printable US-ASCII arguments.
     pub fn args(&self) -> impl ExactSizeIterator<Item = &'a str> {
         WireArgIter::new(self.arg_lengths, self.args_payload)
     }
@@ -96,15 +96,14 @@ impl AuthorizationReply {
             AUTHORIZATION_REPLY_MIN_LENGTH + arg_cnt + msg_len + data_len + args_total_len;
         reader.ensure_exact_length(expected, "authorization reply")?;
 
-        let server_msg = reader.read_str(msg_len, "failed to read server_msg")?;
-        let data_str = reader.read_str(data_len, "failed to read data")?;
+        let server_msg = reader.read_ascii(msg_len, "authorization reply server_msg")?;
+        let data_str = reader.read_ascii(data_len, "authorization reply data")?;
         let args_payload = reader.read_bytes(args_total_len, "failed to read args")?;
         reader.finish("authorization reply")?;
 
         let mut arg_reader = WireReader::new(args_payload);
         for &arg_len in arg_lengths {
-            arg_reader
-                .read_str(usize::from(arg_len), "failed to read authorization reply argument")?;
+            arg_reader.read_ascii(usize::from(arg_len), "authorization reply argument")?;
         }
         arg_reader.finish("authorization reply arguments")?;
 
@@ -141,6 +140,8 @@ impl TacacsBodyTrait for AuthorizationReply {
             .context("authorization reply server_msg exceeds 65535 bytes")?;
         let data_len = u16::try_from(self.data.len())
             .context("authorization reply data exceeds 65535 bytes")?;
+        validate_printable_ascii(self.server_msg.as_bytes(), "authorization reply server_msg")?;
+        validate_printable_ascii(self.data.as_bytes(), "authorization reply data")?;
 
         let total = AUTHORIZATION_REPLY_MIN_LENGTH
             + self.args.len()
@@ -157,6 +158,7 @@ impl TacacsBodyTrait for AuthorizationReply {
         for arg in &self.args {
             let arg_len = u8::try_from(arg.len())
                 .context("authorization reply arg field exceeds 255 bytes")?;
+            validate_printable_ascii(arg.as_bytes(), "authorization reply argument")?;
             bytes.push(arg_len);
         }
 
@@ -186,6 +188,42 @@ mod tests {
         let decoded = AuthorizationReply::from_bytes(&reply.to_bytes().unwrap()).unwrap();
 
         assert_eq!(decoded, reply);
+    }
+
+    #[test]
+    fn authorization_reply_requires_printable_ascii_in_each_text_field() {
+        let reply = AuthorizationReply {
+            status: TacacsAuthorizationStatus::TacPlusPassAdd,
+            server_msg: "a ~".to_owned(),
+            data: "b ~".to_owned(),
+            args: vec!["label=c ~".to_owned()],
+        };
+        let body = reply.to_bytes().unwrap();
+        assert_eq!(AuthorizationReply::from_bytes(&body).unwrap(), reply);
+
+        for invalid in ["\u{e9}", "\x00a", "\x1fa", "\x7fa"] {
+            for offset in [8, 11, 20] {
+                let mut invalid_body = body.clone();
+                invalid_body[offset..offset + 2].copy_from_slice(invalid.as_bytes());
+                assert!(AuthorizationReply::from_bytes(&invalid_body).is_err());
+            }
+            for invalid_reply in [
+                AuthorizationReply {
+                    server_msg: invalid.to_owned(),
+                    ..reply.clone()
+                },
+                AuthorizationReply {
+                    data: invalid.to_owned(),
+                    ..reply.clone()
+                },
+                AuthorizationReply {
+                    args: vec![format!("label={invalid}")],
+                    ..reply.clone()
+                },
+            ] {
+                assert!(invalid_reply.to_bytes().is_err());
+            }
+        }
     }
 
     #[test]

@@ -4,9 +4,16 @@ use num_enum::TryFromPrimitive;
 use crate::body::TacacsBodyTrait;
 use crate::enumerations::{TacacsAuthenticationReplyFlags, TacacsAuthenticationStatus};
 use crate::packet::{Packet, PacketTrait};
-use crate::wire_io::WireReader;
+use crate::wire_io::{WireReader, validate_printable_ascii};
 
 const AUTHENTICATION_REPLY_MIN_LENGTH: usize = 6;
+
+fn validate_reply_data(status: TacacsAuthenticationStatus, data: &[u8]) -> anyhow::Result<()> {
+    if status == TacacsAuthenticationStatus::TacPlusAuthenStatusError {
+        validate_printable_ascii(data, "authentication error data")?;
+    }
+    Ok(())
+}
 
 /// The byte offset of the status field within an authentication reply body.
 pub const AUTHENTICATION_REPLY_STATUS_OFFSET: usize = 0;
@@ -75,8 +82,9 @@ impl AuthenticationReply {
         let expected = AUTHENTICATION_REPLY_MIN_LENGTH + msg_len + data_len;
         reader.ensure_exact_length(expected, "authentication reply")?;
 
-        let server_msg = reader.read_str(msg_len, "failed to read server_msg")?;
+        let server_msg = reader.read_ascii(msg_len, "authentication reply server_msg")?;
         let payload = reader.read_bytes(data_len, "failed to read data")?;
+        validate_reply_data(status, payload)?;
         reader.finish("authentication reply")?;
 
         Ok(AuthenticationReplyWire {
@@ -118,6 +126,8 @@ impl TacacsBodyTrait for AuthenticationReply {
             .context("authentication reply server_msg exceeds 65535 bytes")?;
         let data_len = u16::try_from(self.data.len())
             .context("authentication reply data exceeds 65535 bytes")?;
+        validate_printable_ascii(self.server_msg.as_bytes(), "authentication reply server_msg")?;
+        validate_reply_data(self.status, &self.data)?;
 
         let total = AUTHENTICATION_REPLY_MIN_LENGTH + self.server_msg.len() + self.data.len();
 
@@ -151,6 +161,23 @@ mod tests {
         let decoded = AuthenticationReply::from_bytes(&reply.to_bytes().unwrap()).unwrap();
 
         assert_eq!(decoded, reply);
+    }
+
+    #[test]
+    fn authentication_error_reply_checks_data_as_text() {
+        let mut reply = AuthenticationReply {
+            status: TacacsAuthenticationStatus::TacPlusAuthenStatusError,
+            flags: TacacsAuthenticationReplyFlags::empty(),
+            server_msg: String::new(),
+            data: b"message".to_vec(),
+        };
+        let mut body = reply.to_bytes().unwrap();
+        assert_eq!(AuthenticationReply::from_bytes(&body).unwrap(), reply);
+
+        reply.data[0] = b'\n';
+        body[AUTHENTICATION_REPLY_MIN_LENGTH] = b'\n';
+        assert!(reply.to_bytes().is_err());
+        assert!(AuthenticationReply::from_bytes(&body).is_err());
     }
 
     #[test]

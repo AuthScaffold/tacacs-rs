@@ -1,5 +1,15 @@
 //! Zero-copy slice cursor and exact framing helpers for TACACS+ packet bodies.
 
+pub(crate) fn validate_printable_ascii(bytes: &[u8], field: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        bytes
+            .iter()
+            .all(|&byte| byte.is_ascii_graphic() || byte == b' '),
+        "{field} must contain only printable US-ASCII"
+    );
+    Ok(())
+}
+
 /// Sequential borrowed reader over one complete TACACS+ packet body.
 pub(crate) struct WireReader<'a> {
     data: &'a [u8],
@@ -49,14 +59,14 @@ impl<'a> WireReader<'a> {
         Ok(slice)
     }
 
-    pub(crate) fn read_str(
+    pub(crate) fn read_ascii(
         &mut self,
         len: usize,
-        context: &'static str,
+        field: &'static str,
     ) -> anyhow::Result<&'a str> {
-        let slice = self.read_bytes(len, context)?;
-        std::str::from_utf8(slice)
-            .map_err(|err| anyhow::anyhow!("{context}: data is not a valid UTF-8 string: {err}"))
+        let slice = self.read_bytes(len, field)?;
+        validate_printable_ascii(slice, field)?;
+        Ok(std::str::from_utf8(slice).expect("printable US-ASCII is valid UTF-8"))
     }
 
     pub(crate) fn finish(self, kind: &str) -> anyhow::Result<()> {
@@ -70,7 +80,7 @@ impl<'a> WireReader<'a> {
     }
 }
 
-/// Iterates pre-validated UTF-8 argument slices described by 1-byte length octets.
+/// Iterates validated printable US-ASCII arguments described by 1-byte length octets.
 pub(crate) struct WireArgIter<'a> {
     lengths: &'a [u8],
     payload: &'a [u8],
@@ -97,7 +107,7 @@ impl<'a> Iterator for WireArgIter<'a> {
         let end = self.offset + usize::from(len);
         let raw = &self.payload[self.offset..end];
         self.offset = end;
-        Some(std::str::from_utf8(raw).expect("validated UTF-8 argument slice"))
+        Some(std::str::from_utf8(raw).expect("validated printable US-ASCII argument slice"))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

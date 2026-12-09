@@ -1182,20 +1182,29 @@ async fn malformed_fixed_reply_bodies_and_pap_getpass_are_protocol_failures() {
 }
 
 #[tokio::test]
-async fn malformed_reply_body_preserves_confirmed_shared_connection() {
+async fn non_ascii_reply_is_counted_without_disconnecting_shared_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (release, wait_for_release) = tokio::sync::oneshot::channel();
     let peer = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        for malformed in [false, true, false] {
+        for non_ascii in [false, true, false] {
             let PacketReadResult::Success(request) =
                 PacketReader::new(None).read_packet(&mut stream).await
             else {
                 panic!("request must decode");
             };
-            let body = if malformed {
-                vec![0]
+            let body = if non_ascii {
+                [
+                    0,
+                    2,
+                    0,
+                    0,
+                    TacacsAccountingStatus::TacPlusAcctStatusSuccess as u8,
+                    0xc3,
+                    0xa9,
+                ]
+                .to_vec()
             } else {
                 AccountingReply {
                     status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
@@ -1232,6 +1241,7 @@ async fn malformed_reply_body_preserves_confirmed_shared_connection() {
     client.execute_classified(&exchange).await.unwrap();
     let snapshot = counters.snapshot();
     assert_eq!(snapshot.connection_opens, 1);
+    assert_eq!(snapshot.diagnostics.malformed_disconnects, 0);
     assert_eq!(snapshot.diagnostics.accounting.passed, 2);
     assert_eq!(snapshot.diagnostics.accounting.consecutive_failures, 0);
     release.send(()).unwrap();

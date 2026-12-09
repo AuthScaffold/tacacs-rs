@@ -474,7 +474,7 @@ mod tests {
     #[derive(Default)]
     struct FakeProxySession {
         complete: AtomicBool,
-        received_packets: Mutex<Vec<Packet>>,
+        received_packets: Arc<Mutex<Vec<Packet>>>,
         replies: Mutex<VecDeque<Packet>>,
         session_id: u32,
         reply_delay: Duration,
@@ -489,7 +489,7 @@ mod tests {
         fn new(session_id: u32, replies: Vec<Packet>) -> Self {
             Self {
                 complete: AtomicBool::new(false),
-                received_packets: Mutex::default(),
+                received_packets: Arc::default(),
                 replies: Mutex::new(replies.into()),
                 session_id,
                 reply_delay: Duration::ZERO,
@@ -534,6 +534,11 @@ mod tests {
 
         fn is_complete(&self) -> bool {
             self.complete.load(Ordering::Acquire)
+        }
+
+        /// Shares the packets this session receives after a provider takes ownership of it.
+        fn received_packets_handle(&self) -> Arc<Mutex<Vec<Packet>>> {
+            Arc::clone(&self.received_packets)
         }
     }
 
@@ -922,7 +927,7 @@ mod tests {
             status,
             flags: TacacsAuthenticationReplyFlags::empty(),
             server_msg: "ok".to_owned(),
-            data: vec![1, 2, 3],
+            data: b"log".to_vec(),
         }
         .to_bytes()
         .unwrap()
@@ -1993,9 +1998,11 @@ mod tests {
         let mut trailing_success =
             accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusSuccess);
         trailing_success.push(0);
+        let utf8_argument = b"\x01\x01\x00\x00\x00\x00\x06role=\xc3\xa9";
         for (packet_type, body) in [
             (TacacsType::TacPlusAuthentication, truncated_pass),
             (TacacsType::TacPlusAccounting, trailing_success),
+            (TacacsType::TacPlusAuthorisation, utf8_argument.to_vec()),
         ] {
             let downstream_id = 0x1111_2222;
             let rejected = Arc::new(AtomicUsize::new(0));
@@ -3041,6 +3048,84 @@ mod tests {
         assert_eq!(completions.load(Ordering::Acquire), 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn proxy_preserves_padded_usernames_upstream() {
+        use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
+        use tacacsrs_protocol::authentication::start::AuthenticationStart;
+        use tacacsrs_protocol::enumerations::{
+            TacacsAuthenticationAction, TacacsAuthenticationContinueFlags,
+            TacacsAuthenticationService, TacacsAuthenticationType,
+        };
+
+        let padded_start = AuthenticationStart {
+            action: TacacsAuthenticationAction::TacPlusAuthenLogin,
+            priv_lvl: tacacsrs_protocol::privilege::PrivilegeLevel::USER,
+            authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+            authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+            user: "  Alice  Smith ".to_owned(),
+            port: "tty0".to_owned(),
+            rem_address: String::new(),
+            data: Vec::new(),
+        }
+        .to_bytes()
+        .unwrap();
+        let padded_answer = AuthenticationContinue {
+            user_msg: "  Bob  Jones ".to_owned(),
+            data: vec![0xff],
+            flags: TacacsAuthenticationContinueFlags::empty(),
+        }
+        .to_bytes()
+        .unwrap();
+        let session = FakeProxySession::new(
+            0x2222,
+            vec![
+                test_packet(
+                    TacacsType::TacPlusAuthentication,
+                    0x2222,
+                    authentication_reply_body(
+                        TacacsAuthenticationStatus::TacPlusAuthenStatusGetuser,
+                    ),
+                ),
+                test_packet(
+                    TacacsType::TacPlusAuthentication,
+                    0x2222,
+                    authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusPass),
+                ),
+            ],
+        );
+        let received = session.received_packets_handle();
+        let provider = Arc::new(FakeConversationProvider::new(vec![session]));
+        let (proxy_stream, mut client_stream) = tokio::io::duplex(2048);
+        let proxy_task = tokio::spawn(proxy_multiplexed_connection(
+            proxy_stream,
+            Duration::from_secs(30),
+            None,
+            provider,
+        ));
+
+        for (seq_no, body) in [(1, &padded_start), (3, &padded_answer)] {
+            write_packet(
+                &mut client_stream,
+                &raw_packet(
+                    TacacsType::TacPlusAuthentication,
+                    TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    0x1111,
+                    seq_no,
+                    TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                    body.clone(),
+                ),
+            )
+            .await;
+            read_packet(&mut client_stream).await;
+        }
+        proxy_task.await.unwrap().unwrap();
+
+        let received = received.lock().await;
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].body(), padded_start);
+        assert_eq!(received[1].body(), padded_answer);
+    }
+
     #[tokio::test]
     async fn multiplexed_proxy_rejects_obfuscated_header_when_unobfuscated_and_strips_downstream_flags(
     ) {
@@ -3224,6 +3309,9 @@ mod tests {
         }
         .to_bytes()
         .unwrap();
+        let mut utf8_author = trailing_author.clone();
+        let argument_end = utf8_author.len();
+        utf8_author[argument_end - 2..].copy_from_slice(b"\xc3\xa9");
         trailing_author.push(0xff);
         let bad_arg_author = AuthorizationRequest {
             authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
@@ -3299,6 +3387,14 @@ mod tests {
                 1,
                 TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
                 bad_flags_acct,
+            ),
+            raw_packet(
+                TacacsType::TacPlusAuthorisation,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                7,
+                1,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                utf8_author,
             ),
         ];
 

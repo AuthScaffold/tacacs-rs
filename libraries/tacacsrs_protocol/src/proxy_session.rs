@@ -508,6 +508,31 @@ mod tests {
     }
 
     #[test]
+    fn pap_proxy_distinguishes_space_only_username_from_empty() {
+        let mut start = AuthenticationStart {
+            action: TacacsAuthenticationAction::TacPlusAuthenLogin,
+            priv_lvl: PrivilegeLevel::USER,
+            authen_type: TacacsAuthenticationType::TacPlusAuthenTypePap,
+            authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+            user: "   ".to_owned(),
+            port: String::new(),
+            rem_address: String::new(),
+            data: b"pw".to_vec(),
+        };
+        let pap_packet = |start: &AuthenticationStart| {
+            packet(
+                TacacsType::TacPlusAuthentication,
+                TacacsMinorVersion::TacacsPlusMinorVerOne,
+                1,
+                start.to_bytes().unwrap(),
+            )
+        };
+        assert!(ProxySessionState::start(&pap_packet(&start)).is_ok());
+        start.user.clear();
+        assert!(ProxySessionState::start(&pap_packet(&start)).is_err());
+    }
+
+    #[test]
     fn single_exchange_pap_rejects_challenge_reply() {
         let pap = AuthenticationStart {
             action: TacacsAuthenticationAction::TacPlusAuthenLogin,
@@ -763,7 +788,7 @@ mod tests {
                     status: TacacsAuthenticationStatus::TacPlusAuthenStatusError,
                     flags: TacacsAuthenticationReplyFlags::empty(),
                     server_msg: "ok".to_owned(),
-                    data: vec![1, 2, 3],
+                    data: b"log".to_vec(),
                 }
                 .to_bytes()
                 .unwrap(),

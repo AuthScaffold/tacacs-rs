@@ -45,7 +45,7 @@ impl AccountingOperation {
     /// Describes this accounting exchange without opening a connection.
     ///
     /// # Errors
-    /// Returns an error if a field exceeds the codec limits.
+    /// Returns an error if the operation cannot form a valid accounting request.
     pub fn exchange(&self) -> anyhow::Result<AccountingExchange> {
         AccountingExchange::new(self.to_request())
     }
@@ -137,7 +137,7 @@ impl PapAuthenticationOperation {
     ///
     /// # Errors
     ///
-    /// Returns an error if the logical request is invalid.
+    /// Returns an error if the operation cannot form a valid PAP request.
     pub fn exchange(&self) -> anyhow::Result<PapAuthenticationExchange> {
         PapAuthenticationExchange::new(
             self.user.clone(),

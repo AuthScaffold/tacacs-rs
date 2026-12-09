@@ -16,7 +16,7 @@ impl AuthorizationExchange {
     /// Creates an authorization exchange from its protocol request body.
     ///
     /// # Errors
-    /// Returns an error for invalid privilege, arguments, or codec field limits.
+    /// Returns an error for invalid arguments or fields that fail wire encoding.
     pub fn new(request: AuthorizationRequest) -> anyhow::Result<Self> {
         let mut service = None;
         let mut has_cmd = false;

@@ -16,7 +16,7 @@ impl AccountingExchange {
     /// Creates an accounting exchange from its protocol request body.
     ///
     /// # Errors
-    /// Returns an error for invalid record flags, argument syntax, or fields that exceed codec limits.
+    /// Returns an error for invalid record flags, argument syntax, or fields that fail wire encoding.
     pub fn new(request: AccountingRequest) -> anyhow::Result<Self> {
         let body = PreparedBody::encode(&request)?;
         AccountingRequest::validate_wire(body.as_bytes())?.validate_semantics()?;
