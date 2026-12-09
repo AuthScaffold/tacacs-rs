@@ -216,6 +216,33 @@ fn server_template() -> PreparedEndpoint {
     )
 }
 
+fn refusing_setup_endpoint(single_connection: bool) -> PreparedEndpoint {
+    struct RefuseDestination;
+
+    impl crate::ConnectionGuard for RefuseDestination {
+        fn check_destination(&self, _: std::net::SocketAddr) -> anyhow::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into())
+        }
+
+        fn check_connected(
+            &self,
+            _: std::net::SocketAddr,
+            _: std::net::SocketAddr,
+        ) -> anyhow::Result<()> {
+            unreachable!("a refused destination cannot connect")
+        }
+    }
+
+    PreparedEndpoint::new(
+        crate::ServerAddress::parse("127.0.0.1:49", 49).unwrap(),
+        crate::PreparedTransport::Tcp,
+        single_connection,
+        None,
+        ConnectOptions::default(),
+    )
+    .with_connection_guard(RefuseDestination)
+}
+
 fn test_packet(session_id: u32, seq_no: u8, flags: TacacsFlags) -> Packet {
     Packet::new(
         Header {
@@ -2082,10 +2109,7 @@ async fn concurrent_sessions_wait_for_first_reply_and_fan_out_to_dedicated_when_
 
 #[tokio::test]
 async fn coalesced_setup_refusal_survives_owner_cancellation() {
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let mut endpoint = server_template();
-    endpoint.address = socket.local_addr().unwrap().try_into().unwrap();
+    let endpoint = refusing_setup_endpoint(true);
     let counters = endpoint.counters();
     let client = TacacsClient::from_prepared(endpoint).with_routed_failover();
     let owner_observation = crate::TransportObservation::default();
@@ -2104,7 +2128,9 @@ async fn coalesced_setup_refusal_survives_owner_cancellation() {
 
     let deadline = crate::RequestDeadline::after(Duration::from_secs(2)).unwrap();
     client.lifecycle.join_setups(deadline).await.unwrap();
-    let recorded = client.transport_failure_origin().unwrap();
+    let recorded = client
+        .transport_failure_origin()
+        .expect("setup must publish its failure without polling the owner");
     assert!(recorded.same_source(&origin));
     assert!(waiter.await.is_err());
     drop(owner);
@@ -2243,10 +2269,7 @@ async fn coalesced_setup_timeout_does_not_penalize_an_abandoned_live_poll() {
 
 #[tokio::test]
 async fn completed_setup_refusal_survives_late_owner_deadline() {
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let mut endpoint = server_template();
-    endpoint.address = socket.local_addr().unwrap().try_into().unwrap();
+    let endpoint = refusing_setup_endpoint(true);
     let client = TacacsClient::from_prepared(endpoint).with_routed_failover();
     let deadline = crate::RequestDeadline::after(Duration::from_secs(30)).unwrap();
     let mut owner = Box::pin(client.create_session_until(deadline));
@@ -2565,15 +2588,7 @@ async fn definitive_dedicated_setup_failure_survives_caller_cancellation() {
         Endpoint, OperationKind, ReconnectBlockReason, RoutedClient, classify_anyhow_exchange_error,
     };
 
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let endpoint = PreparedEndpoint::new(
-        socket.local_addr().unwrap().try_into().unwrap(),
-        crate::PreparedTransport::Tcp,
-        false,
-        None,
-        ConnectOptions::default(),
-    );
+    let endpoint = refusing_setup_endpoint(false);
     let counters = endpoint.counters();
     let interval = Duration::from_secs(60);
     let client = RoutedClient::new(vec![Endpoint::new("server", endpoint, OperationKind::ALL)]);
