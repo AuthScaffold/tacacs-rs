@@ -25,6 +25,13 @@ module tacacsrs {
   description
     "Project-owned TACACS+ configuration extensions for tacacs-rs.";
 
+  revision 2026-12-10 {
+    description
+      "Adds independent per-operation pending admission queue limits.
+       The queue defaults to 64 requests regardless of the in-flight limit,
+       and zero disables queueing for new requests.";
+  }
+
   revision 2026-11-25 {
     description
       "Renames per-operation concurrency limits to max-in-flight-requests,
@@ -306,6 +313,17 @@ module tacacsrs {
          reply for one operation. Multi-packet proxy sessions hold a slot
          only during each upstream round trip and release that slot while
          waiting for downstream client input.";
+    }
+    leaf max-queued-requests {
+      type uint32;
+      default 64;
+      description
+        "Maximum pending admission reservations for one operation, shared
+         by client API and proxy callers and independent of max-in-flight-requests.
+         Zero rejects new requests that cannot acquire active capacity immediately.
+         A full queue rejects the request locally without upstream failover.
+         Reducing either admission limit retains active work and existing waiters.
+         New waiters are rejected until the pending count is below this limit.";
     }
     leaf max-packets-per-second {
       type uint32 { range "1..max"; }

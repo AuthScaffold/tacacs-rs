@@ -1101,7 +1101,10 @@ async fn truncated_upstream_reply_is_bounded_and_recovers_without_single_connect
 async fn admission_limit_bounds_upstream_concurrency_and_sheds_excess_load() {
     const LIMIT: usize = 4;
     let upstream = Upstream::start(SingleConnect::Accept).await;
-    let limits = serde_json::json!({ "max-in-flight-requests": LIMIT });
+    let limits = serde_json::json!({
+        "max-in-flight-requests": LIMIT,
+        "max-queued-requests": LIMIT
+    });
     let daemon = Daemon::start(
         upstream.address(),
         Options {
@@ -1116,7 +1119,7 @@ async fn admission_limit_bounds_upstream_concurrency_and_sheds_excess_load() {
     .await;
     upstream.set_plan(Arc::new(|_| Fault::Delay(Duration::from_millis(50))));
 
-    // The pending queue holds as many requests as the active limit. Up to
+    // This policy gives the pending queue the same size as the active limit. Up to
     // twice the limit of concurrent requests per operation must all succeed.
     let within = Traffic {
         clients: 2,

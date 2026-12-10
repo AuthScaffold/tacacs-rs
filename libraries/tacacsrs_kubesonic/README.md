@@ -167,9 +167,12 @@ The `TACACSD_POLICY_AUTHENTICATION_`, `TACACSD_POLICY_AUTHORIZATION_`, and `TACA
 | `PROMPT_IDLE_TIMEOUT_SECONDS` | `120` | — | — |
 | `MAX_BODY_LENGTH` | `4096` | `16384` | `16384` |
 | `MAX_IN_FLIGHT_REQUESTS` | `64` | `64` | `64` |
+| `MAX_QUEUED_REQUESTS` | `64` | `64` | `64` |
 | `MAX_PACKETS_PER_SECOND` | `128` | `256` | `512` |
 
-Request limits must be positive. Body length cannot exceed the protocol maximum. Both services default to `ordered-safe-retry`; `deferred-failover` permits one attempt. A validated `ERROR` permits safe retry without closing the reusable upstream connection. Completed execution on an alternative changes that operation's preference; an all-error request leaves preference unchanged. A denial remains final, and unknown outcomes and challenged authentication sessions are not replayed.
+Request limits must be positive except `MAX_QUEUED_REQUESTS`, which accepts unsigned 32-bit values including zero for immediate active admission only. Queue capacity defaults to 64 independently of `MAX_IN_FLIGHT_REQUESTS`. Previously, the in-flight limit also set queue capacity; set `MAX_QUEUED_REQUESTS` explicitly to the previous in-flight value to retain that capacity. A full queue returns local overload without upstream I/O or failover, and does not change listener connection limits or packet rate protections.
+
+Body length cannot exceed the protocol maximum. Both services default to `ordered-safe-retry`; `deferred-failover` permits one attempt. A validated `ERROR` permits safe retry without closing the reusable upstream connection. Completed execution on an alternative changes that operation's preference; an all-error request leaves preference unchanged. A denial remains final, and unknown outcomes and challenged authentication sessions are not replayed.
 
 `TACACSD_POLICY_UPSTREAM_CONNECTION_IDLE_TIMEOUT_SECONDS` accepts unsigned 32-bit seconds, including zero for immediate unused eviction. Its default is 60 seconds. A connection is unused when it has no active bindings and no operation prefers its server. Reuse cancels expiry, and a fresh unused period begins on release. Preferred connections remain cached. Unexpected transport failures affect all operations sharing the endpoint; timeouts remain operation-scoped. See [connection reuse and failover](../../docs/agent.md#connection-reuse) for recovery and retirement details.
 

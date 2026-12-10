@@ -81,7 +81,8 @@ The defaults suit a single host with many short TACACS+ requests. Size the daemo
 | `max-connections` | `512` | Connections that each listener serves at once. Further connections wait in the operating system listen backlog. |
 | `max-client-api-streams` | `64` | Concurrent HTTP/2 streams on each Client API connection. |
 | `connection-lifetime-seconds` | `300` | Lifetime of each served connection, including idle time and reply delivery. |
-| `max-in-flight-requests` | `64` per operation | Requests that wait for an upstream reply for each operation. The pending queue has the same size, and a full queue returns an overload error at once. |
+| `max-in-flight-requests` | `64` per operation | Active request admissions for each operation, independent of pending queue capacity. |
+| `max-queued-requests` | `64` per operation | Additional pending admissions. Zero permits only immediate admission to an active slot. A full queue returns a local overload error without upstream failover. |
 | `max-packets-per-second` | `128`, `256`, `512` | Steady upstream packet rate for authentication, authorization, and accounting. |
 | `max-upstream-packets-per-second` | `512` | Combined upstream packet rate of all operations. |
 | `max-proxy-sessions-per-connection` | `64` | Concurrent sessions on one single-connect proxy connection. |

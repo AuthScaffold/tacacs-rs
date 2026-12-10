@@ -11,7 +11,8 @@ use tokio::time::Instant;
 use crate::RequestDeadline;
 
 struct State {
-    limit: usize,
+    active_limit: usize,
+    queued_limit: usize,
     closed: bool,
     active: usize,
     next_ticket: u64,
@@ -26,19 +27,23 @@ struct Pool {
 /// Shared active capacity with a bounded FIFO pending queue.
 ///
 /// Clones share capacity. Keep this pool across catalog replacements. Reducing
-/// the limit retains existing active requests and waiters. New waiters are
-/// rejected when the pending count reaches the live limit. New admissions wait
-/// until the active count is below that limit.
+/// either limit retains existing active requests and waiters. New waiters are
+/// rejected when the pending count reaches the queued limit. New admissions
+/// wait until the active count is below the active limit.
 #[derive(Clone)]
 pub struct AdmissionPool(Arc<Pool>);
 
 impl AdmissionPool {
-    /// Creates a pool. A zero limit rejects all new requests.
+    /// Creates a pool with independent active and queued limits.
+    ///
+    /// A zero queued limit permits only immediate admission. A zero active
+    /// limit pauses admission; requests can still reserve available queue space.
     #[must_use]
-    pub fn new(limit: usize) -> Self {
+    pub fn new(active_limit: usize, queued_limit: usize) -> Self {
         Self(Arc::new(Pool {
             state: Mutex::new(State {
-                limit,
+                active_limit,
+                queued_limit,
                 active: 0,
                 next_ticket: 0,
                 pending: VecDeque::new(),
@@ -58,13 +63,16 @@ impl AdmissionPool {
         self.0.changed.notify_waiters();
     }
 
-    /// Updates the active and pending limits without replacing the pool.
-    pub fn update(&self, limit: usize) {
-        self.0
+    /// Updates both limits atomically without discarding active work or waiters.
+    pub fn update(&self, active_limit: usize, queued_limit: usize) {
+        let mut state = self
+            .0
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .limit = limit;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active_limit = active_limit;
+        state.queued_limit = queued_limit;
+        drop(state);
         self.0.changed.notify_waiters();
     }
 
@@ -96,7 +104,7 @@ impl AdmissionPool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             deadline.check().map_err(|_| AdmissionError::Expired)?;
-            if state.pending.is_empty() && state.active < state.limit {
+            if state.pending.is_empty() && state.active < state.active_limit {
                 if state.closed {
                     return Err(AdmissionError::Closed);
                 }
@@ -109,7 +117,7 @@ impl AdmissionPool {
             if state.closed {
                 return Err(AdmissionError::Closed);
             }
-            if state.pending.len() >= state.limit {
+            if state.pending.len() >= state.queued_limit {
                 return Err(AdmissionError::Full);
             }
             let ticket = state.next_ticket;
@@ -186,7 +194,9 @@ impl AdmissionReservation {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 deadline.check().map_err(|_| AdmissionError::Expired)?;
-                if state.pending.front() == Some(&waiting.ticket) && state.active < state.limit {
+                if state.pending.front() == Some(&waiting.ticket)
+                    && state.active < state.active_limit
+                {
                     if state.closed {
                         return Err(AdmissionError::Closed);
                     }
@@ -242,7 +252,7 @@ impl Drop for AdmissionPermit {
 pub enum AdmissionError {
     /// The pool permanently stopped accepting work.
     Closed,
-    /// Both active capacity and the pending queue are full.
+    /// Immediate admission is unavailable and the pending queue is full.
     Full,
     /// The request budget expired before admission.
     Expired,
@@ -407,14 +417,64 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn independent_active_and_queued_limits_bound_reservations() {
+        for (active_limit, queued_limit) in [(1, 3), (3, 1), (2, 0)] {
+            let pool = AdmissionPool::new(active_limit, queued_limit);
+            let mut active = Vec::new();
+            for _ in 0..active_limit {
+                active.push(pool.acquire(deadline()).await.unwrap());
+            }
+            let mut queued = VecDeque::new();
+            for _ in 0..queued_limit {
+                queued.push_back(pool.reserve(deadline()).unwrap());
+            }
+            assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
+            drop(active.pop());
+            while let Some(waiting) = queued.pop_front() {
+                drop(waiting.wait().await.unwrap());
+            }
+            let replacement = pool.acquire(deadline()).await.unwrap();
+            drop((active, replacement));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_only_updates_preserve_fifo_and_zero_queue_drains_existing_waiters() {
+        let pool = AdmissionPool::new(1, 1);
+        let active = pool.acquire(deadline()).await.unwrap();
+        let first = pool.reserve(deadline()).unwrap();
+        assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
+
+        pool.update(1, 3);
+        let cancelled = pool.reserve(deadline()).unwrap();
+        let third = pool.reserve(deadline()).unwrap();
+        assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
+        pool.update(1, 0);
+        drop(cancelled);
+        drop(active);
+        assert!(
+            matches!(pool.reserve(deadline()), Err(AdmissionError::Full)),
+            "a new caller cannot bypass retained FIFO waiters even with free active capacity"
+        );
+        let third = third.wait();
+        tokio::pin!(third);
+        assert!(futures::poll!(&mut third).is_pending());
+        let first = first.wait().await.unwrap();
+        assert!(futures::poll!(&mut third).is_pending());
+        drop(first);
+        drop(third.await.unwrap());
+        pool.acquire(deadline()).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn close_releases_waiters_and_rejects_unpolled_reservations() {
-        let pool = AdmissionPool::new(1);
+        let pool = AdmissionPool::new(1, 1);
         let active = pool.reserve(deadline()).unwrap();
         let queued = pool.acquire(deadline());
         tokio::pin!(queued);
         assert!(futures::poll!(&mut queued).is_pending());
         pool.close();
-        pool.update(100);
+        pool.update(100, 100);
         assert!(matches!(queued.await, Err(AdmissionError::Closed)));
         assert!(matches!(active.wait().await, Err(AdmissionError::Closed)));
         assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Closed)));
@@ -422,7 +482,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reservations_bound_unpolled_tasks_and_release_on_drop() {
-        let pool = AdmissionPool::new(1);
+        let pool = AdmissionPool::new(1, 1);
         let active = pool.reserve(deadline()).unwrap();
         let waiting = pool.reserve(deadline()).unwrap();
         assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
@@ -436,14 +496,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn fifo_waiters_and_new_callers_share_one_pool() {
-        let pool = AdmissionPool::new(1);
+        let pool = AdmissionPool::new(1, 1);
         let clone = pool.clone();
         let active = pool.acquire(deadline()).await.unwrap();
         let first = clone.acquire(deadline());
         tokio::pin!(first);
         assert!(futures::poll!(&mut first).is_pending());
         assert!(matches!(pool.acquire(deadline()).await, Err(AdmissionError::Full)));
-        pool.update(2);
+        pool.update(2, 2);
         let second = pool.acquire(deadline());
         tokio::pin!(second);
         assert!(
@@ -461,7 +521,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cancelled_and_expired_waiters_release_queue_capacity() {
-        let pool = AdmissionPool::new(1);
+        let pool = AdmissionPool::new(1, 2);
         let active = pool.acquire(deadline()).await.unwrap();
         {
             let cancelled = pool.acquire(deadline());
@@ -481,7 +541,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reduced_limit_retains_waiters_without_admitting_excess_work() {
-        let pool = AdmissionPool::new(2);
+        let pool = AdmissionPool::new(2, 3);
         let first = pool.acquire(deadline()).await.unwrap();
         let second = pool.acquire(deadline()).await.unwrap();
         let waiting = pool.acquire(deadline());
@@ -490,21 +550,21 @@ mod tests {
         let next_waiter = pool.acquire(deadline());
         tokio::pin!(next_waiter);
         assert!(futures::poll!(&mut next_waiter).is_pending());
-        pool.update(1);
+        pool.update(1, 1);
         drop(first);
         assert!(futures::poll!(&mut waiting).is_pending());
         assert!(matches!(pool.acquire(deadline()).await, Err(AdmissionError::Full)));
-        pool.update(0);
+        pool.update(0, 0);
         drop(second);
         assert!(futures::poll!(&mut waiting).is_pending());
-        pool.update(1);
+        pool.update(1, 0);
         waiting.await.unwrap();
         next_waiter.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_expired_request_cannot_take_free_capacity() {
-        let pool = AdmissionPool::new(1);
+        let pool = AdmissionPool::new(1, 0);
         let expires = RequestDeadline::after(Duration::ZERO).unwrap();
         assert!(matches!(pool.acquire(expires).await, Err(AdmissionError::Expired)));
         assert_eq!(pool.0.state.lock().unwrap().active, 0);

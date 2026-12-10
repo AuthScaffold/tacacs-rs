@@ -324,15 +324,18 @@ module: tacacsrs
        |  +--rw request-timeout-seconds?       uint32
        |  +--rw max-body-length?               uint32
        |  +--rw max-in-flight-requests?        uint32
+       |  +--rw max-queued-requests?           uint32
        |  +--rw max-packets-per-second?        uint32
        |  +--rw prompt-idle-timeout-seconds?   uint32
        +--rw authorization
        |  +--rw request-timeout-seconds?   uint32
        |  +--rw max-body-length?           uint32
        |  +--rw max-in-flight-requests?    uint32
+       |  +--rw max-queued-requests?       uint32
        |  +--rw max-packets-per-second?    uint32
        +--rw accounting
           +--rw request-timeout-seconds?   uint32
           +--rw max-body-length?           uint32
           +--rw max-in-flight-requests?    uint32
+          +--rw max-queued-requests?       uint32
           +--rw max-packets-per-second?    uint32
