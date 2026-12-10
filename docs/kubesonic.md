@@ -198,7 +198,10 @@ Connect preflight accepts `disabled` or `accounting-watchdog`. The `TACACSD_POLI
 | `PROMPT_IDLE_TIMEOUT_SECONDS` | `120` | — | — |
 | `MAX_BODY_LENGTH` | `4096` | `16384` | `16384` |
 | `MAX_IN_FLIGHT_REQUESTS` | `64` | `64` | `64` |
+| `MAX_QUEUED_REQUESTS` | `64` | `64` | `64` |
 | `MAX_PACKETS_PER_SECOND` | `128` | `256` | `512` |
+
+`MAX_QUEUED_REQUESTS` sets pending admission capacity independently for each operation and accepts unsigned 32-bit values including zero. Zero permits only immediate admission to an active slot; packet rate protections still apply. A full queue returns a local overload error without upstream I/O or failover and does not change listener connection limits. If this variable is omitted, queue capacity is 64 even with a custom `MAX_IN_FLIGHT_REQUESTS`. Previously, the in-flight value also set queue capacity. Set each queue variable explicitly to its previous in-flight value to preserve that capacity.
 
 ### Loopback registration variables
 

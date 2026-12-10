@@ -699,7 +699,7 @@ mod tests {
                 strategy: FailoverStrategy::DeferredFailover,
                 eligible_server_count: 1,
                 opened: AtomicUsize::new(0),
-                admission: tacacsrs_networking::admission::AdmissionPool::new(64),
+                admission: tacacsrs_networking::admission::AdmissionPool::new(64, 64),
                 forced_admission_timeout: None,
                 max_packet_body_length: AtomicUsize::new(
                     defaults.max_packet_body_length().get() as usize
@@ -718,7 +718,7 @@ mod tests {
                 strategy: FailoverStrategy::OrderedSafeRetry,
                 eligible_server_count: 2,
                 opened: AtomicUsize::new(0),
-                admission: tacacsrs_networking::admission::AdmissionPool::new(64),
+                admission: tacacsrs_networking::admission::AdmissionPool::new(64, 64),
                 forced_admission_timeout: None,
                 max_packet_body_length: AtomicUsize::new(
                     defaults.max_packet_body_length().get() as usize
@@ -1138,7 +1138,7 @@ mod tests {
         let mut provider = FakeConversationProvider::new(vec![
             FakeProxySession::new(100, vec![]).with_reply_delay(Duration::from_secs(20))
         ]);
-        provider.admission = tacacsrs_networking::admission::AdmissionPool::new(1);
+        provider.admission = tacacsrs_networking::admission::AdmissionPool::new(1, 1);
         let provider = Arc::new(provider);
         let (mut peer, stream) = tokio::io::duplex(4096);
         let proxy = tokio::spawn(proxy_multiplexed_connection(
@@ -1248,7 +1248,7 @@ mod tests {
                 accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusSuccess),
             )],
         )]);
-        provider.admission = tacacsrs_networking::admission::AdmissionPool::new(1);
+        provider.admission = tacacsrs_networking::admission::AdmissionPool::new(1, 1);
         let routing = provider.capture_request(OperationKind::Accounting);
         let reservation = provider.reserve(&routing, 1).unwrap();
         let (_turn, turn_receiver) = client_turn();
@@ -3441,7 +3441,7 @@ mod tests {
             )],
         ));
         let mut provider = FakeConversationProvider::new(sessions);
-        provider.admission = tacacsrs_networking::admission::AdmissionPool::new(128);
+        provider.admission = tacacsrs_networking::admission::AdmissionPool::new(128, 128);
         provider
             .max_sessions_per_connection
             .store(session_cap, Ordering::Release);
@@ -4813,7 +4813,7 @@ mod tests {
             )
             .with_stalled_complete(),
         ]);
-        provider.admission = tacacsrs_networking::admission::AdmissionPool::new(1);
+        provider.admission = tacacsrs_networking::admission::AdmissionPool::new(1, 1);
         let provider = Arc::new(provider);
 
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);

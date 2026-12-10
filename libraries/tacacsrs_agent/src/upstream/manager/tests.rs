@@ -1001,8 +1001,10 @@ async fn captured_request_keeps_policy_while_admission_waits() {
             Duration::from_secs(30),
             test_health(),
         );
-        let policy = |body, capacity| {
-            let limits = RequestLimits::new(body, capacity).unwrap();
+        let policy = |body, capacity, queued| {
+            let limits = RequestLimits::new(body, capacity)
+                .unwrap()
+                .with_max_queued_requests(queued);
             RuntimePolicy::new(
                 FailoverStrategy::default(),
                 FailoverStrategy::default(),
@@ -1011,7 +1013,7 @@ async fn captured_request_keeps_policy_while_admission_waits() {
             )
             .unwrap()
         };
-        state.reload_runtime_policy(policy(1024, 2));
+        state.reload_runtime_policy(policy(1024, 2, 3));
         let captured = state.capture_request(service, OperationKind::Authentication);
         let first = captured.admit(1).await.unwrap();
         let second = captured.admit(1).await.unwrap();
@@ -1027,7 +1029,7 @@ async fn captured_request_keeps_policy_while_admission_waits() {
             .reload_servers(vec![test_server("server-b:49")])
             .await
             .unwrap();
-        state.reload_runtime_policy(policy(512, 1));
+        state.reload_runtime_policy(policy(512, 1, 0));
         let current = state.capture_request(service, OperationKind::Authentication);
         assert_ne!(captured.generation(), current.generation());
         assert!(Arc::ptr_eq(&captured.runtime.admission, &current.runtime.admission));
@@ -1050,7 +1052,7 @@ async fn captured_request_keeps_policy_while_admission_waits() {
         assert_eq!(retained.attempt().server_address(), "server-a:49");
         let replacement = state.bind_request(&current).await.unwrap();
         assert_eq!(replacement.attempt().server_address(), "server-b:49");
-        assert!(matches!(current.admit(1).await, Err(AdmissionError::CapacityTimeout { .. })));
+        assert!(matches!(current.admit(1).await, Err(AdmissionError::Full)));
         drop(retained_permit);
         current.admit(1).await.unwrap();
     }
@@ -1069,7 +1071,9 @@ async fn captured_lease_admission_outlives_manager() {
             Duration::from_secs(30),
             test_health(),
         ));
-        let limits = RequestLimits::new(1024, 1).unwrap();
+        let limits = RequestLimits::new(1024, 1)
+            .unwrap()
+            .with_max_queued_requests(1);
         assert!(manager.reload_runtime_policy(
             RuntimePolicy::new(
                 FailoverStrategy::default(),

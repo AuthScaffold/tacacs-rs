@@ -730,7 +730,9 @@ async fn overload_is_retriable_without_upstream_io_and_cancellation_releases_cap
             ("primary:49".to_owned(), OperationKind::Accounting),
             primary.clone(),
         )])));
-        let limits = RequestLimits::new(1024, 1).unwrap();
+        let limits = RequestLimits::new(1024, 1)
+            .unwrap()
+            .with_max_queued_requests(1);
         let manager = Arc::new(
             UpstreamManager::new_shared_with_proxy_downstream_obfuscation(
                 vec![server("primary")],

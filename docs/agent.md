@@ -339,6 +339,7 @@ An omitted field uses its generated YANG default. This example enables same-requ
         "authentication": {
             "max-body-length": 4096,
             "max-in-flight-requests": 64,
+            "max-queued-requests": 64,
             "max-packets-per-second": 128,
             "request-timeout-seconds": 30,
             "prompt-idle-timeout-seconds": 120
@@ -346,12 +347,14 @@ An omitted field uses its generated YANG default. This example enables same-requ
         "authorization": {
             "max-body-length": 16384,
             "max-in-flight-requests": 64,
+            "max-queued-requests": 64,
             "max-packets-per-second": 256,
             "request-timeout-seconds": 30
         },
         "accounting": {
             "max-body-length": 16384,
             "max-in-flight-requests": 64,
+            "max-queued-requests": 64,
             "max-packets-per-second": 512,
             "request-timeout-seconds": 30
         }
@@ -361,7 +364,7 @@ An omitted field uses its generated YANG default. This example enables same-requ
 
 The default document is `{"tacacsrs:runtime-policy":{}}`. The module-qualified container is required. Unknown fields, trailing JSON, zero recovery or request intervals, zero packet rates, zero body or session limits, and operation body limits that exceed `max-packet-body-length` are rejected. `upstream-connection-idle-timeout-seconds` accepts zero for immediate unused-connection eviction. Recovery seconds, idle retention seconds, packet rates, body lengths, and in-flight request limits are unsigned 32-bit values; `max-proxy-sessions-per-connection` is an unsigned 16-bit value. An omitted operation or field uses the corresponding YANG default, including authentication's smaller body and packet-rate limits. `max-packet-body-length` (default: 65536) bounds raw frame allocations on downstream proxy connections and upstream server replies, and updates apply at runtime.
 
-The resource is defined by the [project YANG augmentation](../libraries/tacacsrs_config/yang/modules/tacacsrs@2026-11-25.yang) under `ietf-system:system`. It is a sibling of the upstream `tacacs-plus` resource, not a field inside the server list. The policy file remains an independently watched resource. Policy and server changes use the shared runtime-generation publication boundary.
+The resource is defined by the [project YANG augmentation](../libraries/tacacsrs_config/yang/modules/tacacsrs@2026-12-10.yang) under `ietf-system:system`. It is a sibling of the upstream `tacacs-plus` resource, not a field inside the server list. The policy file remains an independently watched resource. Policy and server changes use the shared runtime-generation publication boundary.
 
 `shutdown-timeout-seconds` bounds graceful teardown and defaults to 30 seconds. Its minimum is one second. The daemon captures the applied value when cleanup begins. Service drain and both peer tasks share that absolute deadline. Sequential cleanup steps do not receive new budgets, and policy changes cannot extend cleanup already in progress.
 
@@ -371,7 +374,11 @@ The resource is defined by the [project YANG augmentation](../libraries/tacacsrs
 
 The daemon validates client-certificate dates during preparation and before each new connection. It validates peer certificates in the native TLS handshake. These TLS checks do not reauthenticate established connections. Provider validity can withdraw the catalog and shorten request deadlines. In KubeSONiC, the mounted credential provider derives that validity from the client certificate chain. Source staleness and administrative revocation remain independent limits. CRL freshness affects only new connections. See [certificate revocation](#certificate-revocation).
 
-IPC and proxy clients share each operation's in-flight request capacity, bounded first-in, first-out (FIFO) admission queue, and token-bucket packet rate limiters. `max-in-flight-requests` caps active admissions for that operation, and the pending queue holds at most `max-in-flight-requests` additional callers. When both are full, the service returns an overload error without upstream I/O for that request. Reducing `max-in-flight-requests` retains existing work and waiters, and new admissions stay within the updated limit.
+IPC and proxy clients share each operation's in-flight request capacity, bounded first-in, first-out (FIFO) admission queue, and token-bucket packet rate limiters. `max-in-flight-requests` caps active admissions for that operation. The independent `max-queued-requests` caps additional pending admission reservations, including reservations made before a task starts. Both settings default to 64 per operation. Queue capacity accepts unsigned 32-bit values from 0 through 4294967295. Zero permits only immediate admission to an active slot; it does not bypass packet rate limits. If immediate admission is unavailable and the queue is full, the service returns an overload error without upstream I/O or failover for that request. Queue capacity does not change listener connection or per-connection session limits.
+
+Live updates retain the shared pools across routing generations. Reducing either limit does not cancel active work or discard queued requests. Existing waiters keep FIFO order and leave the queue on admission, cancellation, or deadline expiry. New callers cannot bypass existing waiters, and new reservations are rejected while the pending count meets or exceeds the updated queue limit. Active admission resumes only when the active count is below the updated in-flight limit.
+
+Previously, the pending queue capacity always equaled `max-in-flight-requests`. An omitted `max-queued-requests` now means 64, even when the configuration sets a different in-flight limit. To retain an existing custom queue capacity, explicitly set `max-queued-requests` to that operation's previous `max-in-flight-requests` value. For example, 8 in-flight requests and 32 queued requests permit up to 8 active admissions plus 32 waiters.
 
 After a request acquires an in-flight slot, its admission consumes one token from the operation's `max-packets-per-second` limiter (defaults: 128 for authentication, 256 for authorization, 512 for accounting), then one token from `max-upstream-packets-per-second` (default: 512). Each limiter allows a one-second burst and paces traffic within the admission wait budget. The raw proxy charges admission once for the first packet of a session and again for each admitted `CONTINUE`. A first-packet retry reuses that admission, so these settings do not cap every upstream transmission individually. The session holds the slot through the reply write and releases it while waiting for the next client packet. `local-services/max-connections` and `runtime-policy/max-proxy-sessions-per-connection` separately bound open connections and per-connection sessions.
 

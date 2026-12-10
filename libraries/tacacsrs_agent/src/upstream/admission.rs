@@ -45,7 +45,7 @@ impl AdmissionRegistry {
     pub(crate) fn new(policy: &RuntimePolicy) -> Self {
         let operations = OperationKind::ALL.map(|operation| {
             let limits = policy.limits(operation);
-            AdmissionPool::new(limits.max_in_flight_requests())
+            AdmissionPool::new(limits.max_in_flight_requests(), limits.max_queued_requests())
         });
         let operation_rates = OperationKind::ALL.map(|operation| {
             let limits = policy.limits(operation);
@@ -81,7 +81,8 @@ impl AdmissionRegistry {
     pub(crate) fn update(&self, policy: &RuntimePolicy) {
         for operation in OperationKind::ALL {
             let limits = policy.limits(operation);
-            self.operations[operation.index()].update(limits.max_in_flight_requests());
+            self.operations[operation.index()]
+                .update(limits.max_in_flight_requests(), limits.max_queued_requests());
             self.operation_rates[operation.index()].update(limits.max_packets_per_second());
         }
         self.upstream_rate
@@ -211,8 +212,9 @@ mod tests {
         max_body_length: usize,
         max_in_flight_requests: usize,
     ) -> RuntimePolicy {
-        let authentication =
-            RequestLimits::new(max_body_length, max_in_flight_requests).expect("test limits");
+        let authentication = RequestLimits::new(max_body_length, max_in_flight_requests)
+            .expect("test limits")
+            .with_max_queued_requests(1);
         RuntimePolicy::new(
             FailoverStrategy::default(),
             FailoverStrategy::default(),
@@ -313,7 +315,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn pending_admission_is_bounded_by_operation_capacity() {
+    async fn pending_admission_is_bounded_by_queue_capacity() {
         let registry = AdmissionRegistry::new(&policy_with_authentication_limit(1024, 1));
         let _active = registry
             .acquire(OperationKind::Authentication, Duration::from_secs(5))
@@ -339,6 +341,79 @@ mod tests {
             std::task::Poll::Ready(())
         })
         .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canonical_queue_updates_are_operation_specific_and_retain_waiters() {
+        let deadline = || RequestDeadline::after(Duration::from_secs(10)).unwrap();
+        let prepare = |queued| {
+            let source = tacacsrs_config::policy::parse_runtime_policy(
+                &serde_json::to_vec(&serde_json::json!({
+                    "tacacsrs:runtime-policy": {
+                        "authentication": {"max-in-flight-requests":1,"max-queued-requests":queued},
+                        "authorization": {"max-in-flight-requests":1,"max-queued-requests":0},
+                        "accounting": {"max-in-flight-requests":1,"max-queued-requests":1}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            RuntimePolicy::try_from(&source).unwrap()
+        };
+        let registry = AdmissionRegistry::new(&prepare(2));
+        let mut active = Vec::new();
+        for operation in OperationKind::ALL {
+            active.push(
+                registry
+                    .acquire(operation, Duration::from_secs(10))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let first = registry
+            .reserve(OperationKind::Authentication, deadline())
+            .unwrap();
+        let second = registry
+            .reserve(OperationKind::Authentication, deadline())
+            .unwrap();
+        assert!(matches!(
+            registry.reserve(OperationKind::Authentication, deadline()),
+            Err(AdmissionError::Full)
+        ));
+        assert!(matches!(
+            registry.reserve(OperationKind::Authorization, deadline()),
+            Err(AdmissionError::Full)
+        ));
+        let accounting = registry
+            .reserve(OperationKind::Accounting, deadline())
+            .unwrap();
+
+        registry.update(&prepare(0));
+        drop(first);
+        assert!(matches!(
+            registry.reserve(OperationKind::Authentication, deadline()),
+            Err(AdmissionError::Full)
+        ));
+        drop(active);
+        drop(second.wait().await.unwrap());
+        drop(accounting.wait().await.unwrap());
+        let active = registry
+            .acquire(OperationKind::Authentication, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(matches!(
+            registry
+                .acquire(OperationKind::Authentication, Duration::from_secs(10))
+                .await,
+            Err(AdmissionError::Full)
+        ));
+
+        registry.update(&prepare(1));
+        let waiting = registry
+            .reserve(OperationKind::Authentication, deadline())
+            .unwrap();
+        drop(active);
+        waiting.wait().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

@@ -238,7 +238,9 @@ The generated `tacacsrs::RuntimePolicy` retains absent operation containers as `
 Consumers use their generated defaults when preparing runtime behavior without changing the source value.
 `policy::validate_runtime_policy` also validates programmatically constructed generated values.
 
-The YANG defaults are 30 recovery seconds, 60 unused-connection retention seconds, ordered safe retry for both local services, `connect-preflight` set to `disabled`, and 64 concurrent requests per operation. Authentication defaults to a 4096-byte body limit, while authorization and accounting default to 16384 bytes. The runtime derives these defaults from generated types rather than independent constants.
+The YANG defaults are 30 recovery seconds, 60 unused-connection retention seconds, ordered safe retry for both local services, `connect-preflight` set to `disabled`, and 64 concurrent requests plus 64 pending admission reservations per operation. Authentication defaults to a 4096-byte body limit, while authorization and accounting default to 16384 bytes. The runtime derives these defaults from generated types rather than independent constants.
+
+Each operation's `max-queued-requests` accepts unsigned 32-bit values, including zero to permit only immediate admission to an active slot. Queue capacity is independent of `max-in-flight-requests`, which must remain positive. An omitted queue limit defaults to 64 even when the in-flight limit is customized; older configurations used the in-flight limit as their queue capacity. Set the queue limit explicitly to that previous value to retain the same capacity.
 
 `upstream-connection-idle-timeout-seconds` is an unsigned 32-bit value. It applies only when no operation prefers the server and no session or binding holds its connection. Zero requests immediate unused eviction. Live updates recalculate pending idle deadlines from the original unused-since instant. Validated request-level `ERROR` replies permit safe retry without closing reusable connections; preference changes only after completed execution on an alternative. See [agent failover](../../docs/agent.md#failover-behavior) for selection and recovery.
 

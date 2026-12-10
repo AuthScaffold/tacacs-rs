@@ -153,6 +153,32 @@ pub fn validate_runtime_policy(policy: &RuntimePolicy) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn queue_limits_have_independent_defaults_and_accept_zero_through_uint32_max() {
+        for operation in ["authentication", "authorization", "accounting"] {
+            let input = serde_json::json!({"tacacsrs:runtime-policy":{operation:{"max-in-flight-requests":7}}});
+            let parsed = super::parse_runtime_policy(&serde_json::to_vec(&input).unwrap()).unwrap();
+            let serialized = serde_json::to_value(parsed).unwrap();
+            assert_eq!(serialized[operation]["max-queued-requests"], 64);
+            for value in [0_u64, 1, 3, u64::from(u32::MAX)] {
+                let input = serde_json::json!({"tacacsrs:runtime-policy":{operation:{"max-queued-requests":value}}});
+                let parsed =
+                    super::parse_runtime_policy(&serde_json::to_vec(&input).unwrap()).unwrap();
+                let serialized = serde_json::to_value(parsed).unwrap();
+                assert_eq!(serialized[operation]["max-queued-requests"], value);
+                assert_eq!(serialized[operation]["max-in-flight-requests"], 64);
+            }
+            for value in [
+                serde_json::json!(-1),
+                serde_json::json!(4294967296_u64),
+                serde_json::json!(1.5),
+            ] {
+                let input = serde_json::json!({"tacacsrs:runtime-policy":{operation:{"max-queued-requests":value}}});
+                assert!(super::parse_runtime_policy(&serde_json::to_vec(&input).unwrap()).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn idle_retention_accepts_zero_and_uint32_values_but_rejects_overflow() {
         for value in [0_u64, 1, 60, u64::from(u32::MAX)] {
             let input = serde_json::json!({"tacacsrs:runtime-policy":{"upstream-connection-idle-timeout-seconds":value}});
