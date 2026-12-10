@@ -48,6 +48,10 @@ pub(crate) struct RoutingLease<
 }
 
 impl<Connector: EndpointConnector> RoutingLease<Connector> {
+    pub(crate) fn operation(&self) -> OperationKind {
+        self.operation
+    }
+
     pub(crate) fn has_untried(&self) -> bool {
         self.request.has_untried()
     }

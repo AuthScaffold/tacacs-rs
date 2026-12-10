@@ -17,6 +17,8 @@ use tokio::sync::{mpsc, oneshot};
 use super::client_turn::ClientTurnOpener;
 use super::error::ProxyConnectionError;
 use super::packet_io::DownstreamObfuscation;
+use crate::upstream::ingress::IngressRequest;
+use tacacsrs_protocol::operations::OperationOutcome;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ReplyDelivery {
@@ -31,6 +33,7 @@ pub(super) struct SessionReply {
     deadline: RequestDeadline,
     next_turn: Option<ClientTurnOpener>,
     acknowledgement: Option<ReplyAcknowledgement>,
+    ingress: Option<(IngressRequest, Option<OperationOutcome>)>,
 }
 
 impl SessionReply {
@@ -45,7 +48,17 @@ impl SessionReply {
             deadline,
             next_turn: None,
             acknowledgement: None,
+            ingress: None,
         }
+    }
+
+    pub(super) fn observe(
+        mut self,
+        ingress: Option<IngressRequest>,
+        outcome: Option<OperationOutcome>,
+    ) -> Self {
+        self.ingress = ingress.map(|ingress| (ingress, outcome));
+        self
     }
 
     pub(super) fn track(mut self, next_turn: Option<ClientTurnOpener>) -> (Self, ReplyReceipt) {
@@ -123,7 +136,28 @@ where
             reply.obfuscation,
             reply.deadline,
         )
-        .await?;
+        .await;
+        if let Some((ingress, outcome)) = &reply.ingress {
+            match &delivery {
+                Ok(ReplyDelivery::Written) => match outcome {
+                    Some(outcome) => ingress.complete(*outcome),
+                    None => ingress.execution_failed(true, false),
+                },
+                Ok(ReplyDelivery::ExpiredBeforeWrite) => {
+                    ingress.deadline_expired();
+                    if reply.acknowledgement.is_none() {
+                        ingress.execution_failed(false, true);
+                    }
+                }
+                Ok(ReplyDelivery::EncodingFailed) | Err(_) => {
+                    if reply.deadline.check().is_err() {
+                        ingress.deadline_expired();
+                    }
+                    ingress.execution_failed(false, true);
+                }
+            }
+        }
+        let delivery = delivery?;
         if delivery == ReplyDelivery::EncodingFailed {
             log::warn!("Could not encode a TACACS+ reply in the downstream connection mode");
         }

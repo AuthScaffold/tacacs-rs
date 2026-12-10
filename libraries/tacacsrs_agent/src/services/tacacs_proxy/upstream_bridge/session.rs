@@ -102,6 +102,7 @@ pub(super) struct SessionChannel {
     turn: ClientTurnReceiver,
     replies: mpsc::Sender<SessionReply>,
     pending: Option<PendingRequest>,
+    ingress: Option<crate::upstream::ingress::IngressRequest>,
 }
 
 struct PendingRequest {
@@ -117,7 +118,16 @@ impl SessionChannel {
             turn,
             replies,
             pending: None,
+            ingress: None,
         }
+    }
+
+    pub(super) fn observe(
+        mut self,
+        ingress: Option<crate::upstream::ingress::IngressRequest>,
+    ) -> Self {
+        self.ingress = ingress;
+        self
     }
 
     fn mark_pending(&mut self, packet: &SessionPacket) {
@@ -138,6 +148,13 @@ impl SessionChannel {
             .as_ref()
             .expect("a reply has a pending client request");
         let opens_turn = reply.opens_turn();
+        let outcome = match &reply {
+            PreparedReply::Forwarded(packet, _) if !opens_turn => {
+                tacacsrs_protocol::proxy_session::terminal_reply_outcome(packet)
+                    .map_err(ProxyConnectionError::Upstream)?
+            }
+            _ => None,
+        };
         let packet = match reply {
             PreparedReply::Forwarded(packet, _) => {
                 rewrite_session_id(packet, pending.header.session_id)
@@ -151,7 +168,15 @@ impl SessionChannel {
             }
         };
         let opener = opens_turn.then(|| self.turn.prepare());
-        let (reply, receipt) = pending.reply(packet, deadline).track(opener);
+        let observation = if opens_turn {
+            None
+        } else {
+            self.ingress.clone()
+        };
+        let (reply, receipt) = pending
+            .reply(packet, deadline)
+            .observe(observation, outcome)
+            .track(opener);
         deadline
             .run(self.replies.send(reply))
             .await
@@ -184,9 +209,19 @@ impl SessionChannel {
             return Ok(());
         };
         let deadline = RequestDeadline::after(timeout).map_err(ProxyConnectionError::Upstream)?;
-        let (reply, receipt) = pending.reply(packet, deadline).track(None);
-        if self.replies.try_send(reply).is_ok() {
-            let _delivery = receipt.wait().await?;
+        let (reply, receipt) = pending
+            .reply(packet, deadline)
+            .observe(self.ingress.clone(), None)
+            .track(None);
+        let written = if self.replies.try_send(reply).is_ok() {
+            receipt.wait().await? == ReplyDelivery::Written
+        } else {
+            false
+        };
+        if !written {
+            if let Some(ingress) = &self.ingress {
+                ingress.execution_failed(false, true);
+            }
         }
         Ok(())
     }
@@ -448,6 +483,9 @@ where
         result => return result,
     };
     let correlation = tacacsrs_protocol::header::wire_correlation(downstream_session_id);
+    if let Some(ingress) = &channel.ingress {
+        ingress.deadline_expired();
+    }
     if channel.pending.is_none() {
         log::info!(
             "Ended TACACS+ proxy session {correlation} while it waited for the client: {elapsed}"

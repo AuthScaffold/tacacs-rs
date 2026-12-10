@@ -10,17 +10,86 @@ use tokio::time::Instant;
 
 use crate::RequestDeadline;
 
+/// Read-only admission gauges and lifetime totals for one shared pool.
+///
+/// Clones and limit updates retain the same totals. Counters and microsecond
+/// durations saturate at [`u64::MAX`]. Taking a snapshot does not expire or
+/// promote reservations.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct AdmissionSnapshot {
+    /// Active slots, including reservations whose wait future is not polled.
+    pub active: u64,
+    /// Queued reservations, including reservations whose wait future is not polled.
+    pub queued: u64,
+    /// Largest number of queued reservations observed over the pool's lifetime.
+    pub queue_high_watermark: u64,
+    /// Reservations rejected because the pending queue reached the live limit.
+    pub queue_full_rejections: u64,
+    /// Admission attempts rejected as expired and reservations that expired before admission.
+    ///
+    /// Each reservation contributes once if waiting returns an expiry error or
+    /// the reservation is dropped at or after its effective deadline. This
+    /// includes unpolled reservations and cancellation by an outer timeout.
+    /// Earlier cancellation, observed closure, and returned permits do not contribute.
+    pub wait_expiries: u64,
+    /// Completed queue lifetimes, including promotion, cancellation, expiry, and closure.
+    ///
+    /// Each queued reservation contributes once when promoted or dropped.
+    /// Reservations still queued and requests admitted immediately do not contribute.
+    pub queue_waits: u64,
+    /// Sum of completed queue lifetimes in microseconds, truncated per lifetime.
+    ///
+    /// Time starts at reservation and ends at promotion or drop, including time
+    /// before the wait future is polled and before an expiry or closure is observed.
+    pub queue_wait_microseconds: u64,
+    /// Longest completed queue lifetime in microseconds.
+    pub queue_wait_max_microseconds: u64,
+}
+
 struct State {
     limit: usize,
     closed: bool,
     active: usize,
     next_ticket: u64,
     pending: VecDeque<u64>,
+    queue_high_watermark: u64,
+    queue_full_rejections: u64,
+    wait_expiries: u64,
+    queue_waits: u64,
+    queue_wait_microseconds: u64,
+    queue_wait_max_microseconds: u64,
+}
+
+impl State {
+    fn check_deadline(&mut self, deadline: RequestDeadline) -> Result<(), AdmissionError> {
+        deadline.check().map_err(|_| self.record_expiry())
+    }
+
+    fn record_expiry(&mut self) -> AdmissionError {
+        self.wait_expiries = self.wait_expiries.saturating_add(1);
+        AdmissionError::Expired
+    }
+
+    fn complete_wait(&mut self, queued_at: Instant) {
+        let microseconds = u64::try_from(queued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.queue_waits = self.queue_waits.saturating_add(1);
+        self.queue_wait_microseconds = self.queue_wait_microseconds.saturating_add(microseconds);
+        self.queue_wait_max_microseconds = self.queue_wait_max_microseconds.max(microseconds);
+    }
 }
 
 struct Pool {
     state: Mutex<State>,
     changed: Notify,
+}
+
+impl Pool {
+    fn record_expiry(&self) -> AdmissionError {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_expiry()
+    }
 }
 
 /// Shared active capacity with a bounded FIFO pending queue.
@@ -43,9 +112,35 @@ impl AdmissionPool {
                 next_ticket: 0,
                 pending: VecDeque::new(),
                 closed: false,
+                queue_high_watermark: 0,
+                queue_full_rejections: 0,
+                wait_expiries: 0,
+                queue_waits: 0,
+                queue_wait_microseconds: 0,
+                queue_wait_max_microseconds: 0,
             }),
             changed: Notify::new(),
         }))
+    }
+
+    /// Reads consistent gauges and lifetime totals without changing admission state.
+    #[must_use]
+    pub fn snapshot(&self) -> AdmissionSnapshot {
+        let state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        AdmissionSnapshot {
+            active: u64::try_from(state.active).unwrap_or(u64::MAX),
+            queued: u64::try_from(state.pending.len()).unwrap_or(u64::MAX),
+            queue_high_watermark: state.queue_high_watermark,
+            queue_full_rejections: state.queue_full_rejections,
+            wait_expiries: state.wait_expiries,
+            queue_waits: state.queue_waits,
+            queue_wait_microseconds: state.queue_wait_microseconds,
+            queue_wait_max_microseconds: state.queue_wait_max_microseconds,
+        }
     }
 
     /// Permanently rejects new reservations and wakes pending waiters.
@@ -88,21 +183,25 @@ impl AdmissionPool {
         &self,
         deadline: RequestDeadline,
     ) -> Result<AdmissionReservation, AdmissionError> {
-        deadline.check().map_err(|_| AdmissionError::Expired)?;
-        let ticket = {
+        deadline.check().map_err(|_| self.0.record_expiry())?;
+        let (ticket, queued_at) = {
             let mut state = self
                 .0
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            deadline.check().map_err(|_| AdmissionError::Expired)?;
+            state.check_deadline(deadline)?;
             if state.pending.is_empty() && state.active < state.limit {
                 if state.closed {
                     return Err(AdmissionError::Closed);
                 }
                 state.active += 1;
                 return Ok(AdmissionReservation {
-                    deadline,
+                    expiry: AdmissionExpiry {
+                        pool: Arc::clone(&self.0),
+                        deadline,
+                        completed: false,
+                    },
                     slot: ReservedSlot::Active(AdmissionPermit(Arc::clone(&self.0))),
                 });
             }
@@ -110,19 +209,29 @@ impl AdmissionPool {
                 return Err(AdmissionError::Closed);
             }
             if state.pending.len() >= state.limit {
+                state.queue_full_rejections = state.queue_full_rejections.saturating_add(1);
                 return Err(AdmissionError::Full);
             }
             let ticket = state.next_ticket;
             state.next_ticket = state.next_ticket.wrapping_add(1);
             state.pending.push_back(ticket);
-            ticket
+            state.queue_high_watermark = state
+                .queue_high_watermark
+                .max(u64::try_from(state.pending.len()).unwrap_or(u64::MAX));
+            (ticket, Instant::now())
         };
         let waiting = PendingRequest {
             pool: Arc::clone(&self.0),
             ticket,
+            queued_at,
+            queued: true,
         };
         Ok(AdmissionReservation {
-            deadline,
+            expiry: AdmissionExpiry {
+                pool: Arc::clone(&self.0),
+                deadline,
+                completed: false,
+            },
             slot: ReservedSlot::Pending(waiting),
         })
     }
@@ -133,10 +242,24 @@ enum ReservedSlot {
     Pending(PendingRequest),
 }
 
+struct AdmissionExpiry {
+    pool: Arc<Pool>,
+    deadline: RequestDeadline,
+    completed: bool,
+}
+
+impl Drop for AdmissionExpiry {
+    fn drop(&mut self) {
+        if !self.completed && self.deadline.check().is_err() {
+            self.pool.record_expiry();
+        }
+    }
+}
+
 /// Owns bounded capacity even before its wait future is polled.
 pub struct AdmissionReservation {
-    deadline: RequestDeadline,
     slot: ReservedSlot,
+    expiry: AdmissionExpiry,
 }
 
 impl AdmissionReservation {
@@ -145,21 +268,31 @@ impl AdmissionReservation {
     /// # Errors
     /// Returns expiry and releases the reservation when its budget is exhausted.
     pub async fn wait(self) -> Result<AdmissionPermit, AdmissionError> {
-        let deadline = self.deadline;
+        let deadline = self.expiry.deadline;
         self.wait_until(deadline).await
     }
 
     /// Applies an earlier expiry without extending the reservation budget.
     ///
+    /// The earlier deadline also applies if the returned future is dropped
+    /// without being polled.
+    ///
     /// # Errors
     /// Returns expiry if either deadline is exhausted before admission.
-    pub async fn wait_until(
-        self,
+    pub fn wait_until(
+        mut self,
         deadline: RequestDeadline,
-    ) -> Result<AdmissionPermit, AdmissionError> {
-        let deadline = RequestDeadline::at(deadline.expires_at().min(self.deadline.expires_at()));
+    ) -> impl std::future::Future<Output = Result<AdmissionPermit, AdmissionError>> + Send {
+        self.expiry.deadline =
+            RequestDeadline::at(deadline.expires_at().min(self.expiry.deadline.expires_at()));
+        self.wait_reserved()
+    }
+
+    async fn wait_reserved(self) -> Result<AdmissionPermit, AdmissionError> {
+        let Self { slot, mut expiry } = self;
+        let deadline = expiry.deadline;
         deadline.check().map_err(|_| AdmissionError::Expired)?;
-        let waiting = match self.slot {
+        let mut waiting = match slot {
             ReservedSlot::Active(permit) => {
                 if permit
                     .0
@@ -168,8 +301,10 @@ impl AdmissionReservation {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .closed
                 {
+                    expiry.completed = true;
                     return Err(AdmissionError::Closed);
                 }
+                expiry.completed = true;
                 return Ok(permit);
             }
             ReservedSlot::Pending(waiting) => waiting,
@@ -188,13 +323,18 @@ impl AdmissionReservation {
                 deadline.check().map_err(|_| AdmissionError::Expired)?;
                 if state.pending.front() == Some(&waiting.ticket) && state.active < state.limit {
                     if state.closed {
+                        expiry.completed = true;
                         return Err(AdmissionError::Closed);
                     }
                     state.pending.pop_front();
+                    state.complete_wait(waiting.queued_at);
+                    waiting.queued = false;
                     state.active += 1;
+                    expiry.completed = true;
                     return Ok(AdmissionPermit(Arc::clone(&waiting.pool)));
                 }
                 if state.closed {
+                    expiry.completed = true;
                     return Err(AdmissionError::Closed);
                 }
             }
@@ -209,16 +349,21 @@ impl AdmissionReservation {
 struct PendingRequest {
     pool: Arc<Pool>,
     ticket: u64,
+    queued_at: Instant,
+    queued: bool,
 }
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        self.pool
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending
-            .retain(|ticket| *ticket != self.ticket);
+        if self.queued {
+            let mut state = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.pending.retain(|ticket| *ticket != self.ticket);
+            state.complete_wait(self.queued_at);
+        }
         self.pool.changed.notify_waiters();
     }
 }
@@ -404,6 +549,257 @@ mod tests {
 
     fn deadline() -> RequestDeadline {
         RequestDeadline::after(Duration::from_secs(10)).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn snapshots_preserve_live_limits_and_lifetime_totals() {
+        let pool = AdmissionPool::new(2);
+        let clone = pool.clone();
+        let first = pool.reserve(deadline()).unwrap();
+        let second = pool.reserve(deadline()).unwrap();
+        let queued = pool.reserve(deadline()).unwrap();
+        let next = pool.reserve(deadline()).unwrap();
+        assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
+        let full = AdmissionSnapshot {
+            active: 2,
+            queued: 2,
+            queue_high_watermark: 2,
+            queue_full_rejections: 1,
+            ..AdmissionSnapshot::default()
+        };
+        assert_eq!(clone.snapshot(), full);
+        pool.update(1);
+        assert_eq!(pool.snapshot(), full);
+        assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
+        pool.update(0);
+        tokio::time::advance(Duration::from_micros(1_500)).await;
+        drop((queued, next, first, second));
+        let cleaned = AdmissionSnapshot {
+            queue_high_watermark: 2,
+            queue_full_rejections: 2,
+            queue_waits: 2,
+            queue_wait_microseconds: 3_000,
+            queue_wait_max_microseconds: 1_500,
+            ..AdmissionSnapshot::default()
+        };
+        assert_eq!(pool.snapshot(), cleaned);
+        clone.update(3);
+        assert_eq!(pool.snapshot(), cleaned);
+        assert!(pool.reserve(deadline()).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn promoted_queue_wait_is_counted_once_before_permit_drop() {
+        let pool = AdmissionPool::new(1);
+        let active = pool.acquire(deadline()).await.unwrap();
+        let queued = pool.reserve(deadline()).unwrap();
+        tokio::time::advance(Duration::from_micros(2_500)).await;
+        drop(active);
+        let before = pool.snapshot();
+        assert_eq!((before.active, before.queued, before.queue_waits), (0, 1, 0));
+        assert_eq!(pool.snapshot(), before, "snapshots must not promote a waiter");
+        let promoted = queued.wait().await.unwrap();
+        let after = pool.snapshot();
+        assert_eq!(
+            after,
+            AdmissionSnapshot {
+                active: 1,
+                queue_high_watermark: 1,
+                queue_waits: 1,
+                queue_wait_microseconds: 2_500,
+                queue_wait_max_microseconds: 2_500,
+                ..AdmissionSnapshot::default()
+            }
+        );
+        tokio::time::advance(Duration::from_secs(11)).await;
+        drop(promoted);
+        assert_eq!(pool.snapshot(), AdmissionSnapshot { active: 0, ..after });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_queue_lifetimes_include_unpolled_reservations() {
+        let pool = AdmissionPool::new(1);
+        let active = pool.reserve(deadline()).unwrap();
+        let unpolled = pool.reserve(deadline()).unwrap();
+        tokio::time::advance(Duration::from_micros(750)).await;
+        drop(unpolled);
+        {
+            let polled = pool.acquire(deadline());
+            tokio::pin!(polled);
+            assert!(futures::poll!(&mut polled).is_pending());
+            tokio::time::advance(Duration::from_micros(1_250)).await;
+        }
+        drop(active);
+        assert_eq!(
+            pool.snapshot(),
+            AdmissionSnapshot {
+                queue_high_watermark: 1,
+                queue_waits: 2,
+                queue_wait_microseconds: 2_000,
+                queue_wait_max_microseconds: 1_250,
+                ..AdmissionSnapshot::default()
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_counts_attempts_and_waits_without_snapshot_side_effects() {
+        let pool = AdmissionPool::new(1);
+        let expired = RequestDeadline::after(Duration::ZERO).unwrap();
+        assert!(matches!(pool.reserve(expired), Err(AdmissionError::Expired)));
+        let short = RequestDeadline::after(Duration::from_millis(1)).unwrap();
+        let active = pool.reserve(short).unwrap();
+        let unpolled = pool.reserve(short).unwrap();
+        let before = pool.snapshot();
+        tokio::time::advance(Duration::from_millis(2)).await;
+        assert_eq!(pool.snapshot(), before, "snapshots must not expire reservations");
+        assert!(matches!(unpolled.wait().await, Err(AdmissionError::Expired)));
+        assert!(matches!(active.wait().await, Err(AdmissionError::Expired)));
+        assert_eq!(pool.snapshot().wait_expiries, 3);
+
+        let active = pool.acquire(deadline()).await.unwrap();
+        let queued = pool.reserve(deadline()).unwrap();
+        let earlier = RequestDeadline::after(Duration::from_millis(3)).unwrap();
+        assert!(matches!(queued.wait_until(earlier).await, Err(AdmissionError::Expired)));
+        drop(active);
+        assert_eq!(
+            pool.snapshot(),
+            AdmissionSnapshot {
+                queue_high_watermark: 1,
+                wait_expiries: 4,
+                queue_waits: 2,
+                queue_wait_microseconds: 5_000,
+                queue_wait_max_microseconds: 3_000,
+                ..AdmissionSnapshot::default()
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_unpolled_reservations_count_once_and_release_gauges() {
+        let pool = AdmissionPool::new(1);
+        let short = RequestDeadline::after(Duration::from_millis(2)).unwrap();
+        let active = pool.reserve(short).unwrap();
+        let queued = pool.reserve(short).unwrap();
+        let unpolled = queued.wait_until(deadline());
+        tokio::time::advance(Duration::from_millis(2)).await;
+        assert_eq!(pool.snapshot().wait_expiries, 0);
+        drop((active, unpolled));
+        assert_eq!(
+            pool.snapshot(),
+            AdmissionSnapshot {
+                queue_high_watermark: 1,
+                wait_expiries: 2,
+                queue_waits: 1,
+                queue_wait_microseconds: 2_000,
+                queue_wait_max_microseconds: 2_000,
+                ..AdmissionSnapshot::default()
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outer_timeout_counts_expiry_without_repolling_admission() {
+        let pool = AdmissionPool::new(1);
+        let active = pool.acquire(deadline()).await.unwrap();
+        let short = RequestDeadline::after(Duration::from_millis(2)).unwrap();
+        let queued = pool.reserve(short).unwrap();
+        let result = short
+            .run(async move {
+                let waiting = queued.wait();
+                tokio::pin!(waiting);
+                assert!(futures::poll!(&mut waiting).is_pending());
+                // Keep admission pending so only the outer deadline observes expiry.
+                std::future::pending::<()>().await;
+            })
+            .await;
+        assert!(result.is_err());
+        drop(active);
+        assert_eq!(
+            pool.snapshot(),
+            AdmissionSnapshot {
+                queue_high_watermark: 1,
+                wait_expiries: 1,
+                queue_waits: 1,
+                queue_wait_microseconds: 2_000,
+                queue_wait_max_microseconds: 2_000,
+                ..AdmissionSnapshot::default()
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_observes_shortened_deadline_before_and_after_first_poll() {
+        let pool = AdmissionPool::new(1);
+        let active = pool.acquire(deadline()).await.unwrap();
+        let queued = pool.reserve(deadline()).unwrap();
+        let short = RequestDeadline::after(Duration::from_millis(2)).unwrap();
+        let unpolled = queued.wait_until(short);
+        tokio::time::advance(Duration::from_millis(2)).await;
+        drop(unpolled);
+        assert_eq!(pool.snapshot().wait_expiries, 1);
+        {
+            let queued = pool.reserve(deadline()).unwrap();
+            let short = RequestDeadline::after(Duration::from_millis(2)).unwrap();
+            let polled = queued.wait_until(short);
+            tokio::pin!(polled);
+            assert!(futures::poll!(&mut polled).is_pending());
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        drop(active);
+        assert_eq!(
+            pool.snapshot(),
+            AdmissionSnapshot {
+                queue_high_watermark: 1,
+                wait_expiries: 2,
+                queue_waits: 2,
+                queue_wait_microseconds: 4_000,
+                queue_wait_max_microseconds: 2_000,
+                ..AdmissionSnapshot::default()
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_permit_and_early_active_cancellation_do_not_count_as_expiry() {
+        let pool = AdmissionPool::new(2);
+        let permit = pool.acquire(deadline()).await.unwrap();
+        let cancelled = pool.reserve(deadline()).unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drop(cancelled);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        drop(permit);
+        assert_eq!(pool.snapshot(), AdmissionSnapshot::default());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_counts_queue_lifetimes_as_reservations_release() {
+        let pool = AdmissionPool::new(2);
+        let active = pool.reserve(deadline()).unwrap();
+        let other_active = pool.reserve(deadline()).unwrap();
+        let unpolled = pool.reserve(deadline()).unwrap();
+        let waiting = pool.acquire(deadline());
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        tokio::time::advance(Duration::from_millis(4)).await;
+        pool.close();
+        assert_eq!(pool.snapshot().queued, 2);
+        assert!(matches!(waiting.await, Err(AdmissionError::Closed)));
+        assert_eq!(pool.snapshot().queued, 1);
+        drop(unpolled);
+        assert!(matches!(active.wait().await, Err(AdmissionError::Closed)));
+        drop(other_active);
+        assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Closed)));
+        assert_eq!(
+            pool.snapshot(),
+            AdmissionSnapshot {
+                queue_high_watermark: 2,
+                queue_waits: 2,
+                queue_wait_microseconds: 8_000,
+                queue_wait_max_microseconds: 4_000,
+                ..AdmissionSnapshot::default()
+            }
+        );
     }
 
     #[tokio::test(start_paused = true)]

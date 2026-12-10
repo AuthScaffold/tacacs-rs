@@ -5,8 +5,10 @@
 
 use crate::backend::{connect_service, Backend};
 
-use super::common::{announce_batch, finish_load_test, run_batch_load_test, run_requests};
-use super::super::types::{BatchFile, LoadTestConfig, RequestResult};
+use super::common::{
+    announce_batch, finish_empty_load_test, finish_load_test, run_batch_load_test, run_requests,
+};
+use super::super::types::{BatchFile, BatchResult, LoadTestConfig};
 
 /// Runs a batch file through the central agent over its IPC channel.
 ///
@@ -17,10 +19,19 @@ use super::super::types::{BatchFile, LoadTestConfig, RequestResult};
 pub(crate) async fn execute_batch_via_service(
     endpoint: &str,
     batch: &BatchFile,
-) -> anyhow::Result<Vec<RequestResult>> {
-    let backend = Backend::Service(connect_service(endpoint).await?);
-
+) -> anyhow::Result<BatchResult> {
     announce_batch(batch);
+
+    if batch
+        .metadata
+        .load_test
+        .as_ref()
+        .is_some_and(|config| batch.requests.is_empty() || config.repetitions == 0)
+    {
+        return finish_empty_load_test();
+    }
+
+    let backend = Backend::Service(connect_service(endpoint).await?);
 
     if let Some(load_config) = &batch.metadata.load_test {
         return run_service_load_test(&backend, batch, load_config).await;
@@ -32,7 +43,9 @@ pub(crate) async fn execute_batch_via_service(
         batch.metadata.parallel
     );
 
-    Ok(run_requests(&backend, &batch.requests, batch.metadata.parallel).await)
+    Ok(BatchResult::Requests(
+        run_requests(&backend, &batch.requests, batch.metadata.parallel).await,
+    ))
 }
 
 /// Runs a load test through the central agent.
@@ -40,7 +53,7 @@ async fn run_service_load_test(
     backend: &Backend,
     batch: &BatchFile,
     load_config: &LoadTestConfig,
-) -> anyhow::Result<Vec<RequestResult>> {
+) -> anyhow::Result<BatchResult> {
     log::info!(
         "Service load testing mode enabled: {} repetitions, max {} parallel",
         load_config.repetitions,

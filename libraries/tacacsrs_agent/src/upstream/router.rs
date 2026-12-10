@@ -33,6 +33,7 @@ pub(crate) struct RequestRouting<
 > {
     manager: Arc<UpstreamManager<Connector>>,
     lease: RoutingLease<Connector>,
+    service: PolicyService,
 }
 
 impl<Connector: EndpointConnector> Clone for OperationRouter<Connector> {
@@ -53,7 +54,13 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
         &self,
         body_length: usize,
     ) -> Result<tacacsrs_networking::admission::AdmissionReservation, AdmissionError> {
-        self.lease.reserve(body_length)
+        self.lease.reserve(body_length).inspect_err(|error| {
+            if matches!(error, AdmissionError::NoEligibleServer { .. }) {
+                self.manager
+                    .ingress
+                    .routing_exhausted(self.service, self.lease.operation());
+            }
+        })
     }
 
     pub(crate) async fn admit_reserved_at(
@@ -101,14 +108,29 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
     }
 
     pub(crate) async fn bind(&self) -> anyhow::Result<BoundServer<Connector>> {
-        self.manager.bind_request(&self.lease).await
+        self.manager
+            .bind_request(&self.lease)
+            .await
+            .inspect_err(|error| {
+                if error.is::<tacacsrs_networking::routed::RoutingExhausted>() {
+                    self.manager
+                        .ingress
+                        .routing_exhausted(self.service, self.lease.operation());
+                }
+            })
     }
 
     pub(crate) async fn admit(
         &self,
         body_length: usize,
     ) -> Result<AdmissionPermit, AdmissionError> {
-        self.lease.admit(body_length).await
+        self.lease.admit(body_length).await.inspect_err(|error| {
+            if matches!(error, AdmissionError::NoEligibleServer { .. }) {
+                self.manager
+                    .ingress
+                    .routing_exhausted(self.service, self.lease.operation());
+            }
+        })
     }
 
     pub(crate) async fn admit_at(
@@ -116,7 +138,16 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
         body_length: usize,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AdmissionPermit, AdmissionError> {
-        self.lease.admit_at(body_length, deadline).await
+        self.lease
+            .admit_at(body_length, deadline)
+            .await
+            .inspect_err(|error| {
+                if matches!(error, AdmissionError::NoEligibleServer { .. }) {
+                    self.manager
+                        .ingress
+                        .routing_exhausted(self.service, self.lease.operation());
+                }
+            })
     }
 }
 
@@ -133,7 +164,15 @@ impl<Connector: EndpointConnector> OperationRouter<Connector> {
         RequestRouting {
             manager: Arc::clone(&self.manager),
             lease: self.manager.capture_request(self.service, operation),
+            service: self.service,
         }
+    }
+
+    pub(crate) fn start_ingress(
+        &self,
+        operation: OperationKind,
+    ) -> crate::upstream::ingress::IngressRequest {
+        self.manager.ingress.start(self.service, operation)
     }
 
     pub(crate) fn max_packet_body_length(&self) -> std::num::NonZeroU32 {

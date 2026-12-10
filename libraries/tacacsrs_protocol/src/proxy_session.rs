@@ -253,6 +253,47 @@ pub fn classify_reply_packet(packet: &Packet) -> Option<ReplyClassification> {
     classify_validated_reply(packet, true).ok()
 }
 
+/// Interprets a framing-valid reply without decoding its opaque text fields.
+///
+/// Challenges return `None`. A successful authorization status does not mean
+/// that the caller has applied the returned attributes.
+///
+/// # Errors
+/// Returns an error for invalid reply framing, status, or an odd sequence number.
+pub fn terminal_reply_outcome(
+    packet: &Packet,
+) -> anyhow::Result<Option<crate::operations::OperationOutcome>> {
+    use crate::operations::OperationOutcome;
+    ensure!(packet.header().seq_no.is_multiple_of(2), "reply sequence must be even");
+    let outcome = match packet.header().tacacs_type {
+        TacacsType::TacPlusAccounting => match framing::accounting_reply(packet.body())? {
+            TacacsAccountingStatus::TacPlusAcctStatusSuccess => OperationOutcome::Success,
+            TacacsAccountingStatus::TacPlusAcctStatusError => OperationOutcome::ProtocolError,
+            TacacsAccountingStatus::TacPlusAcctStatusFollow => OperationOutcome::Unsupported,
+        },
+        TacacsType::TacPlusAuthorisation => match framing::authorization_reply(packet.body())? {
+            TacacsAuthorizationStatus::TacPlusPassAdd
+            | TacacsAuthorizationStatus::TacPlusPassRepl => OperationOutcome::Success,
+            TacacsAuthorizationStatus::TacPlusFail => OperationOutcome::PolicyDenial,
+            TacacsAuthorizationStatus::TacPlusError => OperationOutcome::ProtocolError,
+            TacacsAuthorizationStatus::TacPlusFollow => OperationOutcome::Unsupported,
+        },
+        TacacsType::TacPlusAuthentication => match framing::authentication_reply(packet.body())? {
+            TacacsAuthenticationStatus::TacPlusAuthenStatusPass => OperationOutcome::Success,
+            TacacsAuthenticationStatus::TacPlusAuthenStatusFail => OperationOutcome::PolicyDenial,
+            TacacsAuthenticationStatus::TacPlusAuthenStatusError => OperationOutcome::ProtocolError,
+            TacacsAuthenticationStatus::TacPlusAuthenStatusRestart
+            | TacacsAuthenticationStatus::TacPlusAuthenStatusFollow => {
+                OperationOutcome::Unsupported
+            }
+            TacacsAuthenticationStatus::TacPlusAuthenStatusGetdata
+            | TacacsAuthenticationStatus::TacPlusAuthenStatusGetuser
+            | TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass => return Ok(None),
+        },
+    };
+    Ok(Some(outcome))
+}
+
 fn classify_validated_reply(
     packet: &Packet,
     interactive_allowed: bool,
@@ -407,6 +448,44 @@ mod tests {
             body,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn terminal_outcomes_preserve_denials_referrals_and_opaque_text() {
+        use crate::operations::OperationOutcome;
+        for (kind, body, expected) in [
+            (
+                TacacsType::TacPlusAuthorisation,
+                vec![0x10, 0, 0, 1, 0, 0, 0xff],
+                Some(OperationOutcome::PolicyDenial),
+            ),
+            (
+                TacacsType::TacPlusAuthorisation,
+                vec![0x21, 0, 0, 1, 0, 0, 0xff],
+                Some(OperationOutcome::Unsupported),
+            ),
+            (
+                TacacsType::TacPlusAccounting,
+                vec![0, 1, 0, 0, 0x21, 0xff],
+                Some(OperationOutcome::Unsupported),
+            ),
+            (
+                TacacsType::TacPlusAuthentication,
+                vec![0x06, 0, 0, 1, 0, 0, 0xff],
+                Some(OperationOutcome::Unsupported),
+            ),
+            (TacacsType::TacPlusAuthentication, vec![0x05, 0, 0, 1, 0, 0, 0xff], None),
+        ] {
+            let reply = packet(kind, TacacsMinorVersion::TacacsPlusMinorVerDefault, 2, body);
+            assert_eq!(terminal_reply_outcome(&reply).unwrap(), expected);
+        }
+        let malformed = packet(
+            TacacsType::TacPlusAccounting,
+            TacacsMinorVersion::TacacsPlusMinorVerDefault,
+            2,
+            vec![0, 1, 0, 0, 1],
+        );
+        assert!(terminal_reply_outcome(&malformed).is_err());
     }
 
     #[test]

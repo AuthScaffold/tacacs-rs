@@ -61,6 +61,7 @@ pub(crate) fn render(json: &str, format: OutputFormat) -> anyhow::Result<String>
     }
     let mut output = String::new();
     writeln!(output, "Runtime generation: {}", scalar(&root["tacacsrs:runtime-generation"]))?;
+    ingress_text(&mut output, &root["tacacsrs:local-ingress"])?;
     for server in servers {
         let diagnostics = &server["tacacsrs:diagnostics"];
         writeln!(output, "\nServer: {}", scalar(&server["name"]))?;
@@ -211,6 +212,58 @@ pub(crate) fn render(json: &str, format: OutputFormat) -> anyhow::Result<String>
     Ok(output)
 }
 
+fn ingress_text(output: &mut String, ingress: &Value) -> std::fmt::Result {
+    if !ingress.is_object() {
+        return writeln!(output, "Local ingress: unavailable");
+    }
+    writeln!(output, "\nLocal ingress (manager lifetime, all servers):")?;
+    row(output, "Counters started", &ingress["discontinuity-time"])?;
+    if let Some(operations) = ingress["service-operation"].as_array() {
+        for operation in operations {
+            writeln!(
+                output,
+                "  Service operation {} / {}:",
+                scalar(&operation["service"]),
+                scalar(&operation["operation"])
+            )?;
+            for field in [
+                "requests",
+                "in-flight",
+                "successes",
+                "policy-denials",
+                "protocol-errors",
+                "unsupported-responses",
+                "execution-failures",
+                "cancelled",
+                "local-error-replies",
+                "downstream-write-failures",
+                "request-deadline-expiries",
+                "routing-exhaustions",
+            ] {
+                row(output, &format!("  {field}"), &operation[field])?;
+            }
+        }
+    }
+    if let Some(pools) = ingress["admission"].as_array() {
+        for pool in pools {
+            writeln!(output, "  Admission {}:", scalar(&pool["operation"]))?;
+            for field in [
+                "active",
+                "queued",
+                "queue-high-watermark",
+                "queue-full-rejections",
+                "wait-expiries",
+                "queue-waits",
+                "queue-wait-microseconds",
+                "queue-wait-max-microseconds",
+            ] {
+                row(output, &format!("  {field}"), &pool[field])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn policy_text(output: &mut String, policy: &Value) -> std::fmt::Result {
     if !policy.is_object() {
         return writeln!(output, "  Connection policy: unavailable");
@@ -268,6 +321,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ingress_totals_are_visible_without_servers_and_preserved_in_json() {
+        let value = serde_json::json!({"ietf-system-tacacs-plus:tacacs-plus":{
+            "tacacsrs:runtime-generation":"0", "server":[],
+            "tacacsrs:local-ingress":{
+                "discontinuity-time":"2026-12-10T00:00:00Z",
+                "service-operation":[{
+                    "service":"tacacs-proxy", "operation":"authentication",
+                    "requests":"18446744073709551615", "in-flight":"2",
+                    "successes":"3", "policy-denials":"4", "protocol-errors":"5",
+                    "unsupported-responses":"6", "execution-failures":"7", "cancelled":"8",
+                    "local-error-replies":"9", "downstream-write-failures":"10",
+                    "request-deadline-expiries":"11", "routing-exhaustions":"12"
+                }],
+                "admission":[{
+                    "operation":"authentication", "active":"1", "queued":"2",
+                    "queue-high-watermark":"3", "queue-full-rejections":"4", "wait-expiries":"5",
+                    "queue-waits":"6", "queue-wait-microseconds":"7", "queue-wait-max-microseconds":"8"
+                }]
+            }
+        }});
+        let json = value.to_string();
+        let text = render(&json, OutputFormat::Text).unwrap();
+        assert!(text.contains("Local ingress (manager lifetime, all servers):"));
+        assert!(text.contains("Counters started: 2026-12-10T00:00:00Z"));
+        assert!(text.contains("Service operation tacacs-proxy / authentication:"));
+        assert!(text.contains("requests: 18446744073709551615"));
+        assert!(text.contains("local-error-replies: 9"));
+        assert!(text.contains("routing-exhaustions: 12"));
+        assert!(text.contains("Admission authentication:"));
+        assert!(text.contains("queue-wait-max-microseconds: 8"));
+        assert!(text.contains("No configured servers."));
+        assert_eq!(
+            serde_json::from_str::<Value>(&render(&json, OutputFormat::Json).unwrap()).unwrap(),
+            value
+        );
+    }
+
+    #[test]
     fn operational_situation_is_visible_in_text_and_preserved_in_json() {
         let value = serde_json::json!({"ietf-system-tacacs-plus:tacacs-plus":{
             "tacacsrs:runtime-generation":"12",
@@ -306,6 +397,7 @@ mod tests {
         assert!(text.contains("18446744073709551615"));
         assert!(text.contains("Connection state: unknown"));
         assert!(text.contains("Connection policy: unavailable"));
+        assert!(text.contains("Local ingress: unavailable"));
         assert!(!text.contains('\u{1b}'));
         assert_eq!(
             serde_json::from_str::<Value>(&render(json, OutputFormat::Json).unwrap()).unwrap(),

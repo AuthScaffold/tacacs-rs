@@ -41,6 +41,7 @@ struct ScriptedConnection {
     authentication_status: TacacsAuthenticationStatus,
     accounting_status: TacacsAccountingStatus,
     authorization_args: Vec<String>,
+    authorization_status: TacacsAuthorizationStatus,
     accounting_barrier: Option<(Arc<Notify>, Arc<Notify>)>,
     accounting_delay: Duration,
     accounting_started: Notify,
@@ -91,6 +92,7 @@ impl ScriptedConnection {
             authentication_status: TacacsAuthenticationStatus::TacPlusAuthenStatusPass,
             accounting_status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
             authorization_args: Vec::new(),
+            authorization_status: TacacsAuthorizationStatus::TacPlusPassAdd,
             accounting_barrier: None,
             accounting_delay: Duration::ZERO,
             accounting_started: Notify::new(),
@@ -237,7 +239,7 @@ impl crate::upstream::UpstreamAttempt for ScriptedConnection {
             )));
         }
         Ok(AuthorizationReply {
-            status: TacacsAuthorizationStatus::TacPlusPassAdd,
+            status: self.authorization_status,
             server_msg: String::new(),
             args: self.authorization_args.clone(),
             data: String::new(),
@@ -404,6 +406,66 @@ fn accounting() -> AccountingOperation {
         command: "show".to_owned(),
         command_arguments: vec!["users".to_owned()],
     }
+}
+
+#[tokio::test]
+async fn ingress_records_semantic_outcomes_and_local_routing_exhaustion() {
+    let primary = Arc::new(ScriptedConnection {
+        accounting_status: TacacsAccountingStatus::TacPlusAcctStatusError,
+        authentication_status: TacacsAuthenticationStatus::TacPlusAuthenStatusFail,
+        authorization_status: TacacsAuthorizationStatus::TacPlusFail,
+        ..ScriptedConnection::successful("primary:49")
+    });
+    let connections = OperationKind::ALL
+        .into_iter()
+        .map(|operation| (("primary:49".to_owned(), operation), Arc::clone(&primary)))
+        .collect();
+    let manager = Arc::new(
+        UpstreamManager::new_shared_with_proxy_downstream_obfuscation(
+            vec![server("primary")],
+            PreparedProxyPolicy::unobfuscated(),
+            policy(FailoverStrategy::DeferredFailover),
+            Arc::new(OperationConnector::new(connections)),
+            RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+            tacacsrs_config::prepare::PrepareOptions::default(),
+        )
+        .unwrap(),
+    );
+    let bridge = UpstreamBridge::new(Arc::clone(&manager));
+    bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap();
+    bridge
+        .execute_pap_authentication_request(authentication())
+        .await
+        .unwrap();
+    bridge
+        .execute_authorization_request(crate::test_support::build_authorization_request())
+        .await
+        .unwrap();
+    let ingress = manager.statistics().local_ingress.unwrap();
+    assert_eq!(ingress.service_operations[0].policy_denials, 1);
+    assert_eq!(ingress.service_operations[1].policy_denials, 1);
+    assert_eq!(ingress.service_operations[2].protocol_errors, 1);
+    assert!(ingress
+        .service_operations
+        .iter()
+        .all(|row| row.successes == 0 && row.execution_failures == 0 && row.in_flight == 0));
+    let before = ingress.discontinuity_time;
+    manager.reload_shared_servers(Vec::new()).await.unwrap();
+    let error = bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap_err();
+    assert_eq!(error.facts.phase(), tacacsrs_protocol::failure::FailurePhase::Admission);
+    let ingress = manager.statistics().local_ingress.unwrap();
+    assert_eq!(ingress.discontinuity_time, before);
+    assert_eq!(ingress.service_operations[2].requests, 2);
+    assert_eq!(ingress.service_operations[2].execution_failures, 1);
+    assert_eq!(ingress.service_operations[2].routing_exhaustions, 1);
+    assert_eq!(ingress.service_operations[2].local_error_replies, 0);
+    assert_eq!(ingress.service_operations[2].in_flight, 0);
 }
 
 #[tokio::test]
@@ -576,6 +638,9 @@ async fn preparation_cannot_renew_the_captured_deadline() {
         fn is_server_error(_: &AccountingReply) -> bool {
             false
         }
+        fn outcome(_: &AccountingReply) -> tacacsrs_protocol::operations::OperationOutcome {
+            tacacsrs_protocol::operations::OperationOutcome::Success
+        }
         fn prepare(count: &Self::Request) -> Result<AccountingExchange, UpstreamRequestError> {
             count.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(25));
@@ -652,7 +717,7 @@ async fn overload_is_retriable_without_upstream_io_and_cancellation_releases_cap
             .unwrap(),
         );
         let bridge = UpstreamBridge::new(Arc::clone(&manager));
-        let proxy = OperationRouter::new(manager, PolicyService::TacacsProxy)
+        let proxy = OperationRouter::new(Arc::clone(&manager), PolicyService::TacacsProxy)
             .capture_request(OperationKind::Accounting);
         {
             let active = bridge.execute_accounting_request(accounting());
@@ -677,6 +742,10 @@ async fn overload_is_retriable_without_upstream_io_and_cancellation_releases_cap
                 tacacsrs_protocol::failure::RetryAdvice::AfterRecovery
             );
             assert!(error.message.contains("admission queue is full"));
+            let ingress = manager.statistics().local_ingress.unwrap();
+            assert_eq!(ingress.admission[2].queue_full_rejections, 1);
+            assert_eq!(ingress.admission[2].queued, 1);
+            assert_eq!(ingress.service_operations[2].execution_failures, 1);
             assert_eq!(
                 connector
                     .attempts("primary:49", OperationKind::Accounting)
@@ -685,6 +754,11 @@ async fn overload_is_retriable_without_upstream_io_and_cancellation_releases_cap
             );
         }
         release.notify_one();
+        let ingress = manager.statistics().local_ingress.unwrap();
+        assert_eq!(ingress.service_operations[2].cancelled, 1);
+        assert_eq!(ingress.service_operations[2].in_flight, 0);
+        assert_eq!(ingress.admission[2].active, 0);
+        assert_eq!(ingress.admission[2].queued, 0);
         let _released_capacity = proxy.admit(1).await.unwrap();
         assert_eq!(
             connector
@@ -750,6 +824,10 @@ async fn request_retry_keeps_original_servers_and_policy_across_reload() {
             crate::runtime::UpstreamAvailability::Unknown,
             "an old request must not report availability for the replacement generation"
         );
+        let ingress = manager.statistics().local_ingress.unwrap();
+        assert_eq!(ingress.service_operations[2].requests, 1);
+        assert_eq!(ingress.service_operations[2].successes, 1);
+        assert_eq!(ingress.service_operations[2].protocol_errors, 0);
         let next = UpstreamBridge::new(manager)
             .execute_accounting_request(accounting())
             .await
@@ -902,7 +980,7 @@ async fn expired_upstream_attempt_routes_the_next_request_to_backup() {
         )
         .unwrap(),
     );
-    let bridge = UpstreamBridge::new(manager);
+    let bridge = UpstreamBridge::new(Arc::clone(&manager));
     let error = bridge
         .execute_accounting_request(accounting())
         .await
@@ -910,6 +988,11 @@ async fn expired_upstream_attempt_routes_the_next_request_to_backup() {
     assert_eq!(error.facts.retry_advice(), tacacsrs_protocol::failure::RetryAdvice::Never);
     assert_eq!(error.facts.category(), tacacsrs_protocol::failure::FailureCategory::Deadline);
     assert_eq!(error.facts.phase(), tacacsrs_protocol::failure::FailurePhase::Upstream);
+    let ingress = manager.statistics().local_ingress.unwrap();
+    assert_eq!(ingress.service_operations[2].execution_failures, 1);
+    assert_eq!(ingress.service_operations[2].request_deadline_expiries, 1);
+    assert_eq!(ingress.service_operations[2].in_flight, 0);
+    assert_eq!(ingress.admission[2].active, 0);
     assert_eq!(
         connector
             .attempts("backup:49", OperationKind::Accounting)

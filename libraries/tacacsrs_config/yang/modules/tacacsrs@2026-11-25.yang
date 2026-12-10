@@ -326,6 +326,63 @@ module tacacsrs {
     }
   }
 
+  augment "/sys:system/sys-tcs-plus:tacacs-plus" {
+    description "Local ingress and admission observations independent of server counter epochs.";
+    container local-ingress {
+      config false;
+      presence "A local ingress manager supplied its lifetime observations.";
+      description
+        "Bounded read-only manager/process-instance totals. Runtime reloads and
+         endpoint replacement do not reset these observations. Samples are
+         independent, not a global atomic transaction, and cause no upstream I/O.";
+      leaf discontinuity-time { type yang:date-and-time; description "Start of this ingress manager's counter lifetime."; }
+      list service-operation {
+        key "service operation";
+        max-elements 6;
+        description
+          "Six fixed local service and operation combinations. Requests count
+           once at domain client API entry or the proxy's initial framed packet
+           with a valid type, before admission. Interactive turns, retries, and
+           internal watchdog probes do not create additional ingress requests.
+           Client API conversion rejection before domain entry and early proxy
+           framing or connection-policy failures that cannot establish an
+           operation/session are excluded.
+           Success, policy denial, protocol error, unsupported response,
+           execution failure, and cancellation are exclusive terminal outcomes.
+           Client API completion means a domain response returned, not IPC delivery.
+           Proxy completion requires a complete terminal downstream write.";
+        leaf service { type enumeration { enum client-api; enum tacacs-proxy; } }
+        leaf operation { type enumeration { enum authentication; enum authorization; enum accounting; } }
+        leaf requests { type yang:counter64; description "Logical local requests entering before admission."; }
+        leaf in-flight { type uint64; description "Requests without a terminal outcome; cancellation releases this gauge."; }
+        leaf successes { type yang:counter64; description "Authentication PASS, authorization PASS ADD or PASS REPL, or accounting SUCCESS."; }
+        leaf policy-denials { type yang:counter64; description "Terminal FAIL replies."; }
+        leaf protocol-errors { type yang:counter64; description "Terminal upstream ERROR replies, not locally synthesized replies."; }
+        leaf unsupported-responses { type yang:counter64; description "Unsupported FOLLOW or RESTART terminal replies."; }
+        leaf execution-failures { type yang:counter64; description "Local execution failures, including failed downstream writes."; }
+        leaf cancelled { type yang:counter64; description "Cancelled or abandoned requests without another terminal outcome."; }
+        leaf local-error-replies { type yang:counter64; description "Locally synthesized proxy ERROR replies completely written downstream. Also execution failures, never upstream errors-received."; }
+        leaf downstream-write-failures { type yang:counter64; description "Failed downstream writes; also execution failures."; }
+        leaf request-deadline-expiries { type yang:counter64; description "Expiries of the overall captured request deadline. Earlier per-server timeouts and admission wait expiries do not count unless that overall deadline is reached. May overlap terminal outcomes."; }
+        leaf routing-exhaustions { type yang:counter64; description "Typed networking route-exhausted or no-eligible-server boundary events, not individual connection failures. May overlap terminal outcomes."; }
+      }
+      list admission {
+        key operation;
+        max-elements 3;
+        description "Shared operation pools whose observations survive policy updates.";
+        leaf operation { type enumeration { enum authentication; enum authorization; enum accounting; } }
+        leaf active { type uint64; description "Reserved concurrency slots, including rate waits but excluding authentication prompt idle time."; }
+        leaf queued { type uint64; description "FIFO concurrency waiters only, not rate waiters."; }
+        leaf queue-high-watermark { type uint64; description "Largest observed FIFO concurrency queue length."; }
+        leaf queue-full-rejections { type yang:counter64; description "Rejections because the concurrency queue was full."; }
+        leaf wait-expiries { type yang:counter64; description "Admission capacity/deadline expiry results, including early rate rejection when a token cannot be acquired within the remaining budget. Also admission reservations or rate waits cancelled after the effective deadline, recorded during scoped cleanup. A counted rate rejection need not wait until the wall-clock deadline."; }
+        leaf queue-waits { type yang:counter64; description "Completed FIFO waiter lifetimes, including expiry and cancellation."; }
+        leaf queue-wait-microseconds { type yang:counter64; units "microseconds"; description "Sum of completed FIFO wait durations, each floored to microseconds."; }
+        leaf queue-wait-max-microseconds { type uint64; units "microseconds"; description "Longest completed FIFO wait duration, floored to microseconds."; }
+      }
+    }
+  }
+
   typedef distribution-point-pattern {
     type string {
       length "1..2048";

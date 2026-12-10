@@ -26,7 +26,27 @@ impl tacacsrs_ipc::proto::diagnostics_server::Diagnostics for DiagnosticFixture 
             return Err(tonic::Status::not_found("Unknown server"));
         }
         Ok(tonic::Response::new(tacacsrs_ipc::proto::StatisticsReply {
-            yang_json: r#"{"ietf-system-tacacs-plus:tacacs-plus":{"tacacsrs:runtime-generation":"2","server":[{"name":"primary","tacacsrs:counter-epoch":"4","statistics":{"connection-opens":"10","messages-sent":"29"},"tacacsrs:diagnostics":{"address":"192.0.2.1","port":49,"state":"connected","connection":[{"connection-id":"1","tls-version":"TLSv1.3","tls-cipher":"TLS_AES_256_GCM_SHA384"}]}}]}}"#.to_owned(),
+            yang_json: serde_json::json!({"ietf-system-tacacs-plus:tacacs-plus":{
+                "tacacsrs:runtime-generation":"2",
+                "tacacsrs:local-ingress":{
+                    "service-operation":[{
+                        "service":"client-api", "operation":"accounting", "requests":"123"
+                    }],
+                    "admission":[]
+                },
+                "server":[{
+                    "name":"primary","tacacsrs:counter-epoch":"4",
+                    "statistics":{"connection-opens":"10","messages-sent":"29"},
+                    "tacacsrs:diagnostics":{
+                        "address":"192.0.2.1","port":49,"state":"connected",
+                        "connection":[{
+                            "connection-id":"1","tls-version":"TLSv1.3",
+                            "tls-cipher":"TLS_AES_256_GCM_SHA384"
+                        }]
+                    }
+                }]
+            }})
+            .to_string(),
         }))
     }
 }
@@ -71,12 +91,21 @@ async fn statistics_command_reads_text_and_json_without_changing_health_probes()
         if format == "json" {
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&stdout).unwrap()
+                    ["ietf-system-tacacs-plus:tacacs-plus"]["tacacsrs:local-ingress"]
+                    ["service-operation"][0]["requests"],
+                "123"
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&stdout).unwrap()
                     ["ietf-system-tacacs-plus:tacacs-plus"]["server"][0]["statistics"]
                     ["connection-opens"],
                 "10"
             );
         } else {
             assert!(stdout.contains("Server: primary"));
+            assert!(stdout.contains("Local ingress (manager lifetime, all servers):"));
+            assert!(stdout.contains("Service operation client-api / accounting:"));
+            assert!(stdout.contains("requests: 123"));
         }
     }
     assert_eq!(

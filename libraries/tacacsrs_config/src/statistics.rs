@@ -1,8 +1,10 @@
 //! Operational YANG snapshots and their RFC 7951 serialization.
 
 mod diagnostics;
+mod ingress;
 mod routing;
 pub use diagnostics::{ConnectionStatistics, OperationCounters, ServerDiagnostics};
+pub use ingress::{AdmissionStatistics, IngressOperationStatistics, LocalIngressStatistics};
 pub use routing::{ConnectionPolicyDiagnostics, RoutingStatus};
 
 /// Runtime statistics counters for a TACACS+ server.
@@ -89,7 +91,7 @@ pub struct ServerOperationalStatistics {
     pub diagnostics: Option<ServerDiagnostics>,
 }
 
-/// Operational server counters captured from one runtime generation.
+/// Generation-scoped server counters and independent local ingress totals.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct OperationalStatistics {
     /// Routing generation captured before reading its counter owners.
@@ -98,6 +100,9 @@ pub struct OperationalStatistics {
     /// Servers present in that generation, in configured order.
     #[serde(rename = "server")]
     pub servers: Vec<ServerOperationalStatistics>,
+    /// Process-lifetime local outcomes and admission, independent of runtime reloads.
+    #[serde(rename = "tacacsrs:local-ingress", skip_serializing_if = "Option::is_none")]
+    pub local_ingress: Option<LocalIngressStatistics>,
 }
 
 impl OperationalStatistics {
@@ -177,6 +182,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_ingress_uses_root_augmentation_and_decimal_strings() {
+        let mut snapshot = OperationalStatistics {
+            runtime_generation: 0,
+            servers: vec![],
+            local_ingress: Some(LocalIngressStatistics {
+                discontinuity_time: Some(std::time::SystemTime::UNIX_EPOCH),
+                service_operations: vec![IngressOperationStatistics {
+                    service: "client-api".to_owned(),
+                    operation: "accounting".to_owned(),
+                    requests: u64::MAX,
+                    in_flight: 2,
+                    ..Default::default()
+                }],
+                admission: vec![AdmissionStatistics {
+                    operation: "accounting".to_owned(),
+                    active: u64::MAX,
+                    queue_wait_microseconds: u64::MAX,
+                    ..Default::default()
+                }],
+            }),
+        };
+        let json = snapshot.to_yang_json().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let root = &parsed["ietf-system-tacacs-plus:tacacs-plus"];
+        let ingress = &root["tacacsrs:local-ingress"];
+        assert_eq!(ingress["discontinuity-time"], "1970-01-01T00:00:00Z");
+        let operation = &ingress["service-operation"][0];
+        assert_eq!(operation["service"], "client-api");
+        assert_eq!(operation["requests"], u64::MAX.to_string());
+        assert_eq!(operation["in-flight"], "2");
+        for (field, value) in operation.as_object().unwrap() {
+            if field != "service" && field != "operation" {
+                assert!(value.as_str().unwrap().parse::<u64>().is_ok(), "{field}");
+            }
+        }
+        let admission = &ingress["admission"][0];
+        assert_eq!(admission["active"], u64::MAX.to_string());
+        assert_eq!(admission["queue-wait-microseconds"], u64::MAX.to_string());
+        for (field, value) in admission.as_object().unwrap() {
+            if field != "operation" {
+                assert!(value.as_str().unwrap().parse::<u64>().is_ok(), "{field}");
+            }
+        }
+        assert!(crate::parse_yang_json(&json).is_err());
+        assert_eq!(snapshot.to_yang_json_bounded(json.len()).unwrap(), json);
+        assert!(snapshot.to_yang_json_bounded(json.len() - 1).is_err());
+        snapshot.local_ingress = None;
+        let omitted: serde_json::Value =
+            serde_json::from_str(&snapshot.to_yang_json().unwrap()).unwrap();
+        assert!(omitted["ietf-system-tacacs-plus:tacacs-plus"]
+            .get("tacacsrs:local-ingress")
+            .is_none());
+    }
+
+    #[test]
     fn operational_json_uses_counter64_strings_and_excludes_disabled_features() {
         let statistics = ServerStatistics {
             discontinuity_time: Some(std::time::SystemTime::UNIX_EPOCH),
@@ -185,6 +245,7 @@ mod tests {
         };
         let snapshot = OperationalStatistics {
             runtime_generation: 4,
+            local_ingress: None,
             servers: vec![ServerOperationalStatistics {
                 name: "primary".to_owned(),
                 counter_epoch: 9,

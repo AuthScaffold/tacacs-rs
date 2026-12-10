@@ -1,6 +1,7 @@
 //! Shared operation concurrency and admission failure types.
 
 use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tacacsrs_networking::admission::{
     AdmissionError as PoolError, AdmissionPool, AdmissionReservation, RateLimiter,
@@ -19,6 +20,33 @@ pub(crate) struct AdmissionRegistry {
     operations: [AdmissionPool; 3],
     operation_rates: [RateLimiter; 3],
     upstream_rate: RateLimiter,
+    rate_wait_expiries: [AtomicU64; 3],
+}
+
+struct RateWaitObservation<'a> {
+    counter: &'a AtomicU64,
+    deadline: RequestDeadline,
+    armed: bool,
+}
+
+impl RateWaitObservation<'_> {
+    fn expire(&mut self) {
+        self.armed = false;
+        #[allow(deprecated, reason = "AtomicU64::try_update is newer than the Rust 1.91 MSRV.")]
+        let _previous = self
+            .counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                Some(value.saturating_add(1))
+            });
+    }
+}
+
+impl Drop for RateWaitObservation<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.deadline.check().is_err() {
+            self.expire();
+        }
+    }
 }
 
 fn map_wait_error(error: PoolError, wait_timeout: Duration) -> AdmissionError {
@@ -54,7 +82,30 @@ impl AdmissionRegistry {
             operations,
             operation_rates,
             upstream_rate,
+            rate_wait_expiries: std::array::from_fn(|_| AtomicU64::new(0)),
         }
+    }
+
+    pub(crate) fn statistics(&self) -> Vec<tacacsrs_config::AdmissionStatistics> {
+        OperationKind::ALL
+            .into_iter()
+            .map(|operation| {
+                let snapshot = self.operations[operation.index()].snapshot();
+                tacacsrs_config::AdmissionStatistics {
+                    operation: operation.name().into(),
+                    active: snapshot.active,
+                    queued: snapshot.queued,
+                    queue_high_watermark: snapshot.queue_high_watermark,
+                    queue_full_rejections: snapshot.queue_full_rejections,
+                    wait_expiries: snapshot.wait_expiries.saturating_add(
+                        self.rate_wait_expiries[operation.index()].load(Ordering::Relaxed),
+                    ),
+                    queue_waits: snapshot.queue_waits,
+                    queue_wait_microseconds: snapshot.queue_wait_microseconds,
+                    queue_wait_max_microseconds: snapshot.queue_wait_max_microseconds,
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn update(&self, policy: &RuntimePolicy) {
@@ -102,15 +153,28 @@ impl AdmissionRegistry {
             .wait_until(wait_deadline)
             .await
             .map_err(|error| map_wait_error(error, wait_timeout))?;
-        self.operation_rates[operation.index()]
-            .acquire(wait_deadline)
-            .await
-            .map_err(|error| map_wait_error(error, wait_timeout))?;
-        self.upstream_rate
-            .acquire(wait_deadline)
-            .await
-            .map_err(|error| map_wait_error(error, wait_timeout))?;
-        Ok(permit)
+        let mut observation = RateWaitObservation {
+            counter: &self.rate_wait_expiries[operation.index()],
+            deadline: wait_deadline,
+            armed: true,
+        };
+        let result = async {
+            self.operation_rates[operation.index()]
+                .acquire(wait_deadline)
+                .await
+                .map_err(|error| map_wait_error(error, wait_timeout))?;
+            self.upstream_rate
+                .acquire(wait_deadline)
+                .await
+                .map_err(|error| map_wait_error(error, wait_timeout))
+        }
+        .await;
+        if matches!(result, Err(AdmissionError::CapacityTimeout { .. })) {
+            observation.expire();
+        } else {
+            observation.armed = false;
+        }
+        result.map(|()| permit)
     }
 
     pub(crate) fn reserve(
@@ -120,13 +184,7 @@ impl AdmissionRegistry {
     ) -> Result<AdmissionReservation, AdmissionError> {
         self.operations[operation.index()]
             .reserve(deadline)
-            .map_err(|error| match error {
-                PoolError::Full => AdmissionError::Full,
-                PoolError::Closed => AdmissionError::Closed,
-                PoolError::Expired => AdmissionError::CapacityTimeout {
-                    wait_timeout: Duration::ZERO,
-                },
-            })
+            .map_err(|error| map_wait_error(error, Duration::ZERO))
     }
 }
 
@@ -252,7 +310,63 @@ mod tests {
             waiting.await.expect("waiting request joins"),
             Err(AdmissionError::CapacityTimeout { .. })
         ));
+        let snapshot = &registry.statistics()[0];
+        assert_eq!(snapshot.active, 1);
+        assert_eq!(snapshot.queued, 0);
+        assert_eq!(snapshot.wait_expiries, 1);
+        assert_eq!(snapshot.queue_waits, 1);
+        assert_eq!(snapshot.queue_wait_microseconds, 5_000_000);
         drop(active);
+        assert_eq!(registry.statistics()[0].active, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_wait_expiry_is_counted_and_releases_the_admitted_slot() {
+        let limits = RequestLimits::new(1024, 1)
+            .unwrap()
+            .with_max_packets_per_second(1)
+            .unwrap();
+        let policy = RuntimePolicy::new(
+            FailoverStrategy::default(),
+            FailoverStrategy::default(),
+            OperationPolicies::new(limits, limits, limits),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let registry = AdmissionRegistry::new(&policy);
+        drop(
+            registry
+                .acquire(OperationKind::Accounting, Duration::from_secs(1))
+                .await
+                .unwrap(),
+        );
+        assert!(matches!(
+            registry
+                .acquire(OperationKind::Accounting, Duration::from_millis(100))
+                .await,
+            Err(AdmissionError::CapacityTimeout { .. }),
+        ));
+        let snapshot = &registry.statistics()[2];
+        assert_eq!(snapshot.wait_expiries, 1);
+        assert_eq!(snapshot.active, 0);
+        assert_eq!(snapshot.queued, 0);
+        assert_eq!(snapshot.queue_waits, 0, "rate waits are not FIFO slot waits");
+        {
+            let waiting = registry.acquire(OperationKind::Accounting, Duration::from_secs(2));
+            tokio::pin!(waiting);
+            std::future::poll_fn(|context| {
+                assert!(std::future::Future::poll(waiting.as_mut(), context).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            tokio::time::advance(Duration::from_secs(2)).await;
+        }
+        let snapshot = &registry.statistics()[2];
+        assert_eq!(
+            snapshot.wait_expiries, 2,
+            "expiry still counts when an outer deadline drops the rate wait"
+        );
+        assert_eq!(snapshot.active, 0);
     }
 
     #[tokio::test(start_paused = true)]

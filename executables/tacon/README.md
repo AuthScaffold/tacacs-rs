@@ -285,8 +285,15 @@ Authorization requests require `authentication_context`. Valid values are
 `ascii`, `pap`, and `unauthenticated`. They can include `privilege_level`,
 `cmd`, and `cmd_args`.
 
-Batch files parse the `authentication` type, but both executors reject it.
-Use the interactive `authentication` command instead.
+Batch files parse the `authentication` type, but both executors reject it. Use the `authentication` command with a prompt or `--password-stdin` instead.
+
+### Batch outcomes
+
+Regular batches count an accounting request as successful only when the server returns `SUCCESS`. Authorization `PASS_ADD` and `PASS_REPL` count as successful authorization responses; `FAIL` counts as a policy denial. Accounting and authorization `ERROR` replies count as execution errors, as do invalid requests, transport failures, and malformed replies. Deprecated `FOLLOW` referrals are unsupported execution errors: `tacon` does not follow them. Direct connections and agent IPC use the same classification.
+
+The regular batch summary reports successes and failures, with failures split into denials and execution errors. A regular batch runs every request and exits with code 1 if any request is denied or has an execution error. Batch authentication remains unsupported and counts as an execution error.
+
+Load tests use the same request classification and exit with code 1 on any denial or execution error. After the first failure, pending requests do not start; requests already in flight finish, and all their outcomes count. The load summary reports the planned request count, successful requests, and failed requests split into denials and execution errors. The failed-request count includes every completed failure, even when several requests fail in flight. Only the first failure message is retained; the load test does not keep individual result history. Requests that never started do not count as successes or failures. A load test with no planned requests succeeds without contacting the backend. Load tests print only their load summary, not an additional empty regular batch summary.
 
 See the [examples](examples/) directory for sample batch files.
 
@@ -294,8 +301,8 @@ See the [examples](examples/) directory for sample batch files.
 
 | Code | Description |
 | ---- | ----------- |
-| 0    | Command completed, including a terminal TACACS+ rejection status |
-| 1    | Runtime, configuration, connection, or request execution error |
+| 0    | Single command completed (including a terminal TACACS+ rejection status), or batch completed with no denials or errors |
+| 1    | Runtime, configuration, connection, or request execution error; also any batch denial |
 | 2    | Command-line usage or argument parsing error |
 
 ## Related

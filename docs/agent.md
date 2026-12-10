@@ -217,6 +217,10 @@ The check applies only to CA-authenticated certificate TLS servers. Exact pinned
 
 `tacacsrs-agent-health statistics` reports these per-server counters next to `tls-revoked-certificates`:
 
+#### Upstream server counters
+
+The following counters describe per-server upstream activity, not logical ingress requests:
+
 | Counter | Recorded event |
 | --- | --- |
 | `revocation-evidence-waits` | A TLS handshake paused while the verifier obtained CRL evidence |
@@ -254,7 +258,7 @@ The check applies only to CA-authenticated certificate TLS servers. Exact pinned
 }
 ```
 
-The example omits other zero-valued counters and diagnostics. The actual report includes every supported counter, configured server names and addresses, and operational diagnostics. All 64-bit counters, identities, and millisecond durations are JSON strings. RPK counters are omitted because raw-public-key authentication is disabled. Credential references, secret material, command data, and packet payloads are excluded. This operational report cannot be loaded as desired configuration.
+The example omits other zero-valued counters and diagnostics. The actual report includes every supported counter, configured server names and addresses, and operational diagnostics. All 64-bit counters, identities, gauges, and duration values are JSON strings. RPK counters are omitted because raw-public-key authentication is disabled. Credential references, secret material, command data, and packet payloads are excluded. This operational report cannot be loaded as desired configuration.
 
 Counters belong to prepared endpoint identities. Unchanged endpoints retain their epoch across configuration and policy reloads. Replacements receive a new epoch and discontinuity time. Removed endpoints leave the current report. Late events from an old endpoint update only its old counter owner, never the replacement. The report captures one runtime routing generation. Counters come from native counter snapshots; connection-policy observations identify their own sample time and client generation. The report is not one global atomic transaction.
 
@@ -270,6 +274,20 @@ The `connection-policy` section under each server's `tacacsrs:diagnostics` expla
 Countdowns use a monotonic clock and round up to milliseconds; zero means eligible or due. They do not schedule work. Missing values are omitted rather than synthesized as zero. `observed-at` is the wall-clock observation time. `cache-state` describes a cached client owner, which can exist before any physical connection, and the binding count includes draining generations. Actual TCP/TLS state remains in the transport gauges and connection rows.
 
 Statistics queries do not connect upstream, claim recovery admission, renew backoff, postpone eviction, or change health probes. An endpoint in reconnect backoff does not independently withdraw readiness; the configured watchdog and existing readiness rules still apply. The [health-client guide](../executables/tacacsrs_agent_health/README.md#understanding-connection-and-recovery-policy) describes the fields and missing-value behavior.
+
+#### Local ingress and admission
+
+The root `tacacsrs:local-ingress` container reports logical local requests and shared admission pools separately from per-server attempts. Its `discontinuity-time` identifies the ingress manager/process instance. Runtime reloads, endpoint replacement, and server counter epochs do not reset these totals; admission observations also survive policy updates for the pool lifetime. The `--server` filter selects only server rows, not ingress totals. Text output includes ingress even when no servers are configured. Older agents can omit the container; the health client then shows `Local ingress: unavailable` rather than invented zero measurements.
+
+The `service-operation` list contains six fixed rows: `client-api` and `tacacs-proxy`, each with `authentication`, `authorization`, and `accounting`. A Client API request counts once on entry to the domain operation, before admission; conversion rejection before domain entry is excluded. An internal watchdog probe is not a Client API ingress request. A proxy request counts at the initial framed packet with a valid operation type, before admission; interactive turns and upstream retries do not add requests. The `in-flight` gauge covers the logical request until a terminal outcome, including admission waits, and request-lifetime guards release it on completion, cancellation, or abandonment.
+
+Each completed request has one exclusive outcome: `successes` for authentication `PASS`, authorization `PASS ADD`/`PASS REPL`, or accounting `SUCCESS`; `policy-denials` for `FAIL`; `protocol-errors` for an upstream `ERROR`; `unsupported-responses` for `FOLLOW` or `RESTART`; `execution-failures` for a local execution failure; or `cancelled` for cancellation or abandonment. Client API completion means that the domain response returned, not that IPC delivered it. A proxy response becomes a terminal outcome only after the terminal writer completes the downstream write. A failed downstream write records `execution-failures` and `downstream-write-failures`, not the outcome of the unwritten upstream response. A completely written, locally synthesized `ERROR` records `execution-failures` and `local-error-replies`; it never increments the upstream `errors-received` counter. Cancellation or abandonment without another terminal outcome records `cancelled`.
+
+The `request-deadline-expiries` counter records expiry of the overall captured request deadline. An earlier upstream per-server timeout or admission wait expiry does not increment this counter unless the overall request deadline has also been reached. The `routing-exhaustions` counter records typed networking route-exhausted or no-eligible-server boundary events, not every connection failure. Both boundary-event counters can overlap terminal outcome counters. Do not sum these events or `local-error-replies`/`downstream-write-failures` as additional request outcomes. Per-server connection attempts, successes, and failures remain the source for upstream establishment activity; ingress does not duplicate each reconnect cycle. Current routing eligibility and backoff remain separate observations, not lifetime failure totals.
+
+The `admission` list has one pool per operation. `active` includes reserved concurrency slots and rate-limit waits, but excludes authentication prompt idle time. `queued` includes only FIFO concurrency waiters, not rate-limit waits. `queue-high-watermark` is the largest observed FIFO queue length, and `queue-full-rejections` counts full-queue rejections. `wait-expiries` counts admission capacity/deadline expiry results, including a rate limiter's early rejection when a token cannot be acquired within the remaining budget. It also counts admission reservations or rate waits cancelled after the effective deadline; scoped cleanup records these expiries. A counted rate rejection does not imply that the request waited until the wall-clock deadline. `queue-waits` counts completed FIFO waiter lifetimes, including expiry and cancellation; `queue-wait-microseconds` and `queue-wait-max-microseconds` report the sum and maximum of those durations, floored to whole microseconds.
+
+Ingress snapshots are bounded, read-only observations with fixed labels. Queries create no upstream traffic and expose no secrets or request payloads. Counters and gauges are sampled independently rather than as one global atomic transaction, so concurrent completion can temporarily prevent arithmetic reconciliation. Early malformed or incomplete framing and connection-policy failures that cannot establish an operation/session are excluded. These observations do not measure IPC delivery, partial downstream delivery, downstream connection acceptance, or authentication prompt idle duration. Queue duration metrics cover FIFO concurrency waits only, not rate-limit wait time or end-to-end request latency. The existing diagnostics RPC carries this additional JSON subtree without a protobuf change.
 
 | Counter | Recorded event |
 | --- | --- |

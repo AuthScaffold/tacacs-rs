@@ -40,6 +40,12 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
     type Reservation: Send + Sync;
 
     fn capture_request(&self, operation: OperationKind) -> Self::Request;
+    fn start_ingress(
+        &self,
+        _operation: OperationKind,
+    ) -> Option<crate::upstream::ingress::IngressRequest> {
+        None
+    }
     fn budget(&self, request: &Self::Request) -> ExecutionBudget;
     fn initial_turn(&self, request: &Self::Request) -> ActiveTurn;
     fn deadline(&self, request: &Self::Request) -> RequestDeadline {
@@ -127,6 +133,13 @@ where
 
     fn capture_request(&self, operation: OperationKind) -> Self::Request {
         self.router.capture_request(operation)
+    }
+
+    fn start_ingress(
+        &self,
+        operation: OperationKind,
+    ) -> Option<crate::upstream::ingress::IngressRequest> {
+        Some(self.router.start_ingress(operation))
     }
 
     fn budget(&self, request: &Self::Request) -> ExecutionBudget {

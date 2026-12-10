@@ -16,10 +16,7 @@ mod types;
 use anyhow::Context;
 use std::path::Path;
 
-// Re-export public types
-// RequestResult is part of the public API (returned by execute_batch)
-#[allow(unused_imports)]
-pub(crate) use types::{BatchFile, RequestResult};
+pub(crate) use types::{BatchFile, BatchResult};
 
 // Re-export the run functions.
 pub(crate) use executor::execute_batch;
