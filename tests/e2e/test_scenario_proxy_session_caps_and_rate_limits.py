@@ -39,6 +39,11 @@ Scenarios in this module
    ``revisions.applied-policy`` in ``tacacsrs-agent-health details`` and raises
    ``max-proxy-sessions-per-connection`` and ``max-packet-body-length`` on an
    already-open single-connect proxy connection without reconnecting.
+5. ``test_independent_admission_queue_limit_and_live_no_wait_update``: One
+   active accounting request and two queued requests fill independently sized
+   limits. Excess accounting fails locally while authorization still succeeds.
+   Reloading the queue limit to zero retains the FIFO waiters, rejects new
+   waiters, and permits immediate admission after the retained work completes.
 """
 
 from __future__ import annotations
@@ -300,6 +305,83 @@ def test_single_connect_per_connection_session_cap(
             read_packet(mux_sock, secret=PROXY_SECRET).session_id,
         }
         assert completed == {0x4001, 0x4002}
+
+
+def test_independent_admission_queue_limit_and_live_no_wait_update(
+    tmp_path: Path,
+    socket_dir: Path,
+    binaries: Path,
+    process_manager: ProcessManager,
+) -> None:
+    """Retains two queued requests across a no-wait update without changing active capacity."""
+    with running_policy_scenario(
+        tmp_path,
+        socket_dir,
+        binaries,
+        process_manager,
+        {"accounting": {"max-in-flight-requests": 1, "max-queued-requests": 2}},
+    ) as harness, harness.open_single_connect_client() as mux_sock:
+        def accounting(session_id: int, tag: str) -> None:
+            send_packet(
+                mux_sock,
+                tacacs_type=TAC_PLUS_ACCT,
+                seq_no=1,
+                session_id=session_id,
+                body=_acct_body(tag),
+                secret=PROXY_SECRET,
+                single_connect=True,
+            )
+
+        accounting(0x4101, "HOLD:active")
+        wait_until(lambda: harness.held_arrived() == 1, "one active accounting request")
+        accounting(0x4102, "queued-first")
+        accounting(0x4103, "queued-second")
+        accounting(0x4104, "queue-full-rejected")
+        rejected = read_packet(mux_sock, secret=PROXY_SECRET)
+        assert rejected.session_id == 0x4104
+        assert decode_acct_status(rejected)[0] == ACCT_STATUS_ERROR
+
+        send_packet(
+            mux_sock,
+            tacacs_type=TAC_PLUS_AUTHOR,
+            seq_no=1,
+            session_id=0x4105,
+            body=_author_body(),
+            secret=PROXY_SECRET,
+            single_connect=True,
+        )
+        authorized = read_packet(mux_sock, secret=PROXY_SECRET)
+        assert authorized.session_id == 0x4105
+        assert decode_author_status(authorized)[0] == AUTHOR_STATUS_PASS_ADD
+
+        revision = harness.applied_policy_revision()
+        harness.write_policy(
+            {"accounting": {"max-in-flight-requests": 1, "max-queued-requests": 0}}
+        )
+        wait_until(
+            lambda: harness.applied_policy_revision() > revision,
+            "zero queue capacity becoming live",
+        )
+        accounting(0x4106, "no-wait-rejected")
+        rejected = read_packet(mux_sock, secret=PROXY_SECRET)
+        assert rejected.session_id == 0x4106
+        assert decode_acct_status(rejected)[0] == ACCT_STATUS_ERROR
+
+        harness.release_held.set()
+        completed = []
+        for _ in range(3):
+            reply = read_packet(mux_sock, secret=PROXY_SECRET)
+            assert decode_acct_status(reply)[0] == ACCT_STATUS_SUCCESS
+            completed.append(reply.session_id)
+        assert completed == [0x4101, 0x4102, 0x4103]
+
+        accounting(0x4107, "immediate-after-drain")
+        reply = read_packet(mux_sock, secret=PROXY_SECRET)
+        assert reply.session_id == 0x4107
+        assert decode_acct_status(reply)[0] == ACCT_STATUS_SUCCESS
+        forwarded = [packet.body for packet in harness.upstream.received_packets]
+        assert not any(b"queue-full-rejected" in body for body in forwarded)
+        assert not any(b"no-wait-rejected" in body for body in forwarded)
 
 
 def test_token_bucket_packet_rate_pacing_and_operation_isolation(

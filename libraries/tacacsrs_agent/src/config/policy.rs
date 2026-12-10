@@ -8,9 +8,6 @@ use anyhow::Context;
 use crate::upstream::OperationKind;
 
 /// Default admission ceiling for in-flight upstream requests of one operation.
-///
-/// Local queue depths align with this value so that a full queue reflects real
-/// admission pressure.
 pub(crate) fn default_in_flight_request_limit() -> usize {
     tacacsrs_config::tacacsrs::Authentication::default().max_in_flight_requests as usize
 }
@@ -40,6 +37,7 @@ pub enum PolicyService {
 pub struct RequestLimits {
     max_body_length: usize,
     max_in_flight_requests: usize,
+    max_queued_requests: usize,
     max_packets_per_second: NonZeroU32,
     request_timeout: Duration,
 }
@@ -65,6 +63,8 @@ impl RequestLimits {
         Ok(Self {
             max_body_length,
             max_in_flight_requests,
+            max_queued_requests: tacacsrs_config::tacacsrs::Authentication::default()
+                .max_queued_requests as usize,
             max_packets_per_second: NonZeroU32::new(
                 tacacsrs_config::tacacsrs::Authorization::default().max_packets_per_second,
             )
@@ -73,6 +73,15 @@ impl RequestLimits {
                 tacacsrs_config::tacacsrs::Authentication::default().request_timeout_seconds,
             )),
         })
+    }
+
+    /// Overrides the pending admission queue capacity independently of active capacity.
+    ///
+    /// Zero permits only immediate admission. The default is the generated YANG value.
+    #[must_use]
+    pub const fn with_max_queued_requests(mut self, max_queued_requests: usize) -> Self {
+        self.max_queued_requests = max_queued_requests;
+        self
     }
 
     /// Overrides the steady packet rate and one-second burst ceiling on a prepared policy.
@@ -116,6 +125,12 @@ impl RequestLimits {
     #[must_use]
     pub const fn max_in_flight_requests(self) -> usize {
         self.max_in_flight_requests
+    }
+
+    /// Returns the maximum pending admission reservations, excluding active requests.
+    #[must_use]
+    pub const fn max_queued_requests(self) -> usize {
+        self.max_queued_requests
     }
 
     /// Returns the steady upstream packet rate and one-second burst ceiling.
@@ -246,6 +261,7 @@ impl RuntimePolicy {
                 RequestLimits {
                     max_body_length: authentication.max_body_length as usize,
                     max_in_flight_requests: authentication.max_in_flight_requests as usize,
+                    max_queued_requests: authentication.max_queued_requests as usize,
                     max_packets_per_second: NonZeroU32::new(authentication.max_packets_per_second)
                         .unwrap_or(NonZeroU32::MIN),
                     request_timeout: Duration::from_secs(u64::from(
@@ -255,6 +271,7 @@ impl RuntimePolicy {
                 RequestLimits {
                     max_body_length: authorization.max_body_length as usize,
                     max_in_flight_requests: authorization.max_in_flight_requests as usize,
+                    max_queued_requests: authorization.max_queued_requests as usize,
                     max_packets_per_second: NonZeroU32::new(authorization.max_packets_per_second)
                         .unwrap_or(NonZeroU32::MIN),
                     request_timeout: Duration::from_secs(u64::from(
@@ -264,6 +281,7 @@ impl RuntimePolicy {
                 RequestLimits {
                     max_body_length: accounting.max_body_length as usize,
                     max_in_flight_requests: accounting.max_in_flight_requests as usize,
+                    max_queued_requests: accounting.max_queued_requests as usize,
                     max_packets_per_second: NonZeroU32::new(accounting.max_packets_per_second)
                         .unwrap_or(NonZeroU32::MIN),
                     request_timeout: Duration::from_secs(u64::from(
@@ -735,8 +753,9 @@ mod tests {
             "tacacsrs:runtime-policy": {
                 "client-api-failover-strategy": "ordered-safe-retry",
                 "connect-preflight": "accounting-watchdog",
-                "authentication": {},
-                "authorization": {"max-body-length":8192,"max-in-flight-requests":16,"request-timeout-seconds":12}
+                "authentication": {"max-queued-requests":0},
+                "authorization": {"max-body-length":8192,"max-in-flight-requests":16,"request-timeout-seconds":12},
+                "accounting": {"max-queued-requests":128}
             }
         }"#,
         )
@@ -744,6 +763,14 @@ mod tests {
         let original = source.clone();
         let prepared = RuntimePolicy::try_from(&source).unwrap();
         assert_eq!(source, original);
+        for (operation, active, queued) in [
+            (OperationKind::Authentication, 64, 0),
+            (OperationKind::Authorization, 16, 64),
+            (OperationKind::Accounting, 64, 128),
+        ] {
+            assert_eq!(prepared.limits(operation).max_in_flight_requests(), active);
+            assert_eq!(prepared.limits(operation).max_queued_requests(), queued);
+        }
         assert_eq!(
             prepared.connect_preflight(),
             tacacsrs_networking::ConnectPreflight::AccountingWatchdog

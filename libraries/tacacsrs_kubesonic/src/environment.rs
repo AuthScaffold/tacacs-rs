@@ -208,12 +208,14 @@ const OPERATION_LIMITS: &[&str] = &[
     "request-timeout-seconds",
     "max-body-length",
     "max-in-flight-requests",
+    "max-queued-requests",
     "max-packets-per-second",
 ];
 const AUTHENTICATION_LIMITS: &[&str] = &[
     "request-timeout-seconds",
     "max-body-length",
     "max-in-flight-requests",
+    "max-queued-requests",
     "max-packets-per-second",
     "prompt-idle-timeout-seconds",
 ];
@@ -554,6 +556,7 @@ mod tests {
             ("POLICY_MAX_PROXY_SESSIONS_PER_CONNECTION", "96"),
             ("POLICY_PROXY_FRAME_READ_TIMEOUT_SECONDS", "20"),
             ("POLICY_AUTHENTICATION_MAX_IN_FLIGHT_REQUESTS", "7"),
+            ("POLICY_AUTHENTICATION_MAX_QUEUED_REQUESTS", "2"),
             ("POLICY_AUTHENTICATION_MAX_PACKETS_PER_SECOND", "16"),
             ("POLICY_AUTHENTICATION_PROMPT_IDLE_TIMEOUT_SECONDS", "180"),
             ("POLICY_AUTHORIZATION_MAX_BODY_LENGTH", "131072"),
@@ -565,10 +568,43 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(input.process.upstream_watchdog_interval, Some(Duration::from_secs(30)));
-        let expected = parse_runtime_policy(br#"{"tacacsrs:runtime-policy":{"shutdown-timeout-seconds":20,"max-upstream-packets-per-second":240,"max-packet-body-length":131072,"max-proxy-sessions-per-connection":96,"proxy-frame-read-timeout-seconds":20,"authentication":{"max-in-flight-requests":7,"max-packets-per-second":16,"prompt-idle-timeout-seconds":180},"authorization":{"max-body-length":131072},"tacacs-proxy-failover-strategy":"ordered-safe-retry","connect-preflight":"accounting-watchdog"}}"#).unwrap();
+        let expected = parse_runtime_policy(br#"{"tacacsrs:runtime-policy":{"shutdown-timeout-seconds":20,"max-upstream-packets-per-second":240,"max-packet-body-length":131072,"max-proxy-sessions-per-connection":96,"proxy-frame-read-timeout-seconds":20,"authentication":{"max-in-flight-requests":7,"max-queued-requests":2,"max-packets-per-second":16,"prompt-idle-timeout-seconds":180},"authorization":{"max-body-length":131072},"tacacs-proxy-failover-strategy":"ordered-safe-retry","connect-preflight":"accounting-watchdog"}}"#).unwrap();
         assert_eq!(input.runtime_policy, expected);
         assert_eq!(input.local_services.unix_socket_mode, 0o600);
         assert_eq!(input.source.retry_initial, Duration::from_millis(125));
+    }
+
+    #[test]
+    fn queue_environment_uses_canonical_defaults_zero_and_range_rules() {
+        let input = parse(&[
+            ("POLICY_AUTHENTICATION_MAX_IN_FLIGHT_REQUESTS", "7"),
+            ("POLICY_AUTHORIZATION_MAX_QUEUED_REQUESTS", "0"),
+            ("POLICY_ACCOUNTING_MAX_QUEUED_REQUESTS", "4294967295"),
+        ])
+        .unwrap();
+        assert_eq!(
+            input
+                .runtime_policy
+                .authentication
+                .unwrap()
+                .max_queued_requests,
+            64
+        );
+        assert_eq!(
+            input
+                .runtime_policy
+                .authorization
+                .unwrap()
+                .max_queued_requests,
+            0
+        );
+        assert_eq!(input.runtime_policy.accounting.unwrap().max_queued_requests, u32::MAX);
+        for operation in ["AUTHENTICATION", "AUTHORIZATION", "ACCOUNTING"] {
+            let name = format!("POLICY_{operation}_MAX_QUEUED_REQUESTS");
+            for value in ["-1", "4294967296"] {
+                assert!(parse(&[(&name, value)]).is_err());
+            }
+        }
     }
 
     #[test]

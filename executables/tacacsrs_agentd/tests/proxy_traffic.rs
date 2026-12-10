@@ -927,27 +927,46 @@ async fn slow_upstream_below_the_deadline_is_concurrent_and_correct() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_authorization_does_not_delay_other_operations() {
     let upstream = Upstream::start(SingleConnect::Accept).await;
-    let daemon = Daemon::start(upstream.address(), Options::default()).await;
-    upstream.set_plan(Arc::new(|request| match request.kind {
-        Kind::Authorization => Fault::Delay(Duration::from_millis(1500)),
-        Kind::Authentication | Kind::Accounting => Fault::None,
-    }));
-    let traffic = Traffic {
-        clients: 8,
-        operations_per_client: 15,
-        concurrency: 3,
-        single_connect: true,
-        kinds: mixed,
-        ascii_authentication: false,
-    };
-    let tally = run_traffic(daemon.port, traffic, "slow-authz").await;
-    tally.assert_all_succeeded(traffic.total());
+    let daemon = Daemon::start(
+        upstream.address(),
+        Options {
+            connect_timeout_seconds: 120,
+            policy: serde_json::json!({
+                "authorization": { "request-timeout-seconds": 120 },
+            }),
+            ..Options::default()
+        },
+    )
+    .await;
+    let client = Arc::new(proxy_client(daemon.port, true).await.unwrap());
+    let warmup = run_operation(&client, Kind::Authentication, "u/warmup")
+        .await
+        .unwrap();
+    assert!(succeeded(&warmup), "{warmup:?}");
+
+    upstream.set_plan(hang_authorization());
+    let authorization_client = Arc::clone(&client);
+    let authorization = tokio::spawn(async move {
+        run_operation(&authorization_client, Kind::Authorization, "u/hung").await
+    });
+    wait_until("hung authorization to reach upstream", || {
+        upstream.received(Kind::Authorization) == 1
+    })
+    .await;
+
     for kind in [Kind::Authentication, Kind::Accounting] {
-        assert!(
-            tally.max_latency[kind as usize] < Duration::from_millis(1000),
-            "slow authorization delayed {kind:?} on shared connections: {tally:#?}"
-        );
+        let user = format!("u/isolated/{kind:?}");
+        let outcome = tokio::time::timeout(OPERATION_LIMIT, run_operation(&client, kind, &user))
+            .await
+            .expect("unrelated operation timed out")
+            .unwrap();
+        assert!(succeeded(&outcome), "{kind:?}: {outcome:?}");
+        assert!(matches!(outcome, Outcome::Reply { server_msg, .. } if server_msg == user));
+        assert!(!authorization.is_finished(), "authorization did not remain pending");
     }
+    assert_eq!(upstream.connections_accepted(), 1);
+    authorization.abort();
+    client.stop_accepting_new_sessions().await;
     daemon.stop().await;
 }
 
@@ -1101,7 +1120,10 @@ async fn truncated_upstream_reply_is_bounded_and_recovers_without_single_connect
 async fn admission_limit_bounds_upstream_concurrency_and_sheds_excess_load() {
     const LIMIT: usize = 4;
     let upstream = Upstream::start(SingleConnect::Accept).await;
-    let limits = serde_json::json!({ "max-in-flight-requests": LIMIT });
+    let limits = serde_json::json!({
+        "max-in-flight-requests": LIMIT,
+        "max-queued-requests": LIMIT
+    });
     let daemon = Daemon::start(
         upstream.address(),
         Options {
@@ -1116,7 +1138,7 @@ async fn admission_limit_bounds_upstream_concurrency_and_sheds_excess_load() {
     .await;
     upstream.set_plan(Arc::new(|_| Fault::Delay(Duration::from_millis(50))));
 
-    // The pending queue holds as many requests as the active limit. Up to
+    // This policy gives the pending queue the same size as the active limit. Up to
     // twice the limit of concurrent requests per operation must all succeed.
     let within = Traffic {
         clients: 2,
