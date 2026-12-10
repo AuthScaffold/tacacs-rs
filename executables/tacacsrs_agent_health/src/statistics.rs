@@ -235,28 +235,20 @@ fn ingress_text(output: &mut String, ingress: &Value) -> std::fmt::Result {
                 "unsupported-responses",
                 "execution-failures",
                 "cancelled",
-                "local-error-replies",
-                "downstream-write-failures",
-                "request-deadline-expiries",
-                "routing-exhaustions",
             ] {
                 row(output, &format!("  {field}"), &operation[field])?;
+            }
+            for field in ["local-error-replies", "downstream-write-failures"] {
+                if !operation[field].is_null() {
+                    row(output, &format!("  {field}"), &operation[field])?;
+                }
             }
         }
     }
     if let Some(pools) = ingress["admission"].as_array() {
         for pool in pools {
             writeln!(output, "  Admission {}:", scalar(&pool["operation"]))?;
-            for field in [
-                "active",
-                "queued",
-                "queue-high-watermark",
-                "queue-full-rejections",
-                "wait-expiries",
-                "queue-waits",
-                "queue-wait-microseconds",
-                "queue-wait-max-microseconds",
-            ] {
+            for field in ["active", "queued", "queue-full-rejections", "wait-expiries"] {
                 row(output, &format!("  {field}"), &pool[field])?;
             }
         }
@@ -326,18 +318,24 @@ mod tests {
             "tacacsrs:runtime-generation":"0", "server":[],
             "tacacsrs:local-ingress":{
                 "discontinuity-time":"2026-12-10T00:00:00Z",
-                "service-operation":[{
-                    "service":"tacacs-proxy", "operation":"authentication",
-                    "requests":"18446744073709551615", "in-flight":"2",
-                    "successes":"3", "policy-denials":"4", "protocol-errors":"5",
-                    "unsupported-responses":"6", "execution-failures":"7", "cancelled":"8",
-                    "local-error-replies":"9", "downstream-write-failures":"10",
-                    "request-deadline-expiries":"11", "routing-exhaustions":"12"
-                }],
+                "service-operation":[
+                    {
+                        "service":"client-api", "operation":"authentication",
+                        "requests":"1", "in-flight":"0",
+                        "successes":"1", "policy-denials":"0", "protocol-errors":"0",
+                        "unsupported-responses":"0", "execution-failures":"0", "cancelled":"0"
+                    },
+                    {
+                        "service":"tacacs-proxy", "operation":"authentication",
+                        "requests":"18446744073709551615", "in-flight":"2",
+                        "successes":"3", "policy-denials":"4", "protocol-errors":"5",
+                        "unsupported-responses":"6", "execution-failures":"7", "cancelled":"8",
+                        "local-error-replies":"9", "downstream-write-failures":"10"
+                    }
+                ],
                 "admission":[{
                     "operation":"authentication", "active":"1", "queued":"2",
-                    "queue-high-watermark":"3", "queue-full-rejections":"4", "wait-expiries":"5",
-                    "queue-waits":"6", "queue-wait-microseconds":"7", "queue-wait-max-microseconds":"8"
+                    "queue-full-rejections":"4", "wait-expiries":"5"
                 }]
             }
         }});
@@ -345,12 +343,15 @@ mod tests {
         let text = render(&json, OutputFormat::Text).unwrap();
         assert!(text.contains("Local ingress (manager lifetime, all servers):"));
         assert!(text.contains("Counters started: 2026-12-10T00:00:00Z"));
+        assert!(text.contains("Service operation client-api / authentication:"));
         assert!(text.contains("Service operation tacacs-proxy / authentication:"));
         assert!(text.contains("requests: 18446744073709551615"));
+        assert_eq!(text.matches("local-error-replies:").count(), 1);
         assert!(text.contains("local-error-replies: 9"));
-        assert!(text.contains("routing-exhaustions: 12"));
+        assert!(text.contains("downstream-write-failures: 10"));
         assert!(text.contains("Admission authentication:"));
-        assert!(text.contains("queue-wait-max-microseconds: 8"));
+        assert!(text.contains("queue-full-rejections: 4"));
+        assert!(text.contains("wait-expiries: 5"));
         assert!(text.contains("No configured servers."));
         assert_eq!(
             serde_json::from_str::<Value>(&render(&json, OutputFormat::Json).unwrap()).unwrap(),

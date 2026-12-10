@@ -10,15 +10,15 @@ use std::task::{Poll, ready};
 use tacacsrs_networking::{PacketWriter, RequestDeadline};
 use tacacsrs_protocol::enumerations::TacacsFlags;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
+use tacacsrs_protocol::proxy_session::ReplyClassification;
 use tacacsrs_secrets::SecretBytes;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
-use super::client_turn::ClientTurnOpener;
+use super::client_turn::{ClientTurnOpener, TurnIngressObserver};
 use super::error::ProxyConnectionError;
 use super::packet_io::DownstreamObfuscation;
 use crate::upstream::ingress::IngressRequest;
-use tacacsrs_protocol::operations::OperationOutcome;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ReplyDelivery {
@@ -27,13 +27,68 @@ pub(super) enum ReplyDelivery {
     EncodingFailed,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TrackedReplyKind {
+    Primary(Option<ReplyClassification>),
+    FallbackError,
+}
+
+enum ReplyIngress {
+    Tracked {
+        observer: TurnIngressObserver,
+        kind: TrackedReplyKind,
+    },
+    UntrackedError(IngressRequest),
+}
+
+impl ReplyIngress {
+    fn on_delivery(self, delivery: Result<ReplyDelivery, &ProxyConnectionError>) {
+        match self {
+            Self::Tracked { observer, kind } => match (kind, delivery) {
+                (
+                    TrackedReplyKind::Primary(Some(ReplyClassification::Challenge)),
+                    Ok(ReplyDelivery::Written),
+                ) => {}
+                (
+                    TrackedReplyKind::Primary(Some(ReplyClassification::Terminal(outcome))),
+                    Ok(ReplyDelivery::Written),
+                ) => {
+                    observer.complete(outcome);
+                }
+                (
+                    TrackedReplyKind::Primary(None) | TrackedReplyKind::FallbackError,
+                    Ok(ReplyDelivery::Written),
+                ) => {
+                    observer.fail(true, false);
+                }
+                (TrackedReplyKind::Primary(_), Ok(ReplyDelivery::ExpiredBeforeWrite)) => {}
+                (TrackedReplyKind::FallbackError, Ok(ReplyDelivery::ExpiredBeforeWrite))
+                | (_, Ok(ReplyDelivery::EncodingFailed) | Err(_)) => observer.fail(false, true),
+            },
+            Self::UntrackedError(ingress) => match delivery {
+                Ok(ReplyDelivery::Written) => ingress.fail(true, false),
+                Ok(ReplyDelivery::ExpiredBeforeWrite | ReplyDelivery::EncodingFailed) | Err(_) => {
+                    ingress.fail(false, true);
+                }
+            },
+        }
+    }
+
+    fn on_writer_aborted(self) {
+        match self {
+            Self::Tracked { observer, .. } => observer.fail(false, true),
+            Self::UntrackedError(ingress) => ingress.fail(false, true),
+        }
+    }
+}
+
 pub(super) struct SessionReply {
     packet: Packet,
     obfuscation: DownstreamObfuscation,
     deadline: RequestDeadline,
     next_turn: Option<ClientTurnOpener>,
     acknowledgement: Option<ReplyAcknowledgement>,
-    ingress: Option<(IngressRequest, Option<OperationOutcome>)>,
+    ingress: Option<ReplyIngress>,
 }
 
 impl SessionReply {
@@ -52,13 +107,24 @@ impl SessionReply {
         }
     }
 
-    pub(super) fn observe(
+    pub(super) fn observe_tracked(
         mut self,
-        ingress: Option<IngressRequest>,
-        outcome: Option<OperationOutcome>,
+        observer: TurnIngressObserver,
+        kind: TrackedReplyKind,
     ) -> Self {
-        self.ingress = ingress.map(|ingress| (ingress, outcome));
+        self.ingress = Some(ReplyIngress::Tracked { observer, kind });
         self
+    }
+
+    pub(super) fn with_untracked_error(mut self, ingress: Option<IngressRequest>) -> Self {
+        self.ingress = ingress.map(ReplyIngress::UntrackedError);
+        self
+    }
+
+    pub(super) fn fail_rejected(self) {
+        if let Some(ingress) = self.ingress {
+            ingress.on_writer_aborted();
+        }
     }
 
     pub(super) fn track(mut self, next_turn: Option<ClientTurnOpener>) -> (Self, ReplyReceipt) {
@@ -137,27 +203,21 @@ where
             reply.deadline,
         )
         .await;
-        if let Some((ingress, outcome)) = &reply.ingress {
-            match &delivery {
-                Ok(ReplyDelivery::Written) => match outcome {
-                    Some(outcome) => ingress.complete(*outcome),
-                    None => ingress.execution_failed(true, false),
-                },
-                Ok(ReplyDelivery::ExpiredBeforeWrite) => {
-                    ingress.deadline_expired();
-                    if reply.acknowledgement.is_none() {
-                        ingress.execution_failed(false, true);
-                    }
-                }
-                Ok(ReplyDelivery::EncodingFailed) | Err(_) => {
-                    if reply.deadline.check().is_err() {
-                        ingress.deadline_expired();
-                    }
-                    ingress.execution_failed(false, true);
-                }
-            }
+        if let Some(ingress) = reply.ingress {
+            ingress.on_delivery(delivery.as_ref().copied());
         }
-        let delivery = delivery?;
+        let delivery = match delivery {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                replies.close();
+                while let Some(queued) = replies.recv().await {
+                    if let Some(ingress) = queued.ingress {
+                        ingress.on_writer_aborted();
+                    }
+                }
+                return Err(error);
+            }
+        };
         if delivery == ReplyDelivery::EncodingFailed {
             log::warn!("Could not encode a TACACS+ reply in the downstream connection mode");
         }

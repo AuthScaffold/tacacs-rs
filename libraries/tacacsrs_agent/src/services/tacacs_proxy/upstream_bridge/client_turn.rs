@@ -14,13 +14,18 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tacacsrs_protocol::operations::OperationOutcome;
 use tokio::sync::oneshot;
 
 use super::session::SessionPacket;
+use crate::upstream::ingress::IngressRequest;
 
 /// Creates the read-loop and session halves of one session's client turn.
 pub(super) fn client_turn() -> (ClientTurnSender, ClientTurnReceiver) {
-    let shared = Arc::new(Mutex::new(TurnState::Closed));
+    let shared = Arc::new(Mutex::new(SharedTurn {
+        state: TurnState::Closed,
+        ingress: None,
+    }));
     (
         ClientTurnSender {
             shared: Arc::clone(&shared),
@@ -30,6 +35,11 @@ pub(super) fn client_turn() -> (ClientTurnSender, ClientTurnReceiver) {
             opened: None,
         },
     )
+}
+
+struct SharedTurn {
+    state: TurnState,
+    ingress: Option<IngressRequest>,
 }
 
 enum TurnState {
@@ -63,13 +73,33 @@ impl std::fmt::Display for TurnError {
 
 /// Read-loop half that hands one client packet to an open turn.
 pub(super) struct ClientTurnSender {
-    shared: Arc<Mutex<TurnState>>,
+    shared: Arc<Mutex<SharedTurn>>,
 }
 
 impl ClientTurnSender {
-    /// Checks turn-taking before rejecting a packet whose body cannot be read.
+    /// Claims an open prompt turn so the read loop can answer an oversized continuation.
+    pub(super) fn claim_open_for_error(&self) -> Result<Option<IngressRequest>, TurnError> {
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        match &shared.state {
+            TurnState::Open(turn) if !turn.is_closed() => {
+                shared.state = TurnState::SessionEnded;
+                Ok(shared.ingress.take())
+            }
+            TurnState::Closed => Err(TurnError::OutOfTurn),
+            TurnState::Open(_) | TurnState::SessionEnded | TurnState::ReadLoopStopped => {
+                Err(TurnError::SessionEnded)
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn check_open(&self) -> Result<(), TurnError> {
-        match &*self.shared.lock().unwrap_or_else(PoisonError::into_inner) {
+        match &self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .state
+        {
             TurnState::Open(turn) if !turn.is_closed() => Ok(()),
             TurnState::Closed => Err(TurnError::OutOfTurn),
             TurnState::Open(_) | TurnState::SessionEnded | TurnState::ReadLoopStopped => {
@@ -86,22 +116,22 @@ impl ClientTurnSender {
     /// Returns [`TurnError::OutOfTurn`] if the session has no open turn, or
     /// [`TurnError::SessionEnded`] if the session stopped waiting.
     pub(super) fn deliver(&self, packet: SessionPacket) -> Result<(), TurnError> {
-        let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        match std::mem::replace(&mut *state, TurnState::Closed) {
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        match std::mem::replace(&mut shared.state, TurnState::Closed) {
             TurnState::Open(turn) => {
                 if turn.send(packet).is_err() {
-                    *state = TurnState::SessionEnded;
+                    shared.state = TurnState::SessionEnded;
                     return Err(TurnError::SessionEnded);
                 }
                 Ok(())
             }
             TurnState::Closed => Err(TurnError::OutOfTurn),
             TurnState::SessionEnded => {
-                *state = TurnState::SessionEnded;
+                shared.state = TurnState::SessionEnded;
                 Err(TurnError::SessionEnded)
             }
             TurnState::ReadLoopStopped => {
-                *state = TurnState::ReadLoopStopped;
+                shared.state = TurnState::ReadLoopStopped;
                 Err(TurnError::SessionEnded)
             }
         }
@@ -111,17 +141,39 @@ impl ClientTurnSender {
 impl Drop for ClientTurnSender {
     fn drop(&mut self) {
         // Dropping an open turn wakes the waiting session with no packet.
-        *self.shared.lock().unwrap_or_else(PoisonError::into_inner) = TurnState::ReadLoopStopped;
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .state = TurnState::ReadLoopStopped;
     }
 }
 
 /// Session half that opens a client turn and waits for its packet.
 pub(super) struct ClientTurnReceiver {
-    shared: Arc<Mutex<TurnState>>,
+    shared: Arc<Mutex<SharedTurn>>,
     opened: Option<oneshot::Receiver<SessionPacket>>,
 }
 
 impl ClientTurnReceiver {
+    pub(super) fn set_ingress(&mut self, ingress: Option<IngressRequest>) {
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ingress = ingress;
+    }
+
+    pub(super) fn fail_ingress(&self, local_error_written: bool, downstream_write_failed: bool) {
+        let ingress = self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ingress
+            .take();
+        if let Some(ingress) = ingress {
+            ingress.fail(local_error_written, downstream_write_failed);
+        }
+    }
+
     /// Prepares the next client turn without accepting any packets yet.
     ///
     /// The writer opens this turn after delivering the prompt.
@@ -142,31 +194,76 @@ impl ClientTurnReceiver {
     }
 
     pub(super) fn end(&mut self) {
-        let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        if !matches!(*state, TurnState::ReadLoopStopped) {
-            *state = TurnState::SessionEnded;
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(shared.state, TurnState::ReadLoopStopped) {
+            shared.state = TurnState::SessionEnded;
         }
         self.opened = None;
+    }
+
+    pub(super) fn ingress_observer(&self) -> TurnIngressObserver {
+        TurnIngressObserver {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+/// Zero-allocation handle reusing the session's turn state for writer-side outcome recording.
+pub(super) struct TurnIngressObserver {
+    shared: Arc<Mutex<SharedTurn>>,
+}
+
+impl TurnIngressObserver {
+    pub(super) fn complete(&self, outcome: OperationOutcome) {
+        let ingress = self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ingress
+            .take();
+        if let Some(ingress) = ingress {
+            ingress.complete(outcome);
+        }
+    }
+
+    pub(super) fn fail(&self, local_error_written: bool, downstream_write_failed: bool) {
+        let ingress = self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ingress
+            .take();
+        if let Some(ingress) = ingress {
+            ingress.fail(local_error_written, downstream_write_failed);
+        }
     }
 }
 
 impl Drop for ClientTurnReceiver {
     fn drop(&mut self) {
-        self.end();
+        let ingress = {
+            let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if !matches!(shared.state, TurnState::ReadLoopStopped) {
+                shared.state = TurnState::SessionEnded;
+            }
+            self.opened = None;
+            shared.ingress.take()
+        };
+        drop(ingress);
     }
 }
 
 /// Opens the client turn for a prompt that was fully written.
 pub(super) struct ClientTurnOpener {
-    shared: Arc<Mutex<TurnState>>,
+    shared: Arc<Mutex<SharedTurn>>,
     sender: oneshot::Sender<SessionPacket>,
 }
 
 impl ClientTurnOpener {
     pub(super) fn open(self) {
-        let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(*state, TurnState::Closed) {
-            *state = TurnState::Open(self.sender);
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(shared.state, TurnState::Closed) {
+            shared.state = TurnState::Open(self.sender);
         }
     }
 }

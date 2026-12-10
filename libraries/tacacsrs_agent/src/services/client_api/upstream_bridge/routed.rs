@@ -227,9 +227,8 @@ where
         Operation: RoutedOperation,
     {
         let ingress = (purpose == RequestPurpose::Operation)
-            .then(|| self.router.start_ingress(Operation::OPERATION));
+            .then(|| self.router.begin_ingress(Operation::OPERATION));
         let routing = self.router.capture_request(Operation::OPERATION);
-        let caller_deadline = routing.deadline();
         let result = async {
             let check_deadline = || {
                 routing.deadline().check().map_err(|error| {
@@ -288,12 +287,7 @@ where
         if let Some(ingress) = ingress {
             match &result {
                 Ok(response) => ingress.complete(Operation::outcome(response)),
-                Err(_) => {
-                    if caller_deadline.check().is_err() {
-                        ingress.deadline_expired();
-                    }
-                    ingress.execution_failed(false, false);
-                }
+                Err(_) => ingress.fail(),
             }
         }
         result

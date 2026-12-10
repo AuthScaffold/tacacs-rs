@@ -7,18 +7,6 @@ use std::time::Duration;
 
 use super::{BoundEndpoint, EndpointConnector, OperationKind, RoutedClient};
 
-/// No eligible, untried route can be selected for an operation.
-#[derive(Debug)]
-pub struct RoutingExhausted(pub OperationKind);
-
-impl std::fmt::Display for RoutingExhausted {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "No TACACS+ server is available for {}", self.0.name())
-    }
-}
-
-impl std::error::Error for RoutingExhausted {}
-
 #[derive(Clone)]
 pub(super) struct RejectedEndpoint {
     pub(super) index: usize,
@@ -144,7 +132,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
                 break;
             }
         }
-        Err(RoutingExhausted(self.operation).into())
+        anyhow::bail!("No TACACS+ server is available for {}", self.operation.name())
     }
 
     /// Reports whether a retry is worth attempting.

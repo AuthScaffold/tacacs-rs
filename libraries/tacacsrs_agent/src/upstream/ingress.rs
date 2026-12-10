@@ -1,7 +1,7 @@
-//! Fixed-cardinality logical ingress counters, independent of upstream epochs.
+//! Lock-free manager-lifetime local ingress counters.
 
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use tacacsrs_config::{IngressOperationStatistics, LocalIngressStatistics};
@@ -11,12 +11,85 @@ use crate::config::PolicyService;
 
 use super::OperationKind;
 
-pub(crate) struct IngressStatistics {
-    started_at: SystemTime,
-    rows: [Mutex<IngressOperationStatistics>; 6],
+#[repr(align(64))]
+#[derive(Default)]
+pub(crate) struct IngressRow {
+    requests: AtomicU64,
+    in_flight: AtomicU64,
+    successes: AtomicU64,
+    policy_denials: AtomicU64,
+    protocol_errors: AtomicU64,
+    unsupported_responses: AtomicU64,
+    execution_failures: AtomicU64,
+    cancelled: AtomicU64,
+    local_error_replies: AtomicU64,
+    downstream_write_failures: AtomicU64,
 }
 
-fn index(service: PolicyService, operation: OperationKind) -> usize {
+impl IngressRow {
+    fn start(&self) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn complete(&self, outcome: OperationOutcome) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        let counter = match outcome {
+            OperationOutcome::Success => &self.successes,
+            OperationOutcome::PolicyDenial => &self.policy_denials,
+            OperationOutcome::ProtocolError => &self.protocol_errors,
+            OperationOutcome::Unsupported => &self.unsupported_responses,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn fail(&self, local_error_written: bool, downstream_write_failed: bool) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.execution_failures.fetch_add(1, Ordering::Relaxed);
+        if local_error_written {
+            self.local_error_replies.fetch_add(1, Ordering::Relaxed);
+        }
+        if downstream_write_failed {
+            self.downstream_write_failures
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn cancel(&self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self, index: usize) -> IngressOperationStatistics {
+        let is_proxy = index >= 3;
+        IngressOperationStatistics {
+            service: if is_proxy {
+                "tacacs-proxy"
+            } else {
+                "client-api"
+            },
+            operation: OperationKind::ALL[index % 3].name(),
+            requests: self.requests.load(Ordering::Relaxed),
+            in_flight: self.in_flight.load(Ordering::Relaxed),
+            successes: self.successes.load(Ordering::Relaxed),
+            policy_denials: self.policy_denials.load(Ordering::Relaxed),
+            protocol_errors: self.protocol_errors.load(Ordering::Relaxed),
+            unsupported_responses: self.unsupported_responses.load(Ordering::Relaxed),
+            execution_failures: self.execution_failures.load(Ordering::Relaxed),
+            cancelled: self.cancelled.load(Ordering::Relaxed),
+            local_error_replies: is_proxy.then(|| self.local_error_replies.load(Ordering::Relaxed)),
+            downstream_write_failures: is_proxy
+                .then(|| self.downstream_write_failures.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+pub(crate) struct IngressStatistics {
+    started_at: SystemTime,
+    rows: [IngressRow; 6],
+}
+
+const fn row_index(service: PolicyService, operation: OperationKind) -> usize {
     let service = match service {
         PolicyService::ClientApi => 0,
         PolicyService::TacacsProxy => 1,
@@ -28,55 +101,34 @@ impl IngressStatistics {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             started_at: SystemTime::now(),
-            rows: std::array::from_fn(|index| {
-                Mutex::new(IngressOperationStatistics {
-                    service: if index < 3 {
-                        "client-api"
-                    } else {
-                        "tacacs-proxy"
-                    }
-                    .into(),
-                    operation: OperationKind::ALL[index % 3].name().into(),
-                    ..Default::default()
-                })
-            }),
+            rows: std::array::from_fn(|_| IngressRow::default()),
         })
     }
 
-    fn update(
+    /// Starts a borrowed request scope without cloning [`Arc`] or allocating.
+    pub(crate) fn begin(
         &self,
         service: PolicyService,
         operation: OperationKind,
-        update: impl FnOnce(&mut IngressOperationStatistics),
-    ) {
-        let mut row = self.rows[index(service, operation)]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        update(&mut row);
+    ) -> IngressGuard<'_> {
+        let row = &self.rows[row_index(service, operation)];
+        row.start();
+        IngressGuard { row: Some(row) }
     }
 
+    /// Starts a `'static` single-owner request handle for spawned proxy tasks.
     pub(crate) fn start(
         self: &Arc<Self>,
         service: PolicyService,
         operation: OperationKind,
     ) -> IngressRequest {
-        self.update(service, operation, |row| {
-            row.requests = row.requests.saturating_add(1);
-            row.in_flight = row.in_flight.saturating_add(1);
-        });
-        IngressRequest(Arc::new(RequestState {
-            statistics: Arc::clone(self),
-            service,
-            operation,
-            finished: AtomicBool::new(false),
-            deadline_recorded: AtomicBool::new(false),
-        }))
-    }
-
-    pub(crate) fn routing_exhausted(&self, service: PolicyService, operation: OperationKind) {
-        self.update(service, operation, |row| {
-            row.routing_exhaustions = row.routing_exhaustions.saturating_add(1);
-        });
+        let index = row_index(service, operation);
+        self.rows[index].start();
+        #[allow(clippy::cast_possible_truncation, reason = "row_index is always 0..6")]
+        IngressRequest {
+            statistics: Some(Arc::clone(self)),
+            row: index as u8,
+        }
     }
 
     pub(crate) fn snapshot(&self) -> LocalIngressStatistics {
@@ -85,79 +137,67 @@ impl IngressStatistics {
             service_operations: self
                 .rows
                 .iter()
-                .map(|row| {
-                    row.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()
-                })
+                .enumerate()
+                .map(|(index, row)| row.snapshot(index))
                 .collect(),
             admission: Vec::new(),
         }
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct IngressRequest(Arc<RequestState>);
+/// Zero-allocation borrowed RAII guard for futures borrowing the router.
+pub(crate) struct IngressGuard<'a> {
+    row: Option<&'a IngressRow>,
+}
 
-struct RequestState {
-    statistics: Arc<IngressStatistics>,
-    service: PolicyService,
-    operation: OperationKind,
-    finished: AtomicBool,
-    deadline_recorded: AtomicBool,
+impl IngressGuard<'_> {
+    pub(crate) fn complete(mut self, outcome: OperationOutcome) {
+        if let Some(row) = self.row.take() {
+            row.complete(outcome);
+        }
+    }
+
+    pub(crate) fn fail(mut self) {
+        if let Some(row) = self.row.take() {
+            row.fail(false, false);
+        }
+    }
+}
+
+impl Drop for IngressGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(row) = self.row.take() {
+            row.cancel();
+        }
+    }
+}
+
+/// Single-owner `'static` RAII guard for spawned proxy session tasks.
+pub(crate) struct IngressRequest {
+    statistics: Option<Arc<IngressStatistics>>,
+    row: u8,
 }
 
 impl IngressRequest {
-    pub(crate) fn deadline_expired(&self) {
-        if !self.0.deadline_recorded.swap(true, Ordering::Relaxed) {
-            self.0
-                .statistics
-                .update(self.0.service, self.0.operation, |row| {
-                    row.request_deadline_expiries = row.request_deadline_expiries.saturating_add(1);
-                });
+    pub(crate) fn complete(mut self, outcome: OperationOutcome) {
+        if let Some(statistics) = self.statistics.take() {
+            statistics.rows[usize::from(self.row)].complete(outcome);
         }
     }
 
-    pub(crate) fn complete(&self, outcome: OperationOutcome) {
-        self.0.finish(|row| {
-            let count = match outcome {
-                OperationOutcome::Success => &mut row.successes,
-                OperationOutcome::PolicyDenial => &mut row.policy_denials,
-                OperationOutcome::ProtocolError => &mut row.protocol_errors,
-                OperationOutcome::Unsupported => &mut row.unsupported_responses,
-            };
-            *count = count.saturating_add(1);
-        });
-    }
-
-    pub(crate) fn execution_failed(&self, local_error_written: bool, write_failed: bool) {
-        self.0.finish(|row| {
-            row.execution_failures = row.execution_failures.saturating_add(1);
-            row.local_error_replies = row
-                .local_error_replies
-                .saturating_add(u64::from(local_error_written));
-            row.downstream_write_failures = row
-                .downstream_write_failures
-                .saturating_add(u64::from(write_failed));
-        });
-    }
-}
-
-impl RequestState {
-    fn finish(&self, update: impl FnOnce(&mut IngressOperationStatistics)) {
-        if self.finished.swap(true, Ordering::Relaxed) {
-            return;
+    pub(crate) fn fail(mut self, local_error_written: bool, downstream_write_failed: bool) {
+        if let Some(statistics) = self.statistics.take() {
+            statistics.rows[usize::from(self.row)]
+                .fail(local_error_written, downstream_write_failed);
         }
-        self.statistics.update(self.service, self.operation, |row| {
-            row.in_flight -= 1;
-            update(row);
-        });
     }
 }
 
-impl Drop for RequestState {
+impl Drop for IngressRequest {
     fn drop(&mut self) {
-        self.finish(|row| row.cancelled = row.cancelled.saturating_add(1));
+        if let Some(statistics) = self.statistics.take() {
+            statistics.rows[usize::from(self.row)].cancel();
+        }
     }
 }
 
@@ -171,20 +211,34 @@ mod tests {
         let start = || statistics.start(PolicyService::TacacsProxy, OperationKind::Accounting);
         start().complete(OperationOutcome::Success);
         start().complete(OperationOutcome::ProtocolError);
-        start().execution_failed(true, false);
-        start().execution_failed(false, true);
+        start().fail(true, false);
+        start().fail(false, true);
         drop(start());
         let active = start();
+
+        statistics
+            .begin(PolicyService::ClientApi, OperationKind::Authorization)
+            .complete(OperationOutcome::PolicyDenial);
+        drop(statistics.begin(PolicyService::ClientApi, OperationKind::Authorization));
+
         let snapshot = statistics.snapshot();
-        let row = &snapshot.service_operations[5];
-        assert_eq!(row.requests, 6);
-        assert_eq!(row.in_flight, 1);
-        assert_eq!(row.successes, 1);
-        assert_eq!(row.protocol_errors, 1);
-        assert_eq!(row.execution_failures, 2);
-        assert_eq!(row.local_error_replies, 1);
-        assert_eq!(row.downstream_write_failures, 1);
-        assert_eq!(row.cancelled, 1);
+        let client_row = &snapshot.service_operations[1];
+        assert_eq!(client_row.requests, 2);
+        assert_eq!(client_row.in_flight, 0);
+        assert_eq!(client_row.policy_denials, 1);
+        assert_eq!(client_row.cancelled, 1);
+        assert_eq!(client_row.local_error_replies, None);
+        assert_eq!(client_row.downstream_write_failures, None);
+
+        let proxy_row = &snapshot.service_operations[5];
+        assert_eq!(proxy_row.requests, 6);
+        assert_eq!(proxy_row.in_flight, 1);
+        assert_eq!(proxy_row.successes, 1);
+        assert_eq!(proxy_row.protocol_errors, 1);
+        assert_eq!(proxy_row.execution_failures, 2);
+        assert_eq!(proxy_row.local_error_replies, Some(1));
+        assert_eq!(proxy_row.downstream_write_failures, Some(1));
+        assert_eq!(proxy_row.cancelled, 1);
         drop(active);
         assert_eq!(statistics.snapshot().service_operations[5].in_flight, 0);
     }

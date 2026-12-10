@@ -5,17 +5,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Serialize, Serializer};
 use tacacsrs_networking::routed::{EndpointRoutingSnapshot, OperationRoutingSnapshot};
 
-use super::{counter64, timestamp};
-
-fn optional_counter64<S: Serializer>(
-    value: &Option<u64>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    match value {
-        Some(value) => counter64(value, serializer),
-        None => serializer.serialize_none(),
-    }
-}
+use super::{counter64, optional_counter64, timestamp};
 
 fn binding_count<S: Serializer>(value: &usize, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(value)

@@ -409,7 +409,14 @@ fn accounting() -> AccountingOperation {
 }
 
 #[tokio::test]
-async fn ingress_records_semantic_outcomes_and_local_routing_exhaustion() {
+async fn ingress_records_semantic_outcomes_and_excludes_watchdog_probes() {
+    use tacacsrs_protocol::accounting::request::AccountingRequest;
+    use tacacsrs_protocol::enumerations::{
+        TacacsAccountingFlags, TacacsAuthenticationMethod, TacacsAuthenticationService,
+        TacacsAuthenticationType,
+    };
+    use tacacsrs_protocol::privilege::PrivilegeLevel;
+
     let primary = Arc::new(ScriptedConnection {
         accounting_status: TacacsAccountingStatus::TacPlusAcctStatusError,
         authentication_status: TacacsAuthenticationStatus::TacPlusAuthenStatusFail,
@@ -432,6 +439,18 @@ async fn ingress_records_semantic_outcomes_and_local_routing_exhaustion() {
         .unwrap(),
     );
     let bridge = UpstreamBridge::new(Arc::clone(&manager));
+    let watchdog = || AccountingRequest {
+        flags: TacacsAccountingFlags::WATCHDOG,
+        authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodNone,
+        priv_lvl: PrivilegeLevel::MIN,
+        authen_type: TacacsAuthenticationType::TacPlusAuthenTypeNotSet,
+        authen_service: TacacsAuthenticationService::TacPlusAuthenSvcNone,
+        user: String::new(),
+        port: String::new(),
+        rem_address: String::new(),
+        args: vec!["service=tacacsrs-watchdog".to_owned()],
+    };
+    bridge.probe_accounting(watchdog()).await.unwrap();
     bridge
         .execute_accounting_request(accounting())
         .await
@@ -447,13 +466,27 @@ async fn ingress_records_semantic_outcomes_and_local_routing_exhaustion() {
     let ingress = manager.statistics().local_ingress.unwrap();
     assert_eq!(ingress.service_operations[0].policy_denials, 1);
     assert_eq!(ingress.service_operations[1].policy_denials, 1);
+    assert_eq!(ingress.service_operations[2].requests, 1);
     assert_eq!(ingress.service_operations[2].protocol_errors, 1);
     assert!(ingress
         .service_operations
         .iter()
         .all(|row| row.successes == 0 && row.execution_failures == 0 && row.in_flight == 0));
+
     let before = ingress.discontinuity_time;
     manager.reload_shared_servers(Vec::new()).await.unwrap();
+    assert!(bridge.probe_accounting(watchdog()).await.is_err());
+    assert_eq!(
+        manager
+            .statistics()
+            .local_ingress
+            .unwrap()
+            .service_operations[2]
+            .requests,
+        1,
+        "failed internal watchdog probes must leave client-api ingress counters unchanged"
+    );
+
     let error = bridge
         .execute_accounting_request(accounting())
         .await
@@ -463,8 +496,7 @@ async fn ingress_records_semantic_outcomes_and_local_routing_exhaustion() {
     assert_eq!(ingress.discontinuity_time, before);
     assert_eq!(ingress.service_operations[2].requests, 2);
     assert_eq!(ingress.service_operations[2].execution_failures, 1);
-    assert_eq!(ingress.service_operations[2].routing_exhaustions, 1);
-    assert_eq!(ingress.service_operations[2].local_error_replies, 0);
+    assert_eq!(ingress.service_operations[2].local_error_replies, None);
     assert_eq!(ingress.service_operations[2].in_flight, 0);
 }
 
@@ -990,7 +1022,6 @@ async fn expired_upstream_attempt_routes_the_next_request_to_backup() {
     assert_eq!(error.facts.phase(), tacacsrs_protocol::failure::FailurePhase::Upstream);
     let ingress = manager.statistics().local_ingress.unwrap();
     assert_eq!(ingress.service_operations[2].execution_failures, 1);
-    assert_eq!(ingress.service_operations[2].request_deadline_expiries, 1);
     assert_eq!(ingress.service_operations[2].in_flight, 0);
     assert_eq!(ingress.admission[2].active, 0);
     assert_eq!(

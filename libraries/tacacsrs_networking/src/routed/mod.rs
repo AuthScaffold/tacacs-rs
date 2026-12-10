@@ -91,7 +91,7 @@ pub use attempt::{EndpointAttempt, NativeAttempt};
 pub use client::RoutedClient;
 pub use connector::{EndpointConnector, NativeConnector};
 pub use operation::OperationKind;
-pub use request::{RoutedRequest, RoutingExhausted};
+pub use request::RoutedRequest;
 pub use diagnostics::{
     CompletedResultSnapshot, ConnectionCacheState, ConnectionRetirementReason,
     ConnectionRetirementSnapshot, EndpointRoutingSnapshot, OperationFailureKind,

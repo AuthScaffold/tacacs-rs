@@ -16,7 +16,7 @@ The crate stacks three transport-independent layers:
    transport-independent types. An operation converts to an exchange, and a
    response type decodes a validated reply with `from_reply`.
 
-A completed exchange yields a response type, which can still report a denial, a protocol `ERROR`, or an unsupported referral. An execution failure yields a `failure::ServiceError` with structured failure facts, not response fields. `operations::OperationOutcome` distinguishes acceptance, policy denial, protocol error, and unsupported terminal behavior without changing routing or retry policy. `AuthorizationResponseStatus::unchanged_execution` turns an authorization reply into an execute-or-deny decision for hosts that cannot apply response attributes.
+A completed exchange yields a response type that reports acceptance, policy denial, a protocol `ERROR`, or an unsupported referral. An execution failure yields a `failure::ServiceError` with structured failure facts. `operations::OperationOutcome` classifies terminal response statuses without changing routing or retry policy. `AuthorizationResponseStatus::unchanged_execution` turns an authorization reply into an execute-or-deny decision for hosts that cannot apply response attributes.
 
 ## Ownership
 

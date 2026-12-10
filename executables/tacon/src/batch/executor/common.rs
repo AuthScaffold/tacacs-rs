@@ -138,9 +138,8 @@ pub(super) async fn run_batch_load_test(
         move |rep, idx, request| {
             let backend = backend.clone();
             async move {
-                execute_batch_request(&backend, request)
+                execute_load_request(&backend, request)
                     .await
-                    .map(|_| ())
                     .map_err(|error| {
                         error.with_context(format!(
                             "Request failed at rep {}, request {} ({})",
@@ -184,6 +183,44 @@ fn execution_failure(operation: &str, error: impl std::fmt::Display) -> RequestF
     RequestFailure::Execution(format!("{operation} failed: {error:#}"))
 }
 
+async fn execute_load_request(
+    backend: &Backend,
+    request: &BatchRequest,
+) -> Result<(), RequestFailure> {
+    match request {
+        BatchRequest::Accounting(req) => {
+            let operation = accounting_operation(
+                &req.user,
+                &req.port,
+                &req.rem_addr,
+                &req.cmd,
+                Some(&req.cmd_args),
+            );
+            let response = backend
+                .accounting(&operation)
+                .await
+                .map_err(|error| execution_failure("Accounting", error))?;
+            classify_response_lazy(response.status.into(), || {
+                format!("Accounting response: {response:?}")
+            })
+        }
+        BatchRequest::Authentication(req) => {
+            Err(RequestFailure::Execution(pap_batch_unsupported(&req.user)))
+        }
+        BatchRequest::Authorization(req) => {
+            let operation = authorization_operation(req)
+                .map_err(|error| execution_failure("Authorization", error))?;
+            let response = backend
+                .authorization(&operation)
+                .await
+                .map_err(|error| execution_failure("Authorization", error))?;
+            classify_response_lazy(response.status.into(), || {
+                format!("Authorization response: {response:?}")
+            })
+        }
+    }
+}
+
 fn format_accounting_outcome(
     result: Result<AccountingOperationResponse, impl std::fmt::Display>,
 ) -> Result<String, RequestFailure> {
@@ -201,13 +238,21 @@ fn format_authorization_outcome(
 }
 
 fn classify_response(outcome: OperationOutcome, message: String) -> Result<String, RequestFailure> {
+    classify_response_lazy(outcome, || message.clone()).map(|()| message)
+}
+
+fn classify_response_lazy(
+    outcome: OperationOutcome,
+    message: impl FnOnce() -> String,
+) -> Result<(), RequestFailure> {
     match outcome {
-        OperationOutcome::Success => Ok(message),
-        OperationOutcome::PolicyDenial => Err(RequestFailure::Denied(message)),
-        OperationOutcome::ProtocolError => Err(RequestFailure::Execution(message)),
-        OperationOutcome::Unsupported => {
-            Err(RequestFailure::Execution(format!("referral (FOLLOW) is unsupported; {message}")))
-        }
+        OperationOutcome::Success => Ok(()),
+        OperationOutcome::PolicyDenial => Err(RequestFailure::Denied(message())),
+        OperationOutcome::ProtocolError => Err(RequestFailure::Execution(message())),
+        OperationOutcome::Unsupported => Err(RequestFailure::Execution(format!(
+            "referral (FOLLOW) is unsupported; {}",
+            message()
+        ))),
     }
 }
 

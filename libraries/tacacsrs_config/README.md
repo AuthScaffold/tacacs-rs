@@ -18,7 +18,7 @@
 - A reusable `TacacsPlusServerBuilder` for constructing `TacacsPlusServer` values in code
 - A project-owned YANG augmentation for TLS 1.3 PSK DHE key exchange group selection
 - Canonical source, egress-interface, VRF, and local binding policy for Linux TCP connections
-- Read-only RFC 7951 server statistics and manager-lifetime local ingress/admission snapshots, separate from desired configuration
+- Read-only RFC 7951 server statistics and manager-lifetime local ingress and admission snapshots
 
 `tacacsrs-credential-resolution` defines provider-neutral requests, material, and resolver contracts.
 This crate owns their conversion to and from canonical YANG fields. Provider implementations remain outside configuration.

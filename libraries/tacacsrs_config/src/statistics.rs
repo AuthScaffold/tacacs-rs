@@ -159,7 +159,18 @@ impl OperationalStatistics {
     reason = "Serde serialize_with requires a borrowed field"
 )]
 fn counter64<S: serde::Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&value.to_string())
+    serializer.collect_str(value)
+}
+
+#[allow(clippy::ref_option, reason = "Serde serialize_with requires a borrowed field")]
+fn optional_counter64<S: serde::Serializer>(
+    value: &Option<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => counter64(value, serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 #[allow(clippy::ref_option, reason = "Serde serialize_with requires a borrowed field")]
@@ -168,11 +179,8 @@ fn timestamp<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match value {
-        Some(value) => serializer.serialize_str(
-            &jiff::Timestamp::try_from(*value)
-                .map_err(serde::ser::Error::custom)?
-                .to_string(),
-        ),
+        Some(value) => serializer
+            .collect_str(&jiff::Timestamp::try_from(*value).map_err(serde::ser::Error::custom)?),
         None => serializer.serialize_none(),
     }
 }
@@ -188,17 +196,26 @@ mod tests {
             servers: vec![],
             local_ingress: Some(LocalIngressStatistics {
                 discontinuity_time: Some(std::time::SystemTime::UNIX_EPOCH),
-                service_operations: vec![IngressOperationStatistics {
-                    service: "client-api".to_owned(),
-                    operation: "accounting".to_owned(),
-                    requests: u64::MAX,
-                    in_flight: 2,
-                    ..Default::default()
-                }],
+                service_operations: vec![
+                    IngressOperationStatistics {
+                        service: "client-api",
+                        operation: "accounting",
+                        requests: u64::MAX,
+                        in_flight: 2,
+                        ..Default::default()
+                    },
+                    IngressOperationStatistics {
+                        service: "tacacs-proxy",
+                        operation: "accounting",
+                        local_error_replies: Some(1),
+                        downstream_write_failures: Some(2),
+                        ..Default::default()
+                    },
+                ],
                 admission: vec![AdmissionStatistics {
-                    operation: "accounting".to_owned(),
+                    operation: "accounting",
                     active: u64::MAX,
-                    queue_wait_microseconds: u64::MAX,
+                    queue_full_rejections: u64::MAX,
                     ..Default::default()
                 }],
             }),
@@ -208,18 +225,23 @@ mod tests {
         let root = &parsed["ietf-system-tacacs-plus:tacacs-plus"];
         let ingress = &root["tacacsrs:local-ingress"];
         assert_eq!(ingress["discontinuity-time"], "1970-01-01T00:00:00Z");
-        let operation = &ingress["service-operation"][0];
-        assert_eq!(operation["service"], "client-api");
-        assert_eq!(operation["requests"], u64::MAX.to_string());
-        assert_eq!(operation["in-flight"], "2");
-        for (field, value) in operation.as_object().unwrap() {
+        let client_api = &ingress["service-operation"][0];
+        assert_eq!(client_api["service"], "client-api");
+        assert_eq!(client_api["requests"], u64::MAX.to_string());
+        assert_eq!(client_api["in-flight"], "2");
+        assert!(client_api.get("local-error-replies").is_none());
+        assert!(client_api.get("downstream-write-failures").is_none());
+        for (field, value) in client_api.as_object().unwrap() {
             if field != "service" && field != "operation" {
                 assert!(value.as_str().unwrap().parse::<u64>().is_ok(), "{field}");
             }
         }
+        let proxy = &ingress["service-operation"][1];
+        assert_eq!(proxy["local-error-replies"], "1");
+        assert_eq!(proxy["downstream-write-failures"], "2");
         let admission = &ingress["admission"][0];
         assert_eq!(admission["active"], u64::MAX.to_string());
-        assert_eq!(admission["queue-wait-microseconds"], u64::MAX.to_string());
+        assert_eq!(admission["queue-full-rejections"], u64::MAX.to_string());
         for (field, value) in admission.as_object().unwrap() {
             if field != "operation" {
                 assert!(value.as_str().unwrap().parse::<u64>().is_ok(), "{field}");

@@ -21,35 +21,40 @@ use crate::enumerations::{
     TacacsAuthenticationContinueFlags, TacacsAuthenticationStatus, TacacsAuthenticationType,
     TacacsAuthorizationStatus, TacacsMajorVersion, TacacsMinorVersion, TacacsType,
 };
+use crate::operations::OperationOutcome;
 use crate::packet::{Packet, PacketTrait};
 
 mod framing;
 
 /// Classification of a validated TACACS+ server reply packet.
-///
-/// Encoding the three legal RFC 8907 reply classes as an enum makes the
-/// impossible `(error = true, terminal = false)` state unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyClassification {
     /// Interactive authentication challenge (`GETDATA`, `GETUSER`, or `GETPASS`); session continues.
     Challenge,
-    /// Non-error terminal decision (`PASS`, `FAIL`, `FOLLOW`, `RESTART`, `PASS_ADD`, `PASS_REPL`, `SUCCESS`).
-    TerminalDecision,
-    /// Validated protocol `ERROR` reply, which always terminates the session.
-    TerminalError,
+    /// Validated terminal reply with its semantic operation outcome.
+    Terminal(OperationOutcome),
 }
 
 impl ReplyClassification {
     /// Returns `true` when the reply reports a protocol `ERROR` status.
     #[must_use]
     pub const fn is_error(self) -> bool {
-        matches!(self, Self::TerminalError)
+        matches!(self, Self::Terminal(OperationOutcome::ProtocolError))
     }
 
     /// Returns `true` when the reply completes the TACACS+ session.
     #[must_use]
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::TerminalDecision | Self::TerminalError)
+        matches!(self, Self::Terminal(_))
+    }
+
+    /// Returns the semantic outcome when the reply terminates the session.
+    #[must_use]
+    pub const fn outcome(self) -> Option<OperationOutcome> {
+        match self {
+            Self::Challenge => None,
+            Self::Terminal(outcome) => Some(outcome),
+        }
     }
 }
 
@@ -146,9 +151,7 @@ impl ProxySessionState {
             ReplyClassification::Challenge => Phase::AwaitingContinue {
                 next_client_seq: reply_seq.checked_add(1).filter(|&seq| seq < u8::MAX),
             },
-            ReplyClassification::TerminalDecision | ReplyClassification::TerminalError => {
-                Phase::Completed
-            }
+            ReplyClassification::Terminal(_) => Phase::Completed,
         };
         Ok(outcome)
     }
@@ -253,85 +256,59 @@ pub fn classify_reply_packet(packet: &Packet) -> Option<ReplyClassification> {
     classify_validated_reply(packet, true).ok()
 }
 
-/// Interprets a framing-valid reply without decoding its opaque text fields.
-///
-/// Challenges return `None`. A successful authorization status does not mean
-/// that the caller has applied the returned attributes.
-///
-/// # Errors
-/// Returns an error for invalid reply framing, status, or an odd sequence number.
-pub fn terminal_reply_outcome(
-    packet: &Packet,
-) -> anyhow::Result<Option<crate::operations::OperationOutcome>> {
-    use crate::operations::OperationOutcome;
-    ensure!(packet.header().seq_no.is_multiple_of(2), "reply sequence must be even");
-    let outcome = match packet.header().tacacs_type {
-        TacacsType::TacPlusAccounting => match framing::accounting_reply(packet.body())? {
-            TacacsAccountingStatus::TacPlusAcctStatusSuccess => OperationOutcome::Success,
-            TacacsAccountingStatus::TacPlusAcctStatusError => OperationOutcome::ProtocolError,
-            TacacsAccountingStatus::TacPlusAcctStatusFollow => OperationOutcome::Unsupported,
-        },
-        TacacsType::TacPlusAuthorisation => match framing::authorization_reply(packet.body())? {
-            TacacsAuthorizationStatus::TacPlusPassAdd
-            | TacacsAuthorizationStatus::TacPlusPassRepl => OperationOutcome::Success,
-            TacacsAuthorizationStatus::TacPlusFail => OperationOutcome::PolicyDenial,
-            TacacsAuthorizationStatus::TacPlusError => OperationOutcome::ProtocolError,
-            TacacsAuthorizationStatus::TacPlusFollow => OperationOutcome::Unsupported,
-        },
-        TacacsType::TacPlusAuthentication => match framing::authentication_reply(packet.body())? {
-            TacacsAuthenticationStatus::TacPlusAuthenStatusPass => OperationOutcome::Success,
-            TacacsAuthenticationStatus::TacPlusAuthenStatusFail => OperationOutcome::PolicyDenial,
-            TacacsAuthenticationStatus::TacPlusAuthenStatusError => OperationOutcome::ProtocolError,
-            TacacsAuthenticationStatus::TacPlusAuthenStatusRestart
-            | TacacsAuthenticationStatus::TacPlusAuthenStatusFollow => {
-                OperationOutcome::Unsupported
-            }
-            TacacsAuthenticationStatus::TacPlusAuthenStatusGetdata
-            | TacacsAuthenticationStatus::TacPlusAuthenStatusGetuser
-            | TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass => return Ok(None),
-        },
-    };
-    Ok(Some(outcome))
-}
-
 fn classify_validated_reply(
     packet: &Packet,
     interactive_allowed: bool,
 ) -> anyhow::Result<ReplyClassification> {
     let outcome = match packet.header().tacacs_type {
         TacacsType::TacPlusAccounting => match framing::accounting_reply(packet.body())? {
-            TacacsAccountingStatus::TacPlusAcctStatusError => ReplyClassification::TerminalError,
-            TacacsAccountingStatus::TacPlusAcctStatusSuccess
-            | TacacsAccountingStatus::TacPlusAcctStatusFollow => {
-                ReplyClassification::TerminalDecision
+            TacacsAccountingStatus::TacPlusAcctStatusSuccess => {
+                ReplyClassification::Terminal(OperationOutcome::Success)
+            }
+            TacacsAccountingStatus::TacPlusAcctStatusError => {
+                ReplyClassification::Terminal(OperationOutcome::ProtocolError)
+            }
+            TacacsAccountingStatus::TacPlusAcctStatusFollow => {
+                ReplyClassification::Terminal(OperationOutcome::Unsupported)
             }
         },
-        TacacsType::TacPlusAuthorisation => {
-            let status = framing::authorization_reply(packet.body())?;
-            if status == TacacsAuthorizationStatus::TacPlusError {
-                ReplyClassification::TerminalError
-            } else {
-                ReplyClassification::TerminalDecision
+        TacacsType::TacPlusAuthorisation => match framing::authorization_reply(packet.body())? {
+            TacacsAuthorizationStatus::TacPlusPassAdd
+            | TacacsAuthorizationStatus::TacPlusPassRepl => {
+                ReplyClassification::Terminal(OperationOutcome::Success)
             }
-        }
+            TacacsAuthorizationStatus::TacPlusFail => {
+                ReplyClassification::Terminal(OperationOutcome::PolicyDenial)
+            }
+            TacacsAuthorizationStatus::TacPlusError => {
+                ReplyClassification::Terminal(OperationOutcome::ProtocolError)
+            }
+            TacacsAuthorizationStatus::TacPlusFollow => {
+                ReplyClassification::Terminal(OperationOutcome::Unsupported)
+            }
+        },
         TacacsType::TacPlusAuthentication => match framing::authentication_reply(packet.body())? {
             status @ (TacacsAuthenticationStatus::TacPlusAuthenStatusGetdata
             | TacacsAuthenticationStatus::TacPlusAuthenStatusGetuser
             | TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass) => {
                 ensure!(
-                        interactive_allowed,
-                        "TACACS+ server requested {status:?} in a single-exchange authentication session"
-                    );
+                    interactive_allowed,
+                    "TACACS+ server requested {status:?} in a single-exchange authentication session"
+                );
                 ReplyClassification::Challenge
             }
-            TacacsAuthenticationStatus::TacPlusAuthenStatusError => {
-                ReplyClassification::TerminalError
+            TacacsAuthenticationStatus::TacPlusAuthenStatusPass => {
+                ReplyClassification::Terminal(OperationOutcome::Success)
             }
-            TacacsAuthenticationStatus::TacPlusAuthenStatusPass
-            | TacacsAuthenticationStatus::TacPlusAuthenStatusFail
-            | TacacsAuthenticationStatus::TacPlusAuthenStatusRestart
+            TacacsAuthenticationStatus::TacPlusAuthenStatusFail => {
+                ReplyClassification::Terminal(OperationOutcome::PolicyDenial)
+            }
+            TacacsAuthenticationStatus::TacPlusAuthenStatusError => {
+                ReplyClassification::Terminal(OperationOutcome::ProtocolError)
+            }
+            TacacsAuthenticationStatus::TacPlusAuthenStatusRestart
             | TacacsAuthenticationStatus::TacPlusAuthenStatusFollow => {
-                ReplyClassification::TerminalDecision
+                ReplyClassification::Terminal(OperationOutcome::Unsupported)
             }
         },
     };
@@ -452,32 +429,35 @@ mod tests {
 
     #[test]
     fn terminal_outcomes_preserve_denials_referrals_and_opaque_text() {
-        use crate::operations::OperationOutcome;
         for (kind, body, expected) in [
             (
                 TacacsType::TacPlusAuthorisation,
                 vec![0x10, 0, 0, 1, 0, 0, 0xff],
-                Some(OperationOutcome::PolicyDenial),
+                ReplyClassification::Terminal(OperationOutcome::PolicyDenial),
             ),
             (
                 TacacsType::TacPlusAuthorisation,
                 vec![0x21, 0, 0, 1, 0, 0, 0xff],
-                Some(OperationOutcome::Unsupported),
+                ReplyClassification::Terminal(OperationOutcome::Unsupported),
             ),
             (
                 TacacsType::TacPlusAccounting,
                 vec![0, 1, 0, 0, 0x21, 0xff],
-                Some(OperationOutcome::Unsupported),
+                ReplyClassification::Terminal(OperationOutcome::Unsupported),
             ),
             (
                 TacacsType::TacPlusAuthentication,
                 vec![0x06, 0, 0, 1, 0, 0, 0xff],
-                Some(OperationOutcome::Unsupported),
+                ReplyClassification::Terminal(OperationOutcome::Unsupported),
             ),
-            (TacacsType::TacPlusAuthentication, vec![0x05, 0, 0, 1, 0, 0, 0xff], None),
+            (
+                TacacsType::TacPlusAuthentication,
+                vec![0x05, 0, 0, 1, 0, 0, 0xff],
+                ReplyClassification::Challenge,
+            ),
         ] {
             let reply = packet(kind, TacacsMinorVersion::TacacsPlusMinorVerDefault, 2, body);
-            assert_eq!(terminal_reply_outcome(&reply).unwrap(), expected);
+            assert_eq!(classify_reply_packet(&reply), Some(expected));
         }
         let malformed = packet(
             TacacsType::TacPlusAccounting,
@@ -485,7 +465,7 @@ mod tests {
             2,
             vec![0, 1, 0, 0, 1],
         );
-        assert!(terminal_reply_outcome(&malformed).is_err());
+        assert_eq!(classify_reply_packet(&malformed), None);
     }
 
     #[test]
@@ -527,7 +507,7 @@ mod tests {
                     err_reply.clone()
                 ))
                 .unwrap(),
-            ReplyClassification::TerminalError
+            ReplyClassification::Terminal(OperationOutcome::ProtocolError)
         );
         assert_eq!(
             classify_reply_packet(&packet(
@@ -536,7 +516,7 @@ mod tests {
                 2,
                 err_reply
             )),
-            Some(ReplyClassification::TerminalError)
+            Some(ReplyClassification::Terminal(OperationOutcome::ProtocolError))
         );
         state.reset_for_first_packet_retry();
 
@@ -756,7 +736,7 @@ mod tests {
                     error
                 ))
                 .unwrap(),
-            ReplyClassification::TerminalError
+            ReplyClassification::Terminal(OperationOutcome::ProtocolError)
         );
 
         assert_eq!(
@@ -769,7 +749,7 @@ mod tests {
                     valid
                 ))
                 .unwrap(),
-            ReplyClassification::TerminalDecision
+            ReplyClassification::Terminal(OperationOutcome::Success)
         );
         for body in [truncated, unknown_status] {
             assert!(state
@@ -918,7 +898,7 @@ mod tests {
                     .clone()
                     .on_reply(&packet(kind, minor, 2, reply.clone()))
                     .unwrap(),
-                ReplyClassification::TerminalDecision
+                ReplyClassification::Terminal(OperationOutcome::Success)
             );
             for length in 0..request.len() {
                 assert!(ProxySessionState::start(&packet(

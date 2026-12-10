@@ -11,13 +11,9 @@ async fn diagnostics_handle_does_not_retain_the_agent_runtime() {
     )
     .unwrap();
     let diagnostics = service.diagnostics_handle();
-    assert!(diagnostics
-        .statistics_json(None, tacacsrs_ipc::diagnostics::MAX_STATISTICS_BYTES)
-        .is_ok());
+    assert!(diagnostics.statistics_json(None, 4096).is_ok());
     drop(service);
-    assert!(diagnostics
-        .statistics_json(None, tacacsrs_ipc::diagnostics::MAX_STATISTICS_BYTES)
-        .is_err());
+    assert!(diagnostics.statistics_json(None, 4096).is_err());
 }
 
 use std::collections::HashMap;
