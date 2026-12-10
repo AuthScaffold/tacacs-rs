@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-agent"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-agent-health"
-version = "2026.1209.1"
+version = "2026.1210.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-agentd"
-version = "2026.1209.1"
+version = "2026.1210.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2342,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-config"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2406,7 +2406,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-kubesonic"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-networking"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2479,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-provider"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "tacacsrs-config",
@@ -2488,7 +2488,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-revocation"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "tacacsrs-sonic"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2574,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "tacon"
-version = "2026.1209.1"
+version = "2026.1210.0"
 dependencies = [
  "anyhow",
  "clap",
