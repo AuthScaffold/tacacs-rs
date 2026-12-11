@@ -420,4 +420,184 @@ mod tests {
         assert_eq!(retired["evidence"]["accounting"]["kind"], "server-error");
         assert_eq!(retired["evidence"]["authorization"]["kind"], "server-timeout");
     }
+
+    #[tokio::test]
+    async fn deferred_failover_terminal_classification_retiring_server_flushes_and_last_resort_suppression(
+    ) {
+        let capture = tacacsrs_logging::MemoryJsonCapture::new();
+        let subscriber = tacacsrs_logging::build_subscriber(
+            "tacacsrs-agentd",
+            Some("sonic"),
+            "info",
+            tacacsrs_logging::DeviceMetadataSlot::default(),
+            capture.clone(),
+        )
+        .unwrap();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let primary = Arc::new(FakeConnection {
+            address: "accounting-error:49".to_owned(),
+            usable: AtomicBool::new(true),
+            fail_next_request: AtomicBool::new(false),
+        });
+        let secondary = Arc::new(FakeConnection {
+            address: "secondary:49".to_owned(),
+            usable: AtomicBool::new(true),
+            fail_next_request: AtomicBool::new(false),
+        });
+        let connector = Arc::new(FakeConnector::new(HashMap::from([
+            ("accounting-error:49".to_owned(), Arc::clone(&primary)),
+            ("secondary:49".to_owned(), Arc::clone(&secondary)),
+        ])));
+
+        let limits = crate::config::RequestLimits::new(1024, 16).unwrap();
+        let policy = crate::config::RuntimePolicy::new(
+            crate::config::FailoverStrategy::DeferredFailover,
+            crate::config::FailoverStrategy::DeferredFailover,
+            crate::config::OperationPolicies::new(limits, limits, limits),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let manager = Arc::new(
+            UpstreamManager::new_shared_with_proxy_downstream_obfuscation(
+                vec![
+                    Arc::new(test_server("accounting-error:49")),
+                    Arc::new(test_server("secondary:49")),
+                ],
+                crate::config::PreparedProxyPolicy::unobfuscated(),
+                policy,
+                connector,
+                RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let bridge = UpstreamBridge::new(Arc::clone(&manager));
+
+        // 1. Thread 4: Under DeferredFailover (plan budget = 1), even though secondary:49 is
+        // untried, accounting-error:49's ERROR reply is returned terminally to the caller and
+        // must be counted under terminal_failures rather than failover_rescued.
+        for _ in 0..3 {
+            let resp = bridge
+                .execute_accounting_request(tacacsrs_protocol::operations::AccountingOperation {
+                    user: "admin".to_owned(),
+                    port: "tty0".to_owned(),
+                    remote_address: "192.0.2.1".to_owned(),
+                    command: "show".to_owned(),
+                    command_arguments: Vec::new(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(resp.status, tacacsrs_protocol::operations::AccountingResponseStatus::Error);
+        }
+        manager.flush_failure_rollups(10);
+
+        // 2. Thread 5: Capture a BoundServer before reload removes accounting-error:49, record
+        // failures after removal, and verify both periodic flush (while held) and Drop flush work.
+        let router = crate::upstream::OperationRouter::new(
+            Arc::clone(&manager),
+            crate::config::PolicyService::ClientApi,
+        );
+        let held_bound = router
+            .capture_request(crate::upstream::OperationKind::Authorization)
+            .bind()
+            .await
+            .unwrap();
+        assert_eq!(held_bound.attempt().server_address(), "accounting-error:49");
+        manager
+            .reload_shared_servers(vec![Arc::new(test_server("secondary:49"))])
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            held_bound.record_failure(
+                crate::config::PolicyService::ClientApi,
+                1,
+                crate::upstream::OperationKind::Authorization,
+                tacacsrs_logging::FaultCode::ServerTimeout,
+                tacacsrs_logging::FailureOutcome::TerminalFailure,
+                &"late timeout on retiring server",
+            );
+        }
+        // Periodic flush while held_bound is still alive must drain the retiring server's rollup!
+        manager.flush_failure_rollups(10);
+        // Record 2 more failures right before dropping the last reference -> Drop must flush them!
+        for _ in 0..2 {
+            held_bound.record_failure(
+                crate::config::PolicyService::ClientApi,
+                1,
+                crate::upstream::OperationKind::Authentication,
+                tacacsrs_logging::FaultCode::ConnClosedMidFlight,
+                tacacsrs_logging::FailureOutcome::TerminalFailure,
+                &"final failure before drop",
+            );
+        }
+        drop(held_bound);
+
+        // 3. Thread 7: Repeated last-resort operation failures on the only remaining server
+        // (secondary:49) must emit routing.circuit.opened only ONCE on the closed->open edge.
+        for _ in 0..6 {
+            let bound = router
+                .capture_request(crate::upstream::OperationKind::Authorization)
+                .bind()
+                .await
+                .unwrap();
+            bound.note_operation_failure().await;
+        }
+
+        let records = capture.records();
+        let first_edge = records
+            .iter()
+            .find(|r| {
+                r["event"] == "upstream.request.failed"
+                    && r["server"]["name"] == "accounting-error:49"
+                    && r["operation"] == "accounting"
+            })
+            .expect("first-edge warning for accounting-error:49");
+        assert_eq!(first_edge["disposition"], "terminal");
+
+        let acct_summary = records
+            .iter()
+            .find(|r| {
+                r["event"] == "upstream.failure.summary"
+                    && r["server"]["name"] == "accounting-error:49"
+                    && r["operation"] == "accounting"
+            })
+            .expect("DeferredFailover summary for accounting-error:49");
+        assert_eq!(acct_summary["terminal_failures"], 3);
+        assert_eq!(acct_summary["failover_rescued"], 0);
+
+        let retiring_tick_summary = records
+            .iter()
+            .find(|r| {
+                r["event"] == "upstream.failure.summary"
+                    && r["server"]["name"] == "accounting-error:49"
+                    && r["operation"] == "authorization"
+            })
+            .expect("periodic flush must include retiring server");
+        assert_eq!(retiring_tick_summary["count"], 4);
+
+        let retiring_drop_summary = records
+            .iter()
+            .find(|r| {
+                r["event"] == "upstream.failure.summary"
+                    && r["server"]["name"] == "accounting-error:49"
+                    && r["operation"] == "authentication"
+            })
+            .expect("Drop must flush final suppressed failures on retiring server");
+        assert_eq!(retiring_drop_summary["count"], 2);
+
+        let secondary_circuit_opens: Vec<_> = records
+            .iter()
+            .filter(|r| {
+                r["event"] == "routing.circuit.opened"
+                    && r["server"]["name"] == "secondary:49"
+                    && r["operation"] == "authorization"
+            })
+            .collect();
+        assert_eq!(
+            secondary_circuit_opens.len(),
+            1,
+            "repeated last-resort failures on an already-open circuit must not spam routing.circuit.opened"
+        );
+    }
 }

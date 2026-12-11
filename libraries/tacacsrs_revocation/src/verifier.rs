@@ -1306,7 +1306,7 @@ fn log_decision(path: &VerifiedPath, settings: &RevocationSettings, decision: &F
         return;
     }
     if matches!(decision.decision, RevocationDecision::Verified)
-        && !tracing::enabled!(tracing::Level::DEBUG)
+        && !tracing::enabled!(target: "tacacsrs_networking::revocation", tracing::Level::DEBUG)
     {
         return;
     }
@@ -1625,5 +1625,36 @@ mod tests {
         assert_eq!(rejections[0]["server"]["name"], "tacacs-09");
         assert_eq!(rejections[0]["revocation"]["enforcement"], "hard-fail");
         assert_eq!(rejections[0]["cert"]["serial"], "2a");
+
+        // Verify targeted filter `warn,tacacsrs_networking::revocation=debug` admits `revocation.decision.verified`.
+        let debug_capture = tacacsrs_logging::MemoryJsonCapture::new();
+        let debug_subscriber = tacacsrs_logging::build_subscriber(
+            "tacacsrs-agentd",
+            Some("sonic"),
+            "warn,tacacsrs_networking::revocation=debug",
+            tacacsrs_logging::DeviceMetadataSlot::default(),
+            debug_capture.clone(),
+        )
+        .unwrap();
+        let mut ok_settings = RevocationSettings::default();
+        ok_settings.enforcement = RevocationEnforcement::HardFail;
+        tracing::subscriber::with_default(debug_subscriber, || {
+            log_decision(
+                &path,
+                &ok_settings,
+                &FinalDecision {
+                    decision: RevocationDecision::Verified,
+                    kind: DecisionKind::Verified,
+                    valid_until: SystemTime::now() + Duration::from_secs(60),
+                },
+            );
+        });
+        let debug_records = debug_capture.records();
+        assert!(
+            debug_records
+                .iter()
+                .any(|r| r["event"] == "revocation.decision.verified"),
+            "targeted revocation debug filter must admit revocation.decision.verified: {debug_records:?}"
+        );
     }
 }

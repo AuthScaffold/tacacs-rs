@@ -68,6 +68,10 @@ pub(crate) struct UpstreamManager<
     publication: PublicationController,
     pub(crate) ingress: Arc<crate::upstream::ingress::IngressStatistics>,
     pub(crate) ingress_rejections: tacacsrs_logging::FailureRollupTable<6>,
+    /// Retains weak handles to removed servers while in-flight requests still hold
+    /// old `RoutingLease` or `BoundServer` references so periodic and shutdown
+    /// flushes continue draining their suppressed failure buckets.
+    retiring_rollups: std::sync::Mutex<Vec<(u64, std::sync::Weak<PreparedServer>)>>,
 }
 
 #[cfg(test)]
@@ -180,6 +184,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             publication: PublicationController::new(health),
             ingress: crate::upstream::ingress::IngressStatistics::new(),
             ingress_rejections: tacacsrs_logging::FailureRollupTable::new(),
+            retiring_rollups: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -204,11 +209,34 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         }
     }
 
+    fn retain_retiring_rollup(&self, config_gen: u64, server: &Arc<PreparedServer>) {
+        server.note_generation(config_gen);
+        let mut retiring = self
+            .retiring_rollups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        retiring.retain(|(_, weak)| weak.strong_count() > 0);
+        retiring.push((config_gen, Arc::downgrade(server)));
+    }
+
     pub(crate) fn flush_failure_rollups(&self, window_secs: u64) {
         let runtime = self.current_runtime();
         let config_gen = runtime.generation;
         for server in &runtime.server_set.servers {
             server.flush_failure_summaries(config_gen, window_secs);
+        }
+        {
+            let mut retiring = self
+                .retiring_rollups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            retiring.retain(|(retired_gen, weak)| {
+                let Some(server) = weak.upgrade() else {
+                    return false;
+                };
+                server.flush_failure_summaries(*retired_gen, window_secs);
+                true
+            });
         }
         self.ingress_rejections.drain_suppressed(|bucket| {
             crate::upstream::telemetry::emit_ingress_rejection_summary(

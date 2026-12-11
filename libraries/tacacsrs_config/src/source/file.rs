@@ -195,16 +195,43 @@ impl ConfigObservation for FileObservation {
                 })
             }
             Err(error) => {
-                tracing::warn!(
-                    event = "config.candidate.rejected",
-                    code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
-                    datastore.name = self.input.label,
-                    error = %format_args!("{error:#}"),
-                    "Rejected configuration candidate from file datastore"
-                );
+                log_sanitized_candidate_rejection(self.input.label, &error);
                 ConfigChangeEvent::CandidateRejected
             }
         }))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn log_sanitized_candidate_rejection(label: &'static str, error: &anyhow::Error) {
+    let json_diag = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::parse::JsonParseDiagnostic>());
+    if let Some(diag) = json_diag {
+        tracing::warn!(
+            event = "config.candidate.rejected",
+            code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
+            datastore.name = label,
+            parse.category = diag.category,
+            parse.line = diag.line,
+            parse.column = diag.column,
+            "Rejected configuration candidate from file datastore"
+        );
+    } else {
+        let is_io = error.chain().any(|cause| cause.is::<std::io::Error>());
+        let reason = if is_io {
+            "io"
+        } else {
+            "validation"
+        };
+        tracing::warn!(
+            event = "config.candidate.rejected",
+            code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
+            datastore.name = label,
+            reason,
+            "Rejected configuration candidate from file datastore"
+        );
     }
 }
 
@@ -539,6 +566,67 @@ mod tests {
         assert_eq!(change.config.server[0].address, "192.0.2.12");
         assert_eq!(change.delta.modified_servers, ["primary"]);
         assert_eq!(change.delta.added_servers.len(), 0);
+        drop(observation);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_yang_candidate_omits_unquoted_credential_values_from_warning_log() {
+        let capture = tacacsrs_logging::MemoryJsonCapture::new();
+        let subscriber = tacacsrs_logging::build_subscriber(
+            "tacacsrs-agentd",
+            Some("file"),
+            "warn",
+            tacacsrs_logging::DeviceMetadataSlot::default(),
+            capture.clone(),
+        )
+        .unwrap();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let path = temp_config(&config("192.0.2.10"));
+        let datastore = CliFileDatastore::new(
+            CliDatastoreInput::new(CliConfigSource::YangFile { path: path.clone() }, "file")
+                .with_debounce(Duration::ZERO),
+        );
+        let mut observation = datastore.open_observation().await.unwrap();
+        observation.next().await.unwrap();
+        let (events, invalidations) = watch::channel(None);
+        observation.observation.failures = invalidations.clone();
+        observation.observation.invalidations = invalidations;
+
+        // Unquoted numeric shared-secret triggers a serde_json type error whose Display message
+        // contains the raw number; the warning log must sanitize it to category/line/column only.
+        let malformed = r#"{
+            "ietf-system-tacacs-plus:tacacs-plus": {
+                "server": [{
+                    "name": "primary",
+                    "server-type": "accounting",
+                    "address": "192.0.2.10",
+                    "port": 49,
+                    "shared-secret": 987654321
+                }]
+            }
+        }"#;
+        fs::write(&path, malformed).unwrap();
+        events.send_replace(None);
+        assert!(matches!(
+            observation.next().await.unwrap(),
+            Some(ConfigChangeEvent::CandidateRejected)
+        ));
+
+        let records = capture.records();
+        let rejected = records
+            .iter()
+            .find(|r| r["event"] == "config.candidate.rejected")
+            .expect("candidate rejection must be logged");
+        assert_eq!(rejected["parse"]["category"], "data");
+        assert!(rejected["parse"]["line"].as_u64().unwrap() > 0);
+        for rec in &records {
+            assert!(
+                !rec.to_string().contains("987654321"),
+                "unquoted secret literal must never appear in logs: {rec}"
+            );
+        }
         drop(observation);
         fs::remove_file(path).unwrap();
     }

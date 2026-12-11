@@ -58,6 +58,7 @@ where
     Operation: RoutedOperation,
 {
     routing: RequestRouting<Connector>,
+    plan: tacacsrs_networking::retry::FailoverPlan,
     exchange: &'request Operation::Exchange,
     purpose: RequestPurpose,
 }
@@ -78,6 +79,18 @@ impl<Operation: RoutedOperation, Connector: EndpointConnector>
             .and_then(|index| index.checked_add(1))
             .and_then(NonZeroU32::new);
         error
+    }
+
+    fn classify_failure_outcome(
+        &self,
+        attempt_index: usize,
+        disposition: AttemptDisposition,
+    ) -> tacacsrs_logging::FailureOutcome {
+        if self.plan.retry_after(attempt_index + 1, disposition) && self.routing.has_untried() {
+            tacacsrs_logging::FailureOutcome::FailoverRescued
+        } else {
+            tacacsrs_logging::FailureOutcome::TerminalFailure
+        }
     }
 }
 
@@ -161,11 +174,8 @@ where
             }
             Ok(response) if Operation::is_server_error(&response) => {
                 bound_server.report_outcome(AttemptOutcome::ServerError);
-                let outcome = if self.can_retry() {
-                    tacacsrs_logging::FailureOutcome::FailoverRescued
-                } else {
-                    tacacsrs_logging::FailureOutcome::TerminalFailure
-                };
+                let outcome =
+                    self.classify_failure_outcome(attempt_index, AttemptDisposition::ServerError);
                 bound_server.record_failure(
                     crate::config::PolicyService::ClientApi,
                     self.routing.generation(),
@@ -182,22 +192,18 @@ where
             }
             Err(error) => {
                 let disposition = error.disposition();
-                if self.purpose == RequestPurpose::Operation && disposition.is_some() {
-                    let can_failover =
-                        disposition == Some(AttemptDisposition::NotSent) && self.can_retry();
-                    let outcome = if can_failover {
-                        tacacsrs_logging::FailureOutcome::FailoverRescued
-                    } else {
-                        tacacsrs_logging::FailureOutcome::TerminalFailure
-                    };
-                    bound_server.record_failure(
-                        crate::config::PolicyService::ClientApi,
-                        self.routing.generation(),
-                        Operation::OPERATION,
-                        error.fault_code(),
-                        outcome,
-                        &error,
-                    );
+                if self.purpose == RequestPurpose::Operation {
+                    if let Some(disp) = disposition {
+                        let outcome = self.classify_failure_outcome(attempt_index, disp);
+                        bound_server.record_failure(
+                            crate::config::PolicyService::ClientApi,
+                            self.routing.generation(),
+                            Operation::OPERATION,
+                            error.fault_code(),
+                            outcome,
+                            &error,
+                        );
+                    }
                 }
                 let service_error = self.with_attempt_context(
                     error
@@ -288,6 +294,7 @@ where
             let generation = routing.generation();
             let mut attempt = RoutedAttempt::<Operation, Connector> {
                 routing,
+                plan,
                 exchange: &exchange,
                 purpose,
             };

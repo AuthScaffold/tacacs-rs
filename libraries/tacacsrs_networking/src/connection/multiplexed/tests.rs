@@ -1131,6 +1131,7 @@ async fn single_connect_and_idle_close_logs_carry_server_and_connection_identity
     assert_eq!(closed["server"]["name"], "tacacs-west-02");
     assert_eq!(closed["server"]["peer_addr"], "10.0.2.2:5449");
     assert_eq!(closed["conn"]["id"], expected_conn_id);
+    assert_eq!(closed["conn"]["single_connect"], "supported");
     assert_eq!(closed["conn"]["sessions_served"], 1);
     assert_eq!(closed["conn"]["active_sessions"], 0);
     assert_eq!(closed["conn"]["pending_replies"], 0);

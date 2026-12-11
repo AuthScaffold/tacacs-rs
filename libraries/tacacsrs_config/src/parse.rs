@@ -31,6 +31,42 @@ use crate::generated::YangConfigRoot;
 use crate::validation;
 use crate::{TacacsPlus, ValidationOptions};
 
+/// Sanitized JSON parser location and category metadata without input scalar values.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JsonParseDiagnostic {
+    pub(crate) category: &'static str,
+    pub(crate) line: usize,
+    pub(crate) column: usize,
+}
+
+impl JsonParseDiagnostic {
+    fn from_serde(error: &serde_json::Error) -> Self {
+        let category = match error.classify() {
+            serde_json::error::Category::Io => "io",
+            serde_json::error::Category::Syntax => "syntax",
+            serde_json::error::Category::Data => "data",
+            serde_json::error::Category::Eof => "eof",
+        };
+        Self {
+            category,
+            line: error.line(),
+            column: error.column(),
+        }
+    }
+}
+
+impl std::fmt::Display for JsonParseDiagnostic {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "JSON {} error at line {} column {}",
+            self.category, self.line, self.column
+        )
+    }
+}
+
+impl std::error::Error for JsonParseDiagnostic {}
+
 /// Parse RFC 7951 JSON into the root generated model without applying
 /// credential resolution or validation.
 ///
@@ -44,11 +80,15 @@ pub fn parse_root_json(json: &str) -> anyhow::Result<YangConfigRoot> {
     let root = serde_ignored::deserialize(&mut deserializer, |path| {
         ignored_paths.insert(path.to_string());
     })
-    .map_err(|e| anyhow::anyhow!("failed to parse configuration: {e}"))?;
+    .map_err(|e| {
+        let diag = JsonParseDiagnostic::from_serde(&e);
+        anyhow::Error::new(diag).context(format!("failed to parse configuration: {e}"))
+    })?;
 
-    deserializer
-        .end()
-        .map_err(|error| anyhow::anyhow!("unexpected data after configuration: {error}"))?;
+    deserializer.end().map_err(|error| {
+        let diag = JsonParseDiagnostic::from_serde(&error);
+        anyhow::Error::new(diag).context(format!("unexpected data after configuration: {error}"))
+    })?;
 
     if !ignored_paths.is_empty() {
         let paths = ignored_paths.into_iter().collect::<Vec<_>>().join(", ");

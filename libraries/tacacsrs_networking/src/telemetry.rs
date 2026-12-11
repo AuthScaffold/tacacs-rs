@@ -274,6 +274,7 @@ impl MultiplexedCloseReason {
 
 #[derive(Clone, Copy)]
 pub(crate) struct MultiplexedCloseMetrics {
+    pub(crate) single_connect: Option<&'static str>,
     pub(crate) active_sessions: usize,
     pub(crate) pending_replies: usize,
     pub(crate) late_replies_ignored: u64,
@@ -299,15 +300,7 @@ pub(crate) fn log_multiplexed_closed(
         id: conn_id,
         mode: "multiplexed",
         local_addr: None,
-        single_connect: details.and_then(|d| {
-            d.single_connect.map(|s| {
-                if s {
-                    "supported"
-                } else {
-                    "not_supported"
-                }
-            })
-        }),
+        single_connect: metrics.single_connect,
         active_sessions: Some(metrics.active_sessions),
         pending_replies: Some(metrics.pending_replies),
         late_replies_ignored: (metrics.late_replies_ignored > 0)

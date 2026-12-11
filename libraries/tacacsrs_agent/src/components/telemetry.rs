@@ -45,8 +45,8 @@ impl HostedService for OperationalTelemetryFlush {
             tokio::select! {
                 biased;
                 () = shutdown.requested() => {
-                    self.diagnostics
-                        .flush_failure_rollups(DEFAULT_FAILURE_ROLLUP_WINDOW_SECS);
+                    // Final flush runs in `AgentRuntime::run_until_with_shutdown` after
+                    // listeners and in-flight requests finish draining and before `on_shutdown`.
                     return Ok(());
                 }
                 _ = ticks.tick() => {

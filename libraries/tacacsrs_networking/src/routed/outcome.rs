@@ -606,8 +606,8 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                     } else {
                         let circuit = &self.operation(operation).circuit;
                         let mut check_unused = false;
-                        let opened = circuit.open_if_unchanged(revision);
-                        if opened {
+                        let transition = circuit.open_if_unchanged(revision);
+                        if transition.changed() {
                             check_unused = routes.advance(operation, operation);
                         }
                         let reason = match kind {
@@ -622,12 +622,14 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                         Some(FailureEffect {
                             detached: None,
                             check_unused,
-                            opened_circuits: opened.then_some(OpenedCircuits {
-                                mask,
-                                generation: failed_generation,
-                                reason,
-                                cooldown: policy.recovery_interval,
-                            }),
+                            opened_circuits: transition.should_log_open().then_some(
+                                OpenedCircuits {
+                                    mask,
+                                    generation: failed_generation,
+                                    reason,
+                                    cooldown: policy.recovery_interval,
+                                },
+                            ),
                             retired_generation: None,
                         })
                     }
@@ -780,20 +782,23 @@ fn commit_established_preference<Connector: EndpointConnector>(
                 return None;
             }
         }
+        let mut current_rejection = false;
         let mut opened_rejections = Vec::new();
         for (entry, &is_current_origin) in rejected.iter().zip(rejected_current) {
             let rejected_slot = &catalog.endpoints[entry.index];
-            if is_current_origin
-                && rejected_slot.is_current(entry.generation)
-                && rejected_slot
+            if is_current_origin && rejected_slot.is_current(entry.generation) {
+                let transition = rejected_slot
                     .operation(operation)
                     .circuit
-                    .open_if_unchanged(entry.revision)
-            {
-                opened_rejections.push((Arc::clone(rejected_slot), entry.generation));
+                    .open_if_unchanged(entry.revision);
+                if transition.changed() {
+                    current_rejection = true;
+                    if transition.should_log_open() {
+                        opened_rejections.push((Arc::clone(rejected_slot), entry.generation));
+                    }
+                }
             }
         }
-        let current_rejection = !opened_rejections.is_empty();
         let current_active_index = route.indices[active.position];
         let current_open = catalog.endpoints[current_active_index]
             .operation(operation)
@@ -866,15 +871,18 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
                 if can_commit_request {
                     for (entry, &is_current_origin) in rejected.iter().zip(rejected_current) {
                         let rejected_slot = &catalog.endpoints[entry.index];
-                        if is_current_origin
-                            && rejected_slot.is_current(entry.generation)
-                            && rejected_slot
+                        if is_current_origin && rejected_slot.is_current(entry.generation) {
+                            let transition = rejected_slot
                                 .operation(operation)
                                 .circuit
-                                .open_if_unchanged(entry.revision)
-                        {
-                            current_rejection = true;
-                            opened_rejections.push((Arc::clone(rejected_slot), entry.generation));
+                                .open_if_unchanged(entry.revision);
+                            if transition.changed() {
+                                current_rejection = true;
+                                if transition.should_log_open() {
+                                    opened_rejections
+                                        .push((Arc::clone(rejected_slot), entry.generation));
+                                }
+                            }
                         }
                     }
                 }

@@ -83,6 +83,16 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
         caller_deadline: RequestDeadline,
         server_deadline: RequestDeadline,
     ) -> anyhow::Result<Self::Conversation>;
+    async fn open_conversation_attempt(
+        &self,
+        request: &Self::Request,
+        _attempt_index: usize,
+        caller_deadline: RequestDeadline,
+        server_deadline: RequestDeadline,
+    ) -> anyhow::Result<Self::Conversation> {
+        self.open_conversation(request, caller_deadline, server_deadline)
+            .await
+    }
     async fn admit(
         &self,
         request: &Self::Request,
@@ -199,6 +209,19 @@ where
         caller_deadline: RequestDeadline,
         server_deadline: RequestDeadline,
     ) -> anyhow::Result<Self::Conversation> {
+        self.open_conversation_attempt(request, 0, caller_deadline, server_deadline)
+            .await
+    }
+
+    async fn open_conversation_attempt(
+        &self,
+        request: &Self::Request,
+        attempt_index: usize,
+        caller_deadline: RequestDeadline,
+        server_deadline: RequestDeadline,
+    ) -> anyhow::Result<Self::Conversation> {
+        use tacacsrs_networking::retry::AttemptDisposition;
+
         let bound_server = match request.bind().await {
             Ok(bound) => bound,
             Err(error) => {
@@ -212,6 +235,15 @@ where
             }
         };
         let attempt_server_deadline = server_deadline.capped(bound_server.timeout_duration());
+        let will_retry_not_sent = request
+            .failover_plan()
+            .retry_after(attempt_index + 1, AttemptDisposition::NotSent)
+            && request.has_untried();
+        let not_sent_outcome = if will_retry_not_sent {
+            tacacsrs_logging::FailureOutcome::FailoverRescued
+        } else {
+            tacacsrs_logging::FailureOutcome::TerminalFailure
+        };
         let conversation = match bound_server
             .run_exchange_deadlines(
                 caller_deadline,
@@ -223,17 +255,12 @@ where
         {
             Ok(Ok(conversation)) => conversation,
             Ok(Err(error)) => {
-                let outcome = if request.has_untried() {
-                    tacacsrs_logging::FailureOutcome::FailoverRescued
-                } else {
-                    tacacsrs_logging::FailureOutcome::TerminalFailure
-                };
                 bound_server.record_failure(
                     crate::config::PolicyService::TacacsProxy,
                     request.generation(),
                     request.operation(),
                     tacacsrs_networking::classify_exchange_fault(&error),
-                    outcome,
+                    not_sent_outcome,
                     &format_args!("{error:#}"),
                 );
                 return Err(error);
@@ -245,7 +272,7 @@ where
                     request.generation(),
                     request.operation(),
                     tacacsrs_logging::FaultCode::ServerTimeout,
-                    tacacsrs_logging::FailureOutcome::TerminalFailure,
+                    not_sent_outcome,
                     &err,
                 );
                 return Err(err);

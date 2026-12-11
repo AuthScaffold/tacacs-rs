@@ -312,12 +312,26 @@ struct FirstUpstreamTurn<Conversation> {
 struct ProxyAttempt<'session, Provider: ProxyConversationProvider> {
     provider: &'session Provider,
     routing: &'session Provider::Request,
+    plan: tacacsrs_networking::retry::FailoverPlan,
     initial_turn: ActiveTurn,
     request_timeout: Duration,
     operation: OperationKind,
     state: &'session mut ProxySessionState,
     request: Option<Packet>,
-    max_attempts: usize,
+}
+
+impl<Provider: ProxyConversationProvider> ProxyAttempt<'_, Provider> {
+    fn classify_failure_outcome(
+        &self,
+        attempt_index: usize,
+        disposition: AttemptDisposition,
+    ) -> tacacsrs_logging::FailureOutcome {
+        if self.plan.retry_after(attempt_index + 1, disposition) && self.can_retry() {
+            tacacsrs_logging::FailureOutcome::FailoverRescued
+        } else {
+            tacacsrs_logging::FailureOutcome::TerminalFailure
+        }
+    }
 }
 
 #[async_trait]
@@ -351,7 +365,12 @@ where
         let server_deadline = server_turn.deadline();
         let mut conversation = match self
             .provider
-            .open_conversation(self.routing, caller_deadline, server_deadline)
+            .open_conversation_attempt(
+                self.routing,
+                attempt_index,
+                caller_deadline,
+                server_deadline,
+            )
             .await
         {
             Ok(conversation) => conversation,
@@ -366,11 +385,8 @@ where
         let Some(upstream_session_id) = conversation.session_id() else {
             conversation.report_outcome(AttemptOutcome::OperationFailure);
             if !is_watchdog {
-                let outcome = if self.can_retry() && attempt_index + 1 < self.max_attempts {
-                    tacacsrs_logging::FailureOutcome::FailoverRescued
-                } else {
-                    tacacsrs_logging::FailureOutcome::TerminalFailure
-                };
+                let outcome =
+                    self.classify_failure_outcome(attempt_index, AttemptDisposition::NotSent);
                 conversation.record_server_failure(
                     config_gen,
                     self.operation,
@@ -388,7 +404,7 @@ where
             };
         };
 
-        let upstream_packet = if attempt_index + 1 >= self.max_attempts {
+        let upstream_packet = if attempt_index + 1 >= self.plan.max_attempts() {
             self.request
                 .take()
                 .expect("the proxy request is available for each attempt")
@@ -421,14 +437,7 @@ where
                             &format_args!("{error:#}"),
                         );
                     } else {
-                        let can_failover = disposition == AttemptDisposition::NotSent
-                            && self.can_retry()
-                            && attempt_index + 1 < self.max_attempts;
-                        let outcome = if can_failover {
-                            tacacsrs_logging::FailureOutcome::FailoverRescued
-                        } else {
-                            tacacsrs_logging::FailureOutcome::TerminalFailure
-                        };
+                        let outcome = self.classify_failure_outcome(attempt_index, disposition);
                         conversation.record_server_failure(
                             config_gen,
                             self.operation,
@@ -457,11 +466,8 @@ where
                     .conversation
                     .report_outcome(AttemptOutcome::ServerError);
                 if !is_watchdog {
-                    let outcome = if self.can_retry() && attempt_index + 1 < self.max_attempts {
-                        tacacsrs_logging::FailureOutcome::FailoverRescued
-                    } else {
-                        tacacsrs_logging::FailureOutcome::TerminalFailure
-                    };
+                    let outcome = self
+                        .classify_failure_outcome(attempt_index, AttemptDisposition::ServerError);
                     upstream.conversation.record_server_failure(
                         config_gen,
                         self.operation,
@@ -629,16 +635,15 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
     let (reply, initial) = deadline
         .run(async {
             let plan = provider.failover_plan(&routing);
-            let max_attempts = plan.max_attempts();
             let mut attempt = ProxyAttempt {
                 provider,
                 routing: &routing,
+                plan,
                 initial_turn,
                 request_timeout,
                 operation,
                 state: &mut state,
                 request: Some(first_request.packet),
-                max_attempts,
             };
             let outcome = match run_with_failover(plan, &mut attempt).await {
                 FailoverOutcome::Accepted(value) | FailoverOutcome::Rejected(value) => Ok(value),

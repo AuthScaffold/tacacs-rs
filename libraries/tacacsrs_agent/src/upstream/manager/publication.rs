@@ -746,6 +746,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         after_commit();
 
         drop(candidate.preparation);
+        let previous_gen = generation.saturating_sub(1);
         for old_server in &previous.servers {
             let retained = new_set
                 .servers
@@ -753,9 +754,10 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 .any(|current| Arc::ptr_eq(current, old_server));
             if !retained {
                 old_server.flush_failure_summaries(
-                    generation.saturating_sub(1),
+                    previous_gen,
                     crate::upstream::telemetry::DEFAULT_FAILURE_ROLLUP_WINDOW_SECS,
                 );
+                self.retain_retiring_rollup(previous_gen, old_server);
             }
         }
         if new_set.server_count() == 0 {

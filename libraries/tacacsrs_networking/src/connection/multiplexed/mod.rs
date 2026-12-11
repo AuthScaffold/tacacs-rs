@@ -111,7 +111,13 @@ impl DriverQueue {
             .take()
             .map_or(std::time::Duration::ZERO, |started| started.elapsed());
         let (active_sessions, pending_replies) = self.sessions.close_session_counts();
+        let single_connect = match self.sessions.single_connection_state() {
+            SingleConnectionState::Supported => Some("supported"),
+            SingleConnectionState::NotSupported => Some("not_supported"),
+            SingleConnectionState::Initial | SingleConnectionState::Negotiating => None,
+        };
         let metrics = crate::telemetry::MultiplexedCloseMetrics {
+            single_connect,
             active_sessions,
             pending_replies,
             late_replies_ignored: self.sessions.late_replies_ignored(),
@@ -141,7 +147,13 @@ impl Drop for DriverQueue {
     fn drop(&mut self) {
         if let Some(started_at) = self.started_at.take() {
             let (active_sessions, pending_replies) = self.sessions.close_session_counts();
+            let single_connect = match self.sessions.single_connection_state() {
+                SingleConnectionState::Supported => Some("supported"),
+                SingleConnectionState::NotSupported => Some("not_supported"),
+                SingleConnectionState::Initial | SingleConnectionState::Negotiating => None,
+            };
             let metrics = crate::telemetry::MultiplexedCloseMetrics {
+                single_connect,
                 active_sessions,
                 pending_replies,
                 late_replies_ignored: self.sessions.late_replies_ignored(),

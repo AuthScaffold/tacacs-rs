@@ -203,12 +203,18 @@ impl AgentRuntime {
     {
         let cancellation = CancellationToken::new();
         let _cancel_on_drop = cancellation.clone().drop_guard();
+        let diagnostics = self.service.diagnostics_handle();
         tokio::pin!(stop);
         if stop.as_mut().now_or_never().is_some() {
-            return self
+            let result = self
                 .service
                 .close_and_join(self.service.shutdown_deadlines()?.requests)
                 .await;
+            diagnostics.flush_failure_rollups(
+                crate::upstream::telemetry::DEFAULT_FAILURE_ROLLUP_WINDOW_SECS,
+            );
+            on_shutdown(tokio::time::Instant::now()).await;
+            return result;
         }
         let mut tasks = CriticalTasks::new(cancellation.clone());
         let token = cancellation.clone();
@@ -235,7 +241,12 @@ impl AgentRuntime {
             cancellation,
             self.health,
             || self.service.shutdown_deadlines(),
-            on_shutdown,
+            move |overall| async move {
+                diagnostics.flush_failure_rollups(
+                    crate::upstream::telemetry::DEFAULT_FAILURE_ROLLUP_WINDOW_SECS,
+                );
+                on_shutdown(overall).await;
+            },
         )
         .await
     }

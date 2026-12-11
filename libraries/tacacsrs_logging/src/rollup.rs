@@ -55,49 +55,61 @@ pub struct DrainedFailureBucket {
 }
 
 struct AtomicFailureSlot {
-    total: AtomicU64,
-    terminal: AtomicU64,
-    rescued: AtomicU64,
+    /// Packs `terminal_failures` in bits `0..32` and `failover_rescued` in bits `32..64`
+    /// so `record` and `drain` transition both counters atomically in one coherent word.
+    packed: AtomicU64,
 }
 
 impl AtomicFailureSlot {
     const fn new() -> Self {
         Self {
-            total: AtomicU64::new(0),
-            terminal: AtomicU64::new(0),
-            rescued: AtomicU64::new(0),
+            packed: AtomicU64::new(0),
         }
     }
 
     #[inline]
     fn record(&self, outcome: FailureOutcome) -> FirstEdge {
-        let previous = self.total.fetch_add(1, Ordering::Relaxed);
-        match outcome {
-            FailureOutcome::TerminalFailure => {
-                self.terminal.fetch_add(1, Ordering::Relaxed);
+        let mut current = self.packed.load(Ordering::Relaxed);
+        loop {
+            #[allow(clippy::cast_possible_truncation)]
+            let terminal = current as u32;
+            let rescued = (current >> 32) as u32;
+            let (next_terminal, next_rescued) = match outcome {
+                FailureOutcome::TerminalFailure => (terminal.saturating_add(1), rescued),
+                FailureOutcome::FailoverRescued => (terminal, rescued.saturating_add(1)),
+            };
+            let next = u64::from(next_terminal) | (u64::from(next_rescued) << 32);
+            match self.packed.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(previous) => {
+                    return if previous == 0 {
+                        FirstEdge::EmitNow
+                    } else {
+                        FirstEdge::Suppressed
+                    };
+                }
+                Err(actual) => current = actual,
             }
-            FailureOutcome::FailoverRescued => {
-                self.rescued.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        if previous == 0 {
-            FirstEdge::EmitNow
-        } else {
-            FirstEdge::Suppressed
         }
     }
 
     fn drain(&self) -> Option<(u64, u64, u64)> {
         // Avoid dirtying untouched cache lines on idle periodic ticks.
-        if self.total.load(Ordering::Relaxed) == 0 {
+        if self.packed.load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let total = self.total.swap(0, Ordering::AcqRel);
-        if total == 0 {
+        let raw = self.packed.swap(0, Ordering::AcqRel);
+        if raw == 0 {
             return None;
         }
-        let terminal = self.terminal.swap(0, Ordering::Relaxed);
-        let rescued = self.rescued.swap(0, Ordering::Relaxed);
+        #[allow(clippy::cast_possible_truncation)]
+        let terminal = u64::from(raw as u32);
+        let rescued = u64::from((raw >> 32) as u32);
+        let total = terminal + rescued;
         Some((total, terminal, rescued))
     }
 }
@@ -226,5 +238,83 @@ mod tests {
                 failover_rescued: 230,
             }]
         );
+    }
+
+    #[test]
+    fn concurrent_record_and_drain_preserve_coherent_buckets_without_stranding() {
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::AtomicBool;
+
+        const WRITERS: usize = 4;
+        #[cfg(miri)]
+        const PER_WRITER: u64 = 24;
+        #[cfg(not(miri))]
+        const PER_WRITER: u64 = 10_000;
+
+        let table = Arc::new(FailureRollupTable::<3>::new());
+        let barrier = Arc::new(Barrier::new(WRITERS + 1));
+        let writers_done = Arc::new(AtomicBool::new(false));
+
+        let drainer_table = Arc::clone(&table);
+        let drainer_barrier = Arc::clone(&barrier);
+        let drainer_done = Arc::clone(&writers_done);
+        let drainer = std::thread::spawn(move || {
+            drainer_barrier.wait();
+            let mut sum_suppressed = 0_u64;
+            let mut sum_terminal = 0_u64;
+            let mut sum_rescued = 0_u64;
+            let mut drained_windows = 0_u64;
+            while !drainer_done.load(Ordering::Acquire) {
+                drainer_table.drain_suppressed(|bucket| {
+                    assert_eq!(bucket.total, bucket.terminal_failures + bucket.failover_rescued);
+                    assert_eq!(bucket.suppressed + 1, bucket.total);
+                    sum_suppressed += bucket.suppressed;
+                    sum_terminal += bucket.terminal_failures;
+                    sum_rescued += bucket.failover_rescued;
+                    drained_windows += 1;
+                });
+                std::thread::yield_now();
+            }
+            (sum_suppressed, sum_terminal, sum_rescued, drained_windows)
+        });
+
+        let mut handles = Vec::with_capacity(WRITERS);
+        for writer_idx in 0..WRITERS {
+            let t = Arc::clone(&table);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut edges = 0_u64;
+                let outcome = if writer_idx % 2 == 0 {
+                    FailureOutcome::TerminalFailure
+                } else {
+                    FailureOutcome::FailoverRescued
+                };
+                for _ in 0..PER_WRITER {
+                    if t.record(0, FaultCode::ServerTimeout, outcome).should_emit() {
+                        edges += 1;
+                    }
+                }
+                edges
+            }));
+        }
+
+        let total_edges: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        writers_done.store(true, Ordering::Release);
+        let (mut sum_suppressed, _t, _r, _w) = drainer.join().unwrap();
+
+        // Drain any trailing residual in the slot and verify exact conservation + clean zero reset.
+        if let Some((rem_total, rem_term, rem_resc)) =
+            table.slots[FaultCode::ServerTimeout.index()].drain()
+        {
+            assert_eq!(rem_total, rem_term + rem_resc);
+            sum_suppressed += rem_total - 1;
+        }
+        assert_eq!(
+            total_edges + sum_suppressed,
+            (WRITERS as u64) * PER_WRITER,
+            "every record must be accounted for as either a first edge or a suppressed increment"
+        );
+        assert_eq!(table.slots[FaultCode::ServerTimeout.index()].drain(), None);
     }
 }
