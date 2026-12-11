@@ -1,0 +1,33 @@
+[ca]
+default_ca = lde
+
+[lde]
+dir = /pki
+database = $dir/index.txt
+new_certs_dir = $dir/issued
+certificate = $dir/ca.crt
+private_key = $dir/ca.key
+serial = $dir/serial
+crlnumber = $dir/crlnumber
+default_md = sha256
+default_days = 90
+default_crl_days = 7
+unique_subject = no
+policy = subject
+x509_extensions = server_cert
+crl_extensions = crl
+
+[subject]
+commonName = supplied
+
+[server_cert]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:MyServer,DNS:localhost,IP:127.0.0.1
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+crlDistributionPoints = URI:$ENV::CRL_DISTRIBUTION_URL
+
+[crl]
+authorityKeyIdentifier = keyid:always

@@ -827,7 +827,7 @@ mod tests {
         name: &str,
     ) -> (openssl::x509::X509, openssl::pkey::PKey<openssl::pkey::Private>) {
         let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../lde/containers/config/certificates");
+            .join("../../tests/fixtures/certificates");
         let certificate = openssl::x509::X509::from_pem(
             &std::fs::read(fixtures.join(format!("{name}.crt"))).unwrap(),
         )

@@ -1,0 +1,5 @@
+[
+  {"name": "lde-tls-1", "listen": "0.0.0.0:5449", "upstream": "tacplus:4449", "enabled": true},
+  {"name": "lde-tls-2", "listen": "0.0.0.0:6449", "upstream": "tacplus-2:4449", "enabled": true},
+  {"name": "lde-tls-3", "listen": "0.0.0.0:7449", "upstream": "tacplus-3:4449", "enabled": true}
+]

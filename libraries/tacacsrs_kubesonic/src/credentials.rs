@@ -564,7 +564,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let sample_ca = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../lde/containers/config/certificates/ca.crt");
+            .join("../../tests/fixtures/certificates/ca.crt");
         let ca_file = root.join("custom-ca.pem");
         std::fs::copy(&sample_ca, &ca_file).unwrap();
         let identity = root.join("client.pem");
@@ -670,7 +670,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let cert_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../lde/containers/config/certificates");
+            .join("../../tests/fixtures/certificates");
         let sample_cert_der = std::fs::read(cert_dir.join("client.crt.der")).unwrap();
         let key_path = root.join("client.key.der");
         std::fs::copy(cert_dir.join("client.key.der"), &key_path).unwrap();

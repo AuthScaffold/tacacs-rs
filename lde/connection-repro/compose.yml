@@ -1,0 +1,73 @@
+services:
+  tacplus: &server
+    image: ${REPRO_SERVER_IMAGE:?}
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        syslogd -O /logs/system.log -s 8192 -b 1
+        exec /usr/local/sbin/tac_plus-ng -D -d ${REPRO_SERVER_DEBUG_MASK:-0} /usr/local/etc/tac_plus.cfg
+    volumes:
+      - ${REPRO_RUN_DIR:?}/server.cfg:/usr/local/etc/tac_plus.cfg:ro
+      - ${REPRO_RUN_DIR:?}/certificates/1:/usr/local/etc/certificates:ro
+      - ${REPRO_RUN_DIR:?}/backend-1:/logs
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "16m"
+        max-file: "2"
+
+  tacplus-2:
+    <<: *server
+    volumes:
+      - ${REPRO_RUN_DIR:?}/server.cfg:/usr/local/etc/tac_plus.cfg:ro
+      - ${REPRO_RUN_DIR:?}/certificates/2:/usr/local/etc/certificates:ro
+      - ${REPRO_RUN_DIR:?}/backend-2:/logs
+
+  tacplus-3:
+    <<: *server
+    volumes:
+      - ${REPRO_RUN_DIR:?}/server.cfg:/usr/local/etc/tac_plus.cfg:ro
+      - ${REPRO_RUN_DIR:?}/certificates/3:/usr/local/etc/certificates:ro
+      - ${REPRO_RUN_DIR:?}/backend-3:/logs
+
+  toxiproxy:
+    image: ${REPRO_TOXIPROXY_IMAGE:?}
+    command: ["-host=0.0.0.0", "-config=/config/proxies.json"]
+    volumes:
+      - ../containers/chaos/proxies.json:/config/proxies.json:ro
+    depends_on: [tacplus, tacplus-2, tacplus-3]
+    healthcheck:
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    logging: *logging
+
+  runner:
+    image: ${REPRO_RUNTIME_IMAGE:?}
+    user: "${REPRO_UID:?}:${REPRO_GID:?}"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      REPRO_CHAOS_DIRECTORY: /chaos
+      RUST_LOG: ${REPRO_LOG_FILTER:-info}
+    command: ["python", "/repro/experiment.py"]
+    volumes:
+      - ./experiment.py:/repro/experiment.py:ro
+      - ../containers/chaos:/chaos:ro
+      - ${REPRO_BIN_DIR:?}:/binaries:ro
+      - ${REPRO_RUN_DIR:?}:/work
+    depends_on:
+      toxiproxy:
+        condition: service_healthy
+    logging: *logging
+
+networks:
+  default:
+    internal: true
