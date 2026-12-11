@@ -360,10 +360,12 @@ module tacacsrs {
         max-elements 6;
         description
           "Six fixed local service and AAA operation combinations. Each logical
-           request counts once on domain client API entry or at the proxy's
-           initial packet header, before admission. Interactive turns, upstream
-           retries, and internal watchdog probes remain part of their enclosing
-           session or internal probe path.
+           request counts once on domain client API entry or when the proxy
+           receives a new session's initial packet (or rejects an oversized
+           initial header), before admission. Incomplete frames and
+           connection-level framing errors before session dispatch are excluded.
+           Interactive turns, upstream retries, and internal watchdog probes
+           remain part of their enclosing session or internal probe path.
            Success, policy denial, protocol error, unsupported response,
            execution failure, and cancellation form exclusive terminal outcomes.
            Client API outcomes record returned domain responses; proxy outcomes

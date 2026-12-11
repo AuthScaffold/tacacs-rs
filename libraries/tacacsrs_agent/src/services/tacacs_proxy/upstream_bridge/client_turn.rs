@@ -25,6 +25,8 @@ pub(super) fn client_turn() -> (ClientTurnSender, ClientTurnReceiver) {
     let shared = Arc::new(Mutex::new(SharedTurn {
         state: TurnState::Closed,
         ingress: None,
+        receiver_dropped: false,
+        claimed_writes: 0,
     }));
     (
         ClientTurnSender {
@@ -40,6 +42,8 @@ pub(super) fn client_turn() -> (ClientTurnSender, ClientTurnReceiver) {
 struct SharedTurn {
     state: TurnState,
     ingress: Option<IngressRequest>,
+    receiver_dropped: bool,
+    claimed_writes: usize,
 }
 
 enum TurnState {
@@ -214,19 +218,20 @@ pub(super) struct TurnIngressObserver {
 }
 
 impl TurnIngressObserver {
-    pub(super) fn complete(&self, outcome: OperationOutcome) {
-        let ingress = self
-            .shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .ingress
-            .take();
-        if let Some(ingress) = ingress {
-            ingress.complete(outcome);
+    pub(super) fn claim_write(self) -> Option<ClaimedTurnWrite> {
+        {
+            let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if shared.receiver_dropped {
+                return None;
+            }
+            shared.claimed_writes += 1;
         }
+        Some(ClaimedTurnWrite {
+            shared: Some(self.shared),
+        })
     }
 
-    pub(super) fn fail(&self, local_error_written: bool, downstream_write_failed: bool) {
+    pub(super) fn fail_unclaimed(self, local_error_written: bool, downstream_write_failed: bool) {
         let ingress = self
             .shared
             .lock()
@@ -239,6 +244,65 @@ impl TurnIngressObserver {
     }
 }
 
+/// Retains a session's ingress handle until a claimed downstream write finishes.
+pub(super) struct ClaimedTurnWrite {
+    shared: Option<Arc<Mutex<SharedTurn>>>,
+}
+
+impl ClaimedTurnWrite {
+    pub(super) fn complete(mut self, outcome: OperationOutcome) {
+        let Some(shared) = self.shared.take() else {
+            return;
+        };
+        let ingress = {
+            let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            shared.claimed_writes -= 1;
+            shared.ingress.take()
+        };
+        if let Some(ingress) = ingress {
+            ingress.complete(outcome);
+        }
+    }
+
+    pub(super) fn fail(mut self, local_error_written: bool, downstream_write_failed: bool) {
+        let Some(shared) = self.shared.take() else {
+            return;
+        };
+        let ingress = {
+            let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            shared.claimed_writes -= 1;
+            shared.ingress.take()
+        };
+        if let Some(ingress) = ingress {
+            ingress.fail(local_error_written, downstream_write_failed);
+        }
+    }
+
+    pub(super) fn release_non_terminal(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        let Some(shared) = self.shared.take() else {
+            return;
+        };
+        let cancelled = {
+            let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            shared.claimed_writes -= 1;
+            (shared.receiver_dropped && shared.claimed_writes == 0)
+                .then(|| shared.ingress.take())
+                .flatten()
+        };
+        drop(cancelled);
+    }
+}
+
+impl Drop for ClaimedTurnWrite {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
 impl Drop for ClientTurnReceiver {
     fn drop(&mut self) {
         let ingress = {
@@ -247,7 +311,10 @@ impl Drop for ClientTurnReceiver {
                 shared.state = TurnState::SessionEnded;
             }
             self.opened = None;
-            shared.ingress.take()
+            shared.receiver_dropped = true;
+            (shared.claimed_writes == 0)
+                .then(|| shared.ingress.take())
+                .flatten()
         };
         drop(ingress);
     }

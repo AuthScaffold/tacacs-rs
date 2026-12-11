@@ -41,7 +41,7 @@ The `tacacsrs` module records its history in revision statements. Each revision 
 | 2026-10-20 | Explicit egress selection and the local binding failure policy. |
 | 2026-11-20 | Global CRL revocation checking for certificate TLS servers, replacing per-server CRL and OCSP evidence. |
 | 2026-11-25 | Renames the per-operation concurrency limit to `max-in-flight-requests`, raises the default `max-connections` to 512, and adds the packet body length, proxy sessions per connection, and upstream packet rate limits. |
-| 2026-12-10 | Adds independent per-operation `max-queued-requests`, defaulting to 64 rather than the in-flight limit. Zero disables queueing for new requests. |
+| 2026-12-10 | Adds independent per-operation `max-queued-requests` (defaulting to 64, with zero disabling queueing for new requests) and manager-lifetime `local-ingress` operational statistics. |
 
 ### Tree overview
 
@@ -85,6 +85,7 @@ module: ietf-system-tacacs-plus
        |  +--ro trs:diagnostics ...
        |  +--ro trs:counter-epoch?         uint64
        +--ro trs:runtime-generation?       uint64
+       +--ro trs:local-ingress! ...
        +--rw trs:certificate-revocation
           +--rw trs:enforcement?           enumeration
           +--rw trs:allowed-distribution-point* ...

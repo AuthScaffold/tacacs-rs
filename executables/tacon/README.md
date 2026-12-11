@@ -39,15 +39,19 @@ tacon --server-addr <HOST:PORT> [OPTIONS] <COMMAND>
 | --- | --- |
 | `-s, --server-addr <ADDR>` | TACACS+ server address and port (for example, `192.168.1.1:49`) |
 | `--config <FILE>` | Load direct connection configuration from a YANG JSON configuration file |
+| `--service-endpoint <PATH_OR_ADDR>` | Connect through the local agent service (Linux only) |
 | `-k, --shared-secret <KEY>` | Shared secret for TACACS+ packet obfuscation |
 | `--use-tls` | Enable TLS 1.3 for the connection |
 | `--tls-server-name <NAME>` | Override the TLS server name used for SNI and certificate verification |
 | `--client-certificate <FILE>` | Path to a PEM- or DER-encoded client certificate for TLS authentication |
 | `--client-key <FILE>` | Path to a PEM- or DER-encoded client private key for TLS authentication |
+| `--insecure-disable-certificate-verification` | Skip TLS certificate verification in direct mode (conflicts with `--psk-*`) |
 | `--psk-identity <IDENTITY>` | TLS 1.3 PSK identity sent during the handshake |
 | `--psk-key <KEY>` | TLS 1.3 pre-shared key material (standard base64) |
 | `--psk-key-exchange <psk-dhe\|psk-only>` | Select PSK-DHE or explicit PSK-only interoperability mode |
 | `--psk-key-exchange-groups <GROUPS>` | Comma-separated PSK-DHE supported groups in preferred order |
+| `--validation-relaxation <RELAXATION>` | Opt into `allow-tls-with-shared-secret` or `allow-plain-tcp-without-shared-secret` |
+| `--dedicated` | Open a dedicated one-shot connection per request in direct mode |
 | `-v, --verbose` | Increase verbosity (`-v` warn, `-vv` info, `-vvv` debug, `-vvvv` trace) |
 
 ### TLS Client Certificates and Keys
@@ -127,6 +131,14 @@ Run multiple requests from a JSON file:
 
 ```bash
 tacon -s 192.168.1.1:49 -k "secret" batch requests.json
+```
+
+#### Dump Effective YANG Configuration
+
+Render the effective direct-mode configuration as RFC 7951 JSON (with secret fields redacted) and exit:
+
+```bash
+tacon -s 192.168.1.1:49 -k "secret" dump-yang-config
 ```
 
 ### Examples
@@ -262,11 +274,9 @@ Batch files use JSON format to define multiple TACACS+ requests:
 The optional `metadata.load_test` object sets `repetitions` and `max_parallel`.
 The scheduler repeats the request list and runs no more than `max_parallel` requests at the same time.
 
-After the first failure, pending requests do not start. In-flight requests finish, and their successes count toward the result.
-The summary reports one failure and keeps the first failure message, even when multiple in-flight requests fail.
-An empty request list or zero repetitions succeeds without sending requests.
+After the first failure, pending requests do not start. In-flight requests finish, and every completed success, policy denial, and execution error counts toward the load summary while retaining only the first failure message. An empty request list or zero repetitions succeeds without sending requests.
 
-The scheduler uses the progress counter for the final success count. It does not keep per-request results.
+The scheduler uses atomic counters and retains no per-request result history.
 
 ### Request Fields
 

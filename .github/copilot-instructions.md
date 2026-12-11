@@ -2,11 +2,9 @@
 
 ## Operating Model
 
-This is a Rust workspace for TACACS+ (RFC 8907) authentication,
-authorization, accounting, local agent IPC, SONiC integration, and compatibility
-surfaces. Treat checked-in code, manifests, READMEs, and CI workflows as the
-source of truth. These instructions are a map, not a reason to skip reading the
-local module you are changing.
+This is a Rust workspace for TACACS+ (RFC 8907) authentication, authorization, accounting, local agent IPC, SONiC integration, and compatibility surfaces. Treat checked-in code, Cargo manifests, wire/protobuf schemas, and CI workflows as the source of truth, and read the local module you are changing before acting.
+
+Checked-in documentation (including `docs/`, READMEs, design and spec pages, comments, and YANG description text) can be inaccurate or outdated, and it does not serve as an official statement of how the system works, a specification, or a design instruction. Never change code based on what checked-in documents state; instead, verify what is true in the code and update the documents to match the code.
 
 - Keep changes focused on the requested behavior and the owning crate.
 - Prefer existing repo patterns over new abstractions.
@@ -18,7 +16,7 @@ local module you are changing.
 
 ## Refactor Workflow
 
-- Before continuing a refactor, read the relevant crate guides and tests.
+- Before continuing a refactor, read the relevant crate modules and tests.
 - Verify the current branch, disk state, and commit history before making changes.
 - Preserve canonical YANG configuration. Prepared runtime values are derived artifacts, not a competing configuration model.
 - Serialize editor edits and terminal rewrites of each file. Verify saves before formatting and editor refresh afterward.
@@ -110,16 +108,16 @@ tacacsrs-agent -> tacacsrs-config, tacacsrs-protocol, tacacsrs-networking,
                   tacacsrs-ipc, tacacsrs-lifecycle, tacacsrs-logging,
                   tacacsrs-provider, tacacsrs-secrets, tacacsrs-unix-socket
 tacacsrs-agent-ipc-emulator -> tacacsrs-ipc, tacacsrs-protocol
-tacacsrs-bash-plugin -> tacacsrs-ipc
+tacacsrs-bash-plugin -> tacacsrs-ipc, tacacsrs-protocol
 
 tacon -> tacacsrs-ipc (Linux only), tacacsrs-config, tacacsrs-logging,
-         tacacsrs-protocol, tacacsrs-networking, tacacsrs-revocation
+         tacacsrs-protocol, tacacsrs-networking, tacacsrs-revocation, tacacsrs-secrets
 tacacsrs-agentd -> tacacsrs-agent, tacacsrs-composition, tacacsrs-config,
                    tacacsrs-lifecycle, tacacsrs-logging, tacacsrs-networking,
                    tacacsrs-secrets, tacacsrs-sonic, tacacsrs-kubesonic, tacacsrs-revocation
 tacacsrs-agent-health -> tacacsrs-ipc
 tacacsrs-agent-ipc-emulatord -> tacacsrs-ipc, tacacsrs-agent-ipc-emulator, tacacsrs-logging
-session-wrapper -> tacacsrs-ipc, tacacsrs-logging
+session-wrapper -> tacacsrs-ipc, tacacsrs-logging, tacacsrs-protocol (Linux GNU x86_64 only)
 ```
 
 ### Libraries
@@ -313,6 +311,7 @@ The `.github/steps/inject-versions` action hydrates the manifests and
 
 ## Documentation
 
+- Keep documentation subordinate to code: when checked-in prose (`docs/`, READMEs, comments, or schema descriptions) disagrees with the implementation, update the documentation to reflect what is true in the code instead of changing code to match the text.
 - Prefer `//!` module docs for public library modules. Explain the module
   contents, its uses, and its important invariants or side effects.
 - Prefer a concise first rustdoc sentence for public items. Keep `# Errors`,

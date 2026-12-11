@@ -137,6 +137,14 @@ Run multiple requests from a JSON file.
 tacon -s server:49 -k secret batch requests.json
 ```
 
+### `dump-yang-config`
+
+Print the effective direct-mode configuration as RFC 7951 JSON with secrets redacted and exit without connecting.
+
+```bash
+tacon -s server:49 -k secret dump-yang-config
+```
+
 ## Batch file format
 
 Batch files are JSON documents containing metadata and a list of requests.
@@ -210,6 +218,10 @@ Batch authorization is shell-only. Omitting `cmd` performs session-profile autho
 | `true` | absent | Run all requests concurrently |
 | any | present | All requests repeat N times with bounded parallelism |
 
+### Batch outcomes
+
+Accounting `SUCCESS` and authorization `PASS_ADD` or `PASS_REPL` count as successes. Authorization `FAIL` counts as a policy denial, while protocol `ERROR` replies, unsupported `FOLLOW` referrals, invalid requests, and transport errors count as execution errors. Regular batches run every request, report failures split into denials and execution errors, and exit `1` if any request is denied or fails. Load tests stop scheduling new requests after the first failure, let in-flight requests finish, count every completed success, denial, and execution error, retain only the first failure message, and print only the load summary.
+
 ### Batch with different connection modes
 
 ```bash
@@ -255,15 +267,18 @@ tacon -s tacacs-server:449 --use-tls \
 ### TLS 1.3 with pre-shared keys
 
 ```bash
-tacon -s tacacs-server:449 --use-tls \
-    --psk-identity client1 --psk-key "shared_secret_at_least_16_bytes" \
+tacon -s tacacs-server:300 --use-tls \
+    --psk-identity client1 --psk-key "$TACACS_TLS_PSK" \
   accounting --user admin --port tty0 --rem-addr 10.0.0.1 \
   "show version"
 ```
+
+`TACACS_TLS_PSK` must contain standard base64-encoded key material of at least 16 decoded bytes.
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | All requests succeeded |
-| `1` | One or more requests failed |
+| `0` | Single command completed its protocol exchange (even if the reply status was `FAIL` or `ERROR`), `dump-yang-config` succeeded, or a batch finished with zero denials and zero errors |
+| `1` | Runtime, configuration, connection, or request execution error, or any batch policy denial or execution error |
+| `2` | Command-line usage or argument parsing error |

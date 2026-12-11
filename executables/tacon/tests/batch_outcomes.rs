@@ -69,15 +69,7 @@ impl Reply {
 }
 
 fn directory() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("batch-")
-        .tempdir_in(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target")
-                .canonicalize()
-                .unwrap(),
-        )
-        .unwrap()
+    tempfile::Builder::new().prefix("batch-").tempdir().unwrap()
 }
 
 async fn run_cli(directory: &Path, args: &[String], batch: &Value) -> Output {
@@ -296,36 +288,54 @@ fn invalid_batch(request: &Value, load: bool) -> Value {
 }
 
 #[tokio::test]
-async fn empty_loads_print_only_a_load_summary_without_connecting() {
+async fn empty_batches_print_the_matching_summary_without_connecting() {
     let directory = directory();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
+    let missing_socket = directory.path().join("missing.sock");
     let reply = Reply::Accounting(TacacsAccountingStatus::TacPlusAcctStatusSuccess);
-    for batch in [
-        json!({"metadata": {"load_test": {"repetitions": 3}}, "requests": []}),
-        json!({"metadata": {"load_test": {"repetitions": 0}}, "requests": [reply.request()]}),
+    let mut backends = vec![vec![
+        "--server-addr".to_owned(),
+        address.clone(),
+        "--validation-relaxation".to_owned(),
+        "allow-plain-tcp-without-shared-secret".to_owned(),
+    ]];
+    if cfg!(target_os = "linux") {
+        backends.push(vec!["--service-endpoint".to_owned(), address]);
+        backends.push(vec![
+            "--service-endpoint".to_owned(),
+            missing_socket.to_string_lossy().into_owned(),
+        ]);
+    }
+    for (batch, is_load) in [
+        (json!({"requests": []}), false),
+        (json!({"metadata": {"load_test": {"repetitions": 3}}, "requests": []}), true),
+        (
+            json!({"metadata": {"load_test": {"repetitions": 0}}, "requests": [reply.request()]}),
+            true,
+        ),
     ] {
-        let mut backends = vec![vec![
-            "--server-addr".to_owned(),
-            address.clone(),
-            "--validation-relaxation".to_owned(),
-            "allow-plain-tcp-without-shared-secret".to_owned(),
-        ]];
-        if cfg!(target_os = "linux") {
-            backends.push(vec!["--service-endpoint".to_owned(), address.clone()]);
-        }
-        for args in backends {
-            let output = run_cli(directory.path(), &args, &batch).await;
+        for args in &backends {
+            let output = run_cli(directory.path(), args, &batch).await;
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(output.status.success(), "{output:?}");
-            assert!(stdout.contains("Total requests planned: 0"), "{stdout}");
-            assert!(stdout.contains("Status: SUCCESS"), "{stdout}");
-            assert!(!stdout.contains("Batch Run Summary"), "{stdout}");
+            if is_load {
+                assert!(stdout.contains("Total requests planned: 0"), "{stdout}");
+                assert!(stdout.contains("Status: SUCCESS"), "{stdout}");
+                assert!(!stdout.contains("Batch Run Summary"), "{stdout}");
+            } else {
+                assert!(stdout.contains("=== Batch Run Summary ==="), "{stdout}");
+                assert!(
+                    stdout.contains("Total: 0 succeeded, 0 failed (0 denied, 0 errors)"),
+                    "{stdout}"
+                );
+                assert!(!stdout.contains("=== Load Test Results ==="), "{stdout}");
+            }
             assert!(
                 tokio::time::timeout(Duration::from_millis(20), listener.accept())
                     .await
                     .is_err(),
-                "an empty load test must not connect"
+                "an empty batch must not connect"
             );
         }
     }
