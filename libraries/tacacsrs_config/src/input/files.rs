@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn client_pem_input_preserves_certificate_chain_order() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../lde/containers/config/certificates");
+            .join("../../tests/fixtures/certificates");
         let certificate = std::fs::read(path.join("client.crt")).unwrap();
         let intermediate = std::fs::read(path.join("server.crt")).unwrap();
         let leaf = normalize_cli_certificate_data(&certificate).unwrap();

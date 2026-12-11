@@ -250,7 +250,7 @@ mod tests {
     fn sample_path(file_name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
-            .join("lde/containers/config/certificates")
+            .join("tests/fixtures/certificates")
             .join(file_name)
     }
 

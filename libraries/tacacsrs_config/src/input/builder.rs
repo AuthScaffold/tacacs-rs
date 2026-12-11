@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn omitted_ports_follow_transport_and_explicit_ports_are_preserved() {
         let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../lde/containers/config/certificates");
+            .join("../../tests/fixtures/certificates");
         for (mode, expected_port) in [
             (CliSecurityMode::PlainTcp, 49),
             (CliSecurityMode::TlsServerAuthentication, 300),

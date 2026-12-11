@@ -404,7 +404,7 @@ mod tests {
             pkey::PKey,
         };
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../lde/containers/config/certificates");
+            .join("../../tests/fixtures/certificates");
         let mut context = SslContext::builder(SslMethod::tls_server()).unwrap();
         context
             .set_certificate(

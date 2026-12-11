@@ -390,6 +390,18 @@ For example, if you start the VM with a different SSH forwarding port, pass that
 
 Use the chosen manager settings again for lifecycle and TACACS+ actions. Changing a parameter while QEMU is already running does not reconfigure its existing port forwarding.
 
+## Run the certificate TLS LDE agent
+
+The [container LDE setup](../containers/README.md) provides three TACACS-TLS servers on host ports `5449`, `6449`, and `7449`, an HTTP CRL endpoint on port `8080`, and lite-mode network chaos by default. The PKI service generates and persists its own CA. After starting those containers, use the VM setup helper to install the tested agent configuration:
+
+```powershell
+.\Set-SonicLdeAgent.ps1
+```
+
+The helper builds the Linux agent and client through WSL, exports the public CA from the running PKI service, verifies all three upstreams, and configures the systemd service with SNI, CA trust, and hard-fail CRL checks. It enables both the client API at `/run/tacacs/tacacs.sock` and an unobfuscated local TCP proxy at `127.0.0.1:49`. It temporarily stops running chaos and clears faults for the guest preflights and service tests, then resumes the previously running controller. Use `-NoBuild` when the current Linux artifacts already exist, or `-Profile release` for release artifacts.
+
+This setup uses `/etc/tacacsrs/lde.json` in YANG file mode. The current SONiC ConfigDB TLS table supports PSK credentials only, so the native server-management actions and ConfigDB watcher do not configure this certificate-based agent. The helper replaces its managed YANG file and systemd override, restarts the agent, and leaves native SONiC AAA and ConfigDB unchanged. See the [LDE installation details](../containers/README.md#install-the-agent-in-the-sonic-vm) for prerequisites, paths, and local connection permissions.
+
 ## Observe SONiC configuration changes
 
 The `configdb_watch` example observes TACACS+ configuration in SONiC's Redis `CONFIG_DB`, which is database `4`. It demonstrates configuration loading and change notifications; it does not authenticate a user or prove that a TACACS+ server is reachable. See the [SONiC ConfigDB integration guide](../../docs/sonic.md#configdb-integration) for the mapping and watcher behavior.

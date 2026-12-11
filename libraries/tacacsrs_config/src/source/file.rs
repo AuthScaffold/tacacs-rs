@@ -354,7 +354,7 @@ mod tests {
         fs::read(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../..")
-                .join("lde/containers/config/certificates")
+                .join("tests/fixtures/certificates")
                 .join(file_name),
         )
         .expect("sample credential exists")

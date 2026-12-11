@@ -24,7 +24,7 @@ fn certificate(name: &str) -> X509 {
     X509::from_pem(
         &std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../lde/containers/config/certificates")
+                .join("../../tests/fixtures/certificates")
                 .join(format!("{name}.crt")),
         )
         .unwrap(),
@@ -36,7 +36,7 @@ fn key(name: &str) -> PKey<openssl::pkey::Private> {
     PKey::private_key_from_pem(
         &std::fs::read(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../lde/containers/config/certificates")
+                .join("../../tests/fixtures/certificates")
                 .join(format!("{name}.key")),
         )
         .unwrap(),

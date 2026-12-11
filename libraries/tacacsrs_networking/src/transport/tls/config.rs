@@ -354,14 +354,14 @@ mod tests {
     fn debug_omits_client_key_and_native_context() {
         let certificate = X509::from_pem(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../lde/containers/config/certificates/client.crt",
+            "/../../tests/fixtures/certificates/client.crt",
         )))
         .unwrap()
         .to_der()
         .unwrap();
         let key = PKey::private_key_from_pem(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../lde/containers/config/certificates/client.key",
+            "/../../tests/fixtures/certificates/client.key",
         )))
         .unwrap()
         .private_key_to_pkcs8()
@@ -397,14 +397,14 @@ mod tests {
     fn client_certificate_fingerprint_is_the_der_sha256() {
         let certificate = X509::from_pem(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../lde/containers/config/certificates/client.crt",
+            "/../../tests/fixtures/certificates/client.crt",
         )))
         .unwrap()
         .to_der()
         .unwrap();
         let key = PKey::private_key_from_pem(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../lde/containers/config/certificates/client.key",
+            "/../../tests/fixtures/certificates/client.key",
         )))
         .unwrap()
         .private_key_to_pkcs8()
@@ -569,7 +569,7 @@ mod tests {
 
         let key = PKey::private_key_from_pem(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../lde/containers/config/certificates/server.key"
+            "/../../tests/fixtures/certificates/server.key"
         )))
         .unwrap();
         let mut name = X509NameBuilder::new().unwrap();
@@ -637,14 +637,14 @@ mod tests {
     fn der_certificate_parser_requires_exactly_one_certificate() {
         let pem = std::fs::read(
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../lde/containers/config/certificates/client.crt"),
+                .join("../../tests/fixtures/certificates/client.crt"),
         )
         .unwrap();
         let der = X509::from_pem(&pem).unwrap().to_der().unwrap();
         assert!(parse_certificate_data(&der).is_ok());
         let key_pem = std::fs::read(
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../lde/containers/config/certificates/client.key"),
+                .join("../../tests/fixtures/certificates/client.key"),
         )
         .unwrap();
         let key = PKey::private_key_from_pem(&key_pem)
