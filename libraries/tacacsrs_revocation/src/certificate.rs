@@ -78,7 +78,7 @@ pub(crate) fn distribution_point_uris(points: &[DistributionPoint]) -> Vec<Strin
     let mut uris = Vec::new();
     for point in points {
         if point.reasons.is_some() || point.crl_issuer.is_some() {
-            log::debug!("Skipped a CRL distribution point with reasons or a CRL issuer");
+            tracing::debug!("Skipped CRL distribution point with reasons or indirect CRL issuer");
             continue;
         }
         if let Some(DistributionPointName::FullName(names)) = &point.distribution_point {

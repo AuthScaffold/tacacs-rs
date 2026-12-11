@@ -39,15 +39,19 @@ tacon --server-addr <HOST:PORT> [OPTIONS] <COMMAND>
 | --- | --- |
 | `-s, --server-addr <ADDR>` | TACACS+ server address and port (for example, `192.168.1.1:49`) |
 | `--config <FILE>` | Load direct connection configuration from a YANG JSON configuration file |
+| `--service-endpoint <PATH_OR_ADDR>` | Connect through the local agent service (Linux only) |
 | `-k, --shared-secret <KEY>` | Shared secret for TACACS+ packet obfuscation |
 | `--use-tls` | Enable TLS 1.3 for the connection |
 | `--tls-server-name <NAME>` | Override the TLS server name used for SNI and certificate verification |
 | `--client-certificate <FILE>` | Path to a PEM- or DER-encoded client certificate for TLS authentication |
 | `--client-key <FILE>` | Path to a PEM- or DER-encoded client private key for TLS authentication |
+| `--insecure-disable-certificate-verification` | Skip TLS certificate verification in direct mode (conflicts with `--psk-*`) |
 | `--psk-identity <IDENTITY>` | TLS 1.3 PSK identity sent during the handshake |
 | `--psk-key <KEY>` | TLS 1.3 pre-shared key material (standard base64) |
 | `--psk-key-exchange <psk-dhe\|psk-only>` | Select PSK-DHE or explicit PSK-only interoperability mode |
 | `--psk-key-exchange-groups <GROUPS>` | Comma-separated PSK-DHE supported groups in preferred order |
+| `--validation-relaxation <RELAXATION>` | Opt into `allow-tls-with-shared-secret` or `allow-plain-tcp-without-shared-secret` |
+| `--dedicated` | Open a dedicated one-shot connection per request in direct mode |
 | `-v, --verbose` | Increase verbosity (`-v` warn, `-vv` info, `-vvv` debug, `-vvvv` trace) |
 
 ### TLS Client Certificates and Keys
@@ -127,6 +131,14 @@ Run multiple requests from a JSON file:
 
 ```bash
 tacon -s 192.168.1.1:49 -k "secret" batch requests.json
+```
+
+#### Dump Effective YANG Configuration
+
+Render the effective direct-mode configuration as RFC 7951 JSON (with secret fields redacted) and exit:
+
+```bash
+tacon -s 192.168.1.1:49 -k "secret" dump-yang-config
 ```
 
 ### Examples
@@ -262,11 +274,9 @@ Batch files use JSON format to define multiple TACACS+ requests:
 The optional `metadata.load_test` object sets `repetitions` and `max_parallel`.
 The scheduler repeats the request list and runs no more than `max_parallel` requests at the same time.
 
-After the first failure, pending requests do not start. In-flight requests finish, and their successes count toward the result.
-The summary reports one failure and keeps the first failure message, even when multiple in-flight requests fail.
-An empty request list or zero repetitions succeeds without sending requests.
+After the first failure, pending requests do not start. In-flight requests finish, and every completed success, policy denial, and execution error counts toward the load summary while retaining only the first failure message. An empty request list or zero repetitions succeeds without sending requests.
 
-The scheduler uses the progress counter for the final success count. It does not keep per-request results.
+The scheduler uses atomic counters and retains no per-request result history.
 
 ### Request Fields
 
@@ -285,8 +295,15 @@ Authorization requests require `authentication_context`. Valid values are
 `ascii`, `pap`, and `unauthenticated`. They can include `privilege_level`,
 `cmd`, and `cmd_args`.
 
-Batch files parse the `authentication` type, but both executors reject it.
-Use the interactive `authentication` command instead.
+Batch files parse the `authentication` type, but both executors reject it. Use the `authentication` command with a prompt or `--password-stdin` instead.
+
+### Batch outcomes
+
+Regular batches count an accounting request as successful only when the server returns `SUCCESS`. Authorization `PASS_ADD` and `PASS_REPL` count as successful authorization responses; `FAIL` counts as a policy denial. Accounting and authorization `ERROR` replies count as execution errors, as do invalid requests, transport failures, and malformed replies. Deprecated `FOLLOW` referrals are unsupported execution errors: `tacon` does not follow them. Direct connections and agent IPC use the same classification.
+
+The regular batch summary reports successes and failures, with failures split into denials and execution errors. A regular batch runs every request and exits with code 1 if any request is denied or has an execution error. Batch authentication remains unsupported and counts as an execution error.
+
+Load tests use the same request classification and exit with code 1 on any denial or execution error. After the first failure, pending requests do not start; requests already in flight finish, and all their outcomes count. The load summary reports the planned request count, successful requests, and failed requests split into denials and execution errors. The failed-request count includes every completed failure, even when several requests fail in flight. Only the first failure message is retained; the load test does not keep individual result history. Requests that never started do not count as successes or failures. A load test with no planned requests succeeds without contacting the backend. Load tests print only their load summary, not an additional empty regular batch summary.
 
 See the [examples](examples/) directory for sample batch files.
 
@@ -294,8 +311,8 @@ See the [examples](examples/) directory for sample batch files.
 
 | Code | Description |
 | ---- | ----------- |
-| 0    | Command completed, including a terminal TACACS+ rejection status |
-| 1    | Runtime, configuration, connection, or request execution error |
+| 0    | Single command completed (including a terminal TACACS+ rejection status), or batch completed with no denials or errors |
+| 1    | Runtime, configuration, connection, or request execution error; also any batch denial |
 | 2    | Command-line usage or argument parsing error |
 
 ## Related

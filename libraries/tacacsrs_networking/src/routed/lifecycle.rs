@@ -267,7 +267,11 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
                 .close_and_join(&connection, RequestDeadline::at(tokio::time::Instant::now()))
                 .await
             {
-                log::debug!("Retired connection cleanup reported: {error:#}");
+                tracing::debug!(
+                    endpoint = %self.endpoint_name,
+                    error = %format_args!("{error:#}"),
+                    "Retired connection cleanup reported error"
+                );
             }
             self.state
                 .lock()

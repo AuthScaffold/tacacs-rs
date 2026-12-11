@@ -2,14 +2,9 @@
 
 Reusable local IPC transport for the central TACACS+ client service.
 
-This crate owns the protobuf schema, generated gRPC bindings, conversions,
-the reusable `ServiceClient` channel, and the bounded IPC server adapter.
-Local consumers such as [TACON](../../executables/tacon/) use the client SDK.
-The daemon composes the server adapter with an agent operation handler.
-The agent runtime does not depend on this crate or generated IPC bindings.
+This crate owns the protobuf schema, generated gRPC bindings, conversions, the reusable `ServiceClient` channel, and the bounded IPC server adapter. Local consumers such as [TACON](../../executables/tacon/) use the client SDK, while `tacacsrs-agent` implements the server handler, diagnostics, and health-details traits to serve local requests.
 
-The `tacacsrs-protocol` package owns logical requests, responses, and authorization interpretation.
-Direct callers and IPC callers use those same types.
+The `tacacsrs-protocol` package owns logical requests, responses, and authorization interpretation. Direct callers and IPC callers use those same types.
 
 ## Read-only diagnostics
 
@@ -66,12 +61,14 @@ the callers do not change.
 
 ```text
 tacacsrs_ipc
-├── client      - ServiceClient wrapper
-├── endpoint    - IpcEndpoint parsing and reusable channel setup
-├── convert     - private conversions to shared protocol operations
-├── health      - standard health client
-├── server      - domain handler, bounded Unix listener, and health publication
-└── proto       - generated protobuf/gRPC bindings
+├── client         - ServiceClient wrapper
+├── endpoint       - IpcEndpoint parsing and reusable channel setup
+├── convert        - private conversions to shared protocol operations
+├── diagnostics    - read-only operational statistics client and provider contract
+├── health         - standard gRPC health client
+├── health_details - detailed health provider contract
+├── server         - domain handler, bounded Unix listener, and health publication
+└── proto          - generated protobuf/gRPC bindings
 ```
 
 ## Architecture overview
@@ -142,13 +139,17 @@ response domain types, and `tacacsrs_protocol::failure` defines the shared `Serv
 
 | Protobuf message      | Rust domain type                | Direction      |
 |-----------------------|---------------------------------|----------------|
+| `PapAuthenticationRequest` | `PapAuthenticationOperation` | Client → Service |
+| `PapAuthenticationResponse` | `PapAuthenticationOperationResponse` | Service → Client |
 | `AccountingRequest`   | `AccountingOperation`           | Client → Service |
 | `AccountingResponse`  | `AccountingOperationResponse`   | Service → Client |
 | `AuthorizationRequest` | `AuthorizationOperation`       | Client → Service |
 | `AuthorizationResponse` | `AuthorizationOperationResponse` | Service → Client |
 | `ServiceError`        | `ServiceError`                  | Service → Client |
+| `PapAuthenticationReply` | *(oneof envelope)*           | Service → Client |
 | `AccountingReply`     | *(oneof envelope)*              | Service → Client |
 | `AuthorizationReply`  | *(oneof envelope)*              | Service → Client |
+| `AuthenticationStatus` | `AuthenticationResponseStatus` | Service → Client |
 | `AccountingStatus`    | `AccountingResponseStatus`      | Service → Client |
 | `AuthorizationStatus` | `AuthorizationResponseStatus`   | Service → Client |
 

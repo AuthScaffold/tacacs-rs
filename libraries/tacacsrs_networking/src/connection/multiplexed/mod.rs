@@ -20,6 +20,7 @@
 use std::sync::{Arc, OnceLock, Weak};
 
 use anyhow::Context;
+use tacacsrs_logging::{FaultCode, ResultFaultExt};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tacacsrs_secrets::SecretBytes;
@@ -27,7 +28,7 @@ use crate::connection::failure::ConnectionFailure;
 use crate::connection::task::DriverTask;
 
 use crate::codec::{PacketReadResult, PacketReader, PacketWriter};
-use crate::exchange_error::{ProtocolFailure, protocol_failure};
+use crate::exchange_error::{ProtocolFailure, protocol_frame_failure};
 
 mod write_loop;
 
@@ -63,12 +64,16 @@ struct ConnectionRuntime {
     packet_reader: PacketReader,
     packet_writer: PacketWriter,
     negotiate_single_connect: bool,
+    endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
 }
 
 struct DriverQueue {
     sessions: Arc<SessionManager>,
     receiver: mpsc::Receiver<OutboundPacket>,
     abort_written: Option<oneshot::Sender<()>>,
+    started_at: Option<tokio::time::Instant>,
+    endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+    counters: Option<crate::ServerCounters>,
 }
 
 impl DriverQueue {
@@ -79,7 +84,54 @@ impl DriverQueue {
                 .context("multiplexed TACACS+ connection runtime has already been started")?,
             sessions: Arc::clone(sessions),
             abort_written: None,
+            started_at: None,
+            endpoint_identity: None,
+            counters: None,
         })
+    }
+
+    fn arm_close_telemetry(
+        &mut self,
+        started_at: tokio::time::Instant,
+        endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+        counters: Option<crate::ServerCounters>,
+    ) {
+        self.started_at = Some(started_at);
+        self.endpoint_identity = endpoint_identity;
+        self.counters = counters;
+    }
+
+    fn finish_and_log(
+        &mut self,
+        clean_reason: Option<crate::telemetry::MultiplexedCloseReason>,
+        error: Option<&anyhow::Error>,
+    ) {
+        let age = self
+            .started_at
+            .take()
+            .map_or(std::time::Duration::ZERO, |started| started.elapsed());
+        let (active_sessions, pending_replies) = self.sessions.close_session_counts();
+        let single_connect = match self.sessions.single_connection_state() {
+            SingleConnectionState::Supported => Some("supported"),
+            SingleConnectionState::NotSupported => Some("not_supported"),
+            SingleConnectionState::Initial | SingleConnectionState::Negotiating => None,
+        };
+        let metrics = crate::telemetry::MultiplexedCloseMetrics {
+            single_connect,
+            active_sessions,
+            pending_replies,
+            late_replies_ignored: self.sessions.late_replies_ignored(),
+            sessions_served: self.sessions.sessions_served(),
+            age,
+        };
+        crate::telemetry::log_multiplexed_closed(
+            self.endpoint_identity.as_deref(),
+            self.counters.as_ref(),
+            metrics,
+            clean_reason,
+            error,
+        );
+        self.close(error);
     }
 
     fn close(&mut self, error: Option<&anyhow::Error>) {
@@ -93,6 +145,29 @@ impl DriverQueue {
 
 impl Drop for DriverQueue {
     fn drop(&mut self) {
+        if let Some(started_at) = self.started_at.take() {
+            let (active_sessions, pending_replies) = self.sessions.close_session_counts();
+            let single_connect = match self.sessions.single_connection_state() {
+                SingleConnectionState::Supported => Some("supported"),
+                SingleConnectionState::NotSupported => Some("not_supported"),
+                SingleConnectionState::Initial | SingleConnectionState::Negotiating => None,
+            };
+            let metrics = crate::telemetry::MultiplexedCloseMetrics {
+                single_connect,
+                active_sessions,
+                pending_replies,
+                late_replies_ignored: self.sessions.late_replies_ignored(),
+                sessions_served: self.sessions.sessions_served(),
+                age: started_at.elapsed(),
+            };
+            crate::telemetry::log_multiplexed_closed(
+                self.endpoint_identity.as_deref(),
+                self.counters.as_ref(),
+                metrics,
+                Some(crate::telemetry::MultiplexedCloseReason::ForceAborted),
+                None,
+            );
+        }
         if !self.receiver.is_closed() {
             self.close(None);
         }
@@ -105,6 +180,7 @@ impl MultiplexedConnection {
     pub(crate) fn new(obfuscation_key: Option<&[u8]>) -> Self {
         Self::with_manager(
             Arc::new(SessionManager::new()),
+            None,
             obfuscation_key.map(|key| SecretBytes::new(key.to_vec())),
             crate::PacketBodyLimit::default(),
             None,
@@ -115,7 +191,9 @@ impl MultiplexedConnection {
 
     /// Creates a connection that negotiates single-connection support on its first reply.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_negotiating(
+        endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
         obfuscation_key: Option<SecretBytes>,
         max_body_length: crate::PacketBodyLimit,
         counters: Option<crate::ServerCounters>,
@@ -125,7 +203,12 @@ impl MultiplexedConnection {
         transport_origin: crate::TransportOrigin,
     ) -> Self {
         let mut connection = Self::with_manager(
-            Arc::new(SessionManager::with_publication(publication)),
+            Arc::new(SessionManager::with_publication(
+                publication,
+                endpoint_identity.clone(),
+                counters.clone(),
+            )),
+            endpoint_identity,
             obfuscation_key,
             max_body_length,
             counters,
@@ -145,6 +228,7 @@ impl MultiplexedConnection {
     ) -> Self {
         Self::with_manager(
             Arc::new(SessionManager::with_state(SingleConnectionState::Supported)),
+            None,
             obfuscation_key,
             crate::PacketBodyLimit::default(),
             counters,
@@ -155,6 +239,7 @@ impl MultiplexedConnection {
 
     fn with_manager(
         session_manager: Arc<SessionManager>,
+        endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
         obfuscation_key: Option<SecretBytes>,
         max_body_length: crate::PacketBodyLimit,
         counters: Option<crate::ServerCounters>,
@@ -169,9 +254,11 @@ impl MultiplexedConnection {
                 session_manager: Arc::clone(&session_manager),
                 packet_reader: PacketReader::new(obfuscation_key.clone())
                     .with_max_body_length(max_body_length)
-                    .with_counters(counters.clone()),
+                    .with_counters(counters.clone())
+                    .with_endpoint_identity(endpoint_identity.clone()),
                 packet_writer: PacketWriter::new(obfuscation_key).with_counters(counters),
                 negotiate_single_connect,
+                endpoint_identity,
             }),
             session_manager,
             driver: OnceLock::new(),
@@ -300,6 +387,12 @@ impl ConnectionRuntime {
         R: AsyncBufRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
+        let started_at = tokio::time::Instant::now();
+        queue.arm_close_telemetry(
+            started_at,
+            self.endpoint_identity.clone(),
+            self.packet_writer.counters(),
+        );
         // The branches borrow the queue and any pending abort acknowledgment so
         // try_join cannot drop either before we publish a terminal failure.
         let write_future = async {
@@ -316,10 +409,6 @@ impl ConnectionRuntime {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     self.publish_driver_failure(owner);
-                    log::error!(
-                        target: "tacacsrs_networking::connection::multiplexed::handle_connection",
-                        "Write task failed: {error}"
-                    );
                     Err(error)
                 }
             }
@@ -327,21 +416,17 @@ impl ConnectionRuntime {
 
         let read_future = async {
             match self.read_handler(reader, owner).await {
-                Ok(()) => Ok(()),
+                Ok(reason) => Ok(reason),
                 Err(error) => {
                     self.publish_driver_failure(owner);
-                    log::error!(
-                        target: "tacacsrs_networking::connection::multiplexed::handle_connection",
-                        "Read task failed: {error}"
-                    );
-
                     Err(error)
                 }
             }
         };
 
         let result = tokio::try_join!(write_future, read_future);
-        queue.close(result.as_ref().err());
+        let clean_reason = result.as_ref().ok().map(|((), reason)| *reason);
+        queue.finish_and_log(clean_reason, result.as_ref().err());
         result.map(|_| ())
     }
 
@@ -382,15 +467,19 @@ impl ConnectionRuntime {
         &self,
         reader: &mut R,
         owner: Option<&Weak<MultiplexedConnection>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<crate::telemetry::MultiplexedCloseReason> {
+        use crate::telemetry::MultiplexedCloseReason;
+
         loop {
             let read_result = tokio::select! {
                 () = self.session_manager.wait_for_close() => {
-                    log::info!(
-                        target: "tacacsrs_networking::connection::multiplexed::read_handler",
-                        "The connection is retired and all sessions are complete."
-                    );
-                    return Ok(());
+                    if self.session_manager.negotiation_aborted() {
+                        return Ok(MultiplexedCloseReason::SingleConnectNegotiationAborted);
+                    }
+                    if self.session_manager.single_connection_state() == SingleConnectionState::NotSupported {
+                        return Ok(MultiplexedCloseReason::SingleConnectUnsupported);
+                    }
+                    return Ok(MultiplexedCloseReason::Retired);
                 }
 
                 result = async {
@@ -406,24 +495,18 @@ impl ConnectionRuntime {
             };
 
             let Some(read_result) = read_result else {
-                log::info!("The upstream peer closed its idle TACACS+ connection");
-                return Ok(());
+                return Ok(MultiplexedCloseReason::IdleEof);
             };
             let packet = match read_result {
                 PacketReadResult::Success(packet) => packet,
                 PacketReadResult::HeaderReadError(error) => {
-                    log::error!(
-                        target: "tacacsrs_networking::connection::multiplexed::read_handler",
-                        "Failed to read TACACS+ packet header: {error}"
+                    return Err(error).fault_context(
+                        FaultCode::ConnClosedMidFlight,
+                        "failed to read TACACS+ packet header",
                     );
-                    return Err(error).context("failed to read TACACS+ packet header");
                 }
                 PacketReadResult::HeaderParseError(error) => {
-                    log::error!(
-                        target: "tacacsrs_networking::connection::multiplexed::read_handler",
-                        "Failed to parse TACACS+ packet header: {error}"
-                    );
-                    return Err(protocol_failure(
+                    return Err(protocol_frame_failure(
                         error.context("failed to parse TACACS+ packet header"),
                     ));
                 }
@@ -432,14 +515,9 @@ impl ConnectionRuntime {
                     body_length,
                     max_length,
                 } => {
-                    let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
-                    log::error!(
-                        target: "tacacsrs_networking::connection::multiplexed::read_handler",
-                        "Rejected packet for correlation {correlation}: body length {body_length} exceeds maximum {max_length}. Closing the connection to prevent packet framing errors."
-                    );
                     return Err(PacketDispatchError::ProtocolViolation {
                         session_id,
-                        source: protocol_failure(anyhow::anyhow!(
+                        source: protocol_frame_failure(anyhow::anyhow!(
                             "Packet body length {body_length} exceeds maximum {max_length}"
                         )),
                     }
@@ -448,24 +526,26 @@ impl ConnectionRuntime {
                 PacketReadResult::UnencryptedPacket { session_id } => {
                     return Err(PacketDispatchError::ProtocolViolation {
                         session_id,
-                        source: protocol_failure(anyhow::anyhow!(
+                        source: protocol_frame_failure(anyhow::anyhow!(
                             "rejected unencrypted TACACS+ response: a shared secret requires body obfuscation"
                         )),
                     }.into());
                 }
-                PacketReadResult::BodyReadError { session_id, error } => {
-                    let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
-                    log::error!(
-                        target: "tacacsrs_networking::connection::multiplexed::read_handler",
-                        "Failed to read packet body for correlation {correlation}: {error}"
+                PacketReadResult::BodyReadError { error, .. } => {
+                    return Err(error).fault_context(
+                        FaultCode::ConnClosedMidFlight,
+                        "failed to read TACACS+ packet body",
                     );
-                    return Err(error).context("failed to read TACACS+ packet body");
                 }
                 PacketReadResult::PacketCreateError { session_id, error } => {
-                    let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
-                    log::error!(
-                        target: "tacacsrs_networking::connection::multiplexed::read_handler",
-                        "Failed to create packet for correlation {correlation}: {error}"
+                    crate::telemetry::log_packet_discarded(
+                        self.endpoint_identity.as_deref(),
+                        self.packet_writer.counters().as_ref(),
+                        "upstream.packet.discarded",
+                        FaultCode::ProtocolFrameInvalid,
+                        Some(session_id),
+                        &error,
+                        "Failed to construct incoming TACACS+ packet",
                     );
                     continue;
                 }
@@ -485,24 +565,25 @@ impl ConnectionRuntime {
                         }
                     }
                     if dispatch.deliver().is_err() {
-                        log::debug!(
-                            target: "tacacsrs_networking::connection::multiplexed::read_handler",
-                            "Ignoring response for a session that is no longer active"
-                        );
+                        self.session_manager.record_late_reply_ignored();
+                        tracing::debug!("Ignoring response for a session that is no longer active");
                     }
                 }
                 Err(
                     PacketDispatchError::UnknownSession(_) | PacketDispatchError::SessionClosed(_),
                 ) => {
-                    log::debug!(
-                        target: "tacacsrs_networking::connection::multiplexed::read_handler",
-                        "Ignoring response for a session that is no longer active"
-                    );
+                    self.session_manager.record_late_reply_ignored();
+                    tracing::debug!("Ignoring response for a session that is no longer active");
                 }
-                Err(error @ PacketDispatchError::Unsolicited(_)) => {
-                    log::warn!(
-                        target: "tacacsrs_networking::connection::multiplexed::read_handler",
-                        "Discarded an upstream packet: {error}"
+                Err(error @ PacketDispatchError::Unsolicited(session_id)) => {
+                    crate::telemetry::log_packet_discarded(
+                        self.endpoint_identity.as_deref(),
+                        self.packet_writer.counters().as_ref(),
+                        "upstream.packet.unsolicited",
+                        FaultCode::ProtocolReplyInvalid,
+                        Some(session_id),
+                        &error,
+                        "Discarded unsolicited upstream TACACS+ packet",
                     );
                 }
                 Err(error @ PacketDispatchError::ProtocolViolation { .. }) => {

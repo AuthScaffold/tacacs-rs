@@ -23,7 +23,6 @@ impl RoutedOperation for AccountingRoute {
     type Response = AccountingOperationResponse;
 
     const NAME: &'static str = "accounting";
-    const DISPLAY_NAME: &'static str = "Accounting";
     const OPERATION: OperationKind = OperationKind::Accounting;
     async fn send<Attempt: UpstreamAttempt + ?Sized>(
         attempt: &Attempt,
@@ -36,6 +35,10 @@ impl RoutedOperation for AccountingRoute {
 
     fn is_server_error(response: &Self::Response) -> bool {
         response.status == AccountingResponseStatus::Error
+    }
+
+    fn outcome(response: &Self::Response) -> tacacsrs_protocol::operations::OperationOutcome {
+        response.status.into()
     }
 
     fn prepare(request: &Self::Request) -> Result<Self::Exchange, UpstreamRequestError> {

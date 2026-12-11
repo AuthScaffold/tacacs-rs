@@ -154,10 +154,10 @@ The `TACACSD_SERVICES_` variables set the canonical `tacacsrs:local-services` re
 | `TACACSD_PROCESS_HOST_INTEGRATION` | Host notification mode | `none` | `none`, `auto`, or `systemd` |
 | `TACACSD_PROCESS_STATISTICS_FILE` | YANG statistics file | Absent | Absolute path, distinct from protected inputs and listeners |
 | `TACACSD_PROCESS_UPSTREAM_WATCHDOG_INTERVAL_SECONDS` | Upstream watchdog interval | Absent (watchdog disabled) | Positive |
-| `TACACSD_LOG_FILTER` | Log filter, including per-target filters | `info` | Not empty |
-| `TACACSD_LOG_STYLE` | Log color style | `auto` | `auto`, `always`, or `never` |
+| `TACACSD_LOG_FILTER` | Structured JSON log filter, including per-target directives | `info` | Valid `EnvFilter`, not empty |
+| `TACACSD_LOG_STYLE` | Compatibility setting accepted at startup; JSON output never uses ANSI color | `auto` | `auto`, `always`, or `never` |
 
-The profile does not read `RUST_LOG` or `RUST_LOG_STYLE`. The host integration modes behave as described in [host integration](agent.md#host-integration), and the statistics file follows [operational statistics](agent.md#operational-statistics).
+The profile emits compact single-line JSON (`v: 1`), enriches the `device` object from ConfigDB `DEVICE_METADATA|localhost` (`hostname`, `hwsku`, `type`, `deployment_id`, `subtype`) when present, and ignores `RUST_LOG` and `RUST_LOG_STYLE`. The host integration modes behave as described in [host integration](agent.md#host-integration), and the statistics file follows [operational statistics](agent.md#operational-statistics).
 
 ### Runtime policy
 

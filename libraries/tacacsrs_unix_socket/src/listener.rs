@@ -55,21 +55,27 @@ impl UnixSocketCleanupGuard {
     /// other than the path already being absent.
     pub async fn cleanup(mut self) -> anyhow::Result<()> {
         if !self.owns_current_path() {
-            log::debug!(
-                "Unix domain socket {} belongs to a different instance; leaving it in place",
-                self.path.display()
+            tracing::debug!(
+                socket.path = %self.path.display(),
+                "Unix domain socket belongs to a different instance; leaving in place"
             );
             self.disarm();
             return Ok(());
         }
         match tokio::fs::remove_file(&self.path).await {
             Ok(()) => {
-                log::debug!("Removed Unix domain socket {}", self.path.display());
+                tracing::debug!(
+                    socket.path = %self.path.display(),
+                    "Removed Unix domain socket"
+                );
                 self.disarm();
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                log::debug!("Unix domain socket {} is already removed", self.path.display());
+                tracing::debug!(
+                    socket.path = %self.path.display(),
+                    "Unix domain socket was already removed"
+                );
                 self.disarm();
                 Ok(())
             }
@@ -95,26 +101,31 @@ impl Drop for UnixSocketCleanupGuard {
             return;
         }
         if !self.owns_current_path() {
-            log::debug!(
-                "Unix domain socket {} belongs to a different instance; leaving it in place",
-                self.path.display()
+            tracing::debug!(
+                socket.path = %self.path.display(),
+                "Unix domain socket belongs to a different instance; leaving in place"
             );
             return;
         }
         match std::fs::remove_file(&self.path) {
             Ok(()) => {
-                log::debug!(
-                    "Removed Unix domain socket {} during cancellation",
-                    self.path.display()
+                tracing::debug!(
+                    socket.path = %self.path.display(),
+                    "Removed Unix domain socket during drop cleanup"
                 );
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                log::debug!("Unix domain socket {} is already removed", self.path.display());
+                tracing::debug!(
+                    socket.path = %self.path.display(),
+                    "Unix domain socket was already removed"
+                );
             }
             Err(error) => {
-                log::warn!(
-                    "Failed to remove Unix domain socket {} during cancellation: {error}",
-                    self.path.display()
+                tracing::warn!(
+                    event = "socket.unix.cleanup_failed",
+                    socket.path = %self.path.display(),
+                    error = %error,
+                    "Failed to remove Unix domain socket during drop cleanup"
                 );
             }
         }
@@ -159,7 +170,13 @@ pub async fn prepare_unix_listener(
         || format!("Failed to set permissions on Unix domain socket {}", path.display()),
     )?;
 
-    log::info!("Bound Unix domain socket {}", path.display());
+    tracing::info!(
+        event = "socket.unix.bound",
+        code = "UNIX_SOCKET_BOUND",
+        socket.path = %path.display(),
+        socket.mode = format_args!("{socket_mode:o}"),
+        "Bound Unix domain socket"
+    );
     Ok((listener, socket_guard))
 }
 
@@ -227,7 +244,12 @@ async fn reconcile_existing_socket_path(path: &Path) -> anyhow::Result<()> {
                 std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
             ) =>
         {
-            log::info!("Removing stale Unix domain socket {}", path.display());
+            tracing::info!(
+                event = "socket.unix.stale_removed",
+                code = "UNIX_SOCKET_STALE_REMOVED",
+                socket.path = %path.display(),
+                "Removing stale unowned Unix domain socket"
+            );
             tokio::fs::remove_file(path).await.with_context(|| {
                 format!("Failed to remove stale Unix domain socket {}", path.display())
             })

@@ -18,7 +18,7 @@ fn connection(cli: &Cli) -> SonicConnection {
 }
 
 pub(crate) fn parse(cli: Cli) -> anyhow::Result<SelectedProfile> {
-    SelectedProfile::from_cli(cli, |cli, builder| {
+    SelectedProfile::from_cli(cli, "sonic", |cli, builder| {
         SonicSource::new(connection(cli))
             .with_listener_patch(local_services::patch(cli)?)?
             .register(builder.services())

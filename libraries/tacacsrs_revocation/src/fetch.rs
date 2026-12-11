@@ -44,7 +44,7 @@ pub(crate) async fn fetch(
             .context("HTTP handshake failed")?;
     let _driver = AbortOnDrop(tokio::spawn(async move {
         if let Err(error) = connection.await {
-            log::debug!("CRL HTTP connection ended: {error}");
+            tracing::debug!(error = %error, "CRL HTTP connection driver ended");
         }
     }));
     let request = Request::get(url.path())

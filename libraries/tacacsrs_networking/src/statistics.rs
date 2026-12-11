@@ -8,7 +8,10 @@ mod diagnostics;
 pub use diagnostics::{
     ConnectionDetails, DiagnosticsSnapshot, DisconnectReason, OperationStatistics, TlsDetails,
 };
-pub(crate) use diagnostics::{CertificateVerificationCode, ReplyWait, RevocationEvent};
+pub(crate) use diagnostics::{
+    CertificateVerificationCode, ReplyWait, RevocationEvent, classify_tls_fault,
+    classify_verify_result,
+};
 
 /// A coherent snapshot of counters for one prepared endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +156,12 @@ impl ConnectionAttempt {
     }
     pub(crate) fn peer(&mut self, peer: Option<std::net::SocketAddr>) {
         self.peer = peer;
+    }
+    pub(crate) const fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.peer
+    }
+    pub(crate) const fn is_tls(&self) -> bool {
+        self.tls
     }
     pub(crate) fn with_setup_origin(mut self, origin: Option<crate::TransportOrigin>) -> Self {
         self.setup_origin = origin;
@@ -350,7 +359,9 @@ mod tests {
         };
         assert_eq!(
             reply_classification(&Packet::new(header, body).unwrap()),
-            Some(tacacsrs_protocol::proxy_session::ReplyClassification::TerminalDecision)
+            Some(tacacsrs_protocol::proxy_session::ReplyClassification::Terminal(
+                tacacsrs_protocol::operations::OperationOutcome::PolicyDenial
+            ))
         );
     }
 

@@ -28,6 +28,15 @@ pub(super) trait ProxyConversation: Send + Sync {
     async fn complete(&mut self);
     fn set_deadlines(&mut self, _caller: RequestDeadline, _server: RequestDeadline) {}
     fn report_outcome(&self, _outcome: AttemptOutcome) {}
+    fn record_server_failure(
+        &self,
+        _config_gen: u64,
+        _operation: OperationKind,
+        _fault: tacacsrs_logging::FaultCode,
+        _outcome: tacacsrs_logging::FailureOutcome,
+        _detail: &dyn std::fmt::Display,
+    ) {
+    }
     /// Records an invalid server reply, fails the operation, and completes the conversation.
     async fn reject_reply(&mut self, _reply: &Packet) {}
 }
@@ -40,6 +49,23 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
     type Reservation: Send + Sync;
 
     fn capture_request(&self, operation: OperationKind) -> Self::Request;
+    fn generation(&self, _request: &Self::Request) -> u64 {
+        0
+    }
+    fn record_local_rejection(
+        &self,
+        _operation: OperationKind,
+        _config_gen: u64,
+        _fault: tacacsrs_logging::FaultCode,
+        _detail: &dyn std::fmt::Display,
+    ) {
+    }
+    fn start_ingress(
+        &self,
+        _operation: OperationKind,
+    ) -> Option<crate::upstream::ingress::IngressRequest> {
+        None
+    }
     fn budget(&self, request: &Self::Request) -> ExecutionBudget;
     fn initial_turn(&self, request: &Self::Request) -> ActiveTurn;
     fn deadline(&self, request: &Self::Request) -> RequestDeadline {
@@ -57,6 +83,16 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
         caller_deadline: RequestDeadline,
         server_deadline: RequestDeadline,
     ) -> anyhow::Result<Self::Conversation>;
+    async fn open_conversation_attempt(
+        &self,
+        request: &Self::Request,
+        _attempt_index: usize,
+        caller_deadline: RequestDeadline,
+        server_deadline: RequestDeadline,
+    ) -> anyhow::Result<Self::Conversation> {
+        self.open_conversation(request, caller_deadline, server_deadline)
+            .await
+    }
     async fn admit(
         &self,
         request: &Self::Request,
@@ -129,6 +165,28 @@ where
         self.router.capture_request(operation)
     }
 
+    fn generation(&self, request: &Self::Request) -> u64 {
+        request.generation()
+    }
+
+    fn record_local_rejection(
+        &self,
+        operation: OperationKind,
+        config_gen: u64,
+        fault: tacacsrs_logging::FaultCode,
+        detail: &dyn std::fmt::Display,
+    ) {
+        self.router
+            .record_local_rejection(operation, config_gen, fault, detail);
+    }
+
+    fn start_ingress(
+        &self,
+        operation: OperationKind,
+    ) -> Option<crate::upstream::ingress::IngressRequest> {
+        Some(self.router.start_ingress(operation))
+    }
+
     fn budget(&self, request: &Self::Request) -> ExecutionBudget {
         request.budget()
     }
@@ -151,16 +209,76 @@ where
         caller_deadline: RequestDeadline,
         server_deadline: RequestDeadline,
     ) -> anyhow::Result<Self::Conversation> {
-        let bound_server = request.bind().await?;
+        self.open_conversation_attempt(request, 0, caller_deadline, server_deadline)
+            .await
+    }
+
+    async fn open_conversation_attempt(
+        &self,
+        request: &Self::Request,
+        attempt_index: usize,
+        caller_deadline: RequestDeadline,
+        server_deadline: RequestDeadline,
+    ) -> anyhow::Result<Self::Conversation> {
+        use tacacsrs_networking::retry::AttemptDisposition;
+
+        let bound_server = match request.bind().await {
+            Ok(bound) => bound,
+            Err(error) => {
+                let fault = if error.is::<tacacsrs_networking::DeadlineElapsed>() {
+                    tacacsrs_logging::FaultCode::RequestDeadlineElapsed
+                } else {
+                    tacacsrs_logging::FaultCode::NoEligibleServer
+                };
+                request.record_local_rejection(fault, &format_args!("{error:#}"));
+                return Err(error);
+            }
+        };
         let attempt_server_deadline = server_deadline.capped(bound_server.timeout_duration());
-        let conversation = bound_server
+        let will_retry_not_sent = request
+            .failover_plan()
+            .retry_after(attempt_index + 1, AttemptDisposition::NotSent)
+            && request.has_untried();
+        let not_sent_outcome = if will_retry_not_sent {
+            tacacsrs_logging::FailureOutcome::FailoverRescued
+        } else {
+            tacacsrs_logging::FailureOutcome::TerminalFailure
+        };
+        let conversation = match bound_server
             .run_exchange_deadlines(
                 caller_deadline,
                 attempt_server_deadline,
                 classify_anyhow_exchange_error,
                 |deadline| bound_server.attempt().open_conversation(deadline),
             )
-            .await??;
+            .await
+        {
+            Ok(Ok(conversation)) => conversation,
+            Ok(Err(error)) => {
+                bound_server.record_failure(
+                    crate::config::PolicyService::TacacsProxy,
+                    request.generation(),
+                    request.operation(),
+                    tacacsrs_networking::classify_exchange_fault(&error),
+                    not_sent_outcome,
+                    &format_args!("{error:#}"),
+                );
+                return Err(error);
+            }
+            Err(elapsed) => {
+                let fault = tacacsrs_logging::FaultClassified::fault_code(&elapsed);
+                let err = anyhow::Error::from(elapsed);
+                bound_server.record_failure(
+                    crate::config::PolicyService::TacacsProxy,
+                    request.generation(),
+                    request.operation(),
+                    fault,
+                    not_sent_outcome,
+                    &err,
+                );
+                return Err(err);
+            }
+        };
         Ok(ManagedProxyConversation {
             bound_server,
             conversation,
@@ -254,6 +372,24 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
 
     fn report_outcome(&self, outcome: AttemptOutcome) {
         self.bound_server.report_outcome(outcome);
+    }
+
+    fn record_server_failure(
+        &self,
+        config_gen: u64,
+        operation: OperationKind,
+        fault: tacacsrs_logging::FaultCode,
+        outcome: tacacsrs_logging::FailureOutcome,
+        detail: &dyn std::fmt::Display,
+    ) {
+        self.bound_server.record_failure(
+            crate::config::PolicyService::TacacsProxy,
+            config_gen,
+            operation,
+            fault,
+            outcome,
+            detail,
+        );
     }
 
     async fn reject_reply(&mut self, reply: &Packet) {

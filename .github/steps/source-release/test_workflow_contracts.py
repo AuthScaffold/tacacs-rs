@@ -368,7 +368,7 @@ def test_armhf_helper_builds_and_executes_the_affected_packages():
     assert "cargo test --locked" in helper
     assert "--no-run" not in helper
     for package in ("tacacsrs-agentd", "tacacsrs-agent-health", "tacon",
-                    "tacacsrs-networking", "tacacsrs-revocation", "tacacsrs-config", "tacacsrs-agent",
+                    "tacacsrs-logging", "tacacsrs-networking", "tacacsrs-revocation", "tacacsrs-config", "tacacsrs-agent",
                     "tacacsrs-lifecycle", "tacacsrs-composition",
                     "tacacsrs-sonic", "tacacsrs-kubesonic", "tacacsrs-provider",
                     "tacacsrs-ipc", "tacacsrs-agent-ipc-emulator", "tacacsrs-testkit"):

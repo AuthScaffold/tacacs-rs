@@ -1,7 +1,7 @@
 [package]
 name = "tacacsrs-composition"
 description = "ServiceCollection and validated ServiceProvider over Dill for TACACS+ agent hosts."
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

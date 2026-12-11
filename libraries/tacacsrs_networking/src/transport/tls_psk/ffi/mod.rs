@@ -112,7 +112,11 @@ unsafe extern "C" fn psk_use_session_callback(
     session: *mut *mut SSL_SESSION,
 ) -> c_int {
     if ssl.is_null() || identity.is_null() || identity_len.is_null() || session.is_null() {
-        log::error!(target: module_path!(), "OpenSSL called the TLS 1.3 PSK callback with a null argument");
+        tracing::error!(
+            event = "tls.psk.callback_failed",
+            code = tacacsrs_logging::FaultCode::TlsPskHandshakeFailed.as_str(),
+            "OpenSSL called the TLS 1.3 PSK callback with a null argument"
+        );
         return 0;
     }
 
@@ -137,11 +141,7 @@ unsafe extern "C" fn psk_use_session_callback(
         *session = callback_session;
     }
 
-    log::debug!(
-        target: module_path!(),
-        "Provided a TLS 1.3 PSK session (cipher: {})",
-        state.cipher_suite
-    );
+    tracing::debug!(cipher = state.cipher_suite, "Provided TLS 1.3 PSK session");
 
     1
 }
@@ -153,20 +153,22 @@ unsafe fn build_callback_session(
 ) -> Option<*mut SSL_SESSION> {
     // SAFETY: A non-null digest is an OpenSSL descriptor supplied to the callback.
     if !digest.is_null() && unsafe { EVP_MD_get_type(digest) } != state.digest.type_().as_raw() {
-        log::warn!(
-            target: module_path!(),
-            "OpenSSL requested a TLS 1.3 PSK hash that does not match prepared cipher {}",
-            state.cipher_suite
+        tracing::warn!(
+            event = "tls.psk.hash_mismatch",
+            code = tacacsrs_logging::FaultCode::TlsPskHandshakeFailed.as_str(),
+            cipher = state.cipher_suite,
+            "OpenSSL requested a TLS 1.3 PSK hash that does not match prepared cipher"
         );
         return None;
     }
 
     let cipher = find_cipher(ssl, state.cipher_suite);
     if cipher.is_null() {
-        log::error!(
-            target: module_path!(),
-            "OpenSSL did not find TLS 1.3 cipher suite {}",
-            state.cipher_suite
+        tracing::error!(
+            event = "tls.psk.cipher_missing",
+            code = tacacsrs_logging::FaultCode::TlsPskHandshakeFailed.as_str(),
+            cipher = state.cipher_suite,
+            "OpenSSL did not find TLS 1.3 cipher suite"
         );
         return None;
     }
@@ -178,7 +180,12 @@ fn callback_state(ssl: &SslRef) -> Option<&OpenSslPskCallbackState> {
     let index = match psk_config_index() {
         Ok(index) => index,
         Err(error) => {
-            log::error!(target: module_path!(), "Failed to retrieve OpenSSL PSK ex-data index: {error}");
+            tracing::error!(
+                event = "tls.psk.callback_failed",
+                code = tacacsrs_logging::FaultCode::InternalError.as_str(),
+                error = %error,
+                "Failed to retrieve OpenSSL PSK ex-data index"
+            );
             return None;
         }
     };
@@ -196,7 +203,11 @@ unsafe fn create_session(
     // session owned by the caller until transferred to OpenSSL.
     let session = unsafe { SSL_SESSION_new() };
     if session.is_null() {
-        log::error!(target: module_path!(), "OpenSSL failed to allocate TLS 1.3 PSK session");
+        tracing::error!(
+            event = "tls.psk.callback_failed",
+            code = tacacsrs_logging::FaultCode::TlsPskHandshakeFailed.as_str(),
+            "OpenSSL failed to allocate TLS 1.3 PSK session"
+        );
         return None;
     }
 
@@ -218,7 +229,11 @@ unsafe fn create_session(
         unsafe {
             SSL_SESSION_free(session);
         }
-        log::error!(target: module_path!(), "OpenSSL failed to configure TLS 1.3 PSK session");
+        tracing::error!(
+            event = "tls.psk.callback_failed",
+            code = tacacsrs_logging::FaultCode::TlsPskHandshakeFailed.as_str(),
+            "OpenSSL failed to configure TLS 1.3 PSK session"
+        );
         None
     }
 }

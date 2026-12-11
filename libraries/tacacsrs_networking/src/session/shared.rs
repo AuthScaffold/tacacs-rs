@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::Context;
+use tacacsrs_logging::{FaultCode, ResultFaultExt};
 use tacacsrs_protocol::packet::Packet;
 use tokio::sync::{mpsc, oneshot};
 
@@ -63,7 +63,8 @@ impl SharedSession {
         })
         .await?;
         reply.await.unwrap_or_else(|_| {
-            Err(anyhow::anyhow!("multiplexed TACACS+ connection closed before the reply arrived"))
+            Err(FaultCode::ConnClosedMidFlight
+                .error("multiplexed TACACS+ connection closed before the reply arrived"))
         })
     }
 
@@ -79,16 +80,20 @@ impl SharedSession {
             abort_written: Some(abort_written),
         })
         .await?;
-        written
-            .await
-            .context("multiplexed TACACS+ writer closed before confirming the abort write")
+        written.await.fault_context(
+            FaultCode::ConnClosedMidFlight,
+            "multiplexed TACACS+ writer closed before confirming the abort write",
+        )
     }
 
     async fn enqueue(&self, packet: OutboundPacket) -> anyhow::Result<()> {
-        self.outbound
-            .send(packet)
-            .await
-            .map_err(|_| PacketNotSent::new("multiplexed TACACS+ writer is closed").into())
+        self.outbound.send(packet).await.map_err(|_| {
+            PacketNotSent::new(
+                FaultCode::ConnClosedMidFlight,
+                "multiplexed TACACS+ writer is closed",
+            )
+            .into()
+        })
     }
 
     fn mark_complete(&self) -> bool {

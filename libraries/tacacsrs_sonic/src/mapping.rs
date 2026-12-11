@@ -680,10 +680,21 @@ impl SonicGlobal {
                 // `auth_type` selects PAM defaults such as PAP or CHAP. The
                 // agent does not support this selector, so only log the field.
                 "auth_type" => {
-                    log::debug!("ignoring TACPLUS|global.auth_type: the agent has no PAM authentication selector");
+                    tracing::debug!(
+                        sonic.table = "TACPLUS",
+                        sonic.key = "global",
+                        sonic.field = "auth_type",
+                        "Ignoring TACPLUS|global.auth_type; agent has no PAM authentication selector"
+                    );
                 }
                 other => {
-                    log::warn!("ignoring unknown TACPLUS|global field '{other}'");
+                    tracing::warn!(
+                        event = "config.sonic.unknown_field",
+                        sonic.table = "TACPLUS",
+                        sonic.key = "global",
+                        sonic.field = other,
+                        "Ignoring unknown SONiC TACPLUS|global field"
+                    );
                 }
             }
         }
@@ -762,7 +773,13 @@ impl SonicServerRow {
                 // Some SONiC deployments add keys for local use. Log and skip
                 // these keys so operator annotations do not prevent startup.
                 other => {
-                    log::warn!("ignoring unknown TACPLUS_SERVER|{address} field '{other}'");
+                    tracing::warn!(
+                        event = "config.sonic.unknown_field",
+                        sonic.table = "TACPLUS_SERVER",
+                        sonic.key = address,
+                        sonic.field = other,
+                        "Ignoring unknown SONiC TACPLUS_SERVER field"
+                    );
                 }
             }
         }

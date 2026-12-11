@@ -53,12 +53,18 @@ impl<Observation: PolicyObservation> PolicySupervisor<Observation> {
                 result = self.service.apply_policy_candidate(candidate.as_deref()) => result?,
             };
             match result {
-                PolicyUpdate::Applied(_) => log::info!("Applied the updated runtime policy"),
-                PolicyUpdate::Rejected(_) => log::warn!(
-                    "Rejected the runtime policy update. Keeping the last-known-good policy"
+                PolicyUpdate::Applied(_) => tracing::info!(
+                    event = "config.policy.applied",
+                    code = "RUNTIME_POLICY_APPLIED",
+                    "Applied updated runtime policy"
+                ),
+                PolicyUpdate::Rejected(_) => tracing::warn!(
+                    event = "config.policy.rejected",
+                    code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
+                    "Rejected runtime policy update; keeping last-known-good policy"
                 ),
                 PolicyUpdate::Superseded => {
-                    log::debug!("Skipped a superseded runtime policy candidate");
+                    tracing::debug!("Skipped superseded runtime policy candidate");
                 }
             }
         }

@@ -165,6 +165,7 @@ impl SourceSettings {
         .await
         .context("ConfigDB snapshot timed out")?
         .context("ConfigDB snapshot failed")?;
+        refresh_kubesonic_device_metadata(&mut connection, self.command_timeout).await;
         map_rows(
             reply
                 .into_iter()
@@ -177,6 +178,37 @@ impl SourceSettings {
                 .collect(),
             self,
         )
+    }
+}
+
+async fn refresh_kubesonic_device_metadata(
+    connection: &mut redis::aio::MultiplexedConnection,
+    timeout: std::time::Duration,
+) {
+    let mut cmd = redis::cmd("HMGET");
+    cmd.arg("DEVICE_METADATA|localhost")
+        .arg("hostname")
+        .arg("hwsku")
+        .arg("type")
+        .arg("deployment_id")
+        .arg("subtype");
+    if let Ok(Ok(values)) =
+        tokio::time::timeout(timeout, cmd.query_async::<Vec<Option<String>>>(connection)).await
+    {
+        let bounded = |idx: usize| -> Option<String> {
+            values
+                .get(idx)
+                .and_then(Option::as_ref)
+                .filter(|val| val.len() <= 128)
+                .cloned()
+        };
+        tacacsrs_logging::update_device_metadata(tacacsrs_logging::DeviceIdentityPatch {
+            hostname: bounded(0),
+            hwsku: bounded(1),
+            role: bounded(2),
+            deployment_id: bounded(3),
+            subtype: bounded(4),
+        });
     }
 }
 
@@ -272,8 +304,12 @@ impl ConfigDatastore for KubeSonicConfigDb {
                         Ok(config) => Ok(ObservedSnapshot::config_only(Arc::new(config))),
                         Err(error) => {
                             let reason = classify_snapshot_error(&error);
-                            log::warn!(
-                                "KubeSONiC ConfigDB snapshot rejected ({reason}); retaining known-good configuration"
+                            tracing::warn!(
+                                event = "config.candidate.rejected",
+                                code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
+                                datastore.name = "kubesonic-configdb",
+                                reason,
+                                "KubeSONiC ConfigDB snapshot rejected; retaining known-good configuration"
                             );
                             Err(())
                         }

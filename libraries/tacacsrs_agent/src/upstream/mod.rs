@@ -27,11 +27,13 @@
 mod admission;
 mod attempt;
 mod connection;
+pub(crate) mod ingress;
 pub(crate) mod manager;
 mod network;
 mod proxy_transport;
 mod revocation;
 mod router;
+pub(crate) mod telemetry;
 
 pub(crate) use connection::UpstreamAttempt;
 #[cfg(test)]

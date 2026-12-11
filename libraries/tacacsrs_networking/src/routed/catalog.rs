@@ -52,9 +52,13 @@ impl Endpoint {
     /// Creates an endpoint without I/O or source configuration access.
     pub fn new(
         name: impl Into<String>,
-        prepared: PreparedEndpoint,
+        mut prepared: PreparedEndpoint,
         operations: impl IntoIterator<Item = OperationKind>,
     ) -> Self {
+        let name = name.into();
+        if prepared.server_name().is_none() {
+            prepared = prepared.with_server_name(name.as_str());
+        }
         let mut eligible = [false; 3];
         for operation in operations {
             eligible[operation.index()] = true;
@@ -62,7 +66,7 @@ impl Endpoint {
         Self {
             inputs: Arc::new(EndpointInputs {
                 identity: Arc::new(()),
-                name: name.into(),
+                name,
                 prepared,
                 operations: eligible,
             }),

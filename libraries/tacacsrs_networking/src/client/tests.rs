@@ -2226,7 +2226,7 @@ async fn coalesced_setup_timeout_does_not_penalize_an_abandoned_live_poll() {
     assert!(futures::poll!(&mut waiting).is_pending());
     assert_eq!(waiter.attempt().observed_transport().unwrap().phase, TransportPhase::Abandoned,);
     match waiting.await {
-        Err(DeadlineElapsed) => {}
+        Err(DeadlineElapsed { .. }) => {}
         Ok(Err(error)) if error.is::<DeadlineElapsed>() => {}
         _ => panic!("the coalesced setup waiter must return at its own deadline"),
     }

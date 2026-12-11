@@ -1,6 +1,6 @@
 [package]
 name = "tacacsrs-agent-health"
-version = "2026.1210.0"
+version = "2026.1211.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

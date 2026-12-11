@@ -122,13 +122,7 @@ impl Default for Options {
 }
 
 const LISTENER_LOG_TARGET: &str = "tacacsrs_agent::services::tacacs_proxy::listener::tcp";
-const LISTENER_MESSAGE: &str = "The TACACS+ proxy listener accepts clients on TCP ";
 const PUBLICATION_LOG_TARGET: &str = "tacacsrs_agent::upstream::manager::publication";
-/// The daemon logs one of these messages when it publishes the first server set.
-const PUBLICATION_MESSAGES: [&str; 2] = [
-    "Reloaded the TACACS+ server set: ",
-    "Reloaded an empty TACACS+ server set",
-];
 
 struct Daemon {
     child: Child,
@@ -245,9 +239,9 @@ impl Daemon {
             // publishes the first server set. Requests in that window get a
             // local ERROR, so the tests wait for both.
             let published = self.log().lines().any(|line| {
-                PUBLICATION_MESSAGES
-                    .iter()
-                    .any(|message| line.contains(message))
+                serde_json::from_str::<serde_json::Value>(line)
+                    .ok()
+                    .is_some_and(|rec| rec["event"] == "config.publication.applied")
             });
             if let Some(address) = self.bound_address().filter(|_| published) {
                 let ipc_ready =
@@ -267,11 +261,13 @@ impl Daemon {
         }
     }
 
-    /// Returns the proxy address from the first listener message in the log.
+    /// Returns the proxy address from the first structured listener event in the log.
     fn bound_address(&self) -> Option<SocketAddr> {
         self.log().lines().find_map(|line| {
-            let (_, address) = line.split_once(LISTENER_MESSAGE)?;
-            address.trim().parse().ok()
+            let rec: serde_json::Value = serde_json::from_str(line).ok()?;
+            (rec["event"] == "listener.tacacs_proxy.started")
+                .then(|| rec["local_addr"].as_str()?.parse().ok())
+                .flatten()
         })
     }
 

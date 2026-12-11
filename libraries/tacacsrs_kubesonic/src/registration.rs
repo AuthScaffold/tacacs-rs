@@ -197,9 +197,10 @@ impl HostedService for LoopbackRegistrar {
             let ready = assessment.is_healthy();
             if previous != Some(ready) {
                 if !ready {
-                    log::info!(
-                        "Loopback registration waits for readiness members: {}",
-                        assessment.failed.join(", ")
+                    tracing::info!(
+                        event = "kubesonic.loopback.waiting_for_readiness",
+                        failed_members = %assessment.failed.join(", "),
+                        "Loopback registration waiting for readiness members"
                     );
                 }
                 previous = Some(ready);
@@ -223,8 +224,9 @@ impl HostedService for LoopbackRegistrar {
                         if state == RegistrationState::Conflict
                             && self.status.state() != RegistrationState::Conflict
                         {
-                            log::warn!(
-                                "The loopback row has a different port or priority; preserving it"
+                            tracing::warn!(
+                                event = "kubesonic.loopback.conflict",
+                                "Loopback ConfigDB row has a different port or priority; preserving external row"
                             );
                         }
                         self.status.set(state);
@@ -232,7 +234,11 @@ impl HostedService for LoopbackRegistrar {
                     Ok(None) => {}
                     Err(_) => {
                         self.status.set(RegistrationState::Unavailable);
-                        log::warn!("Loopback registration is unavailable; retrying");
+                        tracing::warn!(
+                            event = "kubesonic.loopback.unavailable",
+                            code = tacacsrs_logging::FaultCode::DatastoreUnavailable.as_str(),
+                            "Loopback registration unavailable; scheduling retry"
+                        );
                     }
                 }
             }
@@ -285,7 +291,10 @@ impl LoopbackRegistration {
     pub async fn remove_stale(&self) -> anyhow::Result<()> {
         let removed: u64 = self.command(redis::cmd("DEL").arg(KEY)).await?;
         if removed > 0 {
-            log::warn!("Removed startup loopback row under the enabled registration policy");
+            tracing::warn!(
+                event = "kubesonic.loopback.stale_removed",
+                "Removed startup loopback row under enabled registration policy"
+            );
         }
         Ok(())
     }
@@ -320,10 +329,18 @@ impl LoopbackRegistration {
                 .await?;
             self.uncertain = false;
             if self.owned {
-                log::info!("Registered ready loopback proxy");
+                tracing::info!(
+                    event = "kubesonic.loopback.registered",
+                    port = self.port,
+                    priority = self.priority,
+                    "Registered ready loopback proxy in ConfigDB"
+                );
                 return Ok(RegistrationState::Registered);
             }
-            log::warn!("Another writer created the loopback row; preserving it");
+            tracing::warn!(
+                event = "kubesonic.loopback.external_present",
+                "Another writer created the loopback row; preserving external row"
+            );
             if let Some(state) = self.compare().await? {
                 return Ok(state);
             }
@@ -380,7 +397,10 @@ impl LoopbackRegistration {
                 )
                 .await?;
             if !removed {
-                log::warn!("Owned loopback row is absent or changed; preserving external state");
+                tracing::warn!(
+                    event = "kubesonic.loopback.cleanup_skipped",
+                    "Owned loopback row is absent or changed; preserving external state"
+                );
             }
             self.owned = false;
         }

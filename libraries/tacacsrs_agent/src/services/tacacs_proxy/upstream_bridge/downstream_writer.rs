@@ -10,13 +10,15 @@ use std::task::{Poll, ready};
 use tacacsrs_networking::{PacketWriter, RequestDeadline};
 use tacacsrs_protocol::enumerations::TacacsFlags;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
+use tacacsrs_protocol::proxy_session::ReplyClassification;
 use tacacsrs_secrets::SecretBytes;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
-use super::client_turn::ClientTurnOpener;
+use super::client_turn::{ClaimedTurnWrite, ClientTurnOpener, TurnIngressObserver};
 use super::error::ProxyConnectionError;
 use super::packet_io::DownstreamObfuscation;
+use crate::upstream::ingress::IngressRequest;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ReplyDelivery {
@@ -25,12 +27,90 @@ pub(super) enum ReplyDelivery {
     EncodingFailed,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TrackedReplyKind {
+    Primary(Option<ReplyClassification>),
+    FallbackError,
+}
+
+enum ReplyIngress {
+    Tracked {
+        observer: TurnIngressObserver,
+        kind: TrackedReplyKind,
+    },
+    UntrackedError(IngressRequest),
+}
+
+enum ClaimedReplyIngress {
+    Tracked {
+        write: ClaimedTurnWrite,
+        kind: TrackedReplyKind,
+    },
+    UntrackedError(IngressRequest),
+}
+
+impl ReplyIngress {
+    fn claim(self) -> Option<ClaimedReplyIngress> {
+        match self {
+            Self::Tracked { observer, kind } => Some(ClaimedReplyIngress::Tracked {
+                write: observer.claim_write()?,
+                kind,
+            }),
+            Self::UntrackedError(ingress) => Some(ClaimedReplyIngress::UntrackedError(ingress)),
+        }
+    }
+
+    fn on_writer_aborted(self) {
+        match self {
+            Self::Tracked { observer, .. } => observer.fail_unclaimed(false, true),
+            Self::UntrackedError(ingress) => ingress.fail(false, true),
+        }
+    }
+}
+
+impl ClaimedReplyIngress {
+    fn on_delivery(self, delivery: Result<ReplyDelivery, &ProxyConnectionError>) {
+        match self {
+            Self::Tracked { write, kind } => match (kind, delivery) {
+                (
+                    TrackedReplyKind::Primary(Some(ReplyClassification::Challenge)),
+                    Ok(ReplyDelivery::Written),
+                )
+                | (TrackedReplyKind::Primary(_), Ok(ReplyDelivery::ExpiredBeforeWrite)) => {
+                    write.release_non_terminal();
+                }
+                (
+                    TrackedReplyKind::Primary(Some(ReplyClassification::Terminal(outcome))),
+                    Ok(ReplyDelivery::Written),
+                ) => {
+                    write.complete(outcome);
+                }
+                (
+                    TrackedReplyKind::Primary(None) | TrackedReplyKind::FallbackError,
+                    Ok(ReplyDelivery::Written),
+                ) => {
+                    write.fail(true, false);
+                }
+                (TrackedReplyKind::FallbackError, Ok(ReplyDelivery::ExpiredBeforeWrite))
+                | (_, Ok(ReplyDelivery::EncodingFailed) | Err(_)) => write.fail(false, true),
+            },
+            Self::UntrackedError(ingress) => match delivery {
+                Ok(ReplyDelivery::Written) => ingress.fail(true, false),
+                Ok(ReplyDelivery::ExpiredBeforeWrite | ReplyDelivery::EncodingFailed) | Err(_) => {
+                    ingress.fail(false, true);
+                }
+            },
+        }
+    }
+}
+
 pub(super) struct SessionReply {
     packet: Packet,
     obfuscation: DownstreamObfuscation,
     deadline: RequestDeadline,
     next_turn: Option<ClientTurnOpener>,
     acknowledgement: Option<ReplyAcknowledgement>,
+    ingress: Option<ReplyIngress>,
 }
 
 impl SessionReply {
@@ -45,6 +125,27 @@ impl SessionReply {
             deadline,
             next_turn: None,
             acknowledgement: None,
+            ingress: None,
+        }
+    }
+
+    pub(super) fn observe_tracked(
+        mut self,
+        observer: TurnIngressObserver,
+        kind: TrackedReplyKind,
+    ) -> Self {
+        self.ingress = Some(ReplyIngress::Tracked { observer, kind });
+        self
+    }
+
+    pub(super) fn with_untracked_error(mut self, ingress: Option<IngressRequest>) -> Self {
+        self.ingress = ingress.map(ReplyIngress::UntrackedError);
+        self
+    }
+
+    pub(super) fn fail_rejected(self) {
+        if let Some(ingress) = self.ingress {
+            ingress.on_writer_aborted();
         }
     }
 
@@ -112,8 +213,17 @@ where
         if reply
             .acknowledgement
             .as_ref()
-            .is_some_and(|ack| ack.claimed.swap(true, Ordering::Relaxed) || ack.sender.is_closed())
+            .is_some_and(|ack| ack.claimed.swap(true, Ordering::Relaxed))
         {
+            continue;
+        }
+        let claimed_ingress = reply.ingress.and_then(ReplyIngress::claim);
+        if reply
+            .acknowledgement
+            .as_ref()
+            .is_some_and(|ack| ack.sender.is_closed())
+        {
+            drop(claimed_ingress);
             continue;
         }
         let delivery = write_reply(
@@ -123,9 +233,33 @@ where
             reply.obfuscation,
             reply.deadline,
         )
-        .await?;
+        .await;
+        if let Some(ingress) = claimed_ingress {
+            ingress.on_delivery(delivery.as_ref().copied());
+        }
+        let delivery = match delivery {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                replies.close();
+                while let Some(queued) = replies.recv().await {
+                    let abandoned = queued.acknowledgement.as_ref().is_some_and(|ack| {
+                        ack.claimed.swap(true, Ordering::Relaxed) || ack.sender.is_closed()
+                    });
+                    if !abandoned {
+                        if let Some(ingress) = queued.ingress {
+                            ingress.on_writer_aborted();
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
         if delivery == ReplyDelivery::EncodingFailed {
-            log::warn!("Could not encode a TACACS+ reply in the downstream connection mode");
+            tracing::warn!(
+                event = "proxy.reply.encode_failed",
+                code = tacacsrs_logging::FaultCode::DownstreamIoFailed.as_str(),
+                "Could not encode TACACS+ reply in downstream connection mode"
+            );
         }
         if delivery == ReplyDelivery::Written {
             if let Some(next_turn) = reply.next_turn {

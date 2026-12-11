@@ -65,7 +65,7 @@ fn cli_psk_inputs(cli: &Cli) -> Option<CliPskInputs> {
 }
 
 pub(crate) fn parse(cli: Cli) -> anyhow::Result<SelectedProfile> {
-    SelectedProfile::from_cli(cli, |cli, builder| {
+    SelectedProfile::from_cli(cli, "inline", |cli, builder| {
         builder.with_datastore_source(DatastoreSourceConfig::from_file_datastore(
             Arc::new(CliFileDatastore::new(cli_datastore_input_from_cli(cli))),
             local_services::input(cli)?,

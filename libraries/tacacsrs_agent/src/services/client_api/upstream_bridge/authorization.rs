@@ -20,7 +20,6 @@ impl RoutedOperation for AuthorizationRoute {
     type Response = AuthorizationOperationResponse;
 
     const NAME: &'static str = "authorization";
-    const DISPLAY_NAME: &'static str = "Authorization";
     const OPERATION: OperationKind = OperationKind::Authorization;
     async fn send<Attempt: UpstreamAttempt + ?Sized>(
         attempt: &Attempt,
@@ -34,6 +33,10 @@ impl RoutedOperation for AuthorizationRoute {
 
     fn is_server_error(response: &Self::Response) -> bool {
         response.status == AuthorizationResponseStatus::Error
+    }
+
+    fn outcome(response: &Self::Response) -> tacacsrs_protocol::operations::OperationOutcome {
+        response.status.into()
     }
 
     fn prepare(request: &Self::Request) -> Result<Self::Exchange, UpstreamRequestError> {

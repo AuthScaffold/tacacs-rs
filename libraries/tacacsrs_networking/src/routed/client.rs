@@ -174,6 +174,14 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 state.detach(super::ConnectionRetirementReason::ConfigurationRemoved)
             };
             if let Some(cached) = cached {
+                crate::telemetry::log_connection_retired(
+                    slot.endpoint.prepared().log_identity(),
+                    cached.generation,
+                    super::ConnectionRetirementReason::ConfigurationRemoved,
+                    None,
+                    None,
+                    None,
+                );
                 self.connector.retire(&cached.connection).await;
             }
         }
@@ -214,15 +222,26 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 .iter()
                 .any(|new| Arc::ptr_eq(old, new))
         }) {
-            {
+            let retired_generation = {
                 let mut state = slot.state();
-                if let Some(generation) = state.connection.as_ref().map(|cached| cached.generation)
-                {
+                let generation = state.connection.as_ref().map(|cached| cached.generation);
+                if let Some(generation) = generation {
                     state.record_retirement(
                         generation,
                         super::ConnectionRetirementReason::ConfigurationRemoved,
                     );
                 }
+                generation
+            };
+            if let Some(generation) = retired_generation {
+                crate::telemetry::log_connection_retired(
+                    slot.endpoint.prepared().log_identity(),
+                    generation,
+                    super::ConnectionRetirementReason::ConfigurationRemoved,
+                    None,
+                    None,
+                    None,
+                );
             }
             slot.lifecycle.retire(deadline(slot.endpoint.name()));
         }
@@ -404,10 +423,11 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     .attempted
                     .push(index);
                 if matches!(pass, SelectionPass::LastResort) {
-                    log::debug!(
-                        "Using {} for {} although its circuit is open because no other server is available",
-                        slot.endpoint.prepared().address(),
-                        operation.name()
+                    tracing::debug!(
+                        server.name = slot.endpoint.name(),
+                        server.addr = %slot.endpoint.prepared().address(),
+                        operation = operation.name(),
+                        "Using open-circuit server as last resort"
                     );
                 }
                 match slot
@@ -426,17 +446,18 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        let kind = match pass {
-                            SelectionPass::ScheduledRecovery => "recovery ",
-                            SelectionPass::Available => "",
-                            SelectionPass::LastResort => "last-resort ",
+                        let pass_label = match pass {
+                            SelectionPass::ScheduledRecovery => "scheduled_recovery",
+                            SelectionPass::Available => "available",
+                            SelectionPass::LastResort => "last_resort",
                         };
-                        log::warn!(
-                            "{} {}connection to {} failed: {:#}",
-                            operation.name(),
-                            kind,
-                            slot.endpoint.prepared().address(),
-                            error.source
+                        tracing::debug!(
+                            server.name = slot.endpoint.name(),
+                            server.addr = %slot.endpoint.prepared().address(),
+                            operation = operation.name(),
+                            selection_pass = pass_label,
+                            error = %format_args!("{:#}", error.source),
+                            "Routed endpoint connection acquire failed"
                         );
                         self.note_connect_failure(index, operation, error, revision, &request);
                     }
@@ -3502,7 +3523,7 @@ mod tests {
                 setup.cancel(true);
             }
             tokio::time::advance(server.remaining()).await;
-            assert!(matches!(exchange.await, Err(DeadlineElapsed)));
+            assert!(matches!(exchange.await, Err(DeadlineElapsed { .. })));
             drop(bound);
             assert_eq!(client.circuit_open("primary", operation), Some(false));
 
@@ -3596,7 +3617,7 @@ mod tests {
             ));
             assert!(futures::poll!(&mut exchange).is_pending());
             tokio::time::advance(deadline.remaining()).await;
-            assert!(matches!(exchange.await, Err(DeadlineElapsed)));
+            assert!(matches!(exchange.await, Err(DeadlineElapsed { .. })));
             drop(bound);
             assert_eq!(client.circuit_open("primary", OperationKind::Accounting), Some(false));
 
@@ -4172,7 +4193,7 @@ mod tests {
         ));
         assert!(futures::poll!(&mut exchange).is_pending());
         tokio::time::advance(deadline.remaining()).await;
-        assert!(matches!(exchange.await, Err(DeadlineElapsed)));
+        assert!(matches!(exchange.await, Err(DeadlineElapsed { .. })));
         drop(bound);
 
         // Reload 1 keeps primary; Reload 2 removes primary while intermediate stays live in its grace period.
@@ -4257,11 +4278,11 @@ mod tests {
                 tokio::time::advance(Duration::from_secs(1)).await;
                 publish(completed_at);
                 tokio::time::advance(Duration::from_secs(4)).await;
-                assert!(matches!(exchange.await, Err(DeadlineElapsed)));
+                assert!(matches!(exchange.await, Err(DeadlineElapsed { .. })));
                 drop(bound);
             } else {
                 tokio::time::advance(Duration::from_secs(5)).await;
-                assert!(matches!(exchange.await, Err(DeadlineElapsed)));
+                assert!(matches!(exchange.await, Err(DeadlineElapsed { .. })));
                 drop(bound);
                 publish(completed_at);
             }
@@ -4314,7 +4335,7 @@ mod tests {
                 |_| std::future::pending::<anyhow::Result<()>>(),
             )
             .await;
-        assert!(matches!(result, Err(DeadlineElapsed)));
+        assert!(matches!(result, Err(DeadlineElapsed { .. })));
         drop(session_bound);
         wait_for_retired(&session_client, 1).await;
         let primary = session_client.endpoint_diagnostics(HOLD).next().unwrap();

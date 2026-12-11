@@ -20,7 +20,6 @@ impl RoutedOperation for PapAuthenticationRoute {
     type Response = PapAuthenticationOperationResponse;
 
     const NAME: &'static str = "PAP authentication";
-    const DISPLAY_NAME: &'static str = "PAP authentication";
     const OPERATION: OperationKind = OperationKind::Authentication;
     async fn send<Attempt: UpstreamAttempt + ?Sized>(
         attempt: &Attempt,
@@ -34,6 +33,10 @@ impl RoutedOperation for PapAuthenticationRoute {
 
     fn is_server_error(response: &Self::Response) -> bool {
         response.status == AuthenticationResponseStatus::Error
+    }
+
+    fn outcome(response: &Self::Response) -> tacacsrs_protocol::operations::OperationOutcome {
+        response.status.into()
     }
 
     fn prepare(request: &Self::Request) -> Result<Self::Exchange, UpstreamRequestError> {

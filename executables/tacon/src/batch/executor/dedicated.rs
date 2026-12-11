@@ -7,7 +7,7 @@ use tacacsrs_config::TacacsPlusServer;
 use crate::backend::Backend;
 use crate::connection::{DirectOptions, establish_dedicated_connection};
 
-use super::super::types::{BatchRequest, RequestResult};
+use super::super::types::{BatchRequest, RequestFailure, RequestResult};
 
 /// Establishes a dedicated direct backend with TACACS+ single-connection disabled.
 ///
@@ -42,7 +42,7 @@ pub(super) fn connection_failure_results(
         .map(|(index, request)| RequestResult {
             index,
             request_type: request.type_name(),
-            result: Err(message.clone()),
+            result: Err(RequestFailure::Execution(message.clone())),
         })
         .collect()
 }

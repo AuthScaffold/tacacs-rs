@@ -248,7 +248,11 @@ impl SystemdIntegration {
                 if self.strict {
                     return Err(error);
                 }
-                log::warn!("Failed to publish automatic systemd notification");
+                tracing::warn!(
+                    event = "host.systemd.notify_failed",
+                    error = %format_args!("{error:#}"),
+                    "Failed to publish automatic systemd notification"
+                );
                 Ok(want_ready || want_stopping)
             }
         }

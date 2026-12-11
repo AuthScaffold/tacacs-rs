@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
-use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
@@ -12,27 +12,12 @@ mod multipath;
 mod nonpreferred;
 mod transport_policy;
 
-struct LabLogger(Mutex<Vec<String>>);
-
-static LAB_LOGGER: LabLogger = LabLogger(Mutex::new(Vec::new()));
-
-impl log::Log for LabLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Warn
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            eprintln!("{}", record.args());
-            self.0.lock().unwrap().push(record.args().to_string());
-        }
-    }
-
-    fn flush(&self) {}
-}
+static LAB_CAPTURE: OnceLock<tacacsrs_logging::MemoryJsonCapture> = OnceLock::new();
 
 fn warning_count() -> usize {
-    LAB_LOGGER.0.lock().unwrap().len()
+    LAB_CAPTURE
+        .get()
+        .map_or(0, |capture| capture.records().len())
 }
 
 fn ip(args: &[&str]) {
@@ -144,8 +129,17 @@ async fn namespace_client() {
             .lines()
             .any(|line| line == "CapEff:\t0000000000000000"));
     }
-    log::set_logger(&LAB_LOGGER).unwrap();
-    log::set_max_level(log::LevelFilter::Warn);
+    let capture = tacacsrs_logging::MemoryJsonCapture::new();
+    let subscriber = tacacsrs_logging::build_subscriber(
+        "binding-lab",
+        None,
+        "warn",
+        tacacsrs_logging::DeviceMetadataSlot::default(),
+        capture.clone(),
+    )
+    .unwrap();
+    let _ = LAB_CAPTURE.set(capture);
+    let _subscriber_guard = tracing::subscriber::set_default(subscriber);
     if std::env::var_os("TACACSRS_TCP_POLICY_LAB").is_some() {
         transport_policy::run().await;
         return;

@@ -1,6 +1,6 @@
 [package]
 name = "tacacsrs-agent-ipc-emulator"
-version = "0.5.1"
+version = "0.6.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,7 +11,6 @@ build = "build.rs"
 
 [dependencies]
 anyhow = { version = "1.0.102", features = ["backtrace"] }
-log = "0.4"
 prost = "0.14.3"
 regorus = { version = "0.14.1", default-features = false, features = ["arc", "regex"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -22,6 +21,7 @@ tokio = { version = "1.52.2", features = ["full"] }
 tokio-stream = { version = "0.1.18", features = ["net"] }
 tonic = "0.14.6"
 tonic-prost = "0.14.6"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [build-dependencies]
 protoc-bin-vendored = "3.2.0"

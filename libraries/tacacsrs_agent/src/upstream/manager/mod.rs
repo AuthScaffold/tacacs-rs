@@ -66,6 +66,12 @@ pub(crate) struct UpstreamManager<
     connect_options: PrepareOptions,
     /// Serializes generation publication and server-availability observations.
     publication: PublicationController,
+    pub(crate) ingress: Arc<crate::upstream::ingress::IngressStatistics>,
+    pub(crate) ingress_rejections: tacacsrs_logging::FailureRollupTable<6>,
+    /// Retains weak handles to removed servers while in-flight requests still hold
+    /// old `RoutingLease` or `BoundServer` references so periodic and shutdown
+    /// flushes continue draining their suppressed failure buckets.
+    retiring_rollups: std::sync::Mutex<Vec<(u64, std::sync::Weak<PreparedServer>)>>,
 }
 
 #[cfg(test)]
@@ -176,7 +182,69 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             })),
             connect_options,
             publication: PublicationController::new(health),
+            ingress: crate::upstream::ingress::IngressStatistics::new(),
+            ingress_rejections: tacacsrs_logging::FailureRollupTable::new(),
+            retiring_rollups: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    #[inline]
+    pub(crate) fn record_local_rejection(
+        &self,
+        service: crate::config::PolicyService,
+        config_gen: u64,
+        operation: OperationKind,
+        fault: tacacsrs_logging::FaultCode,
+        detail: &dyn std::fmt::Display,
+    ) {
+        let slot = crate::upstream::telemetry::ingress_slot_index(service, operation);
+        if self
+            .ingress_rejections
+            .record(slot, fault, tacacsrs_logging::FailureOutcome::TerminalFailure)
+            .should_emit()
+        {
+            crate::upstream::telemetry::emit_ingress_rejection(
+                service, config_gen, operation, fault, detail,
+            );
+        }
+    }
+
+    fn retain_retiring_rollup(&self, config_gen: u64, server: &Arc<PreparedServer>) {
+        server.note_generation(config_gen);
+        let mut retiring = self
+            .retiring_rollups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        retiring.retain(|(_, weak)| weak.strong_count() > 0);
+        retiring.push((config_gen, Arc::downgrade(server)));
+    }
+
+    pub(crate) fn flush_failure_rollups(&self, window_secs: u64) {
+        let runtime = self.current_runtime();
+        let config_gen = runtime.generation;
+        for server in &runtime.server_set.servers {
+            server.flush_failure_summaries(config_gen, window_secs);
+        }
+        {
+            let mut retiring = self
+                .retiring_rollups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            retiring.retain(|(retired_gen, weak)| {
+                let Some(server) = weak.upgrade() else {
+                    return false;
+                };
+                server.flush_failure_summaries(*retired_gen, window_secs);
+                true
+            });
+        }
+        self.ingress_rejections.drain_suppressed(|bucket| {
+            crate::upstream::telemetry::emit_ingress_rejection_summary(
+                config_gen,
+                window_secs,
+                bucket,
+            );
+        });
     }
 
     fn current_runtime(&self) -> Arc<RuntimeRoutingSnapshot<Connector>> {
@@ -194,7 +262,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
 
     pub(crate) fn statistics(&self) -> tacacsrs_config::OperationalStatistics {
         let runtime = self.current_runtime();
-        Self::statistics_from_runtime(&runtime, None)
+        self.statistics_from_runtime(&runtime, None)
     }
 
     pub(crate) fn diagnostics_json(
@@ -228,15 +296,22 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             }
         }
         anyhow::ensure!(filter.is_none() || count != 0, "No server matches the requested name");
-        Self::statistics_from_runtime(&runtime, filter).to_yang_json_bounded(limit)
+        self.statistics_from_runtime(&runtime, filter)
+            .to_yang_json_bounded(limit)
     }
 
     fn statistics_from_runtime(
+        &self,
         runtime: &server_set::RuntimeRoutingSnapshot<Connector>,
         filter: Option<&str>,
     ) -> tacacsrs_config::OperationalStatistics {
         tacacsrs_config::OperationalStatistics {
             runtime_generation: runtime.generation,
+            local_ingress: Some({
+                let mut ingress = self.ingress.snapshot();
+                ingress.admission = runtime.admission.statistics();
+                ingress
+            }),
             servers: runtime
                 .server_set
                 .servers
@@ -385,7 +460,11 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             .await;
         match result {
             Err(error) if tacacsrs_networking::ConnectionFailure::is_delivered(&error) => {
-                log::warn!("An upstream connection ended with an error before shutdown: {error:#}");
+                tracing::warn!(
+                    event = "upstream.shutdown.connection_error",
+                    error = %format_args!("{error:#}"),
+                    "Upstream connection ended with an error before shutdown"
+                );
                 Ok(())
             }
             result => result,
@@ -401,13 +480,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         service: crate::config::PolicyService,
         operation: OperationKind,
     ) -> RoutingLease<Connector> {
-        let lease = RoutingLease::new(self.current_runtime(), service, operation);
-        log::debug!(
-            "Captured {} request routing generation {}",
-            operation.name(),
-            lease.generation()
-        );
-        lease
+        RoutingLease::new(self.current_runtime(), service, operation)
     }
 
     pub(crate) fn proxy_transport_settings(&self) -> ProxyTransportSettings {
@@ -463,12 +536,18 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
     pub(crate) fn warm_connections(&self) {
         let server_set = self.current_server_set();
         if server_set.server_count() == 0 {
-            log::warn!("No TACACS+ server is configured; waiting for configuration");
+            tracing::warn!(
+                event = "config.servers.empty",
+                code = tacacsrs_logging::FaultCode::NoEligibleServer.as_str(),
+                "No TACACS+ server is configured; waiting for configuration"
+            );
             return;
         }
-        log::info!(
-            "Configured {} TACACS+ server(s); server connections will open on first use",
-            server_set.server_count()
+        tracing::info!(
+            event = "config.servers.ready",
+            code = "SERVERS_CONFIGURED",
+            server_count = server_set.server_count(),
+            "Configured TACACS+ servers; connections open on first use"
         );
     }
 

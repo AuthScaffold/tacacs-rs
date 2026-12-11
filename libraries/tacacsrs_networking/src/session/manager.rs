@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tacacsrs_logging::FaultCode;
 use tacacsrs_protocol::enumerations::{TacacsMajorVersion, TacacsMinorVersion, TacacsType};
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::exchange_error::{PacketNotSent, copy_protocol_failure, protocol_failure};
+use crate::exchange_error::{PacketNotSent, copy_protocol_failure, protocol_reply_failure};
 use crate::single_connect::SingleConnectionState;
 
 use super::{ReservedSessionId, SessionIdAllocator, SharedSession};
@@ -100,7 +101,7 @@ impl ExpectedResponseHeader {
             || header.tacacs_type != self.tacacs_type
             || header.seq_no != self.seq_no
         {
-            return Err(protocol_failure(anyhow::anyhow!(
+            return Err(protocol_reply_failure(anyhow::anyhow!(
                 "unexpected TACACS+ response header for session {:#x}: seq_no={}, type={}, version={:?}.{:?}; expected seq_no={}, type={}, version={:?}.{:?}",
                 header.session_id,
                 header.seq_no,
@@ -179,6 +180,11 @@ pub(crate) struct SessionManager {
     /// Notifies waiters when they must close the connection.
     /// Closure follows retirement or unsupported single-connect mode once all sessions finish.
     close_notify: Notify,
+    sessions_served: AtomicU64,
+    late_replies_ignored: AtomicU64,
+    negotiation_aborted: AtomicBool,
+    endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+    counters: Option<crate::ServerCounters>,
 }
 
 impl SessionManager {
@@ -189,18 +195,22 @@ impl SessionManager {
 
     #[cfg(test)]
     pub(crate) fn with_state(initial_state: SingleConnectionState) -> Self {
-        Self::build(initial_state, None)
+        Self::build(initial_state, None, None, None)
     }
 
     pub(crate) fn with_publication(
         publication: crate::single_connect::FirstReplyPublication,
+        endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+        counters: Option<crate::ServerCounters>,
     ) -> Self {
-        Self::build(SingleConnectionState::Initial, Some(publication))
+        Self::build(SingleConnectionState::Initial, Some(publication), endpoint_identity, counters)
     }
 
     fn build(
         initial_state: SingleConnectionState,
         publication: Option<crate::single_connect::FirstReplyPublication>,
+        endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+        counters: Option<crate::ServerCounters>,
     ) -> Self {
         let (outbound, receiver) = mpsc::channel(CONNECTION_QUEUE_CAPACITY);
 
@@ -213,7 +223,39 @@ impl SessionManager {
             single_connection_state: initial_state.into(),
             publication: Mutex::new(publication),
             close_notify: Notify::new(),
+            sessions_served: AtomicU64::new(0),
+            late_replies_ignored: AtomicU64::new(0),
+            negotiation_aborted: AtomicBool::new(false),
+            endpoint_identity,
+            counters,
         }
+    }
+
+    /// Samples `(active_sessions, pending_replies)` under a single route lock.
+    pub(crate) fn close_session_counts(&self) -> (usize, usize) {
+        let routes = self.routes();
+        let active = routes.len();
+        let pending = routes
+            .values()
+            .filter(|route| route.pending.is_some())
+            .count();
+        (active, pending)
+    }
+
+    pub(crate) fn sessions_served(&self) -> u64 {
+        self.sessions_served.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_late_reply_ignored(&self) {
+        self.late_replies_ignored.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn late_replies_ignored(&self) -> u64 {
+        self.late_replies_ignored.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn negotiation_aborted(&self) -> bool {
+        self.negotiation_aborted.load(Ordering::Acquire)
     }
 
     pub(crate) fn take_publication(&self) -> Option<crate::single_connect::FirstReplyPublication> {
@@ -299,9 +341,12 @@ impl SessionManager {
         routes: &mut HashMap<u32, SessionRoute>,
         session_id: u32,
     ) -> anyhow::Result<&mut SessionRoute> {
-        let route = routes
-            .get_mut(&session_id)
-            .ok_or_else(|| PacketNotSent::new("multiplexed TACACS+ session route is closed"))?;
+        let route = routes.get_mut(&session_id).ok_or_else(|| {
+            PacketNotSent::new(
+                FaultCode::ConnClosedMidFlight,
+                "multiplexed TACACS+ session route is closed",
+            )
+        })?;
         if route.abort_in_progress
             || route
                 .pending
@@ -309,6 +354,7 @@ impl SessionManager {
                 .is_some_and(|pending| !pending.reply.is_closed())
         {
             return Err(PacketNotSent::new(
+                FaultCode::InvalidClientRequest,
                 "multiplexed TACACS+ session already has an outstanding request",
             )
             .into());
@@ -371,9 +417,10 @@ impl SessionManager {
             *state = new_state;
             drop(state);
 
-            log::info!(
-                target: "tacacsrs_networking::session::manager::set_single_connection_state",
-                "Set single-connection state to {new_state:?}"
+            crate::telemetry::log_single_connect_negotiated(
+                self.endpoint_identity.as_deref(),
+                self.counters.as_ref(),
+                server_supports_single_connection,
             );
         }
     }
@@ -387,21 +434,19 @@ impl SessionManager {
     fn try_begin_session(&self) -> anyhow::Result<()> {
         // First, check whether the connection accepts new sessions.
         if !self.can_accept_new_sessions.load(Ordering::Acquire) {
-            return Err(anyhow::Error::msg("Connection is not accepting new sessions"));
+            return Err(
+                FaultCode::ConnClosedMidFlight.error("Connection is not accepting new sessions")
+            );
         }
 
         // Check and change the state while holding one lock.
         let mut state = self.connection_state();
         match *state {
             SingleConnectionState::NotSupported | SingleConnectionState::Negotiating => {
-                Err(anyhow::Error::msg("Connection is not accepting new sessions"))
+                Err(FaultCode::ConnClosedMidFlight
+                    .error("Connection is not accepting new sessions"))
             }
             SingleConnectionState::Initial => {
-                // Change to Negotiating while holding the same lock.
-                log::debug!(
-                    target: "tacacsrs_networking::session::manager::try_begin_session",
-                    "Changed single-connection state from Initial to Negotiating"
-                );
                 *state = SingleConnectionState::Negotiating;
                 Ok(())
             }
@@ -426,12 +471,12 @@ impl SessionManager {
         self.try_begin_session()?;
         let session_id = self.insert_route(&mut routes);
         drop(routes);
+        self.sessions_served.fetch_add(1, Ordering::Relaxed);
 
-        let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
-        log::trace!(
-            target: "tacacsrs_networking::session::manager::create_session",
-            "Created session with correlation {correlation}"
-        );
+        if tracing::enabled!(tracing::Level::TRACE) {
+            let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
+            tracing::trace!(session_id = %correlation, "Created multiplexed TACACS+ session");
+        }
 
         Ok(SharedSession::new(session_id, self.outbound.clone(), Arc::clone(self)))
     }
@@ -439,11 +484,10 @@ impl SessionManager {
     pub(crate) fn remove_session(&self, session_id: u32) {
         let mut routes = self.routes();
         if routes.remove(&session_id).is_some() {
-            let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
-            log::trace!(
-                target: "tacacsrs_networking::session::manager::remove_session",
-                "Removed session {correlation} from the session registry"
-            );
+            if tracing::enabled!(tracing::Level::TRACE) {
+                let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
+                tracing::trace!(session_id = %correlation, "Removed multiplexed TACACS+ session");
+            }
 
             // Check whether to signal connection closure. Hold the registry lock
             // during this check. This prevents creation of a session between the
@@ -451,6 +495,7 @@ impl SessionManager {
             if routes.is_empty() {
                 let state = *self.connection_state();
                 if state == SingleConnectionState::Negotiating {
+                    self.negotiation_aborted.store(true, Ordering::Release);
                     self.can_accept_new_sessions.store(false, Ordering::Release);
                     drop(routes);
                     drop(self.take_publication());
@@ -462,9 +507,8 @@ impl SessionManager {
                 drop(routes);
 
                 if should_close {
-                    log::info!(
-                        target: "tacacsrs_networking::session::manager::remove_session",
-                        "The last session completed on a draining connection. Signaling connection closure"
+                    tracing::debug!(
+                        "Last session completed on draining TACACS+ connection; signaling closure"
                     );
                     self.close_notify.notify_waiters();
                 }
@@ -527,9 +571,9 @@ impl SessionManager {
             }
         }
 
-        log::info!(
-            target: "tacacsrs_networking::session::manager::close_all_sessions",
-            "Closed all {session_count} sessions in the session registry"
+        tracing::debug!(
+            closed_sessions = session_count,
+            "Closed remaining sessions in multiplexed session registry"
         );
     }
 

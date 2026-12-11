@@ -176,14 +176,20 @@ pub(crate) async fn reconcile<Instances: ListenerInstances>(
                 if let Err(error) = exit {
                     break Err(error);
                 }
-                log::info!("The {} listener stopped before shutdown", label(reconciler.service()));
+                tracing::info!(
+                    event = "listener.reconciler.stopped",
+                    service_name = label(reconciler.service()),
+                    "Listener stopped before shutdown"
+                );
                 reconciler.set_state(ListenerState::Stopped);
             }
             Event::Retired(exit) => {
                 if let Err(error) = exit {
-                    log::warn!(
-                        "A retired {} listener stopped with an error: {error:#}",
-                        label(reconciler.service())
+                    tracing::warn!(
+                        event = "listener.reconciler.retired_error",
+                        service_name = label(reconciler.service()),
+                        error = %format_args!("{error:#}"),
+                        "Retired listener stopped with an error"
                     );
                 }
             }
@@ -227,10 +233,11 @@ pub(crate) async fn report_missing_listener(
             }
         };
         if enabled && !reported {
-            log::warn!(
-                "The local services enable the {}, but no component supplies its listener. \
-                 Restart the process with a listener component for this service",
-                label(service)
+            tracing::warn!(
+                event = "listener.component.missing",
+                code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
+                service_name = label(service),
+                "Local services enable listener, but no listener component was registered at startup"
             );
         }
         reported = enabled;
@@ -324,9 +331,11 @@ impl<Instances: ListenerInstances> Reconciler<Instances> {
             let active = self.active.take().expect("the active instance was checked");
             active.stop();
             if let Err(error) = flatten(active.task.await) {
-                log::warn!(
-                    "The {} listener stopped with an error before it moved: {error:#}",
-                    label(self.service())
+                tracing::warn!(
+                    event = "listener.reconciler.move_error",
+                    service_name = label(self.service()),
+                    error = %format_args!("{error:#}"),
+                    "Active listener stopped with an error before moving endpoint"
                 );
             }
         }
@@ -341,10 +350,12 @@ impl<Instances: ListenerInstances> Reconciler<Instances> {
                 false
             }
             StartOutcome::Failed(error) => {
-                log::warn!(
-                    "The {} listener could not bind. The runtime tries again in {} s: {error:#}",
-                    label(self.service()),
-                    self.retry_delay.as_secs()
+                tracing::warn!(
+                    event = "listener.bind.failed",
+                    service_name = label(self.service()),
+                    retry_after_secs = self.retry_delay.as_secs(),
+                    error = %format_args!("{error:#}"),
+                    "Listener could not bind; scheduling retry"
                 );
                 self.retry_at = Some(Instant::now() + self.retry_delay);
                 self.retry_delay = (self.retry_delay * 2).min(MAXIMUM_BIND_RETRY);
@@ -397,9 +408,11 @@ impl<Instances: ListenerInstances> Reconciler<Instances> {
         }
         while let Some(exit) = self.retiring.join_next().await {
             if let Err(error) = flatten(exit) {
-                log::warn!(
-                    "A {} listener stopped with an error during shutdown: {error:#}",
-                    label(self.service())
+                tracing::warn!(
+                    event = "listener.shutdown.error",
+                    service_name = label(self.service()),
+                    error = %format_args!("{error:#}"),
+                    "Listener stopped with an error during shutdown"
                 );
             }
         }

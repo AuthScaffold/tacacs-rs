@@ -16,6 +16,7 @@ pub(crate) fn parse(_cli: Cli) -> anyhow::Result<SelectedProfile> {
 
 fn from_environment(input: Environment) -> anyhow::Result<SelectedProfile> {
     let process = ProcessOptions {
+        profile_name: "kubesonic",
         worker_threads: input.process.worker_threads,
         host_integration: HostIntegrationMode::from_str(&input.process.host_integration, false)
             .map_err(|_| anyhow::anyhow!("Invalid KubeSONiC host integration mode"))?,

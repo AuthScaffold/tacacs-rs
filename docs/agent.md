@@ -254,7 +254,7 @@ The check applies only to CA-authenticated certificate TLS servers. Exact pinned
 }
 ```
 
-The example omits other zero-valued counters and diagnostics. The actual report includes every supported counter, configured server names and addresses, and operational diagnostics. All 64-bit counters, identities, and millisecond durations are JSON strings. RPK counters are omitted because raw-public-key authentication is disabled. Credential references, secret material, command data, and packet payloads are excluded. This operational report cannot be loaded as desired configuration.
+The example omits other zero-valued counters and diagnostics. The actual report includes every supported counter, configured server names and addresses, and operational diagnostics. All 64-bit counters, identities, gauges, and duration values are JSON strings. RPK counters are omitted because raw-public-key authentication is disabled. Credential references, secret material, command data, and packet payloads are excluded. This operational report cannot be loaded as desired configuration.
 
 Counters belong to prepared endpoint identities. Unchanged endpoints retain their epoch across configuration and policy reloads. Replacements receive a new epoch and discontinuity time. Removed endpoints leave the current report. Late events from an old endpoint update only its old counter owner, never the replacement. The report captures one runtime routing generation. Counters come from native counter snapshots; connection-policy observations identify their own sample time and client generation. The report is not one global atomic transaction.
 
@@ -270,6 +270,18 @@ The `connection-policy` section under each server's `tacacsrs:diagnostics` expla
 Countdowns use a monotonic clock and round up to milliseconds; zero means eligible or due. They do not schedule work. Missing values are omitted rather than synthesized as zero. `observed-at` is the wall-clock observation time. `cache-state` describes a cached client owner, which can exist before any physical connection, and the binding count includes draining generations. Actual TCP/TLS state remains in the transport gauges and connection rows.
 
 Statistics queries do not connect upstream, claim recovery admission, renew backoff, postpone eviction, or change health probes. An endpoint in reconnect backoff does not independently withdraw readiness; the configured watchdog and existing readiness rules still apply. The [health-client guide](../executables/tacacsrs_agent_health/README.md#understanding-connection-and-recovery-policy) describes the fields and missing-value behavior.
+
+#### Local ingress and admission
+
+The root `tacacsrs:local-ingress` container reports manager-lifetime local request outcomes and shared admission pools across all configured servers. Its `discontinuity-time` records when the ingress manager started; runtime configuration reloads, policy updates, and endpoint replacements preserve these totals. Passing `--server` filters only server rows. Text output includes `local-ingress` even when no servers are configured, and displays `Local ingress: unavailable` when talking to an older agent that omits the container.
+
+The `service-operation` list has six fixed rows covering `client-api` and `tacacs-proxy` across `authentication`, `authorization`, and `accounting`. A Client API request counts once on entry to the domain operation before admission; internal watchdog probes are excluded. A proxy request counts once when a new session's initial packet is decoded (or when an oversized initial header is rejected before reading its body), before admission; incomplete frames and connection-level framing errors before session dispatch are excluded, and interactive continuation turns and upstream retries remain part of that logical request. The `in-flight` gauge tracks active requests and releases on completion or cancellation.
+
+Each completed request increments one exclusive outcome counter: `successes` (`PASS`, `PASS ADD`, `PASS REPL`, or `SUCCESS`), `policy-denials` (`FAIL`), `protocol-errors` (upstream `ERROR`), `unsupported-responses` (`FOLLOW` or `RESTART`), `execution-failures` (local or upstream failures, including failed downstream writes), or `cancelled` (abandoned or cancelled requests). Client API outcomes reflect the returned domain response. Proxy outcomes require a completed downstream reply write. On `tacacs-proxy` rows, `local-error-replies` counts locally synthesized `ERROR` packets written downstream, and `downstream-write-failures` counts failed downstream writes (including failed challenge writes); both fields are omitted on `client-api` rows.
+
+The `admission` list reports one shared pool per operation. `active` tracks reserved concurrency slots, including rate-limit waits while excluding authentication prompt idle time. `queued` tracks current FIFO concurrency waiters. `queue-full-rejections` counts requests rejected because the FIFO concurrency queue was full, and `wait-expiries` counts concurrency or rate-limit waits that expired before admission.
+
+#### Upstream server counters
 
 | Counter | Recorded event |
 | --- | --- |

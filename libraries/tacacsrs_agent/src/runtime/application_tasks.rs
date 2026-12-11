@@ -85,7 +85,11 @@ impl CriticalTasks {
             return Some(match result {
                 Ok((_, Ok(()))) if shutting_down => Ok(()),
                 Ok((_, Ok(()))) if kind == TaskKind::Background => {
-                    log::info!("{name} completed");
+                    tracing::info!(
+                        event = "host.service.completed",
+                        hosted_service = name,
+                        "Hosted background service completed"
+                    );
                     continue;
                 }
                 Ok((_, Ok(()))) => Err(anyhow::anyhow!("{name} stopped unexpectedly")),

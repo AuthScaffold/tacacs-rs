@@ -79,7 +79,12 @@ fn parse_allowlist_source(src: &str, source_label: &str) -> HashSet<String> {
         }
 
         if !trimmed.starts_with('/') {
-            log::warn!("allowlist: skipping non-absolute path: {trimmed:?} (from {source_label})");
+            tracing::warn!(
+                event = "session_wrapper.allowlist.invalid_entry",
+                source = source_label,
+                entry = trimmed,
+                "Allowlist skipping non-absolute path"
+            );
             continue;
         }
 
@@ -141,11 +146,11 @@ impl Allowlist {
         let user_count = user_paths.len();
         allowlist.paths.extend(user_paths);
 
-        log::debug!(
-            "allowlist loaded {} user entries from {} (total {} entries including built-ins)",
-            user_count,
-            config_path.display(),
-            allowlist.paths.len(),
+        tracing::debug!(
+            user_entries = user_count,
+            path = %config_path.display(),
+            total_entries = allowlist.paths.len(),
+            "Loaded session-wrapper allowlist"
         );
 
         Ok(allowlist)

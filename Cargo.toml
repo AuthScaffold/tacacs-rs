@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "libraries/tacacsrs_protocol",
+    "libraries/tacacsrs_logging",
     "libraries/tacacsrs_secrets",
     "libraries/tacacsrs_networking",
     "libraries/tacacsrs_revocation",
@@ -26,6 +27,7 @@ members = [
 ]
 default-members = [
     "libraries/tacacsrs_protocol",
+    "libraries/tacacsrs_logging",
     "libraries/tacacsrs_secrets",
     "libraries/tacacsrs_networking",
     "libraries/tacacsrs_revocation",

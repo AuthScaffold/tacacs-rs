@@ -32,6 +32,7 @@ pub(crate) struct RequestRouting<
     Connector: EndpointConnector = crate::upstream::NetworkUpstreamConnector,
 > {
     manager: Arc<UpstreamManager<Connector>>,
+    service: PolicyService,
     lease: RoutingLease<Connector>,
 }
 
@@ -47,6 +48,25 @@ impl<Connector: EndpointConnector> Clone for OperationRouter<Connector> {
 impl<Connector: EndpointConnector> RequestRouting<Connector> {
     pub(crate) fn generation(&self) -> u64 {
         self.lease.generation()
+    }
+
+    pub(crate) const fn operation(&self) -> OperationKind {
+        self.lease.operation()
+    }
+
+    #[inline]
+    pub(crate) fn record_local_rejection(
+        &self,
+        fault: tacacsrs_logging::FaultCode,
+        detail: &dyn std::fmt::Display,
+    ) {
+        self.manager.record_local_rejection(
+            self.service,
+            self.lease.generation(),
+            self.lease.operation(),
+            fault,
+            detail,
+        );
     }
 
     pub(crate) fn reserve(
@@ -132,8 +152,35 @@ impl<Connector: EndpointConnector> OperationRouter<Connector> {
     pub(crate) fn capture_request(&self, operation: OperationKind) -> RequestRouting<Connector> {
         RequestRouting {
             manager: Arc::clone(&self.manager),
+            service: self.service,
             lease: self.manager.capture_request(self.service, operation),
         }
+    }
+
+    #[inline]
+    pub(crate) fn record_local_rejection(
+        &self,
+        operation: OperationKind,
+        config_gen: u64,
+        fault: tacacsrs_logging::FaultCode,
+        detail: &dyn std::fmt::Display,
+    ) {
+        self.manager
+            .record_local_rejection(self.service, config_gen, operation, fault, detail);
+    }
+
+    pub(crate) fn begin_ingress(
+        &self,
+        operation: OperationKind,
+    ) -> crate::upstream::ingress::IngressGuard<'_> {
+        self.manager.ingress.begin(self.service, operation)
+    }
+
+    pub(crate) fn start_ingress(
+        &self,
+        operation: OperationKind,
+    ) -> crate::upstream::ingress::IngressRequest {
+        self.manager.ingress.start(self.service, operation)
     }
 
     pub(crate) fn max_packet_body_length(&self) -> std::num::NonZeroU32 {

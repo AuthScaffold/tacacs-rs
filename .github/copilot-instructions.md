@@ -2,11 +2,9 @@
 
 ## Operating Model
 
-This is a Rust workspace for TACACS+ (RFC 8907) authentication,
-authorization, accounting, local agent IPC, SONiC integration, and compatibility
-surfaces. Treat checked-in code, manifests, READMEs, and CI workflows as the
-source of truth. These instructions are a map, not a reason to skip reading the
-local module you are changing.
+This is a Rust workspace for TACACS+ (RFC 8907) authentication, authorization, accounting, local agent IPC, SONiC integration, and compatibility surfaces. Treat checked-in code, Cargo manifests, wire/protobuf schemas, and CI workflows as the source of truth, and read the local module you are changing before acting.
+
+Checked-in documentation (including `docs/`, READMEs, design and spec pages, comments, and YANG description text) can be inaccurate or outdated, and it does not serve as an official statement of how the system works, a specification, or a design instruction. Never change code based on what checked-in documents state; instead, verify what is true in the code and update the documents to match the code.
 
 - Keep changes focused on the requested behavior and the owning crate.
 - Prefer existing repo patterns over new abstractions.
@@ -18,7 +16,7 @@ local module you are changing.
 
 ## Refactor Workflow
 
-- Before continuing a refactor, read the relevant crate guides and tests.
+- Before continuing a refactor, read the relevant crate modules and tests.
 - Verify the current branch, disk state, and commit history before making changes.
 - Preserve canonical YANG configuration. Prepared runtime values are derived artifacts, not a competing configuration model.
 - Serialize editor edits and terminal rewrites of each file. Verify saves before formatting and editor refresh afterward.
@@ -89,40 +87,42 @@ Current workspace members are listed in `Cargo.toml`. In the sketch below,
 arrows point from a crate to the workspace crates it depends on:
 
 ```text
+tacacsrs-logging -> (no workspace crates)
 tacacsrs-lifecycle -> (no workspace crates)
 tacacsrs-composition -> tacacsrs-lifecycle
 tacacsrs-protocol -> tacacsrs-secrets
-tacacsrs-networking -> tacacsrs-protocol, tacacsrs-secrets
+tacacsrs-networking -> tacacsrs-logging, tacacsrs-protocol, tacacsrs-secrets
 tacacsrs-credential-resolution -> tacacsrs-secrets
-tacacsrs-config -> tacacsrs-networking, tacacsrs-protocol,
+tacacsrs-config -> tacacsrs-logging, tacacsrs-networking, tacacsrs-protocol,
                    tacacsrs-credential-resolution, tacacsrs-secrets
 tacacsrs-provider -> tacacsrs-config, tacacsrs-credential-resolution
 tacacsrs-sonic -> tacacsrs-composition, tacacsrs-config,
-                  tacacsrs-credential-resolution, tacacsrs-provider
+                  tacacsrs-credential-resolution, tacacsrs-logging, tacacsrs-provider
 tacacsrs-kubesonic -> tacacsrs-composition, tacacsrs-config,
                       tacacsrs-credential-resolution, tacacsrs-lifecycle,
-                      tacacsrs-provider, tacacsrs-secrets
-tacacsrs-revocation -> tacacsrs-networking
-tacacsrs-ipc -> tacacsrs-protocol, tacacsrs-secrets, tacacsrs-unix-socket
+                      tacacsrs-logging, tacacsrs-provider, tacacsrs-secrets
+tacacsrs-revocation -> tacacsrs-logging, tacacsrs-networking
+tacacsrs-ipc -> tacacsrs-logging, tacacsrs-protocol, tacacsrs-secrets, tacacsrs-unix-socket
 tacacsrs-agent -> tacacsrs-config, tacacsrs-protocol, tacacsrs-networking,
                   tacacsrs-credential-resolution, tacacsrs-composition,
-                  tacacsrs-ipc, tacacsrs-lifecycle, tacacsrs-provider,
-                  tacacsrs-secrets, tacacsrs-unix-socket
-tacacsrs-agent-ipc-emulator -> tacacsrs-ipc
-tacacsrs-bash-plugin -> tacacsrs-ipc
+                  tacacsrs-ipc, tacacsrs-lifecycle, tacacsrs-logging,
+                  tacacsrs-provider, tacacsrs-secrets, tacacsrs-unix-socket
+tacacsrs-agent-ipc-emulator -> tacacsrs-ipc, tacacsrs-protocol
+tacacsrs-bash-plugin -> tacacsrs-ipc, tacacsrs-protocol
 
-tacon -> tacacsrs-ipc (Linux only), tacacsrs-config, tacacsrs-protocol, tacacsrs-networking,
-         tacacsrs-revocation
+tacon -> tacacsrs-ipc (Linux only), tacacsrs-config, tacacsrs-logging,
+         tacacsrs-protocol, tacacsrs-networking, tacacsrs-revocation, tacacsrs-secrets
 tacacsrs-agentd -> tacacsrs-agent, tacacsrs-composition, tacacsrs-config,
-                   tacacsrs-lifecycle, tacacsrs-networking, tacacsrs-secrets,
-                   tacacsrs-sonic, tacacsrs-kubesonic, tacacsrs-revocation
+                   tacacsrs-lifecycle, tacacsrs-logging, tacacsrs-networking,
+                   tacacsrs-secrets, tacacsrs-sonic, tacacsrs-kubesonic, tacacsrs-revocation
 tacacsrs-agent-health -> tacacsrs-ipc
-tacacsrs-agent-ipc-emulatord -> tacacsrs-ipc, tacacsrs-agent-ipc-emulator
-session-wrapper -> tacacsrs-ipc
+tacacsrs-agent-ipc-emulatord -> tacacsrs-ipc, tacacsrs-agent-ipc-emulator, tacacsrs-logging
+session-wrapper -> tacacsrs-ipc, tacacsrs-logging, tacacsrs-protocol (Linux GNU x86_64 only)
 ```
 
 ### Libraries
 
+- `tacacsrs-logging` owns the `v: 1` compact JSON `tracing` subscriber, non-blocking `stderr` writer, `DEVICE_METADATA|localhost` enrichment slot, `FaultCode` taxonomy, and lock-free `FailureRollupTable`. It has no workspace dependencies.
 - `tacacsrs-protocol` owns wire bodies, logical operations, failure facts, exchange
   descriptions, and unchanged-command interpretation. Body codecs live in `body`.
   TACACS+ MD5 XOR obfuscation is not encryption.
@@ -311,6 +311,7 @@ The `.github/steps/inject-versions` action hydrates the manifests and
 
 ## Documentation
 
+- Keep documentation subordinate to code: when checked-in prose (`docs/`, READMEs, comments, or schema descriptions) disagrees with the implementation, update the documentation to reflect what is true in the code instead of changing code to match the text.
 - Prefer `//!` module docs for public library modules. Explain the module
   contents, its uses, and its important invariants or side effects.
 - Prefer a concise first rustdoc sentence for public items. Keep `# Errors`,
@@ -393,13 +394,10 @@ supports the preferred shape.
 
 ## Logging and Observability
 
-- Unless a crate already uses a more structured logging API, follow the
-  existing `log`/`env_logger` style.
-- Prefer stable, searchable log messages with enough context to diagnose server,
-  session, configuration, and failover behavior.
-- Unless the context is needed, avoid expensive string formatting or cloning in
-  hot paths.
-- Redact before logging, not after.
+- Emit structured events with `tracing` and `tacacsrs-logging` (`event = "..."`, `code = ...`, and `JsonField(&...)` for typed objects such as `server`, `conn`, `tls`, `cert`, and `crl`). Do not add `log` or `env_logger` dependencies.
+- Keep `client -> routing -> upstream` and multiplexed packet I/O hot paths free of per-request `tracing::Span`s, heap allocations, and `user`/`port`/`rem_addr` payload fields. Record hot-path failures through lock-free `FailureRollupTable` slots and `#[cold]` first-edge warnings.
+- Log cold operational state transitions (connections, single-connect negotiation, TLS/CRL decisions, circuit/preference transitions, datastore/config publications and rejections) with complete server and connection identity.
+- Redact before logging, and never log shared secrets, passwords, PSK keys, or command arguments.
 
 ## Dependency Hygiene
 
