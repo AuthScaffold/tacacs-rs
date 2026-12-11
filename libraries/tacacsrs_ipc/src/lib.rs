@@ -7,8 +7,9 @@ compile_error!("tacacsrs-ipc supports Linux GNU or musl only");
 ///
 /// The [`ServiceClient`] type is the main entry point. Callers construct it
 /// with [`ServiceClient::connect`] and an [`IpcEndpoint`]. Callers then send
-/// unary accounting or authorization RPCs over the persistent gRPC channel.
-/// Each call converts between domain types and protobuf types.
+/// unary PAP authentication, accounting, or authorization RPCs over the
+/// persistent gRPC channel. Each call converts between domain types and
+/// protobuf types.
 pub mod client;
 
 mod endpoint;

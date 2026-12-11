@@ -106,17 +106,17 @@ tacacsrs-agent -> tacacsrs-config, tacacsrs-protocol, tacacsrs-networking,
                   tacacsrs-credential-resolution, tacacsrs-composition,
                   tacacsrs-ipc, tacacsrs-lifecycle, tacacsrs-provider,
                   tacacsrs-secrets, tacacsrs-unix-socket
-tacacsrs-agent-ipc-emulator -> tacacsrs-ipc
-tacacsrs-bash-plugin -> tacacsrs-ipc
+tacacsrs-agent-ipc-emulator -> tacacsrs-ipc, tacacsrs-protocol
+tacacsrs-bash-plugin -> tacacsrs-ipc, tacacsrs-protocol
 
 tacon -> tacacsrs-ipc (Linux only), tacacsrs-config, tacacsrs-protocol, tacacsrs-networking,
-         tacacsrs-revocation
+         tacacsrs-revocation, tacacsrs-secrets
 tacacsrs-agentd -> tacacsrs-agent, tacacsrs-composition, tacacsrs-config,
                    tacacsrs-lifecycle, tacacsrs-networking, tacacsrs-secrets,
                    tacacsrs-sonic, tacacsrs-kubesonic, tacacsrs-revocation
 tacacsrs-agent-health -> tacacsrs-ipc
 tacacsrs-agent-ipc-emulatord -> tacacsrs-ipc, tacacsrs-agent-ipc-emulator
-session-wrapper -> tacacsrs-ipc
+session-wrapper -> tacacsrs-ipc, tacacsrs-protocol (Linux GNU x86_64 only)
 ```
 
 ### Libraries

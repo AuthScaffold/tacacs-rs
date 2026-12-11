@@ -58,13 +58,13 @@ All configuration uses one YANG model encoded as JSON according to RFC 7951. The
 
 The generated model enables a fixed set of YANG features, which [feature-flags.ini](../libraries/tacacsrs_config/yang/feature-flags.ini) records. Enabled features include credential references, cleartext private and symmetric keys from `ietf-crypto-types` (RFC 9640), central and inline keystore and truststore references (including the certificate-with-key reference from RFC 9642), TLS 1.3, and the client EPSK identity and EPSK server authentication features from `ietf-tls-client` (RFC 9645). Encrypted and hidden keys, certificate signing request generation, certificate expiration notifications, TLS hello parameters, and raw public keys are disabled.
 
-The project extends the standard model with its own module, `tacacsrs` (namespace `urn:authscaffold:tacacs-rs:yang:tacacsrs`, prefix `trs`, revision `2026-11-25`). The module adds these nodes:
+The project extends the standard model with its own module, `tacacsrs` (namespace `urn:authscaffold:tacacs-rs:yang:tacacsrs`, prefix `trs`, revision `2026-12-10`). The module adds these nodes:
 
 - Per-server `egress-interface` and `binding-policy` leaves for local binding. See [local TCP binding](configuration.md#local-tcp-binding).
 - The `psk-dhe-ke-groups` leaf-list for TLS 1.3 PSK-DHE.
 - An `intermediate-certificate` list for client certificate chains.
 - A `certificate-revocation` container.
-- Operational diagnostics and statistics, including `connection-successes`, `counter-epoch`, and `runtime-generation`.
+- Operational diagnostics and statistics, including `connection-successes`, `counter-epoch`, `runtime-generation`, and `local-ingress`.
 - The `local-services` and `runtime-policy` containers under `system`. See [runtime policy](configuration.md#runtime-policy).
 
 The `source-interface` leaf follows the RFC 9950 semantics and does not force egress through that interface. Use `egress-interface` when you need that restriction.
