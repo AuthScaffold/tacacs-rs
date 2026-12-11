@@ -430,6 +430,9 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                     slot.endpoint.prepared().log_identity(),
                     detached.generation,
                     ConnectionRetirementReason::IdleExpiry,
+                    None,
+                    None,
+                    None,
                 );
                 slot.lifecycle.retire_detached(detached.connection);
             }

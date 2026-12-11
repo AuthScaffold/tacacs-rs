@@ -132,6 +132,10 @@ impl EndpointHealth {
         }
     }
 
+    pub(super) fn transport_epoch(&self) -> Option<u64> {
+        self.transport_epoch
+    }
+
     pub(super) fn operation_failure(
         &mut self,
         generation: u64,
@@ -140,10 +144,10 @@ impl EndpointHealth {
         kind: OperationFailureKind,
         supported: [bool; 3],
         interval: Duration,
-    ) -> bool {
+    ) -> Option<[Option<(OperationFailureKind, u64)>; 3]> {
         let state = self;
         if state.generation != generation || epoch.is_none() || state.refresh_required {
-            return false;
+            return None;
         }
         if state.transport_epoch != epoch {
             state.transport_epoch = epoch;
@@ -161,8 +165,23 @@ impl EndpointHealth {
             });
         if all_failed {
             state.refresh_required = true;
+            let mut summary = [None; 3];
+            for (index, eligible) in supported.into_iter().enumerate() {
+                if eligible {
+                    if let Some(failure) = state.failures[index] {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let age_ms = now
+                            .saturating_duration_since(failure.at)
+                            .as_millis()
+                            .min(u128::from(u64::MAX)) as u64;
+                        summary[index] = Some((failure.kind, age_ms));
+                    }
+                }
+            }
+            Some(summary)
+        } else {
+            None
         }
-        all_failed
     }
 
     pub(super) fn completed(

@@ -327,11 +327,26 @@ struct FailureReport {
     require_published_retainer: bool,
 }
 
+struct OpenedCircuits {
+    mask: [bool; 3],
+    generation: u64,
+    reason: &'static str,
+    cooldown: Duration,
+}
+
+struct RetiredGeneration {
+    generation: u64,
+    reason: super::ConnectionRetirementReason,
+    cooldown: Duration,
+    transport_epoch: Option<u64>,
+    aggregate_evidence: Option<[Option<(super::OperationFailureKind, u64)>; 3]>,
+}
+
 struct FailureEffect<Connection: ?Sized> {
     detached: Option<Arc<Connection>>,
     check_unused: bool,
-    opened_circuit: Option<(OperationKind, u64, &'static str)>,
-    retired_generation: Option<(u64, super::ConnectionRetirementReason)>,
+    opened_circuits: Option<OpenedCircuits>,
+    retired_generation: Option<RetiredGeneration>,
 }
 
 enum FailureFence {
@@ -447,19 +462,27 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         let Some(effect) = effect else {
             return;
         };
-        if let Some((op, generation, reason)) = effect.opened_circuit {
-            crate::telemetry::log_circuit_opened(
-                self.endpoint.prepared().log_identity(),
-                op,
-                generation,
-                reason,
-            );
+        if let Some(opened) = effect.opened_circuits {
+            for op in OperationKind::ALL {
+                if opened.mask[op.index()] {
+                    crate::telemetry::log_circuit_opened(
+                        self.endpoint.prepared().log_identity(),
+                        op,
+                        opened.generation,
+                        opened.reason,
+                        opened.cooldown,
+                    );
+                }
+            }
         }
-        if let Some((generation, reason)) = effect.retired_generation {
+        if let Some(retired) = effect.retired_generation {
             crate::telemetry::log_connection_retired(
                 self.endpoint.prepared().log_identity(),
-                generation,
-                reason,
+                retired.generation,
+                retired.reason,
+                Some(retired.cooldown),
+                retired.transport_epoch,
+                retired.aggregate_evidence,
             );
         }
         if effect.check_unused {
@@ -528,25 +551,30 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                         | FailureKind::SetupTimeout
                         | FailureKind::Transport => None,
                     };
-                    let all_failed = evidence_kind.is_some_and(|evidence_kind| {
-                        policy.operation_health
-                            && state
+                    let aggregate_evidence = evidence_kind.and_then(|evidence_kind| {
+                        if !policy.operation_health
+                            || state
                                 .connection
                                 .as_ref()
-                                .is_some_and(|cached| cached.generation == failed_generation)
-                            && origin.is_some_and(|origin| {
-                                state.health.operation_failure(
-                                    failed_generation,
-                                    origin.shared_epoch(),
-                                    operation,
-                                    evidence_kind,
-                                    OperationKind::ALL.map(|kind| self.endpoint.supports(kind)),
-                                    policy.recovery_interval,
-                                )
-                            })
+                                .is_none_or(|cached| cached.generation != failed_generation)
+                        {
+                            return None;
+                        }
+                        let origin = origin?;
+                        state.health.operation_failure(
+                            failed_generation,
+                            origin.shared_epoch(),
+                            operation,
+                            evidence_kind,
+                            OperationKind::ALL.map(|kind| self.endpoint.supports(kind)),
+                            policy.recovery_interval,
+                        )
                     });
-                    if all_failed {
-                        let detached = self.detach_failed_generation(
+                    if let Some(evidence) = aggregate_evidence {
+                        let transport_epoch = origin
+                            .and_then(crate::TransportOrigin::shared_epoch)
+                            .or_else(|| state.health.transport_epoch());
+                        let (detached, newly_opened) = self.detach_failed_generation(
                             routes,
                             operation,
                             failed_generation,
@@ -556,11 +584,22 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                         Some(FailureEffect {
                             detached,
                             check_unused: false,
-                            opened_circuit: None,
-                            retired_generation: Some((
-                                failed_generation,
-                                super::ConnectionRetirementReason::AggregateFailure,
-                            )),
+                            opened_circuits: newly_opened
+                                .into_iter()
+                                .any(std::convert::identity)
+                                .then_some(OpenedCircuits {
+                                    mask: newly_opened,
+                                    generation: failed_generation,
+                                    reason: "aggregate_failure",
+                                    cooldown: policy.recovery_interval,
+                                }),
+                            retired_generation: Some(RetiredGeneration {
+                                generation: failed_generation,
+                                reason: super::ConnectionRetirementReason::AggregateFailure,
+                                cooldown: policy.recovery_interval,
+                                transport_epoch,
+                                aggregate_evidence: Some(evidence),
+                            }),
                         })
                     } else if kind == FailureKind::ProvisionalError {
                         None
@@ -578,37 +617,54 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                             FailureKind::SetupTimeout => "setup_timeout",
                             FailureKind::ProvisionalError | FailureKind::Transport => "transport",
                         };
+                        let mut mask = [false; 3];
+                        mask[operation.index()] = true;
                         Some(FailureEffect {
                             detached: None,
                             check_unused,
-                            opened_circuit: opened.then_some((
-                                operation,
-                                failed_generation,
+                            opened_circuits: opened.then_some(OpenedCircuits {
+                                mask,
+                                generation: failed_generation,
                                 reason,
-                            )),
+                                cooldown: policy.recovery_interval,
+                            }),
                             retired_generation: None,
                         })
                     }
                 }
                 FailureKind::Transport => {
+                    let transport_epoch = origin
+                        .and_then(crate::TransportOrigin::shared_epoch)
+                        .or_else(|| state.health.transport_epoch());
                     state
                         .health
                         .transport_failure(failed_generation, policy.recovery_interval);
-                    let detached = self.detach_failed_generation(
+                    let (detached, newly_opened) = self.detach_failed_generation(
                         routes,
                         operation,
                         failed_generation,
                         state,
                         super::ConnectionRetirementReason::TransportFailure,
                     );
-                    let retired_generation = detached.is_some().then_some((
-                        failed_generation,
-                        super::ConnectionRetirementReason::TransportFailure,
-                    ));
+                    let retired_generation = detached.is_some().then_some(RetiredGeneration {
+                        generation: failed_generation,
+                        reason: super::ConnectionRetirementReason::TransportFailure,
+                        cooldown: policy.recovery_interval,
+                        transport_epoch,
+                        aggregate_evidence: None,
+                    });
                     Some(FailureEffect {
                         detached,
                         check_unused: false,
-                        opened_circuit: None,
+                        opened_circuits: newly_opened
+                            .into_iter()
+                            .any(std::convert::identity)
+                            .then_some(OpenedCircuits {
+                                mask: newly_opened,
+                                generation: failed_generation,
+                                reason: "transport_failure",
+                                cooldown: policy.recovery_interval,
+                            }),
                         retired_generation,
                     })
                 }
@@ -644,19 +700,20 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         generation: u64,
         state: &mut EndpointState<Connector::Connection>,
         reason: super::ConnectionRetirementReason,
-    ) -> Option<Arc<Connector::Connection>> {
+    ) -> (Option<Arc<Connector::Connection>>, [bool; 3]) {
         if let Some(cached) = state.connection.as_ref() {
             self.lifecycle.connector().close(&cached.connection);
         }
         let detached = self.detach_failed(state, generation, reason);
+        let mut newly_opened = [false; 3];
         for affected in OperationKind::ALL {
             if self.endpoint.supports(affected) {
                 let circuit = &self.operation(affected).circuit;
-                circuit.open();
+                newly_opened[affected.index()] = circuit.open();
                 routes.advance(affected, operation);
             }
         }
-        detached.map(|cached| cached.connection)
+        (detached.map(|cached| cached.connection), newly_opened)
     }
 }
 
@@ -680,6 +737,20 @@ fn with_attempt_origins<Output>(
     }
 }
 
+struct PreferenceCommit<Connector: EndpointConnector> {
+    displaced: Vec<Arc<EndpointSlot<Connector>>>,
+    opened_rejections: Vec<(Arc<EndpointSlot<Connector>>, u64)>,
+}
+
+impl<Connector: EndpointConnector> Default for PreferenceCommit<Connector> {
+    fn default() -> Self {
+        Self {
+            displaced: Vec::new(),
+            opened_rejections: Vec::new(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_established_preference<Connector: EndpointConnector>(
     catalog: &Arc<Catalog<Connector>>,
@@ -692,7 +763,7 @@ fn commit_established_preference<Connector: EndpointConnector>(
     request: &Mutex<AttemptState>,
     origin: &crate::TransportOrigin,
     rejected: &[RejectedEndpoint],
-) -> Option<Arc<EndpointSlot<Connector>>> {
+) -> PreferenceCommit<Connector> {
     with_attempt_origins(origin, rejected, |rejected_current| {
         let mut active = route.state();
         if !slot.is_current(generation)
@@ -709,31 +780,39 @@ fn commit_established_preference<Connector: EndpointConnector>(
                 return None;
             }
         }
-        let mut current_rejection = false;
+        let mut opened_rejections = Vec::new();
         for (entry, &is_current_origin) in rejected.iter().zip(rejected_current) {
             let rejected_slot = &catalog.endpoints[entry.index];
-            if is_current_origin && rejected_slot.is_current(entry.generation) {
-                current_rejection |= rejected_slot
+            if is_current_origin
+                && rejected_slot.is_current(entry.generation)
+                && rejected_slot
                     .operation(operation)
                     .circuit
-                    .open_if_unchanged(entry.revision);
+                    .open_if_unchanged(entry.revision)
+            {
+                opened_rejections.push((Arc::clone(rejected_slot), entry.generation));
             }
         }
+        let current_rejection = !opened_rejections.is_empty();
         let current_active_index = route.indices[active.position];
         let current_open = catalog.endpoints[current_active_index]
             .operation(operation)
             .circuit
             .is_open();
+        let mut displaced = Vec::new();
         if active.position != position
             && (position < active.position || current_open || current_rejection)
         {
-            let displaced = Arc::clone(&catalog.endpoints[current_active_index]);
+            displaced.push(Arc::clone(&catalog.endpoints[current_active_index]));
             active.revision = active.revision.wrapping_add(1);
             active.position = position;
-            return Some(displaced);
         }
-        None
+        Some(PreferenceCommit {
+            displaced,
+            opened_rejections,
+        })
     })
+    .unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -748,7 +827,7 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
     request: &Mutex<AttemptState>,
     origin: &crate::TransportOrigin,
     rejected: &[RejectedEndpoint],
-) -> Vec<Arc<EndpointSlot<Connector>>> {
+) -> PreferenceCommit<Connector> {
     with_attempt_origins(origin, rejected, |rejected_current| {
         if !slot.is_current(generation) {
             return None;
@@ -756,6 +835,7 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
         let permit = trial.take()?;
         let closed_revision = permit.succeed()?;
         let mut displaced: Vec<Arc<EndpointSlot<Connector>>> = Vec::new();
+        let mut opened_rejections: Vec<(Arc<EndpointSlot<Connector>>, u64)> = Vec::new();
         for (catalog, selected_index) in targets {
             let route = catalog.route(operation);
             let Some(position) = route
@@ -786,11 +866,15 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
                 if can_commit_request {
                     for (entry, &is_current_origin) in rejected.iter().zip(rejected_current) {
                         let rejected_slot = &catalog.endpoints[entry.index];
-                        if is_current_origin && rejected_slot.is_current(entry.generation) {
-                            current_rejection |= rejected_slot
+                        if is_current_origin
+                            && rejected_slot.is_current(entry.generation)
+                            && rejected_slot
                                 .operation(operation)
                                 .circuit
-                                .open_if_unchanged(entry.revision);
+                                .open_if_unchanged(entry.revision)
+                        {
+                            current_rejection = true;
+                            opened_rejections.push((Arc::clone(rejected_slot), entry.generation));
                         }
                     }
                 }
@@ -814,7 +898,10 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
                 active.position = position;
             }
         }
-        Some(displaced)
+        Some(PreferenceCommit {
+            displaced,
+            opened_rejections,
+        })
     })
     .unwrap_or_default()
 }
@@ -869,11 +956,12 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     ) {
         let slot = &self.catalog.endpoints[index];
         let was_recovery = trial.is_some();
-        let (recovered, displaced) = self.runtime.with_catalogs(|catalogs| {
+        let recovery_interval = FailurePolicy::from_request(request).recovery_interval;
+        let (recovered, commit) = self.runtime.with_catalogs(|catalogs| {
             let is_current_published = catalogs.is_current(&self.catalog);
             if trial.is_none() {
                 if !is_current_published {
-                    return (false, Vec::new());
+                    return (false, PreferenceCommit::default());
                 }
                 let route = self.catalog.route(operation);
                 let Some(position) = route
@@ -881,10 +969,10 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     .iter()
                     .position(|&candidate| candidate == index)
                 else {
-                    return (false, Vec::new());
+                    return (false, PreferenceCommit::default());
                 };
                 if !has_rejections && route.state().position == position {
-                    return (false, Vec::new());
+                    return (false, PreferenceCommit::default());
                 }
                 let rejected = if has_rejections {
                     request
@@ -895,7 +983,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 } else {
                     Vec::new()
                 };
-                let shifted = commit_established_preference(
+                let commit = commit_established_preference(
                     &self.catalog,
                     slot,
                     route,
@@ -906,10 +994,8 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     request,
                     origin,
                     &rejected,
-                )
-                .into_iter()
-                .collect();
-                return (false, shifted);
+                );
+                return (false, commit);
             };
 
             let mut targets = catalogs.retaining(slot).collect::<Vec<_>>();
@@ -919,7 +1005,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 }
             }
             if targets.is_empty() {
-                return (false, Vec::new());
+                return (false, PreferenceCommit::default());
             }
             let rejected = if is_current_published && has_rejections {
                 request
@@ -930,7 +1016,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             } else {
                 Vec::new()
             };
-            let shifted = commit_recovered_preference(
+            let commit = commit_recovered_preference(
                 &self.catalog,
                 is_current_published,
                 slot,
@@ -942,9 +1028,18 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 origin,
                 &rejected,
             );
-            (was_recovery && trial.is_none(), shifted)
+            (was_recovery && trial.is_none(), commit)
         });
         drop(trial);
+        for (rejected_slot, rejected_gen) in &commit.opened_rejections {
+            crate::telemetry::log_circuit_opened(
+                rejected_slot.endpoint.prepared().log_identity(),
+                operation,
+                *rejected_gen,
+                "provisional_server_error",
+                recovery_interval,
+            );
+        }
         if recovered {
             crate::telemetry::log_circuit_recovered(
                 slot.endpoint.prepared().log_identity(),
@@ -957,7 +1052,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         } else {
             "failover"
         };
-        for displaced_slot in &displaced {
+        for displaced_slot in &commit.displaced {
             crate::telemetry::log_preference_changed(
                 operation,
                 displaced_slot.endpoint.prepared().log_identity(),
@@ -965,7 +1060,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 pref_reason,
             );
         }
-        for displaced_slot in displaced {
+        for displaced_slot in commit.displaced {
             displaced_slot.schedule_unused(Some(&self.catalog), false);
         }
     }

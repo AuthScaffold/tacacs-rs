@@ -27,13 +27,14 @@ pub(crate) struct DedicatedSession {
 impl DedicatedSession {
     #[cfg(test)]
     pub(crate) fn new(transport: BoxedTransport, obfuscation_key: Option<&[u8]>) -> Self {
-        Self::new_with_limit(transport, obfuscation_key, crate::PacketBodyLimit::default())
+        Self::new_with_limit(transport, obfuscation_key, crate::PacketBodyLimit::default(), None)
     }
 
     pub(crate) fn new_with_limit(
         transport: BoxedTransport,
         obfuscation_key: Option<&[u8]>,
         max_body_length: crate::PacketBodyLimit,
+        endpoint_identity: Option<std::sync::Arc<tacacsrs_logging::EndpointLogIdentity>>,
     ) -> Self {
         Self {
             counters: transport.counters(),
@@ -41,6 +42,7 @@ impl DedicatedSession {
                 transport,
                 obfuscation_key,
                 max_body_length,
+                endpoint_identity,
             ))),
             session_id: random_nonzero_session_id(),
             expected_response_sequence: Mutex::new(None),

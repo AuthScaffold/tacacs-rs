@@ -71,6 +71,9 @@ struct DriverQueue {
     sessions: Arc<SessionManager>,
     receiver: mpsc::Receiver<OutboundPacket>,
     abort_written: Option<oneshot::Sender<()>>,
+    started_at: Option<tokio::time::Instant>,
+    endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+    counters: Option<crate::ServerCounters>,
 }
 
 impl DriverQueue {
@@ -81,7 +84,48 @@ impl DriverQueue {
                 .context("multiplexed TACACS+ connection runtime has already been started")?,
             sessions: Arc::clone(sessions),
             abort_written: None,
+            started_at: None,
+            endpoint_identity: None,
+            counters: None,
         })
+    }
+
+    fn arm_close_telemetry(
+        &mut self,
+        started_at: tokio::time::Instant,
+        endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+        counters: Option<crate::ServerCounters>,
+    ) {
+        self.started_at = Some(started_at);
+        self.endpoint_identity = endpoint_identity;
+        self.counters = counters;
+    }
+
+    fn finish_and_log(
+        &mut self,
+        clean_reason: Option<crate::telemetry::MultiplexedCloseReason>,
+        error: Option<&anyhow::Error>,
+    ) {
+        let age = self
+            .started_at
+            .take()
+            .map_or(std::time::Duration::ZERO, |started| started.elapsed());
+        let (active_sessions, pending_replies) = self.sessions.close_session_counts();
+        let metrics = crate::telemetry::MultiplexedCloseMetrics {
+            active_sessions,
+            pending_replies,
+            late_replies_ignored: self.sessions.late_replies_ignored(),
+            sessions_served: self.sessions.sessions_served(),
+            age,
+        };
+        crate::telemetry::log_multiplexed_closed(
+            self.endpoint_identity.as_deref(),
+            self.counters.as_ref(),
+            metrics,
+            clean_reason,
+            error,
+        );
+        self.close(error);
     }
 
     fn close(&mut self, error: Option<&anyhow::Error>) {
@@ -95,6 +139,23 @@ impl DriverQueue {
 
 impl Drop for DriverQueue {
     fn drop(&mut self) {
+        if let Some(started_at) = self.started_at.take() {
+            let (active_sessions, pending_replies) = self.sessions.close_session_counts();
+            let metrics = crate::telemetry::MultiplexedCloseMetrics {
+                active_sessions,
+                pending_replies,
+                late_replies_ignored: self.sessions.late_replies_ignored(),
+                sessions_served: self.sessions.sessions_served(),
+                age: started_at.elapsed(),
+            };
+            crate::telemetry::log_multiplexed_closed(
+                self.endpoint_identity.as_deref(),
+                self.counters.as_ref(),
+                metrics,
+                Some(crate::telemetry::MultiplexedCloseReason::ForceAborted),
+                None,
+            );
+        }
         if !self.receiver.is_closed() {
             self.close(None);
         }
@@ -181,7 +242,8 @@ impl MultiplexedConnection {
                 session_manager: Arc::clone(&session_manager),
                 packet_reader: PacketReader::new(obfuscation_key.clone())
                     .with_max_body_length(max_body_length)
-                    .with_counters(counters.clone()),
+                    .with_counters(counters.clone())
+                    .with_endpoint_identity(endpoint_identity.clone()),
                 packet_writer: PacketWriter::new(obfuscation_key).with_counters(counters),
                 negotiate_single_connect,
                 endpoint_identity,
@@ -314,6 +376,11 @@ impl ConnectionRuntime {
         W: AsyncWrite + Unpin + Send,
     {
         let started_at = tokio::time::Instant::now();
+        queue.arm_close_telemetry(
+            started_at,
+            self.endpoint_identity.clone(),
+            self.packet_writer.counters(),
+        );
         // The branches borrow the queue and any pending abort acknowledgment so
         // try_join cannot drop either before we publish a terminal failure.
         let write_future = async {
@@ -346,20 +413,8 @@ impl ConnectionRuntime {
         };
 
         let result = tokio::try_join!(write_future, read_future);
-        let active_sessions = self.session_manager.active_session_count();
-        let sessions_served = self.session_manager.sessions_served();
-        let age = started_at.elapsed();
         let clean_reason = result.as_ref().ok().map(|((), reason)| *reason);
-        crate::telemetry::log_multiplexed_closed(
-            self.endpoint_identity.as_deref(),
-            self.packet_writer.counters().as_ref(),
-            active_sessions,
-            sessions_served,
-            age,
-            clean_reason,
-            result.as_ref().err(),
-        );
-        queue.close(result.as_ref().err());
+        queue.finish_and_log(clean_reason, result.as_ref().err());
         result.map(|_| ())
     }
 
@@ -400,11 +455,19 @@ impl ConnectionRuntime {
         &self,
         reader: &mut R,
         owner: Option<&Weak<MultiplexedConnection>>,
-    ) -> anyhow::Result<&'static str> {
+    ) -> anyhow::Result<crate::telemetry::MultiplexedCloseReason> {
+        use crate::telemetry::MultiplexedCloseReason;
+
         loop {
             let read_result = tokio::select! {
                 () = self.session_manager.wait_for_close() => {
-                    return Ok("CONN_RETIRED");
+                    if self.session_manager.negotiation_aborted() {
+                        return Ok(MultiplexedCloseReason::SingleConnectNegotiationAborted);
+                    }
+                    if self.session_manager.single_connection_state() == SingleConnectionState::NotSupported {
+                        return Ok(MultiplexedCloseReason::SingleConnectUnsupported);
+                    }
+                    return Ok(MultiplexedCloseReason::Retired);
                 }
 
                 result = async {
@@ -420,7 +483,7 @@ impl ConnectionRuntime {
             };
 
             let Some(read_result) = read_result else {
-                return Ok("CONN_IDLE_EOF");
+                return Ok(MultiplexedCloseReason::IdleEof);
             };
             let packet = match read_result {
                 PacketReadResult::Success(packet) => packet,
@@ -463,13 +526,14 @@ impl ConnectionRuntime {
                     );
                 }
                 PacketReadResult::PacketCreateError { session_id, error } => {
-                    let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
-                    tracing::warn!(
-                        event = "upstream.packet.discarded",
-                        code = tacacsrs_logging::FaultCode::ProtocolFrameInvalid.as_str(),
-                        session_id = %correlation,
-                        error = %error,
-                        "Failed to construct incoming TACACS+ packet"
+                    crate::telemetry::log_packet_discarded(
+                        self.endpoint_identity.as_deref(),
+                        self.packet_writer.counters().as_ref(),
+                        "upstream.packet.discarded",
+                        FaultCode::ProtocolFrameInvalid,
+                        Some(session_id),
+                        &error,
+                        "Failed to construct incoming TACACS+ packet",
                     );
                     continue;
                 }
@@ -489,20 +553,25 @@ impl ConnectionRuntime {
                         }
                     }
                     if dispatch.deliver().is_err() {
+                        self.session_manager.record_late_reply_ignored();
                         tracing::debug!("Ignoring response for a session that is no longer active");
                     }
                 }
                 Err(
                     PacketDispatchError::UnknownSession(_) | PacketDispatchError::SessionClosed(_),
                 ) => {
+                    self.session_manager.record_late_reply_ignored();
                     tracing::debug!("Ignoring response for a session that is no longer active");
                 }
-                Err(error @ PacketDispatchError::Unsolicited(_)) => {
-                    tracing::warn!(
-                        event = "upstream.packet.unsolicited",
-                        code = tacacsrs_logging::FaultCode::ProtocolReplyInvalid.as_str(),
-                        error = %error,
-                        "Discarded unsolicited upstream TACACS+ packet"
+                Err(error @ PacketDispatchError::Unsolicited(session_id)) => {
+                    crate::telemetry::log_packet_discarded(
+                        self.endpoint_identity.as_deref(),
+                        self.packet_writer.counters().as_ref(),
+                        "upstream.packet.unsolicited",
+                        FaultCode::ProtocolReplyInvalid,
+                        Some(session_id),
+                        &error,
+                        "Discarded unsolicited upstream TACACS+ packet",
                     );
                 }
                 Err(error @ PacketDispatchError::ProtocolViolation { .. }) => {

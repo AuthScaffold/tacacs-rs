@@ -43,13 +43,14 @@ where
     where
         T: Transport<ReadHalf = R, WriteHalf = W>,
     {
-        Self::new_with_limit(transport, obfuscation_key, crate::PacketBodyLimit::default())
+        Self::new_with_limit(transport, obfuscation_key, crate::PacketBodyLimit::default(), None)
     }
 
     pub(crate) fn new_with_limit<T>(
         transport: T,
         obfuscation_key: Option<&[u8]>,
         max_body_length: crate::PacketBodyLimit,
+        endpoint_identity: Option<std::sync::Arc<tacacsrs_logging::EndpointLogIdentity>>,
     ) -> Self
     where
         T: Transport<ReadHalf = R, WriteHalf = W>,
@@ -62,7 +63,8 @@ where
             writer_half,
             reader: PacketReader::new(key.clone())
                 .with_max_body_length(max_body_length)
-                .with_counters(counters.clone()),
+                .with_counters(counters.clone())
+                .with_endpoint_identity(endpoint_identity),
             writer: PacketWriter::new(key).with_counters(counters),
         }
     }

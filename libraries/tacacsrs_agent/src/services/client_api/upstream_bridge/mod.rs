@@ -302,4 +302,122 @@ mod tests {
             assert!(!text.contains("198.51.100.77"));
         }
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn provisional_error_failover_and_aggregate_retirement_emit_circuit_and_evidence_logs() {
+        let capture = tacacsrs_logging::MemoryJsonCapture::new();
+        let subscriber = tacacsrs_logging::build_subscriber(
+            "tacacsrs-agentd",
+            Some("sonic"),
+            "info",
+            tacacsrs_logging::DeviceMetadataSlot::default(),
+            capture.clone(),
+        )
+        .unwrap();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // 1. Provisional ERROR on accounting-error:49 followed by failover success on secondary:49
+        // must log routing.circuit.opened (reason = provisional_server_error) + preference shift.
+        let primary = Arc::new(FakeConnection {
+            address: "accounting-error:49".to_owned(),
+            usable: AtomicBool::new(true),
+            fail_next_request: AtomicBool::new(false),
+        });
+        let secondary = Arc::new(FakeConnection {
+            address: "secondary:49".to_owned(),
+            usable: AtomicBool::new(true),
+            fail_next_request: AtomicBool::new(false),
+        });
+        let connector = Arc::new(FakeConnector::new(HashMap::from([
+            ("accounting-error:49".to_owned(), Arc::clone(&primary)),
+            ("secondary:49".to_owned(), Arc::clone(&secondary)),
+        ])));
+
+        let limits = crate::config::RequestLimits::new(1024, 16).unwrap();
+        let policy = crate::config::RuntimePolicy::new(
+            crate::config::FailoverStrategy::OrderedSafeRetry,
+            crate::config::FailoverStrategy::default(),
+            crate::config::OperationPolicies::new(limits, limits, limits),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let mut s1 = test_server("accounting-error:49");
+        s1.server_type = tacacsrs_config::TacacsPlusServerType::AUTHORIZATION
+            | tacacsrs_config::TacacsPlusServerType::ACCOUNTING;
+        let mut s2 = test_server("secondary:49");
+        s2.server_type = s1.server_type;
+
+        let manager = Arc::new(
+            UpstreamManager::new_shared_with_proxy_downstream_obfuscation(
+                vec![Arc::new(s1), Arc::new(s2)],
+                crate::config::PreparedProxyPolicy::unobfuscated(),
+                policy,
+                connector.clone(),
+                RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let bridge = UpstreamBridge::new(Arc::clone(&manager));
+
+        let acct_resp = bridge
+            .execute_accounting_request(tacacsrs_protocol::operations::AccountingOperation {
+                user: "admin".to_owned(),
+                port: "tty0".to_owned(),
+                remote_address: "192.0.2.1".to_owned(),
+                command: "reload".to_owned(),
+                command_arguments: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(acct_resp.server, "secondary:49");
+
+        // 2. Now trigger a server timeout on the remaining supported operation (authorization) on
+        // accounting-error:49 to trip AggregateFailure retirement across {Authorization, Accounting}.
+        let router = crate::upstream::OperationRouter::new(
+            Arc::clone(&manager),
+            crate::config::PolicyService::ClientApi,
+        );
+        let bound_authz = router
+            .capture_request(crate::upstream::OperationKind::Authorization)
+            .bind()
+            .await
+            .unwrap();
+        assert_eq!(bound_authz.attempt().server_address(), "accounting-error:49");
+        let caller_deadline =
+            tacacsrs_networking::RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let server_deadline =
+            tacacsrs_networking::RequestDeadline::after(Duration::from_millis(50)).unwrap();
+        let _ = bound_authz
+            .run_exchange_deadlines(
+                caller_deadline,
+                server_deadline,
+                crate::upstream::UpstreamRequestError::exchange_failure,
+                |_| std::future::pending::<Result<(), crate::upstream::UpstreamRequestError>>(),
+            )
+            .await;
+        drop(bound_authz);
+
+        let records = capture.records();
+        let provisional_open = records
+            .iter()
+            .find(|r| {
+                r["event"] == "routing.circuit.opened" && r["reason"] == "provisional_server_error"
+            })
+            .expect("provisional ERROR failover must log routing.circuit.opened");
+        assert_eq!(provisional_open["server"]["name"], "accounting-error:49");
+        assert_eq!(provisional_open["operation"], "accounting");
+        assert_eq!(provisional_open["cooldown_ms"], 30_000);
+
+        let retired = records
+            .iter()
+            .find(|r| {
+                r["event"] == "routing.connection.retired" && r["reason"] == "aggregate-failure"
+            })
+            .expect("aggregate failure must log routing.connection.retired with evidence");
+        assert_eq!(retired["server"]["name"], "accounting-error:49");
+        assert_eq!(retired["cooldown_ms"], 30_000);
+        assert_eq!(retired["evidence"]["accounting"]["kind"], "server-error");
+        assert_eq!(retired["evidence"]["authorization"]["kind"], "server-timeout");
+    }
 }

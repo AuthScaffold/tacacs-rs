@@ -181,6 +181,8 @@ pub(crate) struct SessionManager {
     /// Closure follows retirement or unsupported single-connect mode once all sessions finish.
     close_notify: Notify,
     sessions_served: AtomicU64,
+    late_replies_ignored: AtomicU64,
+    negotiation_aborted: AtomicBool,
     endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
     counters: Option<crate::ServerCounters>,
 }
@@ -222,17 +224,38 @@ impl SessionManager {
             publication: Mutex::new(publication),
             close_notify: Notify::new(),
             sessions_served: AtomicU64::new(0),
+            late_replies_ignored: AtomicU64::new(0),
+            negotiation_aborted: AtomicBool::new(false),
             endpoint_identity,
             counters,
         }
     }
 
-    pub(crate) fn active_session_count(&self) -> usize {
-        self.routes().len()
+    /// Samples `(active_sessions, pending_replies)` under a single route lock.
+    pub(crate) fn close_session_counts(&self) -> (usize, usize) {
+        let routes = self.routes();
+        let active = routes.len();
+        let pending = routes
+            .values()
+            .filter(|route| route.pending.is_some())
+            .count();
+        (active, pending)
     }
 
     pub(crate) fn sessions_served(&self) -> u64 {
         self.sessions_served.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_late_reply_ignored(&self) {
+        self.late_replies_ignored.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn late_replies_ignored(&self) -> u64 {
+        self.late_replies_ignored.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn negotiation_aborted(&self) -> bool {
+        self.negotiation_aborted.load(Ordering::Acquire)
     }
 
     pub(crate) fn take_publication(&self) -> Option<crate::single_connect::FirstReplyPublication> {
@@ -472,6 +495,7 @@ impl SessionManager {
             if routes.is_empty() {
                 let state = *self.connection_state();
                 if state == SingleConnectionState::Negotiating {
+                    self.negotiation_aborted.store(true, Ordering::Release);
                     self.can_accept_new_sessions.store(false, Ordering::Release);
                     drop(routes);
                     drop(self.take_publication());

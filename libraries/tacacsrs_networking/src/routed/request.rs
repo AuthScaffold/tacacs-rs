@@ -132,7 +132,45 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
                 break;
             }
         }
-        anyhow::bail!("No TACACS+ server is available for {}", self.operation.name())
+        Err(self.unavailable_error(recovery_interval))
+    }
+
+    fn unavailable_error(&self, recovery_interval: Duration) -> anyhow::Error {
+        let indices = &self.client.catalog.route(self.operation).indices;
+        if indices.is_empty() {
+            return anyhow::anyhow!("No TACACS+ server is available for {}", self.operation.name());
+        }
+        let attempted = self.attempted();
+        let now = tokio::time::Instant::now();
+        let mut connection_backoff = 0usize;
+        let mut refresh_cooldown = 0usize;
+        let mut on_hold = 0usize;
+        for &index in indices {
+            let slot = &self.client.catalog.endpoints[index];
+            if slot.operation(self.operation).circuit.is_open() {
+                on_hold += 1;
+            }
+            let block = slot
+                .state()
+                .health
+                .snapshot(now, recovery_interval, None)
+                .reconnect
+                .blocked_by;
+            match block {
+                Some(super::ReconnectBlockReason::ConnectionBackoff) => connection_backoff += 1,
+                Some(super::ReconnectBlockReason::RefreshCooldown) => refresh_cooldown += 1,
+                Some(super::ReconnectBlockReason::EndpointRetired) | None => {}
+            }
+        }
+        anyhow::anyhow!(
+            "No TACACS+ server is available for {} (eligible={}, attempted={}, on_hold={}, connection_backoff={}, refresh_cooldown={})",
+            self.operation.name(),
+            indices.len(),
+            attempted.len(),
+            on_hold,
+            connection_backoff,
+            refresh_cooldown,
+        )
     }
 
     /// Reports whether a retry is worth attempting.

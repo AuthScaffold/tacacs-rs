@@ -411,6 +411,7 @@ impl TacacsClient {
             transport,
             obfuscation_key,
             self.endpoint.packet_body_limit(),
+            Some(Arc::clone(self.endpoint.log_identity())),
         )
     }
 }

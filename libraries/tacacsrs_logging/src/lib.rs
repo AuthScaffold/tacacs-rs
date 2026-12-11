@@ -37,8 +37,9 @@ pub use device::{
 pub use fault::{FaultClassified, FaultCode, FaultContext, FaultError, ResultFaultExt};
 #[doc(inline)]
 pub use fields::{
-    CertLogFields, ConnectionLogFields, ConnectionLogIdentity, CrlLogFields, EndpointLogIdentity,
-    JsonField, ServerLogFields, TlsLogFields, next_connection_id,
+    AggregateEvidenceLogFields, CertLogFields, ConnectionLogFields, ConnectionLogIdentity,
+    CrlLogFields, EndpointLogIdentity, JsonField, OperationEvidenceLogFields, ServerLogFields,
+    TlsLogFields, next_connection_id,
 };
 #[doc(inline)]
 pub use init::{

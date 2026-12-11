@@ -174,6 +174,14 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 state.detach(super::ConnectionRetirementReason::ConfigurationRemoved)
             };
             if let Some(cached) = cached {
+                crate::telemetry::log_connection_retired(
+                    slot.endpoint.prepared().log_identity(),
+                    cached.generation,
+                    super::ConnectionRetirementReason::ConfigurationRemoved,
+                    None,
+                    None,
+                    None,
+                );
                 self.connector.retire(&cached.connection).await;
             }
         }
@@ -214,15 +222,26 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 .iter()
                 .any(|new| Arc::ptr_eq(old, new))
         }) {
-            {
+            let retired_generation = {
                 let mut state = slot.state();
-                if let Some(generation) = state.connection.as_ref().map(|cached| cached.generation)
-                {
+                let generation = state.connection.as_ref().map(|cached| cached.generation);
+                if let Some(generation) = generation {
                     state.record_retirement(
                         generation,
                         super::ConnectionRetirementReason::ConfigurationRemoved,
                     );
                 }
+                generation
+            };
+            if let Some(generation) = retired_generation {
+                crate::telemetry::log_connection_retired(
+                    slot.endpoint.prepared().log_identity(),
+                    generation,
+                    super::ConnectionRetirementReason::ConfigurationRemoved,
+                    None,
+                    None,
+                    None,
+                );
             }
             slot.lifecycle.retire(deadline(slot.endpoint.name()));
         }

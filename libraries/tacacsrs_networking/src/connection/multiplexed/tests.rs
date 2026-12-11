@@ -1133,4 +1133,185 @@ async fn single_connect_and_idle_close_logs_carry_server_and_connection_identity
     assert_eq!(closed["conn"]["id"], expected_conn_id);
     assert_eq!(closed["conn"]["sessions_served"], 1);
     assert_eq!(closed["conn"]["active_sessions"], 0);
+    assert_eq!(closed["conn"]["pending_replies"], 0);
+}
+
+#[tokio::test]
+async fn mid_flight_close_negotiation_abort_and_force_abort_log_pending_replies_and_server_context()
+{
+    let capture = tacacsrs_logging::MemoryJsonCapture::new();
+    let subscriber = tacacsrs_logging::build_subscriber(
+        "tacacsrs-agentd",
+        Some("sonic"),
+        "info",
+        tacacsrs_logging::DeviceMetadataSlot::default(),
+        capture.clone(),
+    )
+    .unwrap();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let peer_addr: std::net::SocketAddr = "10.0.2.9:5449".parse().unwrap();
+    let mut endpoint_id = tacacsrs_logging::EndpointLogIdentity::new("10.0.2.9:5449", "tls");
+    endpoint_id.name = Some("tac-plus-ng-01".into());
+    let endpoint_id = Arc::new(endpoint_id);
+
+    // 1. Mid-flight peer close with 2 pending replies + 1 late reply + 1 unsolicited packet.
+    let owner = crate::ServerCounters::default();
+    let counters = owner.for_connection(Some(peer_addr), None);
+    let expected_conn_id = owner.snapshot().diagnostics.last_connection.unwrap().id;
+    let cache = Arc::new(SharedConnectionCache::default());
+    let state = Arc::new(NegotiationState::new(SingleConnectionState::Initial));
+    let origin = cache.begin_transport();
+    let publication =
+        FirstReplyPublication::begin(Arc::clone(&cache), Arc::clone(&state), origin.clone())
+            .unwrap();
+    let connection = Arc::new(MultiplexedConnection::new_negotiating(
+        Some(Arc::clone(&endpoint_id)),
+        None,
+        crate::PacketBodyLimit::default(),
+        Some(counters),
+        publication,
+        Arc::downgrade(&cache),
+        Arc::downgrade(&state),
+        origin,
+    ));
+
+    let s0 = connection.create_session().unwrap();
+    let s0_id = s0.session_id();
+    let (client, mut peer) = tokio::io::duplex(2048);
+    let (reader, writer) = tokio::io::split(client);
+    connection.run_with_halves(reader, writer);
+
+    // Establish single-connect on s0 so multiple concurrent sessions can queue.
+    let rt0 = tokio::spawn(async move {
+        let _ = s0.round_trip(request(s0_id)).await.unwrap();
+        s0
+    });
+    let packet_reader = PacketReader::new(None);
+    assert!(matches!(packet_reader.read_packet(&mut peer).await, PacketReadResult::Success(_)));
+    let r0 = reply(s0_id)
+        .with_flags(reply(s0_id).header().flags | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG);
+    peer.write_all(&r0.to_bytes()).await.unwrap();
+    let idle_s0 = rt0.await.unwrap();
+
+    // Send an unsolicited reply on idle_s0 (which has no pending request) and a late reply for an unknown session.
+    peer.write_all(&r0.to_bytes()).await.unwrap();
+    let late_unknown = reply(s0_id.wrapping_add(999))
+        .with_flags(reply(s0_id).header().flags | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG);
+    peer.write_all(&late_unknown.to_bytes()).await.unwrap();
+
+    // Queue 2 concurrent in-flight requests and then drop peer mid-flight (simulating reply-queue overflow close).
+    let s1 = connection.create_session().unwrap();
+    let s1_id = s1.session_id();
+    let s2 = connection.create_session().unwrap();
+    let s2_id = s2.session_id();
+    let rt1 = tokio::spawn(async move { s1.round_trip(request(s1_id)).await });
+    let rt2 = tokio::spawn(async move { s2.round_trip(request(s2_id)).await });
+    assert!(matches!(packet_reader.read_packet(&mut peer).await, PacketReadResult::Success(_)));
+    assert!(matches!(packet_reader.read_packet(&mut peer).await, PacketReadResult::Success(_)));
+    drop(peer);
+
+    assert!(rt1.await.unwrap().is_err());
+    assert!(rt2.await.unwrap().is_err());
+    wait_for_driver(&connection).await;
+    drop(idle_s0);
+
+    // 2. First-packet single-connect negotiation aborted when caller times out and drops initial session.
+    let neg_cache = Arc::new(SharedConnectionCache::default());
+    let neg_state = Arc::new(NegotiationState::new(SingleConnectionState::Initial));
+    let neg_origin = neg_cache.begin_transport();
+    let neg_pub = FirstReplyPublication::begin(
+        Arc::clone(&neg_cache),
+        Arc::clone(&neg_state),
+        neg_origin.clone(),
+    )
+    .unwrap();
+    let neg_conn = Arc::new(MultiplexedConnection::new_negotiating(
+        Some(Arc::clone(&endpoint_id)),
+        None,
+        crate::PacketBodyLimit::default(),
+        None,
+        neg_pub,
+        Arc::downgrade(&neg_cache),
+        Arc::downgrade(&neg_state),
+        neg_origin,
+    ));
+    let neg_session = neg_conn.create_session().unwrap();
+    let (neg_client, _neg_peer) = tokio::io::duplex(512);
+    let (neg_reader, neg_writer) = tokio::io::split(neg_client);
+    neg_conn.run_with_halves(neg_reader, neg_writer);
+    drop(neg_session);
+    wait_for_driver(&neg_conn).await;
+
+    // 3. Forced abort before active sessions drain.
+    let abort_cache = Arc::new(SharedConnectionCache::default());
+    let abort_state = Arc::new(NegotiationState::new(SingleConnectionState::Initial));
+    let abort_origin = abort_cache.begin_transport();
+    let abort_pub = FirstReplyPublication::begin(
+        Arc::clone(&abort_cache),
+        Arc::clone(&abort_state),
+        abort_origin.clone(),
+    )
+    .unwrap();
+    let abort_conn = Arc::new(MultiplexedConnection::new_negotiating(
+        Some(Arc::clone(&endpoint_id)),
+        None,
+        crate::PacketBodyLimit::default(),
+        None,
+        abort_pub,
+        Arc::downgrade(&abort_cache),
+        Arc::downgrade(&abort_state),
+        abort_origin,
+    ));
+    let abort_session = abort_conn.create_session().unwrap();
+    let abort_sid = abort_session.session_id();
+    let (abort_client, mut abort_peer) = tokio::io::duplex(512);
+    let (abort_reader, abort_writer) = tokio::io::split(abort_client);
+    abort_conn.run_with_halves(abort_reader, abort_writer);
+    let pending_rt =
+        tokio::spawn(async move { abort_session.round_trip(request(abort_sid)).await });
+    assert!(matches!(
+        packet_reader.read_packet(&mut abort_peer).await,
+        PacketReadResult::Success(_)
+    ));
+    let _ = abort_conn
+        .close_and_join(crate::RequestDeadline::at(tokio::time::Instant::now()))
+        .await;
+    assert!(pending_rt.await.unwrap().is_err());
+
+    let records = capture.records();
+    let unsolicited = records
+        .iter()
+        .find(|r| r["event"] == "upstream.packet.unsolicited")
+        .expect("unsolicited packet warning must be logged");
+    assert_eq!(unsolicited["server"]["name"], "tac-plus-ng-01");
+    assert_eq!(unsolicited["conn"]["id"], expected_conn_id);
+
+    let mid_flight = records
+        .iter()
+        .find(|r| {
+            r["event"] == "upstream.connection.closed" && r["code"] == "CONN_CLOSED_MID_FLIGHT"
+        })
+        .expect("mid-flight close must be logged");
+    assert_eq!(mid_flight["server"]["name"], "tac-plus-ng-01");
+    assert_eq!(mid_flight["conn"]["pending_replies"], 2);
+    assert_eq!(mid_flight["conn"]["active_sessions"], 3);
+    assert_eq!(mid_flight["conn"]["late_replies_ignored"], 1);
+
+    let neg_aborted = records
+        .iter()
+        .find(|r| {
+            r["event"] == "upstream.connection.closed"
+                && r["code"] == "SINGLE_CONNECT_NEGOTIATION_ABORTED"
+        })
+        .expect("aborted single-connect negotiation must emit WARN");
+    assert_eq!(neg_aborted["level"], "WARN");
+    assert_eq!(neg_aborted["server"]["name"], "tac-plus-ng-01");
+
+    let force_aborted = records
+        .iter()
+        .find(|r| r["event"] == "upstream.connection.closed" && r["code"] == "CONN_FORCE_ABORTED")
+        .expect("forced drain abort must emit WARN");
+    assert_eq!(force_aborted["level"], "WARN");
+    assert_eq!(force_aborted["conn"]["pending_replies"], 1);
 }

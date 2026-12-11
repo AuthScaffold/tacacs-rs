@@ -73,7 +73,12 @@ async fn run_probe(
     health: &RuntimeHealthPublisher,
 ) -> UpstreamProbeOutcome {
     // Read the epoch first. A later server-set change then discards this result.
-    let epoch = health.snapshot().upstream_watchdog_epoch();
+    let initial = health.snapshot();
+    let epoch = initial.upstream_watchdog_epoch();
+    let was_failed = initial
+        .degradation_reasons()
+        .contains(&crate::DegradationReason::UpstreamWatchdogFailed);
+    let mut recovered_server = None;
     let outcome = match request.await {
         Ok(response) => {
             // A strict server can reject a WATCHDOG record without a START
@@ -84,6 +89,9 @@ async fn run_probe(
                 status = ?response.status,
                 "Upstream watchdog probe received reply"
             );
+            if was_failed {
+                recovered_server = Some((response.server, response.status));
+            }
             UpstreamProbeOutcome::Succeeded
         }
         Err(error)
@@ -114,6 +122,15 @@ async fn run_probe(
         }
     };
     if health.set_upstream_watchdog_failed(epoch, outcome == UpstreamProbeOutcome::Failed) {
+        if let Some((server, status)) = recovered_server {
+            tracing::info!(
+                event = "watchdog.probe.recovered",
+                code = "WATCHDOG_PROBE_RECOVERED",
+                server.addr = %server,
+                status = ?status,
+                "Upstream accounting WATCHDOG probe recovered; readiness restored"
+            );
+        }
         outcome
     } else {
         tracing::debug!("Upstream watchdog probe result belongs to a superseded server set");
@@ -350,5 +367,42 @@ mod tests {
             .snapshot()
             .degradation_reasons()
             .contains(&DegradationReason::UpstreamWatchdogPending));
+    }
+
+    #[tokio::test]
+    async fn watchdog_failure_then_recovery_emits_structured_transition_events() {
+        let capture = tacacsrs_logging::MemoryJsonCapture::new();
+        let subscriber = tacacsrs_logging::build_subscriber(
+            "tacacsrs-agentd",
+            Some("sonic"),
+            "info",
+            tacacsrs_logging::DeviceMetadataSlot::default(),
+            capture.clone(),
+        )
+        .unwrap();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let fixture = Fixture::new(&["primary", "backup"], FailoverStrategy::DeferredFailover);
+        fixture.connector.connections["primary:49"]
+            .fail_next_request
+            .store(true, Ordering::Relaxed);
+        assert_eq!(fixture.probe().await, UpstreamProbeOutcome::Failed);
+        assert_eq!(fixture.probe().await, UpstreamProbeOutcome::Succeeded);
+
+        let records = capture.records();
+        let failed = records
+            .iter()
+            .find(|r| r["event"] == "watchdog.probe.failed")
+            .expect("watchdog failure must emit WARN");
+        assert_eq!(failed["level"], "WARN");
+        assert_eq!(failed["code"], "WATCHDOG_PROBE_FAILED");
+
+        let recovered = records
+            .iter()
+            .find(|r| r["event"] == "watchdog.probe.recovered")
+            .expect("watchdog recovery must emit INFO transition");
+        assert_eq!(recovered["level"], "INFO");
+        assert_eq!(recovered["code"], "WATCHDOG_PROBE_RECOVERED");
+        assert_eq!(recovered["server"]["addr"], "backup:49");
     }
 }

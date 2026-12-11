@@ -8,11 +8,12 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use tacacsrs_logging::{
-    ConnectionLogFields, EndpointLogIdentity, FaultClassified, FaultCode, JsonField, TlsLogFields,
+    AggregateEvidenceLogFields, ConnectionLogFields, EndpointLogIdentity, FaultClassified,
+    FaultCode, JsonField, OperationEvidenceLogFields, TlsLogFields,
 };
 
 use crate::exchange_error::{PacketNotSent, ProtocolFailure};
-use crate::routed::{ConnectionRetirementReason, OperationKind};
+use crate::routed::{ConnectionRetirementReason, OperationFailureKind, OperationKind};
 use crate::statistics::{CertificateFailure, ServerCounters};
 use crate::{ConnectionFailure, DeadlineElapsed, InvalidConversationRequest};
 
@@ -102,6 +103,8 @@ pub(crate) fn log_connection_established(
         local_addr: meta.and_then(|m| m.local_addr),
         single_connect: None,
         active_sessions: None,
+        pending_replies: None,
+        late_replies_ignored: None,
         sessions_served: None,
         age_ms: None,
     };
@@ -187,6 +190,8 @@ pub(crate) fn log_single_connect_negotiated(
         local_addr: None,
         single_connect: Some(state_label),
         active_sessions: None,
+        pending_replies: None,
+        late_replies_ignored: None,
         sessions_served: None,
         age_ms: None,
     };
@@ -226,22 +231,70 @@ pub(crate) fn log_single_connect_negotiated(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MultiplexedCloseReason {
+    IdleEof,
+    Retired,
+    SingleConnectUnsupported,
+    SingleConnectNegotiationAborted,
+    ForceAborted,
+}
+
+impl MultiplexedCloseReason {
+    const fn code_and_message(self) -> (&'static str, &'static str, bool) {
+        match self {
+            Self::IdleEof => (
+                "CONN_IDLE_EOF",
+                "Upstream peer closed idle TACACS+ connection",
+                false,
+            ),
+            Self::Retired => (
+                "CONN_RETIRED",
+                "Closed retired TACACS+ connection after draining sessions",
+                false,
+            ),
+            Self::SingleConnectUnsupported => (
+                "CONN_SINGLE_CONNECT_COMPLETE",
+                "Closed TACACS+ connection after single-session exchange",
+                false,
+            ),
+            Self::SingleConnectNegotiationAborted => (
+                "SINGLE_CONNECT_NEGOTIATION_ABORTED",
+                "Closed TACACS+ connection after initial single-connection request ended without a reply",
+                true,
+            ),
+            Self::ForceAborted => (
+                "CONN_FORCE_ABORTED",
+                "Aborted retired TACACS+ connection before active sessions drained",
+                true,
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MultiplexedCloseMetrics {
+    pub(crate) active_sessions: usize,
+    pub(crate) pending_replies: usize,
+    pub(crate) late_replies_ignored: u64,
+    pub(crate) sessions_served: u64,
+    pub(crate) age: Duration,
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn log_multiplexed_closed(
     endpoint: Option<&EndpointLogIdentity>,
     counters: Option<&ServerCounters>,
-    active_sessions: usize,
-    sessions_served: u64,
-    age: Duration,
-    clean_reason_code: Option<&'static str>,
+    metrics: MultiplexedCloseMetrics,
+    clean_reason: Option<MultiplexedCloseReason>,
     error: Option<&anyhow::Error>,
 ) {
     let details = counters.and_then(ServerCounters::connection_details);
     let conn_id = details.map_or(0, |d| d.id);
     let peer = details.and_then(|d| d.peer);
     #[allow(clippy::cast_possible_truncation)]
-    let age_ms = age.as_millis().min(u128::from(u64::MAX)) as u64;
+    let age_ms = metrics.age.as_millis().min(u128::from(u64::MAX)) as u64;
     let conn = ConnectionLogFields {
         id: conn_id,
         mode: "multiplexed",
@@ -255,8 +308,11 @@ pub(crate) fn log_multiplexed_closed(
                 }
             })
         }),
-        active_sessions: Some(active_sessions),
-        sessions_served: Some(sessions_served),
+        active_sessions: Some(metrics.active_sessions),
+        pending_replies: Some(metrics.pending_replies),
+        late_replies_ignored: (metrics.late_replies_ignored > 0)
+            .then_some(metrics.late_replies_ignored),
+        sessions_served: Some(metrics.sessions_served),
         age_ms: Some(age_ms),
     };
 
@@ -282,26 +338,166 @@ pub(crate) fn log_multiplexed_closed(
             );
         }
     } else {
-        let code = clean_reason_code.unwrap_or("CONN_RETIRED");
-        let msg = if code == "CONN_IDLE_EOF" {
-            "Upstream peer closed idle TACACS+ connection"
-        } else {
-            "Closed retired TACACS+ connection after draining sessions"
-        };
-        if let Some(endpoint) = endpoint {
+        let (code, msg, is_warn) = clean_reason
+            .unwrap_or(MultiplexedCloseReason::Retired)
+            .code_and_message();
+        match (endpoint, is_warn) {
+            (Some(endpoint), true) => {
+                let server = endpoint.server_fields(peer);
+                tracing::warn!(
+                    event = "upstream.connection.closed",
+                    code,
+                    server = %JsonField(&server),
+                    conn = %JsonField(&conn),
+                    "{msg}"
+                );
+            }
+            (Some(endpoint), false) => {
+                let server = endpoint.server_fields(peer);
+                tracing::info!(
+                    event = "upstream.connection.closed",
+                    code,
+                    server = %JsonField(&server),
+                    conn = %JsonField(&conn),
+                    "{msg}"
+                );
+            }
+            (None, true) => {
+                tracing::warn!(
+                    event = "upstream.connection.closed",
+                    code,
+                    conn = %JsonField(&conn),
+                    "{msg}"
+                );
+            }
+            (None, false) => {
+                tracing::info!(
+                    event = "upstream.connection.closed",
+                    code,
+                    conn = %JsonField(&conn),
+                    "{msg}"
+                );
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn log_packet_rejected(
+    endpoint: Option<&EndpointLogIdentity>,
+    counters: Option<&ServerCounters>,
+    session_id: u32,
+    body_bounds: Option<(u32, u32)>,
+    msg: &'static str,
+) {
+    let details = counters.and_then(ServerCounters::connection_details);
+    let conn_id = details.map_or(0, |d| d.id);
+    let peer = details.and_then(|d| d.peer);
+    let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
+    match (endpoint, body_bounds) {
+        (Some(endpoint), Some((body_length, max_length))) => {
             let server = endpoint.server_fields(peer);
-            tracing::info!(
-                event = "upstream.connection.closed",
-                code,
+            tracing::warn!(
+                event = "upstream.packet.rejected",
+                code = FaultCode::ProtocolFrameInvalid.as_str(),
                 server = %JsonField(&server),
-                conn = %JsonField(&conn),
+                conn.id = conn_id,
+                session_id = %correlation,
+                body_length,
+                max_length,
                 "{msg}"
             );
-        } else {
-            tracing::info!(
-                event = "upstream.connection.closed",
-                code,
-                conn = %JsonField(&conn),
+        }
+        (Some(endpoint), None) => {
+            let server = endpoint.server_fields(peer);
+            tracing::warn!(
+                event = "upstream.packet.rejected",
+                code = FaultCode::ProtocolFrameInvalid.as_str(),
+                server = %JsonField(&server),
+                conn.id = conn_id,
+                session_id = %correlation,
+                "{msg}"
+            );
+        }
+        (None, Some((body_length, max_length))) => {
+            tracing::warn!(
+                event = "upstream.packet.rejected",
+                code = FaultCode::ProtocolFrameInvalid.as_str(),
+                conn.id = conn_id,
+                session_id = %correlation,
+                body_length,
+                max_length,
+                "{msg}"
+            );
+        }
+        (None, None) => {
+            tracing::warn!(
+                event = "upstream.packet.rejected",
+                code = FaultCode::ProtocolFrameInvalid.as_str(),
+                conn.id = conn_id,
+                session_id = %correlation,
+                "{msg}"
+            );
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn log_packet_discarded(
+    endpoint: Option<&EndpointLogIdentity>,
+    counters: Option<&ServerCounters>,
+    event: &'static str,
+    fault: FaultCode,
+    session_id: Option<u32>,
+    error: &dyn std::fmt::Display,
+    msg: &'static str,
+) {
+    let details = counters.and_then(ServerCounters::connection_details);
+    let conn_id = details.map_or(0, |d| d.id);
+    let peer = details.and_then(|d| d.peer);
+    let correlation = session_id.map(tacacsrs_protocol::header::wire_correlation);
+    match (endpoint, correlation) {
+        (Some(endpoint), Some(correlation)) => {
+            let server = endpoint.server_fields(peer);
+            tracing::warn!(
+                event,
+                code = fault.as_str(),
+                server = %JsonField(&server),
+                conn.id = conn_id,
+                session_id = %correlation,
+                error = %error,
+                "{msg}"
+            );
+        }
+        (Some(endpoint), None) => {
+            let server = endpoint.server_fields(peer);
+            tracing::warn!(
+                event,
+                code = fault.as_str(),
+                server = %JsonField(&server),
+                conn.id = conn_id,
+                error = %error,
+                "{msg}"
+            );
+        }
+        (None, Some(correlation)) => {
+            tracing::warn!(
+                event,
+                code = fault.as_str(),
+                conn.id = conn_id,
+                session_id = %correlation,
+                error = %error,
+                "{msg}"
+            );
+        }
+        (None, None) => {
+            tracing::warn!(
+                event,
+                code = fault.as_str(),
+                conn.id = conn_id,
+                error = %error,
                 "{msg}"
             );
         }
@@ -315,14 +511,18 @@ pub(crate) fn log_circuit_opened(
     operation: OperationKind,
     generation: u64,
     reason: &'static str,
+    cooldown: Duration,
 ) {
     let server = endpoint.server_fields(None);
+    #[allow(clippy::cast_possible_truncation)]
+    let cooldown_ms = cooldown.as_millis().min(u128::from(u64::MAX)) as u64;
     tracing::warn!(
         event = "routing.circuit.opened",
         code = "CIRCUIT_OPENED",
         server = %JsonField(&server),
         operation = operation.name(),
         conn.gen = generation,
+        cooldown_ms,
         reason,
         "Opened operation circuit for TACACS+ server"
     );
@@ -371,18 +571,70 @@ pub(crate) fn log_connection_retired(
     endpoint: &EndpointLogIdentity,
     generation: u64,
     reason: ConnectionRetirementReason,
+    cooldown: Option<Duration>,
+    transport_epoch: Option<u64>,
+    aggregate_evidence: Option<[Option<(OperationFailureKind, u64)>; 3]>,
 ) {
     let server = endpoint.server_fields(None);
+    #[allow(clippy::cast_possible_truncation)]
+    let cooldown_ms = cooldown.map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64);
     match reason {
-        ConnectionRetirementReason::AggregateFailure
-        | ConnectionRetirementReason::TransportFailure => {
+        ConnectionRetirementReason::AggregateFailure => {
+            let evidence = aggregate_evidence.map(|entries| AggregateEvidenceLogFields {
+                authentication: entries[OperationKind::Authentication.index()].map(
+                    |(kind, age_ms)| OperationEvidenceLogFields {
+                        kind: kind.as_str(),
+                        age_ms,
+                    },
+                ),
+                authorization: entries[OperationKind::Authorization.index()].map(
+                    |(kind, age_ms)| OperationEvidenceLogFields {
+                        kind: kind.as_str(),
+                        age_ms,
+                    },
+                ),
+                accounting: entries[OperationKind::Accounting.index()].map(|(kind, age_ms)| {
+                    OperationEvidenceLogFields {
+                        kind: kind.as_str(),
+                        age_ms,
+                    }
+                }),
+            });
+            if let Some(evidence) = &evidence {
+                tracing::warn!(
+                    event = "routing.connection.retired",
+                    code = "CONN_GENERATION_RETIRED",
+                    server = %JsonField(&server),
+                    conn.gen = generation,
+                    transport_epoch,
+                    cooldown_ms,
+                    reason = reason.as_str(),
+                    evidence = %JsonField(evidence),
+                    "Retired shared TACACS+ connection generation after aggregate operation failures"
+                );
+            } else {
+                tracing::warn!(
+                    event = "routing.connection.retired",
+                    code = "CONN_GENERATION_RETIRED",
+                    server = %JsonField(&server),
+                    conn.gen = generation,
+                    transport_epoch,
+                    cooldown_ms,
+                    reason = reason.as_str(),
+                    "Retired shared TACACS+ connection generation after aggregate operation failures"
+                );
+            }
+        }
+        ConnectionRetirementReason::TransportFailure => {
             tracing::warn!(
                 event = "routing.connection.retired",
                 code = "CONN_GENERATION_RETIRED",
                 server = %JsonField(&server),
                 conn.gen = generation,
+                transport_epoch,
+                cooldown_ms,
                 reason = reason.as_str(),
-                "Retired shared TACACS+ connection generation after failure"
+                "Retired shared TACACS+ connection generation after transport failure"
             );
         }
         ConnectionRetirementReason::IdleExpiry

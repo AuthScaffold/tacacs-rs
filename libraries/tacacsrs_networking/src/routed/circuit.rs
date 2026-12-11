@@ -61,12 +61,14 @@ impl OperationCircuit {
             .is_some()
     }
 
-    pub(super) fn open(&self) {
+    pub(super) fn open(&self) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let newly_opened = state.opened_at.is_none();
         self.open_locked(&mut state);
+        newly_opened
     }
 
     #[cfg(test)]

@@ -118,6 +118,8 @@ impl ConnectionLogIdentity {
             local_addr: self.local_addr,
             single_connect: None,
             active_sessions: None,
+            pending_replies: None,
+            late_replies_ignored: None,
             sessions_served: None,
             age_ms: None,
         }
@@ -164,6 +166,12 @@ pub struct ConnectionLogFields<'a> {
     /// Active sessions at the moment of the event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_sessions: Option<usize>,
+    /// Sessions with an in-flight request awaiting a server reply at the moment of the event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_replies: Option<usize>,
+    /// Late server replies ignored after session completion or timeout over the connection's lifetime.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub late_replies_ignored: Option<u64>,
     /// Total sessions served over the connection's lifetime.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sessions_served: Option<u64>,
@@ -227,6 +235,29 @@ pub struct CrlLogFields<'a> {
     /// Retry backoff delay in milliseconds after a failed or stale fetch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+}
+
+/// Per-operation failure evidence included in aggregate retirement logs.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct OperationEvidenceLogFields<'a> {
+    /// Failure kind (`"server-timeout"` or `"server-error"`).
+    pub kind: &'a str,
+    /// Milliseconds elapsed since the failure was recorded.
+    pub age_ms: u64,
+}
+
+/// Per-operation breakdown included when aggregate failures retire a shared connection.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct AggregateEvidenceLogFields<'a> {
+    /// Authentication failure evidence if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<OperationEvidenceLogFields<'a>>,
+    /// Authorization failure evidence if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<OperationEvidenceLogFields<'a>>,
+    /// Accounting failure evidence if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<OperationEvidenceLogFields<'a>>,
 }
 
 thread_local! {
