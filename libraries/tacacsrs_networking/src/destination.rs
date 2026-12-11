@@ -227,15 +227,18 @@ async fn connect_resolved(
                             .context("inspect connected TACACS+ local address")?,
                     )?;
                 }
-                log::info!(
-                    target: "tacacsrs_networking::destination::connect_tcp",
-                    "Connected to TACACS+ server {server_address}");
+                tracing::debug!(
+                    peer_addr = %server_address,
+                    "TCP socket connected to candidate TACACS+ address"
+                );
                 return Ok(stream);
             }
             Err(e) => {
-                log::error!(
-                    target: "tacacsrs_networking::destination::connect_tcp",
-                    "Failed to connect to TACACS+ server {server_address}: {e}");
+                tracing::debug!(
+                    peer_addr = %server_address,
+                    error = %e,
+                    "Candidate TACACS+ TCP address connect attempt failed"
+                );
                 last_error = Some(e);
             }
         }

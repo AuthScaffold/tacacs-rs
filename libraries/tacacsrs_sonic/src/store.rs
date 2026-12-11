@@ -195,7 +195,37 @@ pub async fn read_tacacs_tables(
         .query_async(conn)
         .await
         .context("atomic ConfigDB TACACS+ snapshot failed")?;
-    parse_snapshot(reply)
+    let tables = parse_snapshot(reply)?;
+    refresh_device_metadata(conn).await;
+    Ok(tables)
+}
+
+async fn refresh_device_metadata(conn: &mut MultiplexedConnection) {
+    let fields: redis::RedisResult<Vec<Option<String>>> = redis::cmd("HMGET")
+        .arg("DEVICE_METADATA|localhost")
+        .arg("hostname")
+        .arg("hwsku")
+        .arg("type")
+        .arg("deployment_id")
+        .arg("subtype")
+        .query_async(conn)
+        .await;
+    if let Ok(values) = fields {
+        let bounded = |idx: usize| -> Option<String> {
+            values
+                .get(idx)
+                .and_then(Option::as_ref)
+                .filter(|val| val.len() <= 128)
+                .cloned()
+        };
+        tacacsrs_logging::update_device_metadata(tacacsrs_logging::DeviceIdentityPatch {
+            hostname: bounded(0),
+            hwsku: bounded(1),
+            role: bounded(2),
+            deployment_id: bounded(3),
+            subtype: bounded(4),
+        });
+    }
 }
 
 /// Reads the four TACACS+ tables in one atomic execution and returns
@@ -391,7 +421,11 @@ fn credential_changes(root: PathBuf, debounce: Duration) -> anyhow::Result<Crede
             if refresh_root_watch.swap(false, Ordering::AcqRel) {
                 let _ = watcher.unwatch(&root);
                 if root.exists() && watcher.watch(&root, RecursiveMode::NonRecursive).is_err() {
-                    log::warn!("failed to register the SONiC EPSK root watch again");
+                    tracing::warn!(
+                        event = "credentials.watch.degraded",
+                        code = tacacsrs_logging::FaultCode::CredentialResolutionFailed.as_str(),
+                        "Failed to re-register SONiC EPSK root directory watch"
+                    );
                     let _ = signal_tx.send(CredentialChangeEvent::Unavailable).await;
                     break;
                 }
@@ -452,7 +486,7 @@ fn enqueue_credential_event(
             reconcile.notify_one();
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {
-            log::debug!("SONiC credential watcher consumer dropped");
+            tracing::debug!("SONiC credential watcher consumer dropped");
         }
     }
 }

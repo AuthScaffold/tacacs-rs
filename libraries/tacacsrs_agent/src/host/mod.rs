@@ -219,6 +219,7 @@ impl HostApplicationBuilder {
 
         let service = runtime.service();
         let lifetime = ApplicationLifetime::new();
+        components::add_operational_telemetry(&mut self.services);
         self.services
             .add_instance(service.diagnostics_handle())
             .add_instance(runtime.health())

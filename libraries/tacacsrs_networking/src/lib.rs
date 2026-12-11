@@ -60,11 +60,13 @@ pub mod routed;
 mod connection;
 mod session;
 mod single_connect;
+mod telemetry;
 mod transport;
 mod statistics;
 mod transport_observation;
 
 pub use client::TacacsClient;
+pub use telemetry::classify_exchange_fault;
 pub use statistics::{
     ConnectionDetails, DiagnosticsSnapshot, DisconnectReason, OperationStatistics, ServerCounters,
     StatisticsSnapshot, TlsDetails,

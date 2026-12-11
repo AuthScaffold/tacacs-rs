@@ -323,7 +323,15 @@ impl Inner {
             let current = state.receiver.borrow_and_update().clone();
             state.current = Arc::new(current);
             state.generation += 1;
-            log::info!("Revocation settings changed; enforcement is {}", state.current.enforcement);
+            tracing::info!(
+                target: "tacacsrs_networking::revocation",
+                event = "revocation.settings.updated",
+                code = "REVOCATION_SETTINGS_UPDATED",
+                revocation.enforcement = state.current.enforcement.as_str(),
+                revocation.allowed_patterns = state.current.allowed_distribution_points.len(),
+                revocation.prefetch_urls = state.current.prefetch_distribution_points.len(),
+                "Updated certificate revocation policy"
+            );
         }
         (Arc::clone(&state.current), state.generation)
     }
@@ -342,7 +350,7 @@ impl Inner {
         let (outcome, generation) = self.evaluate(path, &settings, false);
         match outcome {
             Outcome::Final(decision) => {
-                log_decision(path, &decision);
+                log_decision(path, &settings, &decision);
                 if let Some(key) = key {
                     self.cache(key, settings_generation, generation, decision.clone(), false);
                 }
@@ -367,7 +375,7 @@ impl Inner {
     ) -> RevocationDecision {
         match self.evaluate(path, settings, false) {
             (Outcome::Final(decision), generation) => {
-                log_decision(path, &decision);
+                log_decision(path, settings, &decision);
                 if let Some(key) = key {
                     self.cache(key, settings_generation, generation, decision.clone(), false);
                 }
@@ -393,7 +401,7 @@ impl Inner {
     ) -> RevocationDecision {
         if let Some(key) = key.filter(|key| self.has_recent_obtain(key, settings_generation)) {
             if let (Outcome::Final(decision), generation) = self.evaluate(path, settings, true) {
-                log_decision(path, &decision);
+                log_decision(path, settings, &decision);
                 self.cache(key, settings_generation, generation, decision.clone(), true);
                 return self.count(decision);
             }
@@ -518,7 +526,11 @@ impl Inner {
         let load = self.load_disk(&settings);
         if let Some(deadline) = deadline {
             if tokio::time::timeout_at(deadline, load).await.is_err() {
-                log::debug!("CRL cache loading exceeded the connection deadline");
+                tracing::debug!(
+                    target: "tacacsrs_networking::revocation",
+                    peer_identity = %path.peer_identity(),
+                    "CRL disk cache load exceeded connection deadline"
+                );
                 return;
             }
         } else {
@@ -552,7 +564,7 @@ impl Inner {
         }
         let (settings, settings_generation) = self.settings();
         if let (Outcome::Final(decision), generation) = self.evaluate(path, &settings, true) {
-            log_decision(path, &decision);
+            log_decision(path, &settings, &decision);
             if let Some(key) = key {
                 self.cache(key, settings_generation, generation, decision, true);
             }
@@ -569,7 +581,13 @@ impl Inner {
         })
         .await
         {
-            log::warn!("CRL verification task failed: {error}");
+            tracing::warn!(
+                target: "tacacsrs_networking::revocation",
+                event = "revocation.task.failed",
+                code = tacacsrs_logging::FaultCode::InternalError.as_str(),
+                error = %error,
+                "CRL verification worker task failed"
+            );
         }
     }
 
@@ -629,7 +647,14 @@ impl Inner {
                         continue;
                     }
                     let persist = (!inline).then_some(&*settings);
-                    self.verify_and_promote(url.as_str(), &key, &key_der, &crl, persist);
+                    self.verify_and_promote_for_path(
+                        url.as_str(),
+                        &key,
+                        &key_der,
+                        &crl,
+                        persist,
+                        Some((path, certificate)),
+                    );
                 }
             }
         }
@@ -643,8 +668,29 @@ impl Inner {
         crl: &Arc<Crl>,
         persist: Option<&RevocationSettings>,
     ) -> bool {
+        self.verify_and_promote_for_path(url, key, key_der, crl, persist, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_and_promote_for_path(
+        &self,
+        url: &str,
+        key: &PKey<Public>,
+        key_der: &[u8],
+        crl: &Arc<Crl>,
+        persist: Option<&RevocationSettings>,
+        context: Option<(&VerifiedPath, &openssl::x509::X509Ref)>,
+    ) -> bool {
         if !crl.crl.verify(key).unwrap_or(false) {
-            log::debug!("The CRL from {url} does not match an issuer key");
+            if let Some((path, cert)) = context {
+                log_crl_signature_mismatch(url, crl, Some(path), Some(cert));
+            } else {
+                tracing::debug!(
+                    target: "tacacsrs_networking::revocation",
+                    crl_url = url,
+                    "Fetched CRL did not match one previously stored issuer key"
+                );
+            }
             lock(&self.store).reject_candidate(url, &crl.digest, key_der);
             return false;
         }
@@ -657,7 +703,18 @@ impl Inner {
                 true
             }
             Err(error) => {
-                log::warn!("{error:#}");
+                let crl_fields = tacacsrs_logging::CrlLogFields {
+                    url: Some(url),
+                    ..Default::default()
+                };
+                tracing::warn!(
+                    target: "tacacsrs_networking::revocation",
+                    event = "revocation.crl.rejected",
+                    code = tacacsrs_logging::FaultCode::CrlParseInvalid.as_str(),
+                    crl = %tacacsrs_logging::JsonField(&crl_fields),
+                    error = %format_args!("{error:#}"),
+                    "Verified CRL failed scope or issuer validation"
+                );
                 false
             }
         }
@@ -666,7 +723,18 @@ impl Inner {
     fn persist(&self, url: &str, crl: &Crl, key_der: Option<&[u8]>, settings: &RevocationSettings) {
         if let Some(directory) = &settings.cache_directory {
             if let Err(error) = disk::write(directory, url, crl, key_der, settings.max_crl_bytes) {
-                log::warn!("{error:#}");
+                let crl_fields = tacacsrs_logging::CrlLogFields {
+                    url: Some(url),
+                    ..Default::default()
+                };
+                tracing::warn!(
+                    target: "tacacsrs_networking::revocation",
+                    event = "revocation.cache.write_failed",
+                    crl = %tacacsrs_logging::JsonField(&crl_fields),
+                    cache_dir = %directory.display(),
+                    error = %format_args!("{error:#}"),
+                    "Failed to persist CRL to disk cache"
+                );
             }
         }
     }
@@ -688,7 +756,11 @@ impl Inner {
                 .is_some();
             if blocked {
                 increment(&self.counters.backoffs, 1);
-                log::debug!("Skipped CRL distribution point {url} during back-off");
+                tracing::debug!(
+                    target: "tacacsrs_networking::revocation",
+                    crl_url = %url,
+                    "Skipped CRL distribution point during backoff"
+                );
                 continue;
             }
             let mut flight = self.flight(url, network);
@@ -760,7 +832,12 @@ impl Inner {
             }
             check_address(address, allow_private)
         };
-        log::debug!("Fetching CRL from {url}");
+        tracing::debug!(
+            target: "tacacsrs_networking::revocation",
+            crl_url = %url,
+            net.vrf = network.binding().vrf(),
+            "Fetching CRL from distribution point"
+        );
         let body = match tokio::time::timeout(
             settings.fetch_timeout,
             fetch::fetch(url, network, &filter, settings.max_crl_bytes),
@@ -768,11 +845,23 @@ impl Inner {
         .await
         {
             Ok(Ok(body)) => body,
-            Ok(Err(error)) => return self.fail(url, &error),
+            Ok(Err(error)) => {
+                return self.fail(
+                    url,
+                    network,
+                    tacacsrs_logging::FaultCode::CrlFetchFailed,
+                    &error,
+                );
+            }
             Err(_) => {
                 let error =
                     anyhow!("CRL fetch from {url} timed out after {:?}", settings.fetch_timeout);
-                return self.fail(url, &error);
+                return self.fail(
+                    url,
+                    network,
+                    tacacsrs_logging::FaultCode::CrlFetchTimeout,
+                    &error,
+                );
             }
         };
         let inner = Arc::clone(self);
@@ -783,44 +872,56 @@ impl Inner {
                 .map_err(|error| anyhow!("CRL processing task failed: {error}"))
                 .and_then(|result| result);
         match stored {
-            Ok(true) => {
+            Ok((true, _)) => {
                 lock(&self.backoff).record_success(url.as_str());
                 true
             }
-            Ok(false) => {
+            Ok((false, next_update)) => {
                 let delay = lock(&self.backoff).record_failure(url.as_str());
-                log::warn!(
-                    "CRL distribution point {url} returned a CRL past its nextUpdate; retrying after {delay:?}"
-                );
+                log_stale_crl_fetched(url.as_str(), next_update, delay, network);
                 true
             }
-            Err(error) => self.fail(url, &error),
+            Err(error) => {
+                self.fail(url, network, tacacsrs_logging::FaultCode::CrlParseInvalid, &error)
+            }
         }
     }
 
-    fn fail(&self, url: &DistributionPointUrl, error: &anyhow::Error) -> bool {
+    fn fail(
+        &self,
+        url: &DistributionPointUrl,
+        network: &RevocationNetwork,
+        fault: tacacsrs_logging::FaultCode,
+        error: &anyhow::Error,
+    ) -> bool {
         increment(&self.counters.fetch_failures, 1);
         let delay = lock(&self.backoff).record_failure(url.as_str());
-        log::warn!("CRL fetch from {url} failed; retrying after {delay:?}: {error:#}");
+        log_crl_fetch_failed(url.as_str(), delay, network, fault, error);
         false
     }
 
-    /// Parses and stores a fetched CRL. Returns whether the CRL is fresh.
-    fn store_fetched(&self, url: &str, body: &[u8], settings: &RevocationSettings) -> Result<bool> {
+    /// Parses and stores a fetched CRL. Returns whether the CRL is fresh and its `nextUpdate`.
+    fn store_fetched(
+        &self,
+        url: &str,
+        body: &[u8],
+        settings: &RevocationSettings,
+    ) -> Result<(bool, Option<SystemTime>)> {
         let crl = Arc::new(Crl::parse(body)?);
+        let next_update = crl.next_update;
         lock(&self.store).record_stored(url);
-        let fresh = crl.next_update.is_some_and(|next| SystemTime::now() < next);
+        let fresh = next_update.is_some_and(|next| SystemTime::now() < next);
         let keys = lock(&self.store).known_keys(url);
         for (key, key_der) in keys {
             if crl.crl.verify(&key).unwrap_or(false) {
                 self.verify_and_promote(url, &key, &key_der, &crl, Some(settings));
-                return Ok(fresh);
+                return Ok((fresh, next_update));
             }
         }
         if lock(&self.store).insert_candidate(url, Arc::clone(&crl)) {
             self.persist(url, &crl, None, settings);
         }
-        Ok(fresh)
+        Ok((fresh, next_update))
     }
 
     /// Runs one refresh round and returns the time until the next round.
@@ -914,7 +1015,13 @@ impl Inner {
                         })
                         .await;
                         if let Err(error) = &result {
-                            log::warn!("CRL cache load task failed: {error}");
+                            tracing::warn!(
+                                target: "tacacsrs_networking::revocation",
+                                event = "revocation.cache.load_failed",
+                                code = tacacsrs_logging::FaultCode::InternalError.as_str(),
+                                error = %error,
+                                "CRL disk cache load task failed"
+                            );
                         }
                         {
                             let mut state = lock(&inner.disk_cache_load);
@@ -932,7 +1039,13 @@ impl Inner {
                 }
             };
             if let Err(error) = flight.wait_for(Option::is_some).await {
-                log::warn!("CRL cache load task ended without a result: {error}");
+                tracing::warn!(
+                    target: "tacacsrs_networking::revocation",
+                    event = "revocation.cache.load_failed",
+                    code = tacacsrs_logging::FaultCode::InternalError.as_str(),
+                    error = %error,
+                    "CRL disk cache load task ended without a result"
+                );
                 return;
             }
             if directory.as_ref() == Some(&loading_directory) {
@@ -972,7 +1085,14 @@ impl Inner {
             }
             loaded += 1;
         }
-        log::info!("Loaded {loaded} CRLs from the cache {}", directory.display());
+        tracing::info!(
+            target: "tacacsrs_networking::revocation",
+            event = "revocation.cache.loaded",
+            code = "CRL_CACHE_LOADED",
+            loaded,
+            cache_dir = %directory.display(),
+            "Loaded CRLs from persistent disk cache"
+        );
     }
 
     /// Computes decisions for recently seen paths after the evidence changed.
@@ -995,7 +1115,13 @@ impl Inner {
         })
         .await;
         if let Err(error) = result {
-            log::warn!("CRL decision task failed: {error}");
+            tracing::warn!(
+                target: "tacacsrs_networking::revocation",
+                event = "revocation.task.failed",
+                code = tacacsrs_logging::FaultCode::InternalError.as_str(),
+                error = %error,
+                "CRL background decision recompute task failed"
+            );
         }
     }
 }
@@ -1016,17 +1142,269 @@ fn refresh_time(crl: &Crl) -> SystemTime {
     }
 }
 
-fn log_decision(path: &VerifiedPath, decision: &FinalDecision) {
-    let server = path.peer_identity();
+struct ExtractedCertStrings {
+    subject: Option<String>,
+    issuer: Option<String>,
+    serial: Option<String>,
+    sha256: Option<String>,
+}
+
+impl ExtractedCertStrings {
+    fn from_x509(cert: &openssl::x509::X509Ref) -> Self {
+        let subject = cert_name_summary(cert.subject_name());
+        let issuer = cert_name_summary(cert.issuer_name());
+        let serial = cert
+            .serial_number()
+            .to_bn()
+            .ok()
+            .map(|bn| crate::crl::hex(&bn.to_vec()));
+        let sha256 = cert
+            .digest(MessageDigest::sha256())
+            .ok()
+            .map(|bytes| crate::crl::hex(&bytes));
+        Self {
+            subject,
+            issuer,
+            serial,
+            sha256,
+        }
+    }
+
+    fn as_fields(&self) -> tacacsrs_logging::CertLogFields<'_> {
+        tacacsrs_logging::CertLogFields {
+            subject: self.subject.as_deref(),
+            issuer: self.issuer.as_deref(),
+            serial: self.serial.as_deref(),
+            sha256: self.sha256.as_deref(),
+        }
+    }
+}
+
+fn cert_name_summary(name: &openssl::x509::X509NameRef) -> Option<String> {
+    let mut parts = Vec::new();
+    for entry in name.entries() {
+        if let Ok(value) = entry.data().to_string() {
+            let short = entry.object().nid().short_name().unwrap_or("attr");
+            parts.push(format!("{short}={value}"));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(","))
+}
+
+#[cold]
+#[inline(never)]
+fn log_crl_signature_mismatch(
+    url: &str,
+    crl: &Crl,
+    path: Option<&VerifiedPath>,
+    cert: Option<&openssl::x509::X509Ref>,
+) {
+    use tacacsrs_logging::{CrlLogFields, FaultCode, JsonField, format_rfc3339_millis};
+
+    let this_ts = format_rfc3339_millis(crl.this_update);
+    let next_ts = crl.next_update.map(format_rfc3339_millis);
+    let crl_fields = CrlLogFields {
+        url: Some(url),
+        enforcement: None,
+        this_update: std::str::from_utf8(&this_ts).ok(),
+        next_update: next_ts.as_ref().and_then(|ts| std::str::from_utf8(ts).ok()),
+        retry_after_ms: None,
+    };
+    let cert_meta = cert.map(ExtractedCertStrings::from_x509);
+    if let (Some(path), Some(endpoint)) = (path, path.and_then(VerifiedPath::endpoint_identity)) {
+        let server = endpoint.server_fields(path.peer_addr());
+        let cert_fields = cert_meta.as_ref().map(ExtractedCertStrings::as_fields);
+        tracing::warn!(
+            target: "tacacsrs_networking::revocation",
+            event = "revocation.crl.signature_mismatch",
+            code = FaultCode::CrlSignatureMismatch.as_str(),
+            server = %JsonField(&server),
+            crl = %JsonField(&crl_fields),
+            cert = %JsonField(&cert_fields),
+            "CRL signature did not match certificate issuer key"
+        );
+    } else {
+        let cert_fields = cert_meta.as_ref().map(ExtractedCertStrings::as_fields);
+        tracing::warn!(
+            target: "tacacsrs_networking::revocation",
+            event = "revocation.crl.signature_mismatch",
+            code = FaultCode::CrlSignatureMismatch.as_str(),
+            crl = %JsonField(&crl_fields),
+            cert = %JsonField(&cert_fields),
+            "CRL signature did not match certificate issuer key"
+        );
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn log_stale_crl_fetched(
+    url: &str,
+    next_update: Option<SystemTime>,
+    delay: Duration,
+    network: &RevocationNetwork,
+) {
+    use tacacsrs_logging::{CrlLogFields, FaultCode, JsonField, format_rfc3339_millis};
+
+    let next_ts = next_update.map(format_rfc3339_millis);
+    #[allow(clippy::cast_possible_truncation)]
+    let retry_ms = delay.as_millis().min(u128::from(u64::MAX)) as u64;
+    let crl_fields = CrlLogFields {
+        url: Some(url),
+        enforcement: None,
+        this_update: None,
+        next_update: next_ts.as_ref().and_then(|ts| std::str::from_utf8(ts).ok()),
+        retry_after_ms: Some(retry_ms),
+    };
+    tracing::warn!(
+        target: "tacacsrs_networking::revocation",
+        event = "revocation.crl.stale_fetched",
+        code = FaultCode::CrlStaleExpired.as_str(),
+        crl = %JsonField(&crl_fields),
+        net.vrf = network.binding().vrf(),
+        "CRL distribution point returned a CRL past its nextUpdate"
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn log_crl_fetch_failed(
+    url: &str,
+    delay: Duration,
+    network: &RevocationNetwork,
+    fault: tacacsrs_logging::FaultCode,
+    error: &anyhow::Error,
+) {
+    use tacacsrs_logging::{CrlLogFields, JsonField};
+
+    #[allow(clippy::cast_possible_truncation)]
+    let retry_ms = delay.as_millis().min(u128::from(u64::MAX)) as u64;
+    let crl_fields = CrlLogFields {
+        url: Some(url),
+        enforcement: None,
+        this_update: None,
+        next_update: None,
+        retry_after_ms: Some(retry_ms),
+    };
+    tracing::warn!(
+        target: "tacacsrs_networking::revocation",
+        event = "revocation.crl.fetch_failed",
+        code = fault.as_str(),
+        crl = %JsonField(&crl_fields),
+        net.vrf = network.binding().vrf(),
+        error = %format_args!("{error:#}"),
+        "CRL fetch from distribution point failed"
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn log_decision(path: &VerifiedPath, settings: &RevocationSettings, decision: &FinalDecision) {
+    use tacacsrs_logging::{FaultCode, JsonField};
+
+    if matches!(decision.decision, RevocationDecision::NeedEvidence) {
+        return;
+    }
+    if matches!(decision.decision, RevocationDecision::Verified)
+        && !tracing::enabled!(tracing::Level::DEBUG)
+    {
+        return;
+    }
+
+    let cert_meta = ExtractedCertStrings::from_x509(path.leaf());
+    let cert = cert_meta.as_fields();
+    let enforcement = settings.enforcement.as_str();
+    let peer_identity = path.peer_identity();
+
     match &decision.decision {
         RevocationDecision::Verified => {
-            log::debug!("CRLs verified the certificate path of {server}");
+            if let Some(endpoint) = path.endpoint_identity() {
+                let server = endpoint.server_fields(path.peer_addr());
+                tracing::debug!(
+                    target: "tacacsrs_networking::revocation",
+                    event = "revocation.decision.verified",
+                    server = %JsonField(&server),
+                    cert = %JsonField(&cert),
+                    revocation.enforcement = enforcement,
+                    "Verified server certificate path against CRLs"
+                );
+            } else {
+                tracing::debug!(
+                    target: "tacacsrs_networking::revocation",
+                    event = "revocation.decision.verified",
+                    peer_identity,
+                    cert = %JsonField(&cert),
+                    revocation.enforcement = enforcement,
+                    "Verified server certificate path against CRLs"
+                );
+            }
         }
         RevocationDecision::Accept(reason) => {
-            log::warn!("Revocation policy accepted {server}: {reason}");
+            let code = match decision.kind {
+                DecisionKind::GraceAccept => "CRL_SOFT_FAIL_GRACE_ACCEPT",
+                _ => "CRL_WARN_ONLY_ACCEPT",
+            };
+            if let Some(endpoint) = path.endpoint_identity() {
+                let server = endpoint.server_fields(path.peer_addr());
+                tracing::warn!(
+                    target: "tacacsrs_networking::revocation",
+                    event = "revocation.decision.degraded_accept",
+                    code,
+                    server = %JsonField(&server),
+                    cert = %JsonField(&cert),
+                    revocation.enforcement = enforcement,
+                    reason = %reason,
+                    "Revocation policy accepted server without fresh CRL evidence"
+                );
+            } else {
+                tracing::warn!(
+                    target: "tacacsrs_networking::revocation",
+                    event = "revocation.decision.degraded_accept",
+                    code,
+                    peer_identity,
+                    cert = %JsonField(&cert),
+                    revocation.enforcement = enforcement,
+                    reason = %reason,
+                    "Revocation policy accepted server without fresh CRL evidence"
+                );
+            }
         }
         RevocationDecision::Reject(rejection) => {
-            log::warn!("Revocation check rejected {server}: {}", rejection.reason());
+            let fault = if rejection.is_revoked() {
+                FaultCode::CertRevoked
+            } else if rejection.reason().contains("nextUpdate") {
+                FaultCode::CrlStaleExpired
+            } else if rejection.reason().contains("no allowed")
+                || rejection.reason().contains("distribution point")
+            {
+                FaultCode::CrlDpUnallowed
+            } else {
+                FaultCode::CrlEvidenceUnavailable
+            };
+            if let Some(endpoint) = path.endpoint_identity() {
+                let server = endpoint.server_fields(path.peer_addr());
+                tracing::warn!(
+                    target: "tacacsrs_networking::revocation",
+                    event = "revocation.decision.rejected",
+                    code = fault.as_str(),
+                    server = %JsonField(&server),
+                    cert = %JsonField(&cert),
+                    revocation.enforcement = enforcement,
+                    reason = %rejection.reason(),
+                    "Certificate revocation check rejected TLS server"
+                );
+            } else {
+                tracing::warn!(
+                    target: "tacacsrs_networking::revocation",
+                    event = "revocation.decision.rejected",
+                    code = fault.as_str(),
+                    peer_identity,
+                    cert = %JsonField(&cert),
+                    revocation.enforcement = enforcement,
+                    reason = %rejection.reason(),
+                    "Certificate revocation check rejected TLS server"
+                );
+            }
         }
         RevocationDecision::NeedEvidence => {}
     }
@@ -1152,5 +1530,110 @@ mod tests {
 
         assert!(!lock(&verifier.inner.flights).contains_key(&key));
         assert_eq!(*flight_receiver.wait_for(Option::is_some).await.unwrap(), Some(false));
+    }
+
+    #[test]
+    fn revocation_rejection_and_signature_mismatch_emit_server_cert_and_crl_json() {
+        let capture = tacacsrs_logging::MemoryJsonCapture::new();
+        let subscriber = tacacsrs_logging::build_subscriber(
+            "tacacsrs-agentd",
+            Some("kubesonic"),
+            "warn",
+            tacacsrs_logging::DeviceMetadataSlot::default(),
+            capture.clone(),
+        )
+        .unwrap();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let url = "http://crl.example.test/issuing-ca.crl";
+        let issuer = issue(
+            "Corp Issuing CA",
+            key(),
+            None,
+            &CertificateOptions {
+                ca: true,
+                serial: 10,
+                ..CertificateOptions::default()
+            },
+        );
+        let unrelated_ca = issue(
+            "Wrong CA",
+            key(),
+            None,
+            &CertificateOptions {
+                ca: true,
+                serial: 11,
+                ..CertificateOptions::default()
+            },
+        );
+        let leaf = issue(
+            "tacacs-09.corp.example",
+            key(),
+            Some(&issuer),
+            &CertificateOptions {
+                serial: 42,
+                distribution_points: &[url],
+                ..CertificateOptions::default()
+            },
+        );
+
+        let mut endpoint_id = tacacsrs_logging::EndpointLogIdentity::new("10.20.30.40:300", "tls");
+        endpoint_id.name = Some("tacacs-09".into());
+        let peer_addr: SocketAddr = "10.20.30.40:300".parse().unwrap();
+        let path = VerifiedPath::new(
+            vec![leaf.certificate.clone(), issuer.certificate.clone()],
+            "tacacs-09.corp.example",
+        )
+        .unwrap()
+        .with_server_context(Arc::new(endpoint_id), Some(peer_addr));
+
+        let mut settings = RevocationSettings::default();
+        settings.enforcement = RevocationEnforcement::HardFail;
+        settings.allowed_distribution_points =
+            vec![DistributionPointPattern::parse("http://crl.example.test/**").unwrap()];
+        let (_sender, receiver) = watch::channel(settings);
+        let verifier = CrlVerifier::new(receiver);
+
+        // Seed an unverified CRL signed by the wrong CA so inline prepare triggers signature mismatch.
+        let wrong_crl = Arc::new(Crl::parse(&crl(&unrelated_ca, &CrlOptions::default())).unwrap());
+        lock(&verifier.inner.store).insert_candidate(url, wrong_crl);
+        assert_eq!(verifier.decide(&path), RevocationDecision::NeedEvidence);
+
+        // Promote a valid CRL revoking serial 42 and verify single deduplicated CERT_REVOKED log.
+        let revoked_crl = Arc::new(
+            Crl::parse(&crl(
+                &issuer,
+                &CrlOptions {
+                    revoked: &[&leaf.certificate],
+                    ..CrlOptions::default()
+                },
+            ))
+            .unwrap(),
+        );
+        lock(&verifier.inner.store).insert_candidate(url, revoked_crl);
+        assert!(matches!(verifier.decide(&path), RevocationDecision::Reject(_)));
+
+        let records = capture.records();
+        let mismatch = records
+            .iter()
+            .find(|r| r["event"] == "revocation.crl.signature_mismatch")
+            .expect("signature mismatch must emit WARN");
+        assert_eq!(mismatch["code"], "CRL_SIGNATURE_MISMATCH");
+        assert_eq!(mismatch["server"]["name"], "tacacs-09");
+        assert_eq!(mismatch["server"]["peer_addr"], "10.20.30.40:300");
+        assert_eq!(mismatch["crl"]["url"], url);
+        assert!(mismatch["cert"]["sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64));
+
+        let rejections: Vec<_> = records
+            .iter()
+            .filter(|r| r["event"] == "revocation.decision.rejected")
+            .collect();
+        assert_eq!(rejections.len(), 1);
+        assert_eq!(rejections[0]["code"], "CERT_REVOKED");
+        assert_eq!(rejections[0]["server"]["name"], "tacacs-09");
+        assert_eq!(rejections[0]["revocation"]["enforcement"], "hard-fail");
+        assert_eq!(rejections[0]["cert"]["serial"], "2a");
     }
 }

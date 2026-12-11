@@ -179,6 +179,8 @@ impl RevocationSettings {
 pub struct VerifiedPath {
     certificates: Arc<[X509]>,
     peer_identity: Arc<str>,
+    endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+    peer_addr: Option<SocketAddr>,
 }
 
 impl VerifiedPath {
@@ -192,7 +194,33 @@ impl VerifiedPath {
         Ok(Self {
             certificates: certificates.into(),
             peer_identity: peer_identity.into(),
+            endpoint_identity: None,
+            peer_addr: None,
         })
+    }
+
+    /// Attaches endpoint and peer socket context for structured revocation diagnostics.
+    #[must_use]
+    pub fn with_server_context(
+        mut self,
+        endpoint: Arc<tacacsrs_logging::EndpointLogIdentity>,
+        peer_addr: Option<SocketAddr>,
+    ) -> Self {
+        self.endpoint_identity = Some(endpoint);
+        self.peer_addr = peer_addr;
+        self
+    }
+
+    /// Returns the structured endpoint identity when attached by the TLS handshake.
+    #[must_use]
+    pub fn endpoint_identity(&self) -> Option<&Arc<tacacsrs_logging::EndpointLogIdentity>> {
+        self.endpoint_identity.as_ref()
+    }
+
+    /// Returns the connected peer socket address when attached by the TLS handshake.
+    #[must_use]
+    pub const fn peer_addr(&self) -> Option<SocketAddr> {
+        self.peer_addr
     }
 
     /// Returns the certificates from the leaf to the trust anchor.

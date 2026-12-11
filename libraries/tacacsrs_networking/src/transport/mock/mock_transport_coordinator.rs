@@ -255,7 +255,7 @@ impl MockTransportCoordinator {
     pub(crate) async fn add_reply(&self, reply: Packet) -> anyhow::Result<()> {
         let session_id = reply.header().session_id;
         let seq_no = reply.header().seq_no;
-        log::info!("Mock coordinator: registering reply for session {session_id}, seq_no {seq_no}");
+        tracing::trace!(session_id, seq_no, "Mock coordinator registering reply");
         self.add_reply_bytes(session_id, seq_no, reply.to_bytes())
             .await
     }
@@ -278,9 +278,11 @@ impl MockTransportCoordinator {
         seq_no: u8,
         reply_bytes: Vec<u8>,
     ) -> anyhow::Result<()> {
-        log::info!(
-            "Mock coordinator: registering {} raw reply byte(s) for session {session_id}, seq_no {seq_no}",
-            reply_bytes.len()
+        tracing::trace!(
+            session_id,
+            seq_no,
+            bytes = reply_bytes.len(),
+            "Mock coordinator registering raw reply bytes"
         );
         let mut state = self.state.lock().await;
         let reply_list = state.replies.entry(session_id).or_default();
@@ -306,10 +308,11 @@ impl MockTransportCoordinator {
         reply: Packet,
         delay: Duration,
     ) -> anyhow::Result<()> {
-        log::info!(
-            "Mock coordinator: registering delayed reply ({delay:?}) for session {}, seq_no {}",
-            reply.header().session_id,
-            reply.header().seq_no
+        tracing::trace!(
+            session_id = reply.header().session_id,
+            seq_no = reply.header().seq_no,
+            ?delay,
+            "Mock coordinator registering delayed reply"
         );
         let mut state = self.state.lock().await;
         let reply_list = state.replies.entry(reply.header().session_id).or_default();
@@ -444,9 +447,7 @@ impl MockTransportCoordinator {
         drop(state);
 
         let count = result.as_ref().map_or(0, std::collections::HashMap::len);
-        log::debug!(
-            "Mock coordinator: get_requests_for_session({session_id}) returned {count} request(s)"
-        );
+        tracing::trace!(session_id, count, "Mock coordinator queried requests");
         result.ok_or_else(|| anyhow::anyhow!("No requests were recorded for session {session_id}"))
     }
 
@@ -470,9 +471,10 @@ impl MockTransportCoordinator {
             .clone();
         drop(state);
 
-        log::debug!(
-            "Mock coordinator: get_replies_for_session({session_id}) returned {} unconsumed reply(ies)",
-            configured.len()
+        tracing::trace!(
+            session_id,
+            unconsumed = configured.len(),
+            "Mock coordinator queried unconsumed replies"
         );
 
         configured

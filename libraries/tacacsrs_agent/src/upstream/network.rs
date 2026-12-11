@@ -8,7 +8,6 @@ use tacacsrs_protocol::exchange::authorization::AuthorizationExchange;
 use tacacsrs_protocol::accounting::reply::AccountingReply;
 use tacacsrs_protocol::authentication::reply::AuthenticationReply;
 use tacacsrs_protocol::authorization::reply::AuthorizationReply;
-use tacacsrs_protocol::exchange::FixedExchange;
 use tacacsrs_networking::{ExchangeDeadline, PreparedEndpoint, TacacsClient};
 use tacacsrs_networking::routed::{EndpointAttempt, NativeAttempt};
 
@@ -247,37 +246,15 @@ impl UpstreamAttempt for TacacsUpstreamAttempt {
         exchange: &AccountingExchange,
         deadline: ExchangeDeadline,
     ) -> Result<AccountingReply, UpstreamRequestError> {
-        log_session_start(
-            "accounting",
-            &self.server_address,
-            &format!("body_length={}", exchange.request_body().wire_length()),
-        );
-
-        let response = self
-            .connection
+        self.connection
             .execute_classified_until(exchange, deadline)
-            .await;
-
-        match &response {
-            Ok(resp) => {
-                log_protocol_reply(
-                    "Accounting",
-                    &self.server_address,
-                    &resp.status,
-                    &resp.server_msg,
-                );
-            }
-            Err(error) => {
-                log_session_failure("Accounting", &self.server_address, error);
-            }
-        }
-
-        response.map_err(|error| {
-            UpstreamRequestError::from_fixed(
-                error,
-                shared_failure_context("accounting", &self.server_address),
-            )
-        })
+            .await
+            .map_err(|error| {
+                UpstreamRequestError::from_fixed(
+                    error,
+                    shared_failure_context("accounting", &self.server_address),
+                )
+            })
     }
 
     async fn authenticate_pap(
@@ -301,66 +278,16 @@ impl UpstreamAttempt for TacacsUpstreamAttempt {
         exchange: &AuthorizationExchange,
         deadline: ExchangeDeadline,
     ) -> Result<AuthorizationReply, UpstreamRequestError> {
-        log_session_start(
-            "authorization",
-            &self.server_address,
-            &format!("body_length={}", exchange.request_body().wire_length()),
-        );
-
-        let response = self
-            .connection
+        self.connection
             .execute_classified_until(exchange, deadline)
-            .await;
-
-        match &response {
-            Ok(resp) => {
-                log_protocol_reply(
-                    "Authorization",
-                    &self.server_address,
-                    &resp.status,
-                    &resp.server_msg,
-                );
-            }
-            Err(error) => {
-                log_session_failure("Authorization", &self.server_address, error);
-            }
-        }
-
-        response.map_err(|error| {
-            UpstreamRequestError::from_fixed(
-                error,
-                shared_failure_context("authorization", &self.server_address),
-            )
-        })
+            .await
+            .map_err(|error| {
+                UpstreamRequestError::from_fixed(
+                    error,
+                    shared_failure_context("authorization", &self.server_address),
+                )
+            })
     }
-}
-
-fn log_session_start(operation: &'static str, server_address: &str, summary: &str) {
-    log::debug!("Starting a TACACS+ session on {server_address} for {operation} ({summary})");
-}
-
-fn log_protocol_reply<Status: std::fmt::Debug>(
-    operation: &'static str,
-    server_address: &str,
-    status: &Status,
-    server_msg: &str,
-) {
-    log::debug!(
-        "{operation} reply from {server_address}: status={status:?}, server_msg={}",
-        if server_msg.is_empty() {
-            "(empty)"
-        } else {
-            server_msg
-        },
-    );
-}
-
-fn log_session_failure(
-    operation: &'static str,
-    server_address: &str,
-    error: &tacacsrs_networking::FixedExchangeError,
-) {
-    log::warn!("{operation} request to {server_address} failed: {error:#}");
 }
 
 fn shared_failure_context(operation: &'static str, server_address: &str) -> String {

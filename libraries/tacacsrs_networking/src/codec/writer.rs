@@ -60,13 +60,12 @@ impl PacketWriter {
 
         if let Some(key) = &self.obfuscation_key {
             if is_packet_deobfuscated {
-                let correlation =
-                    tacacsrs_protocol::header::wire_correlation(packet.header().session_id);
+                let session_id = packet.header().session_id;
                 packet = packet.to_obfuscated(key.expose_secret());
-                log::trace!(
-                    target: "tacacsrs_networking::codec::writer::prepare_packet",
-                    "Obfuscated packet for correlation {correlation}"
-                );
+                if tracing::enabled!(tracing::Level::TRACE) {
+                    let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
+                    tracing::trace!(session_id = %correlation, "Obfuscated TACACS+ packet");
+                }
             }
         }
 

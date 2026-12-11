@@ -44,7 +44,7 @@ The agent does not depend directly on Redis. The `tacacsrs_config::source::Confi
               +------------------+                   +-----------------------+
 ```
 
-`tacacsrs_config::source::CliFileDatastore` handles file-based and CLI-based configuration. CLI-only input returns one snapshot. Watched YANG, certificate, and key files emit change events. `SonicConfigDb` reads `TACPLUS|global`, `TACPLUS_SERVER|*`, `TACPLUS_SERVER_TLS|*`, and `TACPLUS_FORWARDER|global`. It emits change events when a TACPLUS-prefixed key changes, subject to the configured debounce window.
+`tacacsrs_config::source::CliFileDatastore` handles file-based and CLI-based configuration. CLI-only input returns one snapshot. Watched YANG, certificate, and key files emit change events. `SonicConfigDb` reads `TACPLUS|global`, `TACPLUS_SERVER|*`, `TACPLUS_SERVER_TLS|*`, and `TACPLUS_FORWARDER|global`, and opportunistically reads `DEVICE_METADATA|localhost` (`hostname`, `hwsku`, `type`, `deployment_id`, `subtype`) to enrich structured JSON log events with switch inventory metadata. It emits change events when a TACPLUS-prefixed key changes, subject to the configured debounce window.
 
 ### ConfigDB schema mapping
 

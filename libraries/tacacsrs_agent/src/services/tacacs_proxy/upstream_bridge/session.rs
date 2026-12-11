@@ -73,18 +73,16 @@ impl PromptIdleWindow {
     /// Waits for the client's next `CONTINUE` packet while the active request budget is paused.
     async fn recv_continue(
         &self,
-        downstream_session_id: u32,
+        _downstream_session_id: u32,
         turn: &mut ClientTurnReceiver,
     ) -> Option<SessionPacket> {
         match tokio::time::timeout(self.timeout, turn.next()).await {
             Ok(packet) => packet,
             Err(_) => {
                 turn.end();
-                let correlation =
-                    tacacsrs_protocol::header::wire_correlation(downstream_session_id);
-                log::info!(
-                    "Ended TACACS+ proxy session {correlation} after {:?} without client input",
-                    self.timeout
+                tracing::debug!(
+                    timeout_ms = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
+                    "Ended idle TACACS+ proxy authentication session waiting for client input"
                 );
                 None
             }
@@ -256,9 +254,11 @@ pub(super) fn build_local_error_reply(request: &Header, message: &str) -> Option
     match local_error_reply(request, message) {
         Ok(packet) => Some(packet),
         Err(error) => {
-            let correlation = tacacsrs_protocol::header::wire_correlation(request.session_id);
-            log::warn!(
-                "Could not build a local TACACS+ reply for session {correlation}: {error:#}"
+            tracing::warn!(
+                event = "proxy.reply.build_failed",
+                code = tacacsrs_logging::FaultCode::InternalError.as_str(),
+                error = %format_args!("{error:#}"),
+                "Could not build local TACACS+ error reply"
             );
             None
         }
@@ -333,17 +333,14 @@ where
     }
 
     async fn attempt(&mut self, attempt_index: usize) -> Attempt<Self::Value, Self::Error> {
-        log::debug!(
-            "Sending the first proxy {} packet upstream (attempt {})",
-            self.operation.name(),
-            attempt_index + 1,
-        );
         self.state.reset_for_first_packet_retry();
         // Use the framing-validated flags, not a strict typed body decoder:
         // WATCHDOG telemetry must not impose text validation on opaque proxy data.
-        if self.state.is_accounting_watchdog() {
+        let is_watchdog = self.state.is_accounting_watchdog();
+        if is_watchdog {
             self.provider.exclude_operation_health(self.routing);
         }
+        let config_gen = self.provider.generation(self.routing);
         let caller_deadline = self.initial_turn.deadline();
         let server_budget = ExecutionBudget::new(self.request_timeout, None);
         let server_turn = if attempt_index == 0 {
@@ -368,6 +365,20 @@ where
 
         let Some(upstream_session_id) = conversation.session_id() else {
             conversation.report_outcome(AttemptOutcome::OperationFailure);
+            if !is_watchdog {
+                let outcome = if self.can_retry() && attempt_index + 1 < self.max_attempts {
+                    tacacsrs_logging::FailureOutcome::FailoverRescued
+                } else {
+                    tacacsrs_logging::FailureOutcome::TerminalFailure
+                };
+                conversation.record_server_failure(
+                    config_gen,
+                    self.operation,
+                    tacacsrs_logging::FaultCode::ConnClosedMidFlight,
+                    outcome,
+                    &"The TACACS+ server session completed before the proxy session started",
+                );
+            }
             complete_conversation(&mut conversation, caller_deadline, server_deadline).await;
             return Attempt::Failed {
                 error: anyhow::anyhow!(
@@ -395,15 +406,42 @@ where
         {
             Ok(reply) => reply,
             Err(error) => {
-                complete_conversation(&mut conversation, caller_deadline, server_deadline).await;
-                if error.is::<InvalidConversationRequest>() {
-                    return Attempt::Aborted(error);
-                }
+                let is_invalid_req = error.is::<InvalidConversationRequest>();
                 let disposition = if error.is::<PacketNotSent>() {
                     AttemptDisposition::NotSent
                 } else {
                     AttemptDisposition::OutcomeUnknown
                 };
+                if !is_watchdog {
+                    if is_invalid_req {
+                        self.provider.record_local_rejection(
+                            self.operation,
+                            config_gen,
+                            tacacsrs_logging::FaultCode::InvalidClientRequest,
+                            &format_args!("{error:#}"),
+                        );
+                    } else {
+                        let can_failover = disposition == AttemptDisposition::NotSent
+                            && self.can_retry()
+                            && attempt_index + 1 < self.max_attempts;
+                        let outcome = if can_failover {
+                            tacacsrs_logging::FailureOutcome::FailoverRescued
+                        } else {
+                            tacacsrs_logging::FailureOutcome::TerminalFailure
+                        };
+                        conversation.record_server_failure(
+                            config_gen,
+                            self.operation,
+                            tacacsrs_networking::classify_exchange_fault(&error),
+                            outcome,
+                            &format_args!("{error:#}"),
+                        );
+                    }
+                }
+                complete_conversation(&mut conversation, caller_deadline, server_deadline).await;
+                if is_invalid_req {
+                    return Attempt::Aborted(error);
+                }
                 return Attempt::Failed { error, disposition };
             }
         };
@@ -418,6 +456,20 @@ where
                 upstream
                     .conversation
                     .report_outcome(AttemptOutcome::ServerError);
+                if !is_watchdog {
+                    let outcome = if self.can_retry() && attempt_index + 1 < self.max_attempts {
+                        tacacsrs_logging::FailureOutcome::FailoverRescued
+                    } else {
+                        tacacsrs_logging::FailureOutcome::TerminalFailure
+                    };
+                    upstream.conversation.record_server_failure(
+                        config_gen,
+                        self.operation,
+                        tacacsrs_logging::FaultCode::ServerReplyError,
+                        outcome,
+                        &"TACACS+ server returned ERROR status",
+                    );
+                }
                 FirstReplyKind::Error(Some(upstream))
             }
             Ok(ReplyClassification::Terminal(outcome)) => {
@@ -431,6 +483,15 @@ where
                 sent_at: turn_sent_at,
             },
             Err(error) => {
+                if !is_watchdog {
+                    upstream.conversation.record_server_failure(
+                        config_gen,
+                        self.operation,
+                        tacacsrs_logging::FaultCode::ProtocolReplyInvalid,
+                        tacacsrs_logging::FailureOutcome::TerminalFailure,
+                        &format_args!("{error:#}"),
+                    );
+                }
                 upstream.conversation.reject_reply(&reply).await;
                 complete_conversation(&mut upstream.conversation, caller_deadline, server_deadline)
                     .await;
@@ -493,15 +554,22 @@ where
         }
         result => return result,
     };
-    let correlation = tacacsrs_protocol::header::wire_correlation(downstream_session_id);
     if channel.pending.is_none() {
         channel.turn.fail_ingress(false, false);
-        log::info!(
-            "Ended TACACS+ proxy session {correlation} while it waited for the client: {elapsed}"
-        );
+        tracing::debug!("Ended TACACS+ proxy session while waiting for client: {elapsed}");
         return Ok(());
     }
-    log::warn!("TACACS+ proxy session {correlation} did not complete a request: {elapsed}");
+    let operation = channel
+        .pending
+        .as_ref()
+        .and_then(|pending| OperationKind::try_from(pending.header.tacacs_type).ok())
+        .unwrap_or(OperationKind::Authentication);
+    provider.record_local_rejection(
+        operation,
+        0,
+        tacacsrs_logging::FaultCode::RequestDeadlineElapsed,
+        &elapsed,
+    );
     channel.fallback_error(timeout).await
 }
 
@@ -521,12 +589,15 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
     channel.mark_pending(&first_request);
     let operation = OperationKind::try_from(first_request.packet.header().tacacs_type)
         .expect("each TACACS+ packet type maps to an operation");
+    let config_gen = provider.generation(&routing);
     let mut state = match ProxySessionState::start(&first_request.packet) {
         Ok(state) => state,
         Err(error) => {
-            log::warn!(
-                "Rejected an invalid local proxy {} request before upstream routing: {error:#}",
-                operation.name()
+            provider.record_local_rejection(
+                operation,
+                config_gen,
+                tacacsrs_logging::FaultCode::InvalidClientRequest,
+                &format_args!("{error:#}"),
             );
             drop(reservation);
             let _delivered = channel
@@ -539,9 +610,11 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
     let admission_permit = match provider.admit(&routing, reservation, deadline).await {
         Ok(permit) => permit,
         Err(error) => {
-            log::warn!(
-                "Rejected a local proxy {} request before upstream routing: {error}",
-                operation.name()
+            provider.record_local_rejection(
+                operation,
+                config_gen,
+                crate::upstream::telemetry::classify_admission_fault(&error),
+                &error,
             );
             if deadline.check().is_err() {
                 return Err(session_expired(DeadlineElapsed));
@@ -571,23 +644,18 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                 FailoverOutcome::Accepted(value) | FailoverOutcome::Rejected(value) => Ok(value),
                 FailoverOutcome::Failed(error) | FailoverOutcome::Aborted(error) => Err(error),
                 FailoverOutcome::NoAttempt => {
+                    provider.record_local_rejection(
+                        operation,
+                        config_gen,
+                        tacacsrs_logging::FaultCode::NoEligibleServer,
+                        &"No TACACS+ server was eligible",
+                    );
                     Err(anyhow::anyhow!("No TACACS+ server was eligible"))
                 }
             };
             let FirstReply { packet, kind } = match outcome {
                 Ok(value) => value,
-                Err(error) => {
-                    if error.is::<InvalidConversationRequest>() {
-                        log::warn!(
-                            "Rejected a local proxy {} request: {error:#}",
-                            operation.name()
-                        );
-                    } else {
-                        log::warn!(
-                            "No TACACS+ server completed the proxy {} request: {error:#}",
-                            operation.name()
-                        );
-                    }
+                Err(_error) => {
                     return (PreparedReply::LocalError(GENERIC_UPSTREAM_ERROR), None);
                 }
             };
@@ -683,12 +751,16 @@ where
         let deadline = turn.deadline();
         conversation.set_deadlines(deadline, server_turn.deadline());
 
+        let config_gen = provider.generation(routing);
         channel.mark_pending(&request);
         let continuation = match state.on_continue(&request.packet) {
             Ok(continuation) => continuation,
             Err(error) => {
-                log::warn!(
-                    "Rejected an invalid continuing proxy request before upstream transmission: {error:#}"
+                provider.record_local_rejection(
+                    OperationKind::Authentication,
+                    config_gen,
+                    tacacsrs_logging::FaultCode::InvalidClientRequest,
+                    &format_args!("{error:#}"),
                 );
                 let _delivered = channel
                     .deliver(PreparedReply::LocalError(GENERIC_VALIDATION_ERROR), deadline)
@@ -707,8 +779,11 @@ where
         {
             Ok(permit) => permit,
             Err(error) => {
-                log::warn!(
-                    "Rejected a continuing proxy request before upstream transmission: {error}"
+                provider.record_local_rejection(
+                    OperationKind::Authentication,
+                    config_gen,
+                    crate::upstream::telemetry::classify_admission_fault(&error),
+                    &error,
                 );
                 if deadline.check().is_err() {
                     budget.exhaust();
@@ -731,9 +806,15 @@ where
                 if continuation.is_abort {
                     channel.pending = None;
                     if let Err(error) = conversation.send_abort(upstream_packet).await {
-                        log::warn!(
-                            "Failed to forward TACACS+ authentication CONTINUE abort upstream: {:#}",
-                            error.context("Failed to send TACACS+ abort packet")
+                        conversation.record_server_failure(
+                            config_gen,
+                            OperationKind::Authentication,
+                            tacacsrs_networking::classify_exchange_fault(&error),
+                            tacacsrs_logging::FailureOutcome::TerminalFailure,
+                            &format_args!(
+                                "{:#}",
+                                error.context("Failed to send TACACS+ abort packet")
+                            ),
                         );
                     }
                     return None;
@@ -747,7 +828,13 @@ where
                 {
                     Ok(reply) => reply,
                     Err(error) => {
-                        log::warn!("A continuing TACACS+ proxy round trip failed: {error:#}");
+                        conversation.record_server_failure(
+                            config_gen,
+                            OperationKind::Authentication,
+                            tacacsrs_networking::classify_exchange_fault(&error),
+                            tacacsrs_logging::FailureOutcome::TerminalFailure,
+                            &format_args!("{error:#}"),
+                        );
                         return Some(PreparedReply::LocalError(GENERIC_UPSTREAM_ERROR));
                     }
                 };
@@ -758,6 +845,13 @@ where
                             ReplyClassification::Terminal(OperationOutcome::ProtocolError) => {
                                 if !idle_window.upstream_may_have_expired() {
                                     conversation.report_outcome(AttemptOutcome::ServerError);
+                                    conversation.record_server_failure(
+                                        config_gen,
+                                        OperationKind::Authentication,
+                                        tacacsrs_logging::FaultCode::ServerReplyError,
+                                        tacacsrs_logging::FailureOutcome::TerminalFailure,
+                                        &"Continuing TACACS+ authentication returned ERROR status",
+                                    );
                                 }
                             }
                             ReplyClassification::Terminal(_) => {
@@ -770,8 +864,14 @@ where
                         outcome
                     }
                     Err(error) => {
+                        conversation.record_server_failure(
+                            config_gen,
+                            OperationKind::Authentication,
+                            tacacsrs_logging::FaultCode::ProtocolReplyInvalid,
+                            tacacsrs_logging::FailureOutcome::TerminalFailure,
+                            &format_args!("{error:#}"),
+                        );
                         conversation.reject_reply(&reply_packet).await;
-                        log::warn!("A continuing TACACS+ proxy reply was invalid: {error:#}");
                         return Some(PreparedReply::LocalError(GENERIC_UPSTREAM_ERROR));
                     }
                 };

@@ -117,7 +117,11 @@ impl LocalServicesState {
     pub(crate) fn publish(&self, next: Arc<ActiveLocalServices>) {
         self.publisher.publish_with(next, |next| {
             self.proxy_loop_guard.configure(next.proxy_guard_target());
-            log::info!("The runtime applies new local services");
+            tracing::info!(
+                event = "config.local_services.applied",
+                code = "LOCAL_SERVICES_APPLIED",
+                "Applied updated local listener configuration"
+            );
         });
     }
 }

@@ -273,7 +273,11 @@ where
             .publish_policy(revision, RuntimePolicy::clone(&accepted))?;
         if matches!(update, crate::runtime::PolicyUpdate::Applied(_)) {
             self.runtime_policy.publish_with(accepted, |_| {
-                log::info!("The runtime applies a new runtime policy");
+                tracing::info!(
+                    event = "config.policy.applied",
+                    code = "RUNTIME_POLICY_APPLIED",
+                    "Applied updated runtime policy"
+                );
             });
         }
         Ok(update)
@@ -293,8 +297,11 @@ where
         if let Some(source) = &sections.runtime_policy {
             match self.publish_policy_locked(source.revision, Arc::clone(&source.policy)) {
                 Ok(crate::runtime::PolicyUpdate::Applied(_)) => {}
-                Ok(update) => log::debug!("The source runtime policy was not applied: {update:?}"),
-                Err(error) => log::debug!("The source runtime policy was not applied: {error:#}"),
+                Ok(update) => tracing::debug!(?update, "Source runtime policy was not applied"),
+                Err(error) => tracing::debug!(
+                    error = %format_args!("{error:#}"),
+                    "Source runtime policy was not applied"
+                ),
             }
         }
         if let Some(settings) = &sections.revocation {
@@ -469,7 +476,11 @@ where
     ) -> anyhow::Result<()> {
         self.manager.ensure_open()?;
         let mut run = ServiceRunGuard(Some(&self.manager));
-        log::info!("Warming TACACS+ server connections");
+        tracing::info!(
+            event = "agent.service.starting",
+            code = "AGENT_STARTING",
+            "Starting TACACS+ client service"
+        );
         self.manager.warm_connections();
         let result = self.serve_enabled_services(shutdown, listeners).await;
         run.0 = None;
@@ -479,7 +490,11 @@ where
             shutdown.fail();
         }
 
-        log::info!("TACACS+ client service has shut down");
+        tracing::info!(
+            event = "agent.service.stopped",
+            code = "AGENT_STOPPED",
+            "TACACS+ client service has shut down"
+        );
         result
     }
 
@@ -526,7 +541,11 @@ where
                 () = &mut stop => break,
                 Some(result) = tasks.join_next() => match result {
                     Ok((name, Ok(()))) => {
-                        log::info!("The {name} listener completed before shutdown");
+                        tracing::info!(
+                            event = "listener.service.completed",
+                            listener = name,
+                            "Listener completed before shutdown"
+                        );
                     }
                     Ok((name, Err(error))) => {
                         failure = Some(error.context(format!("The {name} listener failed")));

@@ -20,7 +20,6 @@ impl RoutedOperation for AuthorizationRoute {
     type Response = AuthorizationOperationResponse;
 
     const NAME: &'static str = "authorization";
-    const DISPLAY_NAME: &'static str = "Authorization";
     const OPERATION: OperationKind = OperationKind::Authorization;
     async fn send<Attempt: UpstreamAttempt + ?Sized>(
         attempt: &Attempt,

@@ -20,7 +20,6 @@ impl RoutedOperation for PapAuthenticationRoute {
     type Response = PapAuthenticationOperationResponse;
 
     const NAME: &'static str = "PAP authentication";
-    const DISPLAY_NAME: &'static str = "PAP authentication";
     const OPERATION: OperationKind = OperationKind::Authentication;
     async fn send<Attempt: UpstreamAttempt + ?Sized>(
         attempt: &Attempt,

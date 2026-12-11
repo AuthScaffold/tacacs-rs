@@ -37,7 +37,12 @@ pub(super) async fn apply(
         Err(error) => match discovery_scope {
             Some(scope) => return Err(unavailable(scope, error)),
             None => {
-                log::warn!("Local route inspection unavailable. Retaining the source binding without route fallback: {error}");
+                tracing::warn!(
+                    event = "upstream.binding.route_inspection_unavailable",
+                    destination = %destination,
+                    error = %error,
+                    "Local route inspection unavailable; retaining source binding without route fallback"
+                );
                 let source = match binding.source {
                     Some(SourceBinding::Ip(ip)) => Some(SocketAddr::new(ip, 0)),
                     _ => None,
@@ -242,7 +247,12 @@ async fn discover(
         Err(error) if context.device.is_none() => {
             // The source binding remains enforceable without a route query.
             // An inconclusive query never permits route-based fallback.
-            log::warn!("Local route inspection failed. Retaining the source binding without route fallback: {error}");
+            tracing::warn!(
+                event = "upstream.binding.route_inspection_unavailable",
+                destination = %destination,
+                error = %error,
+                "Local route inspection failed; retaining source binding without route fallback"
+            );
             Ok(())
         }
         Err(error) => Err(error),

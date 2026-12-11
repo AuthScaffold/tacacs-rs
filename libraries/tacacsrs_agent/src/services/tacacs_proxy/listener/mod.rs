@@ -57,12 +57,23 @@ where
         tokio::select! {
             biased;
             () = &mut shutdown => {
-                log::info!("Received a shutdown signal; stopping the TACACS+ proxy listener on {endpoint_label}");
+                tracing::info!(
+                    event = "listener.tacacs_proxy.draining",
+                    code = "PROXY_LISTENER_DRAINING",
+                    endpoint = %endpoint_label,
+                    "Shutdown requested; stopping TACACS+ proxy listener"
+                );
                 break;
             }
             result = connections.join_next(), if !connections.is_empty() => {
                 if let Some(Err(error)) = result {
-                    log::warn!("A TACACS+ proxy connection task stopped: {error}");
+                    tracing::warn!(
+                        event = "listener.tacacs_proxy.task_failed",
+                        code = tacacsrs_logging::FaultCode::InternalError.as_str(),
+                        endpoint = %endpoint_label,
+                        error = %error,
+                        "TACACS+ proxy connection task terminated unexpectedly"
+                    );
                 }
             }
             accepted = listener.accept_proxy_stream(), if connections.len() < options.max_connections => {
@@ -72,7 +83,11 @@ where
                     let result = tokio::time::timeout(options.connection_lifetime,
                         service.handle_connection(stream, peer_label.clone())).await;
                     if let Err(error) = result.map_err(anyhow::Error::from).and_then(std::convert::identity) {
-                        log::warn!("TACACS+ proxy connection {peer_label} stopped with an error: {error:#}");
+                        tracing::debug!(
+                            downstream.peer = %peer_label,
+                            error = %format_args!("{error:#}"),
+                            "TACACS+ proxy connection ended"
+                        );
                     }
                 });
             }
@@ -99,16 +114,21 @@ async fn drain_connections(mut connections: JoinSet<()>, grace: Duration, endpoi
     loop {
         tokio::select! {
             () = &mut deadline => {
-                log::warn!(
-                    "The shutdown time limit expired; cancelling {} active TACACS+ proxy connection(s) on {endpoint_label}",
-                    connections.len()
+                tracing::warn!(
+                    event = "listener.tacacs_proxy.drain_timeout",
+                    endpoint = %endpoint_label,
+                    cancelled_connections = connections.len(),
+                    "Proxy shutdown grace expired; cancelling remaining connections"
                 );
                 connections.shutdown().await;
                 return;
             }
             result = connections.join_next() => {
                 if result.is_none() {
-                    log::debug!("All active TACACS+ proxy connections stopped on {endpoint_label}");
+                    tracing::debug!(
+                        endpoint = %endpoint_label,
+                        "All active TACACS+ proxy connections drained"
+                    );
                     return;
                 }
             }

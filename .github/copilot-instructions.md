@@ -89,40 +89,42 @@ Current workspace members are listed in `Cargo.toml`. In the sketch below,
 arrows point from a crate to the workspace crates it depends on:
 
 ```text
+tacacsrs-logging -> (no workspace crates)
 tacacsrs-lifecycle -> (no workspace crates)
 tacacsrs-composition -> tacacsrs-lifecycle
 tacacsrs-protocol -> tacacsrs-secrets
-tacacsrs-networking -> tacacsrs-protocol, tacacsrs-secrets
+tacacsrs-networking -> tacacsrs-logging, tacacsrs-protocol, tacacsrs-secrets
 tacacsrs-credential-resolution -> tacacsrs-secrets
-tacacsrs-config -> tacacsrs-networking, tacacsrs-protocol,
+tacacsrs-config -> tacacsrs-logging, tacacsrs-networking, tacacsrs-protocol,
                    tacacsrs-credential-resolution, tacacsrs-secrets
 tacacsrs-provider -> tacacsrs-config, tacacsrs-credential-resolution
 tacacsrs-sonic -> tacacsrs-composition, tacacsrs-config,
-                  tacacsrs-credential-resolution, tacacsrs-provider
+                  tacacsrs-credential-resolution, tacacsrs-logging, tacacsrs-provider
 tacacsrs-kubesonic -> tacacsrs-composition, tacacsrs-config,
                       tacacsrs-credential-resolution, tacacsrs-lifecycle,
-                      tacacsrs-provider, tacacsrs-secrets
-tacacsrs-revocation -> tacacsrs-networking
-tacacsrs-ipc -> tacacsrs-protocol, tacacsrs-secrets, tacacsrs-unix-socket
+                      tacacsrs-logging, tacacsrs-provider, tacacsrs-secrets
+tacacsrs-revocation -> tacacsrs-logging, tacacsrs-networking
+tacacsrs-ipc -> tacacsrs-logging, tacacsrs-protocol, tacacsrs-secrets, tacacsrs-unix-socket
 tacacsrs-agent -> tacacsrs-config, tacacsrs-protocol, tacacsrs-networking,
                   tacacsrs-credential-resolution, tacacsrs-composition,
-                  tacacsrs-ipc, tacacsrs-lifecycle, tacacsrs-provider,
-                  tacacsrs-secrets, tacacsrs-unix-socket
-tacacsrs-agent-ipc-emulator -> tacacsrs-ipc
+                  tacacsrs-ipc, tacacsrs-lifecycle, tacacsrs-logging,
+                  tacacsrs-provider, tacacsrs-secrets, tacacsrs-unix-socket
+tacacsrs-agent-ipc-emulator -> tacacsrs-ipc, tacacsrs-protocol
 tacacsrs-bash-plugin -> tacacsrs-ipc
 
-tacon -> tacacsrs-ipc (Linux only), tacacsrs-config, tacacsrs-protocol, tacacsrs-networking,
-         tacacsrs-revocation
+tacon -> tacacsrs-ipc (Linux only), tacacsrs-config, tacacsrs-logging,
+         tacacsrs-protocol, tacacsrs-networking, tacacsrs-revocation
 tacacsrs-agentd -> tacacsrs-agent, tacacsrs-composition, tacacsrs-config,
-                   tacacsrs-lifecycle, tacacsrs-networking, tacacsrs-secrets,
-                   tacacsrs-sonic, tacacsrs-kubesonic, tacacsrs-revocation
+                   tacacsrs-lifecycle, tacacsrs-logging, tacacsrs-networking,
+                   tacacsrs-secrets, tacacsrs-sonic, tacacsrs-kubesonic, tacacsrs-revocation
 tacacsrs-agent-health -> tacacsrs-ipc
-tacacsrs-agent-ipc-emulatord -> tacacsrs-ipc, tacacsrs-agent-ipc-emulator
-session-wrapper -> tacacsrs-ipc
+tacacsrs-agent-ipc-emulatord -> tacacsrs-ipc, tacacsrs-agent-ipc-emulator, tacacsrs-logging
+session-wrapper -> tacacsrs-ipc, tacacsrs-logging
 ```
 
 ### Libraries
 
+- `tacacsrs-logging` owns the `v: 1` compact JSON `tracing` subscriber, non-blocking `stderr` writer, `DEVICE_METADATA|localhost` enrichment slot, `FaultCode` taxonomy, and lock-free `FailureRollupTable`. It has no workspace dependencies.
 - `tacacsrs-protocol` owns wire bodies, logical operations, failure facts, exchange
   descriptions, and unchanged-command interpretation. Body codecs live in `body`.
   TACACS+ MD5 XOR obfuscation is not encryption.
@@ -393,13 +395,10 @@ supports the preferred shape.
 
 ## Logging and Observability
 
-- Unless a crate already uses a more structured logging API, follow the
-  existing `log`/`env_logger` style.
-- Prefer stable, searchable log messages with enough context to diagnose server,
-  session, configuration, and failover behavior.
-- Unless the context is needed, avoid expensive string formatting or cloning in
-  hot paths.
-- Redact before logging, not after.
+- Emit structured events with `tracing` and `tacacsrs-logging` (`event = "..."`, `code = ...`, and `JsonField(&...)` for typed objects such as `server`, `conn`, `tls`, `cert`, and `crl`). Do not add `log` or `env_logger` dependencies.
+- Keep `client -> routing -> upstream` and multiplexed packet I/O hot paths free of per-request `tracing::Span`s, heap allocations, and `user`/`port`/`rem_addr` payload fields. Record hot-path failures through lock-free `FailureRollupTable` slots and `#[cold]` first-edge warnings.
+- Log cold operational state transitions (connections, single-connect negotiation, TLS/CRL decisions, circuit/preference transitions, datastore/config publications and rejections) with complete server and connection identity.
+- Redact before logging, and never log shared secrets, passwords, PSK keys, or command arguments.
 
 ## Dependency Hygiene
 

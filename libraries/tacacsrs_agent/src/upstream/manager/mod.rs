@@ -67,6 +67,7 @@ pub(crate) struct UpstreamManager<
     /// Serializes generation publication and server-availability observations.
     publication: PublicationController,
     pub(crate) ingress: Arc<crate::upstream::ingress::IngressStatistics>,
+    pub(crate) ingress_rejections: tacacsrs_logging::FailureRollupTable<6>,
 }
 
 #[cfg(test)]
@@ -178,7 +179,44 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             connect_options,
             publication: PublicationController::new(health),
             ingress: crate::upstream::ingress::IngressStatistics::new(),
+            ingress_rejections: tacacsrs_logging::FailureRollupTable::new(),
         })
+    }
+
+    #[inline]
+    pub(crate) fn record_local_rejection(
+        &self,
+        service: crate::config::PolicyService,
+        config_gen: u64,
+        operation: OperationKind,
+        fault: tacacsrs_logging::FaultCode,
+        detail: &dyn std::fmt::Display,
+    ) {
+        let slot = crate::upstream::telemetry::ingress_slot_index(service, operation);
+        if self
+            .ingress_rejections
+            .record(slot, fault, tacacsrs_logging::FailureOutcome::TerminalFailure)
+            .should_emit()
+        {
+            crate::upstream::telemetry::emit_ingress_rejection(
+                service, config_gen, operation, fault, detail,
+            );
+        }
+    }
+
+    pub(crate) fn flush_failure_rollups(&self, window_secs: u64) {
+        let runtime = self.current_runtime();
+        let config_gen = runtime.generation;
+        for server in &runtime.server_set.servers {
+            server.flush_failure_summaries(config_gen, window_secs);
+        }
+        self.ingress_rejections.drain_suppressed(|bucket| {
+            crate::upstream::telemetry::emit_ingress_rejection_summary(
+                config_gen,
+                window_secs,
+                bucket,
+            );
+        });
     }
 
     fn current_runtime(&self) -> Arc<RuntimeRoutingSnapshot<Connector>> {
@@ -394,7 +432,11 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             .await;
         match result {
             Err(error) if tacacsrs_networking::ConnectionFailure::is_delivered(&error) => {
-                log::warn!("An upstream connection ended with an error before shutdown: {error:#}");
+                tracing::warn!(
+                    event = "upstream.shutdown.connection_error",
+                    error = %format_args!("{error:#}"),
+                    "Upstream connection ended with an error before shutdown"
+                );
                 Ok(())
             }
             result => result,
@@ -410,13 +452,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         service: crate::config::PolicyService,
         operation: OperationKind,
     ) -> RoutingLease<Connector> {
-        let lease = RoutingLease::new(self.current_runtime(), service, operation);
-        log::debug!(
-            "Captured {} request routing generation {}",
-            operation.name(),
-            lease.generation()
-        );
-        lease
+        RoutingLease::new(self.current_runtime(), service, operation)
     }
 
     pub(crate) fn proxy_transport_settings(&self) -> ProxyTransportSettings {
@@ -472,12 +508,18 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
     pub(crate) fn warm_connections(&self) {
         let server_set = self.current_server_set();
         if server_set.server_count() == 0 {
-            log::warn!("No TACACS+ server is configured; waiting for configuration");
+            tracing::warn!(
+                event = "config.servers.empty",
+                code = tacacsrs_logging::FaultCode::NoEligibleServer.as_str(),
+                "No TACACS+ server is configured; waiting for configuration"
+            );
             return;
         }
-        log::info!(
-            "Configured {} TACACS+ server(s); server connections will open on first use",
-            server_set.server_count()
+        tracing::info!(
+            event = "config.servers.ready",
+            code = "SERVERS_CONFIGURED",
+            server_count = server_set.server_count(),
+            "Configured TACACS+ servers; connections open on first use"
         );
     }
 

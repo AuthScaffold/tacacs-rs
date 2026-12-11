@@ -39,7 +39,12 @@ impl ConfigSupervisor {
                     let admission = crate::runtime::candidate_preparation::CandidateAdmission::new(self.service.candidate_limits())?;
                     if let Some(attempt) = self.materialization_coordinator.refresh_credentials().await {
                         if self.materialize_and_publish(&self.materialization_coordinator, attempt.with_admission(admission)).await.is_err() {
-                            log::warn!("Scheduled credential refresh failed; existing validity limits remain in force");
+                            tracing::warn!(
+                                event = "credentials.refresh.failed",
+                                code = tacacsrs_logging::FaultCode::CredentialResolutionFailed.as_str(),
+                                datastore.name = self.datastore.label(),
+                                "Scheduled credential refresh failed; existing validity limits remain in force"
+                            );
                         }
                     }
                     due = None;

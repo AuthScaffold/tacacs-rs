@@ -34,6 +34,8 @@ pub(crate) struct RevocationCheck {
     pub(crate) network: RevocationNetwork,
     pub(crate) deadline: Option<tokio::time::Instant>,
     pub(crate) counters: crate::ServerCounters,
+    pub(crate) endpoint_identity: Arc<tacacsrs_logging::EndpointLogIdentity>,
+    pub(crate) peer_addr: Option<std::net::SocketAddr>,
 }
 
 /// Per-SSL hook state, stored in SSL ex_data.
@@ -41,6 +43,8 @@ pub(super) struct HandshakeRevocation {
     verifier: Arc<dyn RevocationVerifier>,
     counters: crate::ServerCounters,
     peer_identity: String,
+    endpoint_identity: Arc<tacacsrs_logging::EndpointLogIdentity>,
+    peer_addr: Option<std::net::SocketAddr>,
     state: Mutex<HookState>,
 }
 
@@ -77,6 +81,8 @@ impl HandshakeRevocation {
             verifier: Arc::clone(&check.verifier),
             counters: check.counters.clone(),
             peer_identity: peer_identity.to_owned(),
+            endpoint_identity: Arc::clone(&check.endpoint_identity),
+            peer_addr: check.peer_addr,
             state: Mutex::new(HookState::default()),
         });
         ssl.set_ex_data(index()?, Arc::clone(&hook));
@@ -111,13 +117,19 @@ impl HandshakeRevocation {
         self.state().rejection.clone()
     }
 
-    fn reject(&self, rejection: RevocationRejection) -> Verdict {
-        log::warn!(
-            target: "tacacsrs_networking::revocation",
-            "Rejected TLS server {} during revocation check: {}",
-            self.peer_identity,
-            rejection.reason()
-        );
+    fn reject(&self, rejection: RevocationRejection, log_hook_failure: bool) -> Verdict {
+        if log_hook_failure {
+            let server = self.endpoint_identity.server_fields(self.peer_addr);
+            tracing::warn!(
+                target: "tacacsrs_networking::revocation",
+                event = "revocation.decision.rejected",
+                code = tacacsrs_logging::FaultCode::CrlEvidenceUnavailable.as_str(),
+                server = %tacacsrs_logging::JsonField(&server),
+                peer_identity = %self.peer_identity,
+                reason = %rejection.reason(),
+                "Rejected TLS server during revocation check"
+            );
+        }
         let code = if rejection.is_revoked() {
             // SAFETY: `X509_V_ERR_CERT_REVOKED` is a defined OpenSSL verify result.
             #[allow(unsafe_code)]
@@ -134,17 +146,22 @@ impl HandshakeRevocation {
     fn decide(&self, ssl: &SslRef, path: Option<Vec<X509>>) -> Verdict {
         let Some(certificates) = path else {
             self.counters.revocation_event(RevocationEvent::PinnedSkip);
-            log::debug!(
+            let server = self.endpoint_identity.server_fields(self.peer_addr);
+            tracing::debug!(
                 target: "tacacsrs_networking::revocation",
-                "Skipped revocation check for pinned TLS server {}",
-                self.peer_identity
+                event = "revocation.decision.pinned_skip",
+                server = %tacacsrs_logging::JsonField(&server),
+                peer_identity = %self.peer_identity,
+                "Skipped revocation check for pinned TLS server"
             );
             return Verdict::Continue;
         };
         let path = match VerifiedPath::new(certificates, &self.peer_identity) {
-            Ok(path) => path,
+            Ok(path) => {
+                path.with_server_context(Arc::clone(&self.endpoint_identity), self.peer_addr)
+            }
             Err(error) => {
-                return self.reject(RevocationRejection::unverified(error.to_string()));
+                return self.reject(RevocationRejection::unverified(error.to_string()), true);
             }
         };
         match self.verifier.decide(&path) {
@@ -152,17 +169,19 @@ impl HandshakeRevocation {
             RevocationDecision::Accept(reason) => {
                 self.counters
                     .revocation_event(RevocationEvent::UnverifiedAccept);
-                log::warn!(
+                tracing::debug!(
                     target: "tacacsrs_networking::revocation",
-                    "Accepted TLS server {} without fresh revocation evidence: {reason}",
-                    self.peer_identity
+                    peer_identity = %self.peer_identity,
+                    reason = %reason,
+                    "Handshake revocation hook accepted server without fresh CRL evidence"
                 );
                 Verdict::Continue
             }
-            RevocationDecision::Reject(rejection) => self.reject(rejection),
-            RevocationDecision::NeedEvidence if self.state().resumed => {
-                self.reject(RevocationRejection::unverified("revocation evidence is unavailable"))
-            }
+            RevocationDecision::Reject(rejection) => self.reject(rejection, false),
+            RevocationDecision::NeedEvidence if self.state().resumed => self.reject(
+                RevocationRejection::unverified("revocation evidence is unavailable"),
+                true,
+            ),
             RevocationDecision::NeedEvidence => {
                 self.state().pending = Some(path);
                 // SAFETY: `ssl` is the live SSL object whose verify callback is
@@ -181,9 +200,12 @@ impl HandshakeRevocation {
                     Verdict::Continue
                 } else {
                     self.state().pending = None;
-                    self.reject(RevocationRejection::unverified(
-                        "OpenSSL could not pause the handshake for revocation evidence",
-                    ))
+                    self.reject(
+                        RevocationRejection::unverified(
+                            "OpenSSL could not pause the handshake for revocation evidence",
+                        ),
+                        true,
+                    )
                 }
             }
         }

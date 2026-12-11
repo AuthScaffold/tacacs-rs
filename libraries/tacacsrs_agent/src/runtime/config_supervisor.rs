@@ -332,9 +332,11 @@ impl ConfigSupervisor {
                     self.observation.lock().await.take();
                     self.service.ensure_open()?;
                     if self.initial_rejection_is_final() {
-                        log::error!(
-                            "Datastore '{}' initial configuration is invalid. The datastore has no change notifications, so the daemon stops its retries.",
-                            self.datastore.label(),
+                        tracing::error!(
+                            event = "config.source.invalid_final",
+                            code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
+                            datastore.name = self.datastore.label(),
+                            "Static datastore configuration is invalid; stopping retries"
                         );
                         self.health
                             .set_degraded(DegradationReason::SourceConfigurationInvalid, true);
@@ -342,9 +344,12 @@ impl ConfigSupervisor {
                         return Ok(());
                     }
                     attempt = attempt.saturating_add(1);
-                    log::warn!(
-                        "Datastore '{}' initial configuration is unavailable. The daemon retries.",
-                        self.datastore.label(),
+                    tracing::warn!(
+                        event = "config.datastore.retry",
+                        code = tacacsrs_logging::FaultCode::DatastoreUnavailable.as_str(),
+                        datastore.name = self.datastore.label(),
+                        attempt,
+                        "Initial datastore configuration unavailable; scheduling retry"
                     );
                     if !self.wait_for_retry(attempt, cancellation).await {
                         return Ok(());

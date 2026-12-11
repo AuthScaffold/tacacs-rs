@@ -123,8 +123,10 @@ impl MockTransport {
                         // A TACACS+ server reply has seq_no = request_seq + 1.
                         let reply_seq = request_seq.saturating_add(1);
 
-                        log::info!(
-                            "Mock write processor: captured request for session {session_id}, seq_no {request_seq}"
+                        tracing::trace!(
+                            session_id,
+                            request_seq,
+                            "Mock write processor captured request"
                         );
 
                         // Lock the shared state to record the request and find the
@@ -148,32 +150,41 @@ impl MockTransport {
 
                         if let Some(reply_config) = reply {
                             if let Some(delay) = reply_config.delay {
-                                log::info!(
-                                    "Mock write processor: scheduling delayed reply ({delay:?}) for session {session_id}, seq_no {reply_seq}"
+                                tracing::trace!(
+                                    session_id,
+                                    reply_seq,
+                                    ?delay,
+                                    "Mock write processor scheduling delayed reply"
                                 );
                                 let tx = read_tx.clone();
                                 tokio::spawn(async move {
                                     tokio::time::sleep(delay).await;
-                                    log::info!(
-                                        "Mock write processor: sending delayed reply for session {session_id}, seq_no {reply_seq}"
+                                    tracing::trace!(
+                                        session_id,
+                                        reply_seq,
+                                        "Mock write processor sending delayed reply"
                                     );
                                     let _ = tx.send(reply_config.bytes);
                                 });
                             } else {
-                                log::info!(
-                                    "Mock write processor: sending reply for session {session_id}, seq_no {reply_seq}"
+                                tracing::trace!(
+                                    session_id,
+                                    reply_seq,
+                                    "Mock write processor sending reply"
                                 );
                                 let _ = read_tx.send(reply_config.bytes);
                             }
                         } else {
-                            log::debug!(
-                                "Mock write processor: no reply is configured for session {session_id}, seq_no {reply_seq}"
+                            tracing::trace!(
+                                session_id,
+                                reply_seq,
+                                "Mock write processor has no reply configured"
                             );
                         }
                     }
                     // The channel reached EOF because MockWriteHalf was dropped.
                     Ok(None) => {
-                        log::info!("Mock write processor: channel reached EOF. Stopping");
+                        tracing::trace!("Mock write processor channel reached EOF");
                         break;
                     }
                     // All other errors indicate a test failure.
@@ -195,7 +206,7 @@ impl Transport for MockTransport {
     ///
     /// This consumes `self`, so it can run only once.
     fn split(self) -> (Self::ReadHalf, Self::WriteHalf) {
-        log::info!("Mock transport: splitting into read and write halves");
+        tracing::trace!("Mock transport splitting into read and write halves");
 
         // Create the channel from MockWriteHalf to the write processor.
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();

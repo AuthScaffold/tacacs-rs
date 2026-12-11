@@ -658,7 +658,6 @@ async fn preparation_cannot_renew_the_captured_deadline() {
         type Exchange = AccountingExchange;
         type Response = AccountingReply;
         const NAME: &'static str = "slow preparation";
-        const DISPLAY_NAME: &'static str = "Slow preparation";
         const OPERATION: OperationKind = OperationKind::Accounting;
         async fn send<Attempt: UpstreamAttempt + ?Sized>(
             attempt: &Attempt,

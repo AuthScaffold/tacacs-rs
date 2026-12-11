@@ -217,4 +217,89 @@ mod tests {
         );
         assert!(error.message.contains("waiting for initial configuration"));
     }
+
+    #[tokio::test]
+    async fn burst_failures_emit_single_first_edge_warning_and_flush_exact_rollup_without_user_or_secrets(
+    ) {
+        let capture = tacacsrs_logging::MemoryJsonCapture::new();
+        let subscriber = tacacsrs_logging::build_subscriber(
+            "tacacsrs-agentd",
+            Some("sonic"),
+            "info",
+            tacacsrs_logging::DeviceMetadataSlot::default(),
+            capture.clone(),
+        )
+        .unwrap();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let connection = Arc::new(FakeConnection {
+            address: "accounting-error:49".to_owned(),
+            usable: AtomicBool::new(true),
+            fail_next_request: AtomicBool::new(false),
+        });
+        let connector = Arc::new(FakeConnector::new(HashMap::from([(
+            "accounting-error:49".to_owned(),
+            Arc::clone(&connection),
+        )])));
+
+        let mut server = test_server("accounting-error:49");
+        server.shared_secret =
+            Some(tacacsrs_secrets::SecretString::new("super-secret-shared-key".to_owned()));
+        let state = Arc::new(UpstreamManager::new(
+            vec![server],
+            Arc::clone(&connector) as Arc<UpstreamConnector>,
+            Duration::from_secs(60),
+            RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+        ));
+        let bridge = UpstreamBridge::new(Arc::clone(&state));
+
+        for _ in 0..50 {
+            let req = tacacsrs_protocol::operations::AccountingOperation {
+                user: "alice-sensitive-user".to_owned(),
+                port: "ttyS0".to_owned(),
+                remote_address: "198.51.100.77".to_owned(),
+                command: "configure".to_owned(),
+                command_arguments: vec!["--password=cli-secret-arg".to_owned()],
+            };
+            let resp = bridge.execute_accounting_request(req).await.unwrap();
+            assert_eq!(resp.status, tacacsrs_protocol::operations::AccountingResponseStatus::Error);
+        }
+
+        // During the 50-request server ERROR storm, only 1 first-edge upstream.request.failed warning is emitted.
+        let before_flush = capture.records();
+        let edge_warnings: Vec<_> = before_flush
+            .iter()
+            .filter(|r| r["event"] == "upstream.request.failed")
+            .collect();
+        assert_eq!(edge_warnings.len(), 1);
+        assert_eq!(edge_warnings[0]["code"], "SERVER_REPLY_ERROR");
+        assert_eq!(edge_warnings[0]["server"]["name"], "accounting-error:49");
+        assert_eq!(edge_warnings[0]["operation"], "accounting");
+        assert_eq!(edge_warnings[0]["surface"], "client_api");
+
+        // Flush the 10-second rollup window and verify exact counts.
+        state.flush_failure_rollups(10);
+        let after_flush = capture.records();
+        let summaries: Vec<_> = after_flush
+            .iter()
+            .filter(|r| r["event"] == "upstream.failure.summary")
+            .collect();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0]["code"], "SERVER_REPLY_ERROR");
+        assert_eq!(summaries[0]["server"]["name"], "accounting-error:49");
+        assert_eq!(summaries[0]["operation"], "accounting");
+        assert_eq!(summaries[0]["window_secs"], 10);
+        assert_eq!(summaries[0]["count"], 50);
+        assert_eq!(summaries[0]["suppressed"], 49);
+        assert_eq!(summaries[0]["terminal_failures"], 50);
+
+        for record in &after_flush {
+            let text = record.to_string();
+            assert!(!text.contains("super-secret-shared-key"));
+            assert!(!text.contains("cli-secret-arg"));
+            assert!(!text.contains("alice-sensitive-user"));
+            assert!(!text.contains("ttyS0"));
+            assert!(!text.contains("198.51.100.77"));
+        }
+    }
 }

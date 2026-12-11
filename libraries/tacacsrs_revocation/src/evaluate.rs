@@ -112,7 +112,7 @@ pub(crate) fn allowed_urls(
             .get(..7)
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
         {
-            log::debug!("Ignored a non-HTTP CRL distribution point");
+            tracing::debug!("Ignored non-HTTP CRL distribution point");
             continue;
         }
         match DistributionPointUrl::parse(uri) {
@@ -121,8 +121,14 @@ pub(crate) fn allowed_urls(
                     urls.push(url);
                 }
             }
-            Ok(url) => log::debug!("CRL distribution point {url} matches no allowed pattern"),
-            Err(error) => log::debug!("Ignored an invalid CRL distribution point: {error:#}"),
+            Ok(url) => tracing::debug!(
+                crl_url = %url,
+                "CRL distribution point matches no allowed pattern"
+            ),
+            Err(error) => tracing::debug!(
+                error = %format_args!("{error:#}"),
+                "Ignored invalid CRL distribution point"
+            ),
         }
     }
     urls

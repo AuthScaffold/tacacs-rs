@@ -234,15 +234,16 @@ impl FrameDecoder {
             format!("Failed to create TACACS+ packet for session {correlation}")
         })?;
 
-        log::debug!(
-            "Read TACACS+ packet: correlation={}, seq_no={}, type={}, flags={:?}, body_length={}, obfuscated={}",
-            correlation,
-            packet.header().seq_no,
-            packet.header().tacacs_type,
-            packet.header().flags,
-            packet.body().len(),
-            wire_obfuscation == WireObfuscation::Obfuscated,
-        );
+        if tracing::enabled!(tracing::Level::TRACE) {
+            tracing::trace!(
+                session_id = %correlation,
+                seq_no = packet.header().seq_no,
+                tacacs_type = %packet.header().tacacs_type,
+                body_length = packet.body().len(),
+                obfuscated = wire_obfuscation == WireObfuscation::Obfuscated,
+                "Decoded TACACS+ frame"
+            );
+        }
 
         if let FramePolicy::Obfuscated(key) = &self.policy {
             packet = packet.to_deobfuscated(key.expose_secret());

@@ -128,7 +128,12 @@ impl UpstreamRevocation {
             if current == settings {
                 return false;
             }
-            log::info!("Certificate revocation enforcement is now {}", settings.enforcement);
+            tracing::info!(
+                event = "revocation.policy.published",
+                code = "REVOCATION_POLICY_PUBLISHED",
+                revocation.enforcement = settings.enforcement.as_str(),
+                "Published certificate revocation policy"
+            );
             current.clone_from(settings);
             true
         })

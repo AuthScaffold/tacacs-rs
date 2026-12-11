@@ -78,10 +78,11 @@ async fn run_probe(
         Ok(response) => {
             // A strict server can reject a WATCHDOG record without a START
             // record. Its reply still proves the whole upstream path.
-            log::debug!(
-                "Upstream watchdog probe got status {:?} from {}",
-                response.status,
-                response.server,
+            tracing::debug!(
+                event = "watchdog.probe.succeeded",
+                server.addr = %response.server,
+                status = ?response.status,
+                "Upstream watchdog probe received reply"
             );
             UpstreamProbeOutcome::Succeeded
         }
@@ -93,18 +94,29 @@ async fn run_probe(
                         FailureCategory::Overloaded | FailureCategory::Deadline
                     )) =>
         {
-            log::debug!("Upstream watchdog probe stopped before it reached a server: {error}");
+            tracing::debug!(
+                event = "watchdog.probe.inconclusive",
+                error = %error,
+                "Upstream watchdog probe stopped before reaching a server"
+            );
             return UpstreamProbeOutcome::Inconclusive;
         }
         Err(error) => {
-            log::warn!("Upstream watchdog probe failed: {error}");
+            tracing::warn!(
+                event = "watchdog.probe.failed",
+                code = "WATCHDOG_PROBE_FAILED",
+                server.addr = error.server.as_deref(),
+                config_gen = error.runtime_generation,
+                error = %error,
+                "Upstream accounting WATCHDOG probe failed"
+            );
             UpstreamProbeOutcome::Failed
         }
     };
     if health.set_upstream_watchdog_failed(epoch, outcome == UpstreamProbeOutcome::Failed) {
         outcome
     } else {
-        log::debug!("Upstream watchdog probe result is for an old server set");
+        tracing::debug!("Upstream watchdog probe result belongs to a superseded server set");
         UpstreamProbeOutcome::Inconclusive
     }
 }

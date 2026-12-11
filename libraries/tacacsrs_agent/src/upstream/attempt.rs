@@ -104,6 +104,17 @@ impl UpstreamRequestError {
         tacacsrs_networking::routed::is_anyhow_timeout(&self.source)
     }
 
+    #[must_use]
+    pub(crate) fn fault_code(&self) -> tacacsrs_logging::FaultCode {
+        match self.kind {
+            AttemptFailureKind::InvalidRequest => tacacsrs_logging::FaultCode::InvalidClientRequest,
+            AttemptFailureKind::InvalidReply => tacacsrs_logging::FaultCode::ProtocolReplyInvalid,
+            AttemptFailureKind::NotSent | AttemptFailureKind::OutcomeUnknown => {
+                tacacsrs_networking::classify_exchange_fault(&self.source)
+            }
+        }
+    }
+
     pub(crate) fn into_service_error(self) -> ServiceError {
         let (category, phase, delivery) = match self.kind {
             AttemptFailureKind::InvalidRequest => {

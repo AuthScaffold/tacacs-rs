@@ -299,6 +299,7 @@ impl TacacsClient {
 
         let counters = transport.counters();
         let connection = Arc::new(MultiplexedConnection::new_negotiating(
+            Some(Arc::clone(self.endpoint.log_identity())),
             self.endpoint.obfuscation_key.clone(),
             self.endpoint.packet_body_limit(),
             counters,
@@ -350,9 +351,11 @@ impl TacacsClient {
         match session {
             Ok(session) => Some(session),
             Err(error) => {
-                log::debug!(
-                    "Cached connection to TACACS+ server {} failed to create a session: {error:#}",
-                    self.endpoint.address(),
+                tracing::debug!(
+                    server.name = self.endpoint.server_name(),
+                    server.addr = %self.endpoint.address(),
+                    error = %format_args!("{error:#}"),
+                    "Cached connection failed to create a session"
                 );
                 self.clear_shared_connection(&connection).await;
                 None

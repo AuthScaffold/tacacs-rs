@@ -138,7 +138,7 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
         }
 
         let Some(observed) = self.attempt.observed_transport() else {
-            log::debug!("Ignoring a routed outcome without an observed transport origin");
+            tracing::debug!("Ignoring routed outcome without an observed transport origin");
             return;
         };
         let timeout = match outcome {
@@ -330,6 +330,8 @@ struct FailureReport {
 struct FailureEffect<Connection: ?Sized> {
     detached: Option<Arc<Connection>>,
     check_unused: bool,
+    opened_circuit: Option<(OperationKind, u64, &'static str)>,
+    retired_generation: Option<(u64, super::ConnectionRetirementReason)>,
 }
 
 enum FailureFence {
@@ -445,6 +447,21 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         let Some(effect) = effect else {
             return;
         };
+        if let Some((op, generation, reason)) = effect.opened_circuit {
+            crate::telemetry::log_circuit_opened(
+                self.endpoint.prepared().log_identity(),
+                op,
+                generation,
+                reason,
+            );
+        }
+        if let Some((generation, reason)) = effect.retired_generation {
+            crate::telemetry::log_connection_retired(
+                self.endpoint.prepared().log_identity(),
+                generation,
+                reason,
+            );
+        }
         if effect.check_unused {
             self.schedule_unused(fallback_catalog, false);
         }
@@ -529,12 +546,6 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                             })
                     });
                     if all_failed {
-                        if matches!(kind, FailureKind::TrialError | FailureKind::ProvisionalError) {
-                            log::warn!(
-                                "Retiring the connection to {} after recent failures across all supported operations",
-                                self.endpoint.prepared().address()
-                            );
-                        }
                         let detached = self.detach_failed_generation(
                             routes,
                             operation,
@@ -545,18 +556,37 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                         Some(FailureEffect {
                             detached,
                             check_unused: false,
+                            opened_circuit: None,
+                            retired_generation: Some((
+                                failed_generation,
+                                super::ConnectionRetirementReason::AggregateFailure,
+                            )),
                         })
                     } else if kind == FailureKind::ProvisionalError {
                         None
                     } else {
                         let circuit = &self.operation(operation).circuit;
                         let mut check_unused = false;
-                        if circuit.open_if_unchanged(revision) {
+                        let opened = circuit.open_if_unchanged(revision);
+                        if opened {
                             check_unused = routes.advance(operation, operation);
                         }
+                        let reason = match kind {
+                            FailureKind::Server => "server_timeout",
+                            FailureKind::TrialError => "trial_server_error",
+                            FailureKind::Operation => "operation_failure",
+                            FailureKind::SetupTimeout => "setup_timeout",
+                            FailureKind::ProvisionalError | FailureKind::Transport => "transport",
+                        };
                         Some(FailureEffect {
                             detached: None,
                             check_unused,
+                            opened_circuit: opened.then_some((
+                                operation,
+                                failed_generation,
+                                reason,
+                            )),
+                            retired_generation: None,
                         })
                     }
                 }
@@ -571,9 +601,15 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                         state,
                         super::ConnectionRetirementReason::TransportFailure,
                     );
+                    let retired_generation = detached.is_some().then_some((
+                        failed_generation,
+                        super::ConnectionRetirementReason::TransportFailure,
+                    ));
                     Some(FailureEffect {
                         detached,
                         check_unused: false,
+                        opened_circuit: None,
+                        retired_generation,
                     })
                 }
             }
@@ -832,11 +868,12 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         origin: &crate::TransportOrigin,
     ) {
         let slot = &self.catalog.endpoints[index];
-        let displaced = self.runtime.with_catalogs(|catalogs| {
+        let was_recovery = trial.is_some();
+        let (recovered, displaced) = self.runtime.with_catalogs(|catalogs| {
             let is_current_published = catalogs.is_current(&self.catalog);
             if trial.is_none() {
                 if !is_current_published {
-                    return Vec::new();
+                    return (false, Vec::new());
                 }
                 let route = self.catalog.route(operation);
                 let Some(position) = route
@@ -844,10 +881,10 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     .iter()
                     .position(|&candidate| candidate == index)
                 else {
-                    return Vec::new();
+                    return (false, Vec::new());
                 };
                 if !has_rejections && route.state().position == position {
-                    return Vec::new();
+                    return (false, Vec::new());
                 }
                 let rejected = if has_rejections {
                     request
@@ -858,7 +895,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 } else {
                     Vec::new()
                 };
-                return commit_established_preference(
+                let shifted = commit_established_preference(
                     &self.catalog,
                     slot,
                     route,
@@ -872,6 +909,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 )
                 .into_iter()
                 .collect();
+                return (false, shifted);
             };
 
             let mut targets = catalogs.retaining(slot).collect::<Vec<_>>();
@@ -881,7 +919,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 }
             }
             if targets.is_empty() {
-                return Vec::new();
+                return (false, Vec::new());
             }
             let rejected = if is_current_published && has_rejections {
                 request
@@ -892,7 +930,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             } else {
                 Vec::new()
             };
-            commit_recovered_preference(
+            let shifted = commit_recovered_preference(
                 &self.catalog,
                 is_current_published,
                 slot,
@@ -903,11 +941,32 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 request,
                 origin,
                 &rejected,
-            )
+            );
+            (was_recovery && trial.is_none(), shifted)
         });
         drop(trial);
-        for slot in displaced {
-            slot.schedule_unused(Some(&self.catalog), false);
+        if recovered {
+            crate::telemetry::log_circuit_recovered(
+                slot.endpoint.prepared().log_identity(),
+                operation,
+                generation,
+            );
+        }
+        let pref_reason = if recovered {
+            "recovery"
+        } else {
+            "failover"
+        };
+        for displaced_slot in &displaced {
+            crate::telemetry::log_preference_changed(
+                operation,
+                displaced_slot.endpoint.prepared().log_identity(),
+                slot.endpoint.prepared().log_identity(),
+                pref_reason,
+            );
+        }
+        for displaced_slot in displaced {
+            displaced_slot.schedule_unused(Some(&self.catalog), false);
         }
     }
 }

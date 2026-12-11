@@ -60,12 +60,13 @@ impl ProxySelfLoopFilter {
                     !server.is_tls(),
                     "TLS upstream targets the local raw TACACS+ proxy endpoint"
                 );
-                log::warn!(
-                    "The daemon ignores upstream TACACS+ server '{}' at {}:{} because it resolves to the local TACACS+ proxy endpoint {}. If retained, this server sends client traffic back into the daemon.",
-                    server.name,
-                    server.address,
-                    server.port,
-                    proxy_endpoint,
+                tracing::warn!(
+                    event = "config.server.loop_filtered",
+                    code = tacacsrs_logging::FaultCode::ConnectionGuardRejected.as_str(),
+                    server.name = %server.name,
+                    server.addr = %format_args!("{}:{}", server.address, server.port),
+                    proxy_endpoint = %proxy_endpoint,
+                    "Ignoring upstream TACACS+ server that resolves to local proxy endpoint"
                 );
                 filtered_names.insert(server.name.clone());
                 if selected_proxy_server.is_none() {
@@ -83,15 +84,19 @@ impl ProxySelfLoopFilter {
         let filtered_count = original_server_count.saturating_sub(tacacs_plus.server.len());
 
         if filtered_count > 0 {
-            log::info!(
-                "Filtered {filtered_count} upstream TACACS+ server(s) that target the local proxy endpoint {}",
-                proxy_endpoint,
+            tracing::info!(
+                event = "config.servers.loop_filtered_summary",
+                filtered_count,
+                proxy_endpoint = %proxy_endpoint,
+                "Filtered upstream TACACS+ servers targeting local proxy endpoint"
             );
         }
         if original_server_count > 0 && tacacs_plus.server.is_empty() {
-            log::warn!(
-                "All configured upstream TACACS+ servers target the local proxy endpoint {}. The daemon waits for a non-looping upstream configuration.",
-                proxy_endpoint,
+            tracing::warn!(
+                event = "config.servers.all_loop_filtered",
+                code = tacacsrs_logging::FaultCode::NoEligibleServer.as_str(),
+                proxy_endpoint = %proxy_endpoint,
+                "All configured upstream TACACS+ servers target local proxy endpoint; waiting for non-looping configuration"
             );
         }
         Ok(FilteredTacacsPlus {

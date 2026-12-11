@@ -61,6 +61,7 @@ fn negotiating_connection(
             .expect("the initial negotiation can begin");
     let connection = Arc::new(MultiplexedConnection::new_negotiating(
         None,
+        None,
         crate::PacketBodyLimit::default(),
         None,
         publication,
@@ -1040,4 +1041,96 @@ async fn shared_session_routing_burst_baseline() {
         "shared routing baseline: {EXCHANGE_COUNT} exchanges in {elapsed:?} ({:.0} exchanges/s)",
         f64::from(u32::try_from(EXCHANGE_COUNT).unwrap()) / elapsed.as_secs_f64(),
     );
+}
+
+#[tokio::test]
+async fn single_connect_and_idle_close_logs_carry_server_and_connection_identity() {
+    let capture = tacacsrs_logging::MemoryJsonCapture::new();
+    let slot = tacacsrs_logging::DeviceMetadataSlot::new(tacacsrs_logging::DeviceIdentity {
+        host: "sonic-tor-01".to_owned(),
+        hwsku: Some("Arista-7050CX3".to_owned()),
+        role: Some("ToRRouter".to_owned()),
+        deployment_id: None,
+        subtype: None,
+    });
+    let subscriber = tacacsrs_logging::build_subscriber(
+        "tacacsrs-agentd",
+        Some("sonic"),
+        "info",
+        slot,
+        capture.clone(),
+    )
+    .unwrap();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let peer_addr: std::net::SocketAddr = "10.0.2.2:5449".parse().unwrap();
+    let mut endpoint_id = tacacsrs_logging::EndpointLogIdentity::new("10.0.2.2:5449", "tcp");
+    endpoint_id.name = Some("tacacs-west-02".into());
+    endpoint_id.vrf = Some("mgmt".into());
+    let endpoint_id = Arc::new(endpoint_id);
+
+    let owner = crate::ServerCounters::default();
+    let counters = owner.for_connection(Some(peer_addr), None);
+    let expected_conn_id = owner.snapshot().diagnostics.last_connection.unwrap().id;
+
+    let cache = Arc::new(SharedConnectionCache::default());
+    let state = Arc::new(NegotiationState::new(SingleConnectionState::Initial));
+    let origin = cache.begin_transport();
+    let publication =
+        FirstReplyPublication::begin(Arc::clone(&cache), Arc::clone(&state), origin.clone())
+            .unwrap();
+    let connection = Arc::new(MultiplexedConnection::new_negotiating(
+        Some(endpoint_id),
+        None,
+        crate::PacketBodyLimit::default(),
+        Some(counters),
+        publication,
+        Arc::downgrade(&cache),
+        Arc::downgrade(&state),
+        origin,
+    ));
+
+    let session = connection.create_session().unwrap();
+    let session_id = session.session_id();
+    let (client, mut peer) = tokio::io::duplex(512);
+    let (reader, writer) = tokio::io::split(client);
+    connection.run_with_halves(reader, writer);
+
+    let round_trip = tokio::spawn(async move { session.round_trip(request(session_id)).await });
+    let packet_reader = PacketReader::new(None);
+    assert!(matches!(packet_reader.read_packet(&mut peer).await, PacketReadResult::Success(_)));
+    let reply_packet = reply(session_id);
+    let flags = reply_packet.header().flags | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG;
+    let reply_packet = reply_packet.with_flags(flags);
+    peer.write_all(&reply_packet.to_bytes()).await.unwrap();
+    round_trip.await.unwrap().unwrap();
+
+    drop(peer);
+    wait_for_driver(&connection).await;
+
+    let records = capture.records();
+    let negotiated = records
+        .iter()
+        .find(|r| r["event"] == "upstream.single_connect.negotiated")
+        .expect("single-connect negotiation event must be logged");
+    assert_eq!(negotiated["code"], "SINGLE_CONNECT_SUPPORTED");
+    assert_eq!(negotiated["server"]["name"], "tacacs-west-02");
+    assert_eq!(negotiated["server"]["addr"], "10.0.2.2:5449");
+    assert_eq!(negotiated["server"]["peer_addr"], "10.0.2.2:5449");
+    assert_eq!(negotiated["server"]["vrf"], "mgmt");
+    assert_eq!(negotiated["conn"]["id"], expected_conn_id);
+    assert_eq!(negotiated["conn"]["single_connect"], "supported");
+    assert_eq!(negotiated["device"]["host"], "sonic-tor-01");
+    assert_eq!(negotiated["device"]["hwsku"], "Arista-7050CX3");
+
+    let closed = records
+        .iter()
+        .find(|r| r["event"] == "upstream.connection.closed")
+        .expect("idle close event must be logged");
+    assert_eq!(closed["code"], "CONN_IDLE_EOF");
+    assert_eq!(closed["server"]["name"], "tacacs-west-02");
+    assert_eq!(closed["server"]["peer_addr"], "10.0.2.2:5449");
+    assert_eq!(closed["conn"]["id"], expected_conn_id);
+    assert_eq!(closed["conn"]["sessions_served"], 1);
+    assert_eq!(closed["conn"]["active_sessions"], 0);
 }

@@ -1,8 +1,8 @@
 //! Shows how to establish a certificate-based TLS connection through the
 //! public client API.
 
-use env_logger::Env;
 use tacacsrs_config::{TacacsPlusServerBuilder, TacacsPlusServerType};
+use tacacsrs_logging::{ProcessLogConfig, install_stderr};
 use tacacsrs_protocol::exchange::accounting::AccountingExchange;
 use tacacsrs_protocol::accounting::request::AccountingRequest;
 use tacacsrs_protocol::enumerations::{
@@ -14,7 +14,8 @@ use tacacsrs_networking::{TacacsClient};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _ = env_logger::Builder::from_env(Env::default().default_filter_or("info")).try_init();
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_owned());
+    let _log_guard = install_stderr(&ProcessLogConfig::new("tls_client", filter)).ok();
 
     let binary_path = std::env::current_exe()?;
     let Some(parent_folder) = binary_path

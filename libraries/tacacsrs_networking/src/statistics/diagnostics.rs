@@ -179,6 +179,10 @@ pub(super) struct ConnectionScope {
 }
 
 impl ServerCounters {
+    pub(crate) fn connection_details(&self) -> Option<&ConnectionDetails> {
+        self.1.as_ref().map(|scope| &scope.details)
+    }
+
     pub(crate) fn watchdog_preflight(&self) -> WatchdogPreflight {
         let mut snapshot = self
             .0
@@ -517,6 +521,50 @@ pub(crate) enum RevocationEvent {
     EvidenceWait,
     UnverifiedAccept,
     PinnedSkip,
+}
+
+pub(crate) fn classify_tls_fault(error: &anyhow::Error) -> Option<tacacsrs_logging::FaultCode> {
+    use tacacsrs_logging::FaultCode;
+
+    if let Some(code) = error.downcast_ref::<CertificateVerificationCode>() {
+        return Some(match code.0 {
+            openssl_sys::X509_V_ERR_CERT_REVOKED => FaultCode::CertRevoked,
+            openssl_sys::X509_V_ERR_APPLICATION_VERIFICATION => FaultCode::CrlEvidenceUnavailable,
+            openssl_sys::X509_V_ERR_CERT_HAS_EXPIRED
+            | openssl_sys::X509_V_ERR_CERT_NOT_YET_VALID => FaultCode::TlsCertExpired,
+            openssl_sys::X509_V_ERR_HOSTNAME_MISMATCH
+            | openssl_sys::X509_V_ERR_IP_ADDRESS_MISMATCH => FaultCode::TlsCertIdentityMismatch,
+            openssl_sys::X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+            | openssl_sys::X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE
+            | openssl_sys::X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT
+            | openssl_sys::X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN => FaultCode::TlsUntrustedCa,
+            _ => FaultCode::TlsHandshakeFailed,
+        });
+    }
+    error
+        .chain()
+        .find_map(|source| source.downcast_ref::<openssl::error::ErrorStack>())
+        .map(|stack| {
+            stack
+                .errors()
+                .iter()
+                .find_map(|err| {
+                    if err.library_code() != OPENSSL_SSL_LIBRARY {
+                        return None;
+                    }
+                    match err.reason_code() {
+                        SSL_UNSUPPORTED_PROTOCOL
+                        | SSL_WRONG_VERSION
+                        | SSL_VERSION_TOO_HIGH
+                        | SSL_VERSION_TOO_LOW
+                        | SSL_ALERT_PROTOCOL_VERSION
+                        | SSL_NO_CIPHERS
+                        | SSL_NO_SHARED_CIPHER => Some(FaultCode::TlsProtocolCipherMismatch),
+                        _ => None,
+                    }
+                })
+                .unwrap_or(FaultCode::TlsHandshakeFailed)
+        })
 }
 
 /// OpenSSL's stable library and reason identifiers from err.h and sslerr.h.

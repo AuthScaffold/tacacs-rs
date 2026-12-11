@@ -14,12 +14,15 @@ use tokio::task::JoinHandle;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _ = init_logging();
-
     #[cfg(tokio_unstable)]
-    {
-        console_subscriber::init();
-    }
+    console_subscriber::init();
+
+    #[cfg(not(tokio_unstable))]
+    let _log_guard = tacacsrs_logging::install_stderr(&tacacsrs_logging::ProcessLogConfig::new(
+        "multiple_transactions",
+        "error",
+    ))
+    .ok();
 
     let server = TacacsPlusServerBuilder::new(
         "multiple-transactions-example",
@@ -69,31 +72,4 @@ async fn send_test_request(connection: &TacacsClient) -> anyhow::Result<()> {
         .execute(&AccountingExchange::new(accounting_request)?)
         .await?;
     Ok(())
-}
-
-use log::{Level, Metadata, Record};
-use log::{LevelFilter, SetLoggerError};
-
-static LOGGER: SimpleLogger = SimpleLogger;
-
-struct SimpleLogger;
-
-impl log::Log for SimpleLogger {
-    fn enabled(&self, metadata: &Metadata) -> bool {
-        metadata.level() <= Level::Error
-    }
-
-    fn log(&self, record: &Record) {
-        if self.enabled(record.metadata()) {
-            println!("{} ({}): {}", record.target(), record.level(), record.args());
-        }
-    }
-
-    fn flush(&self) {}
-}
-
-/// # Errors
-/// Returns an error if a logger is already configured.
-pub fn init_logging() -> Result<(), SetLoggerError> {
-    log::set_logger(&LOGGER).map(|()| log::set_max_level(LevelFilter::Info))
 }

@@ -12,37 +12,41 @@ mod config;
 mod connection;
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::bail;
 use clap::Parser;
 
 use tacacsrs_config::TacacsPlusServerType;
+use tacacsrs_logging::{LogWriterGuard, ProcessLogConfig, install_stderr, resolve_cli_filter};
 
 use backend::Backend;
 use cli::{Cli, Command};
 use connection::{DirectOptions, establish_connection, establish_dedicated_connection};
 
-/// Initializes the logger based on verbosity level
-fn init_logger(verbose: u8) {
-    let level = match verbose {
-        0 => return, // No logging requested
-        1 => "warn",
-        2 => "info",
-        3 => "debug",
-        _ => "trace",
-    };
+/// Initializes the compact JSON logger based on verbosity level.
+fn init_logger(verbose: u8) -> Option<LogWriterGuard> {
+    let filter = resolve_cli_filter(verbose)?;
+    install_stderr(&ProcessLogConfig::new("tacon", filter)).ok()
+}
 
-    if env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
-        .try_init()
-        .is_ok()
-    {
-        log::debug!("Logging initialized at level: {level}");
+const fn command_kind(command: &Command) -> &'static str {
+    match command {
+        Command::Accounting { .. } => "accounting",
+        Command::Authentication { .. } => "authentication",
+        Command::Authorization { .. } => "authorization",
+        Command::Batch { .. } => "batch",
+        Command::DumpYangConfig => "dump_yang_config",
     }
 }
 
 /// Runs the requested TACACS+ command against the resolved backend.
 async fn execute_command(backend: &Backend, command: &Command) -> anyhow::Result<()> {
-    log::info!("Running command: {command:?}");
+    tracing::info!(
+        event = "cli.command.started",
+        operation = command_kind(command),
+        "Running TACACS+ CLI command"
+    );
 
     match command {
         Command::Accounting {
@@ -130,7 +134,7 @@ async fn build_backend(cli: &Cli, command: &Command) -> anyhow::Result<Backend> 
     let connection = if cli.dedicated {
         // Dedicated mode uses a minimal TCP or TLS connection with no background
         // tasks or session multiplexing.
-        log::info!("Running in dedicated connection mode");
+        tracing::info!(event = "cli.connection.dedicated", "Running in dedicated connection mode");
         establish_dedicated_connection(&server, &options).await?
     } else {
         establish_connection(&server, &options).await?
@@ -194,24 +198,36 @@ fn finish_batch(result: batch::BatchResult) -> anyhow::Result<()> {
 /// - TLS configuration is invalid
 /// - A command run fails
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
-    init_logger(cli.verbose);
+    let log_guard = init_logger(cli.verbose);
 
-    match &cli.command {
-        Command::DumpYangConfig => {
-            println!("{}", config::render_yang_config(&cli)?);
-            return Ok(());
+    let result = async {
+        match &cli.command {
+            Command::DumpYangConfig => {
+                println!("{}", config::render_yang_config(&cli)?);
+                return Ok(());
+            }
+            Command::Batch { file } => {
+                tracing::info!(
+                    event = "cli.batch.started",
+                    batch_file = %file,
+                    "Running in batch mode"
+                );
+                return run_batch_mode(&cli, Path::new(file)).await;
+            }
+            Command::Accounting { .. }
+            | Command::Authentication { .. }
+            | Command::Authorization { .. } => {}
         }
-        Command::Batch { file } => {
-            log::info!("Running in batch mode with file: {file}");
-            return run_batch_mode(&cli, Path::new(file)).await;
-        }
-        Command::Accounting { .. }
-        | Command::Authentication { .. }
-        | Command::Authorization { .. } => {}
+
+        let backend = build_backend(&cli, &cli.command).await?;
+        execute_command(&backend, &cli.command).await
     }
+    .await;
 
-    let backend = build_backend(&cli, &cli.command).await?;
-    execute_command(&backend, &cli.command).await
+    if let Some(guard) = log_guard {
+        guard.shutdown_timeout(Duration::from_secs(1));
+    }
+    result
 }
 
 #[tokio::main]

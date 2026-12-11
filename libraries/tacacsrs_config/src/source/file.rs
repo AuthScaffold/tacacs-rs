@@ -182,19 +182,28 @@ impl ConfigObservation for FileObservation {
         else {
             return Ok(None);
         };
-        Ok(Some(if let Ok(snapshot) = candidate {
-            let snapshot = Arc::new(snapshot);
-            let delta = ConfigDelta::diff(self.previous.as_deref(), &snapshot);
-            self.previous = Some(snapshot.clone());
-            ConfigChangeEvent::Changed(ConfigChange {
-                config: snapshot,
-                delta,
-                runtime_policy: None,
-                local_services: None,
-            })
-        } else {
-            log::warn!("Configuration candidate was rejected");
-            ConfigChangeEvent::CandidateRejected
+        Ok(Some(match candidate {
+            Ok(snapshot) => {
+                let snapshot = Arc::new(snapshot);
+                let delta = ConfigDelta::diff(self.previous.as_deref(), &snapshot);
+                self.previous = Some(snapshot.clone());
+                ConfigChangeEvent::Changed(ConfigChange {
+                    config: snapshot,
+                    delta,
+                    runtime_policy: None,
+                    local_services: None,
+                })
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "config.candidate.rejected",
+                    code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
+                    datastore.name = self.input.label,
+                    error = %format_args!("{error:#}"),
+                    "Rejected configuration candidate from file datastore"
+                );
+                ConfigChangeEvent::CandidateRejected
+            }
         }))
     }
 }

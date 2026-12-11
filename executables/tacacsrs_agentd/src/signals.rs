@@ -30,11 +30,22 @@ impl ProcessSignals {
     /// # Errors
     /// Returns an error if a signal stream ends unexpectedly.
     pub(crate) async fn wait(mut self) -> anyhow::Result<()> {
-        tokio::select! {
-            signal = self.interrupt.recv() => { signal.context("SIGINT stream ended")?; }
-            signal = self.terminate.recv() => { signal.context("SIGTERM stream ended")?; }
-        }
-        log::info!("Shutdown requested by the host");
+        let signal_name = tokio::select! {
+            signal = self.interrupt.recv() => {
+                signal.context("SIGINT stream ended")?;
+                "SIGINT"
+            }
+            signal = self.terminate.recv() => {
+                signal.context("SIGTERM stream ended")?;
+                "SIGTERM"
+            }
+        };
+        tracing::info!(
+            event = "host.signal.received",
+            code = "HOST_SHUTDOWN_REQUESTED",
+            signal = signal_name,
+            "Shutdown signal received from host"
+        );
         Ok(())
     }
 }

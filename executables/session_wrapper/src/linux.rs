@@ -40,27 +40,16 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Parser;
 use tacacsrs_ipc::IpcEndpoint;
+use tacacsrs_logging::{LogWriterGuard, ProcessLogConfig, install_stderr, resolve_cli_filter};
 
 use allowlist::Allowlist;
 use cli::Cli;
 use supervisor::{SupervisorConfig, run_supervisor};
 
-/// Initializes the logger based on verbosity level.
-fn init_logger(verbose: u8) {
-    let level = match verbose {
-        0 => return,
-        1 => "warn",
-        2 => "info",
-        3 => "debug",
-        _ => "trace",
-    };
-
-    if env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
-        .try_init()
-        .is_ok()
-    {
-        log::debug!("Logging initialized at level: {level}");
-    }
+/// Initializes the compact JSON logger after `fork(2)` completes.
+fn init_logger(verbose: u8) -> Option<LogWriterGuard> {
+    let filter = resolve_cli_filter(verbose)?;
+    install_stderr(&ProcessLogConfig::new("session-wrapper", filter)).ok()
 }
 
 /// Runs the Linux `session-wrapper` entrypoint and converts errors to process exit status.
@@ -77,7 +66,6 @@ pub(crate) fn run() -> ExitCode {
 /// Parses CLI arguments and starts the session orchestration flow.
 fn try_run() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    init_logger(cli.verbose);
 
     let service_endpoint = IpcEndpoint::from_str(&cli.service_endpoint).with_context(|| {
         format!("Invalid service endpoint for session-wrapper: {}", cli.service_endpoint)
@@ -93,16 +81,14 @@ fn try_run() -> anyhow::Result<()> {
 /// # Execution order
 ///
 /// 1. Load (or default) the exec allowlist.
-/// 2. Fork the child via `spawn_session` — no tokio runtime must exist here.
-/// 3. Build the tokio runtime **after** the fork.
-/// 4. Run the async supervisor inside `block_on`.
+/// 2. Fork the child via `spawn_session` — no tokio runtime or background
+///    threads (`log-writer`) must exist here.
+/// 3. Initialize the non-blocking logger and build the tokio runtime **after** the fork.
+/// 4. Run the async supervisor inside `block_on`, then flush queued logs.
 ///
-/// The runtime is created after the fork so that the child process never
-/// inherits tokio's thread pool or I/O driver state (see module-level note on
-/// fork safety).
+/// The logger thread and runtime are created after the fork so that the child
+/// process never inherits extra threads, locks, or I/O driver state.
 fn orchestrate_session(cli: &Cli, service_endpoint: &IpcEndpoint) -> anyhow::Result<()> {
-    log::info!("session-wrapper starting for user {} via {:?}", cli.user, service_endpoint);
-
     // Build the allowlist before forking.  Reading a file is safe here and
     // avoids doing I/O in the supervisor's async context.
     let allowlist = Arc::new(match &cli.allowlist {
@@ -111,7 +97,7 @@ fn orchestrate_session(cli: &Cli, service_endpoint: &IpcEndpoint) -> anyhow::Res
         None => Allowlist::default_only(),
     });
 
-    // Fork the session child.  No tokio runtime must be alive at this point.
+    // Fork the session child while the process is strictly single-threaded.
     let session = process::spawn_session(process::ChildProcessConfig {
         command: cli.command.clone(),
         user: cli.user.clone(),
@@ -120,13 +106,21 @@ fn orchestrate_session(cli: &Cli, service_endpoint: &IpcEndpoint) -> anyhow::Res
     })
     .context("failed to spawn session process")?;
 
-    log::debug!(
-        "spawned child {} (pgid {}, sid {}) with seccomp notification fd {} and control fd {}",
-        session.child_pid(),
-        session.child_process_group_id(),
-        session.child_session_id(),
-        session.notification_fd(),
-        session.control_socket_fd()
+    let log_guard = init_logger(cli.verbose);
+
+    tracing::info!(
+        event = "session_wrapper.started",
+        endpoint = ?service_endpoint,
+        child_pid = session.child_pid(),
+        "Started session-wrapper supervisor"
+    );
+    tracing::debug!(
+        child_pid = session.child_pid(),
+        pgid = session.child_process_group_id(),
+        sid = session.child_session_id(),
+        notif_fd = session.notification_fd(),
+        ctrl_fd = session.control_socket_fd(),
+        "Spawned supervised session child process"
     );
 
     let config = Arc::new(SupervisorConfig {
@@ -149,6 +143,12 @@ fn orchestrate_session(cli: &Cli, service_endpoint: &IpcEndpoint) -> anyhow::Res
         .build()
         .context("failed to create tokio runtime for supervisor")?;
 
-    rt.block_on(run_supervisor(&session, allowlist, config))
-        .context("session supervisor failed")
+    let result = rt
+        .block_on(run_supervisor(&session, allowlist, config))
+        .context("session supervisor failed");
+
+    if let Some(guard) = log_guard {
+        guard.shutdown_timeout(Duration::from_secs(1));
+    }
+    result
 }

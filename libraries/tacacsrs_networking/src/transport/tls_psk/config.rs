@@ -163,14 +163,18 @@ impl PskClientConfig {
             },
         );
 
-        log::info!(
-            target: module_path!(),
-            "TLS 1.3 PSK connection established (address: {address}, hash: {}, groups: {})",
-            self.hash_name,
-            format_groups(self.psk_dhe_ke_groups.as_ref())
+        tracing::debug!(
+            server.addr = %address,
+            psk.hash = self.hash_name,
+            psk.groups = format_groups(self.psk_dhe_ke_groups.as_ref()),
+            "TLS 1.3 PSK handshake completed"
         );
 
         Ok(tls_stream)
+    }
+
+    pub(crate) fn sni_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
     }
 }
 

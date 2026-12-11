@@ -140,6 +140,7 @@ pub fn prepare_endpoint(
                 .with_timeout(server.timeout_duration())
                 .with_preflight(options.preflight),
         )
+        .with_server_name(server.name.as_str())
         .with_supports_accounting(
             server.supports_server_type(crate::TacacsPlusServerType::ACCOUNTING),
         )

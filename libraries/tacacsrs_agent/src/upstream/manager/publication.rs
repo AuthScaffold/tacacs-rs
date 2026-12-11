@@ -702,7 +702,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         let validity = candidate
             .validity
             .unwrap_or(crate::runtime::CredentialLifetime::unbounded());
-        {
+        let generation = {
             let mut current = self
                 .active_snapshot
                 .write()
@@ -741,14 +741,45 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                     materialization
                 },
             );
-        }
+            generation
+        };
         after_commit();
 
         drop(candidate.preparation);
+        for old_server in &previous.servers {
+            let retained = new_set
+                .servers
+                .iter()
+                .any(|current| Arc::ptr_eq(current, old_server));
+            if !retained {
+                old_server.flush_failure_summaries(
+                    generation.saturating_sub(1),
+                    crate::upstream::telemetry::DEFAULT_FAILURE_ROLLUP_WINDOW_SECS,
+                );
+            }
+        }
         if new_set.server_count() == 0 {
-            log::warn!("Reloaded an empty TACACS+ server set; waiting for configuration");
+            tracing::warn!(
+                event = "config.publication.applied",
+                code = tacacsrs_logging::FaultCode::NoEligibleServer.as_str(),
+                config_gen = generation,
+                server_count = 0_usize,
+                "Published empty TACACS+ server catalog; waiting for configuration"
+            );
         } else {
-            log::info!("Reloaded the TACACS+ server set: {} server(s)", new_set.server_count());
+            let servers: Vec<_> = new_set
+                .servers
+                .iter()
+                .map(|s| s.log_identity.server_fields(None))
+                .collect();
+            tracing::info!(
+                event = "config.publication.applied",
+                code = "CONFIG_PUBLISHED",
+                config_gen = generation,
+                server_count = new_set.server_count(),
+                servers = %tacacsrs_logging::JsonField(&servers),
+                "Published updated TACACS+ server catalog"
+            );
         }
 
         #[cfg(test)]

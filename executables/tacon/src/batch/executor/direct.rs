@@ -36,7 +36,11 @@ impl ExecutionMode {
 /// single-connection setting decides between the adaptive and dedicated paths.
 fn determine_execution_mode(dedicated: bool, single_connection_enabled: bool) -> ExecutionMode {
     if dedicated {
-        log::info!("Dedicated mode forced by CLI flag");
+        tracing::info!(
+            event = "cli.batch.mode_selected",
+            mode = "dedicated",
+            "Dedicated mode forced by CLI flag"
+        );
         return ExecutionMode::Dedicated;
     }
 
@@ -83,25 +87,23 @@ pub(crate) async fn execute_batch(
     }
 
     let request_count = batch.requests.len();
-    log::info!("Processing {request_count} requests (parallel: {})", batch.metadata.parallel);
+    tracing::info!(
+        event = "cli.batch.processing",
+        request_count,
+        parallel = batch.metadata.parallel,
+        mode = mode.label(),
+        "Processing direct batch requests"
+    );
 
     let results = match mode {
         ExecutionMode::Multiplexed => {
             let backend = establish_multiplexed_backend(server, options).await?;
             run_requests(&backend, &batch.requests, batch.metadata.parallel).await
         }
-        ExecutionMode::Dedicated => {
-            log::info!(
-                "Running {request_count} requests with dedicated connections (parallel: {})",
-                batch.metadata.parallel,
-            );
-            match establish_dedicated_backend(server, options).await {
-                Ok(backend) => {
-                    run_requests(&backend, &batch.requests, batch.metadata.parallel).await
-                }
-                Err(error) => connection_failure_results(&batch.requests, &error),
-            }
-        }
+        ExecutionMode::Dedicated => match establish_dedicated_backend(server, options).await {
+            Ok(backend) => run_requests(&backend, &batch.requests, batch.metadata.parallel).await,
+            Err(error) => connection_failure_results(&batch.requests, &error),
+        },
     };
 
     Ok(BatchResult::Requests(results))
@@ -116,10 +118,12 @@ async fn run_direct_load_test(
     options: &DirectOptions,
 ) -> anyhow::Result<BatchResult> {
     let mode_label = mode.label();
-    log::info!(
-        "Load testing mode ({mode_label}): {} repetitions, max {} parallel",
-        load_config.repetitions,
-        load_config.max_parallel
+    tracing::info!(
+        event = "cli.load_test.started",
+        mode = mode_label,
+        repetitions = load_config.repetitions,
+        max_parallel = load_config.max_parallel,
+        "Direct load testing mode enabled"
     );
     println!(
         "\n=== Load Testing Mode ({mode_label}) ===\nRepetitions: {}\nMax parallel: {}\nTotal requests: {}",

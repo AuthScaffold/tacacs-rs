@@ -310,9 +310,10 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         let generation = {
             let mut state = self.state();
             let Some(generation) = self.begin_connect(&mut state, recovery_interval) else {
-                log::debug!(
-                    "Deferring the shared reconnect to {} until recovery is due",
-                    self.endpoint.prepared().address()
+                tracing::debug!(
+                    server.name = self.endpoint.name(),
+                    server.addr = %self.endpoint.prepared().address(),
+                    "Deferring shared reconnect until recovery interval elapses"
                 );
                 return Ok(None);
             };
@@ -425,9 +426,10 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 state.detach(ConnectionRetirementReason::IdleExpiry)
             });
             if let Some(detached) = detached {
-                log::info!(
-                    "Retiring the unused upstream connection to {}",
-                    slot.endpoint.prepared().address()
+                crate::telemetry::log_connection_retired(
+                    slot.endpoint.prepared().log_identity(),
+                    detached.generation,
+                    ConnectionRetirementReason::IdleExpiry,
                 );
                 slot.lifecycle.retire_detached(detached.connection);
             }

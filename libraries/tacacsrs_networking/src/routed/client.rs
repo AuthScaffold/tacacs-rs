@@ -404,10 +404,11 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     .attempted
                     .push(index);
                 if matches!(pass, SelectionPass::LastResort) {
-                    log::debug!(
-                        "Using {} for {} although its circuit is open because no other server is available",
-                        slot.endpoint.prepared().address(),
-                        operation.name()
+                    tracing::debug!(
+                        server.name = slot.endpoint.name(),
+                        server.addr = %slot.endpoint.prepared().address(),
+                        operation = operation.name(),
+                        "Using open-circuit server as last resort"
                     );
                 }
                 match slot
@@ -426,17 +427,18 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        let kind = match pass {
-                            SelectionPass::ScheduledRecovery => "recovery ",
-                            SelectionPass::Available => "",
-                            SelectionPass::LastResort => "last-resort ",
+                        let pass_label = match pass {
+                            SelectionPass::ScheduledRecovery => "scheduled_recovery",
+                            SelectionPass::Available => "available",
+                            SelectionPass::LastResort => "last_resort",
                         };
-                        log::warn!(
-                            "{} {}connection to {} failed: {:#}",
-                            operation.name(),
-                            kind,
-                            slot.endpoint.prepared().address(),
-                            error.source
+                        tracing::debug!(
+                            server.name = slot.endpoint.name(),
+                            server.addr = %slot.endpoint.prepared().address(),
+                            operation = operation.name(),
+                            selection_pass = pass_label,
+                            error = %format_args!("{:#}", error.source),
+                            "Routed endpoint connection acquire failed"
                         );
                         self.note_connect_failure(index, operation, error, revision, &request);
                     }

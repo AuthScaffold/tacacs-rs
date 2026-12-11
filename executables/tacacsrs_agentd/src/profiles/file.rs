@@ -12,7 +12,7 @@ use crate::cli::Cli;
 use crate::local_services;
 
 pub(crate) fn parse(cli: Cli) -> anyhow::Result<SelectedProfile> {
-    SelectedProfile::from_cli(cli, |cli, builder| {
+    SelectedProfile::from_cli(cli, "file", |cli, builder| {
         let path = cli
             .config
             .clone()

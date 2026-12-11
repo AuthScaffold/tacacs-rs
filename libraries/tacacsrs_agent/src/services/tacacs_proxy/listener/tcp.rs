@@ -27,7 +27,14 @@ where
     let _binding = service.bind_proxy_listener(local_address)?;
     bound.mark_bound();
 
-    log::info!("The TACACS+ proxy listener accepts clients on TCP {local_address}");
+    tracing::info!(
+        event = "listener.tacacs_proxy.started",
+        code = "PROXY_LISTENER_STARTED",
+        transport = "tcp",
+        local_addr = %local_address,
+        max_connections = options.max_connections,
+        "TACACS+ proxy listener accepting TCP clients"
+    );
     accept_loop(listener, service, format!("TCP {local_address}"), options, shutdown).await
 }
 
