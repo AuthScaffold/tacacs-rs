@@ -3,6 +3,11 @@
 //! This module establishes the persistent IPC backend and delegates request
 //! scheduling and outcome formatting to the shared engine in [`super::common`].
 
+use std::str::FromStr;
+
+use anyhow::Context;
+use tacacsrs_ipc::IpcEndpoint;
+
 use crate::backend::{connect_service, Backend};
 
 use super::common::{
@@ -14,12 +19,13 @@ use super::super::types::{BatchFile, BatchResult, LoadTestConfig};
 ///
 /// # Errors
 ///
-/// Returns an error if the service cannot be reached or if a load test records
-/// a failure.
+/// Returns an error if the endpoint syntax is invalid, if the service cannot
+/// be reached for a non-empty batch, or if a load test records a failure.
 pub(crate) async fn execute_batch_via_service(
     endpoint: &str,
     batch: &BatchFile,
 ) -> anyhow::Result<BatchResult> {
+    let _validated = IpcEndpoint::from_str(endpoint).context("Invalid service endpoint")?;
     announce_batch(batch);
 
     if batch
@@ -29,6 +35,10 @@ pub(crate) async fn execute_batch_via_service(
         .is_some_and(|config| batch.requests.is_empty() || config.repetitions == 0)
     {
         return finish_empty_load_test();
+    }
+
+    if batch.requests.is_empty() {
+        return Ok(BatchResult::Requests(vec![]));
     }
 
     let backend = Backend::Service(connect_service(endpoint).await?);
