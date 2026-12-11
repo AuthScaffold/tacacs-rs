@@ -206,14 +206,17 @@ impl AgentRuntime {
         let diagnostics = self.service.diagnostics_handle();
         tokio::pin!(stop);
         if stop.as_mut().now_or_never().is_some() {
-            let result = self
-                .service
-                .close_and_join(self.service.shutdown_deadlines()?.requests)
-                .await;
+            let deadlines = self.service.shutdown_deadlines()?;
+            let overall = deadlines.overall.expires_at();
+            let result = self.service.close_and_join(deadlines.requests).await;
             diagnostics.flush_failure_rollups(
                 crate::upstream::telemetry::DEFAULT_FAILURE_ROLLUP_WINDOW_SECS,
             );
-            on_shutdown(tokio::time::Instant::now()).await;
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(overall) => {}
+                () = on_shutdown(overall) => {}
+            }
             return result;
         }
         let mut tasks = CriticalTasks::new(cancellation.clone());

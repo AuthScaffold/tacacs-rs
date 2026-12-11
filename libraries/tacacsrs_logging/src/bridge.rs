@@ -197,29 +197,35 @@ impl log::Log for LogBridge {
                     }
                 });
             }
-            Err(site) => {
-                if site.is_never() {
-                    return;
-                }
-                let meta = site.metadata();
-                tracing_core::dispatcher::get_default(|dispatch| {
-                    if dispatch.enabled(meta) {
-                        let fields = meta.fields();
-                        let msg_field = fields.field("message").expect("message field");
-                        let tgt_field = fields.field("log.target").expect("log.target field");
-                        let values = [
-                            (&msg_field, Some(record.args() as &dyn Value)),
-                            (&tgt_field, Some(&target as &dyn Value)),
-                        ];
-                        let value_set = fields.value_set(&values);
-                        dispatch.event(&Event::new(meta, &value_set));
-                    }
-                });
-            }
+            Err(site) => dispatch_fallback_site(site, target, record.args()),
         }
     }
 
     fn flush(&self) {}
+}
+
+fn dispatch_fallback_site(
+    site: &'static BridgedCallsite,
+    target: &str,
+    args: &std::fmt::Arguments<'_>,
+) {
+    if site.is_never() {
+        return;
+    }
+    let meta = site.metadata();
+    tracing_core::dispatcher::get_default(|dispatch| {
+        if dispatch.enabled(meta) {
+            let fields = meta.fields();
+            let msg_field = fields.field("message").expect("message field");
+            let tgt_field = fields.field("log.target").expect("log.target field");
+            let values = [
+                (&msg_field, Some(args as &dyn Value)),
+                (&tgt_field, Some(&target as &dyn Value)),
+            ];
+            let value_set = fields.value_set(&values);
+            dispatch.event(&Event::new(meta, &value_set));
+        }
+    });
 }
 
 #[cfg(test)]
@@ -272,16 +278,11 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_fallback_after_intern_cap_initializes_metadata_without_race() {
+    fn concurrent_fallback_callsite_initializes_metadata_without_race() {
         use std::sync::{Arc, Barrier};
 
-        install_log_bridge(log::LevelFilter::Trace);
-        // Exhaust MAX_INTERNED_CALLSITES so subsequent targets hit `fallback_callsite`.
-        for idx in 0..MAX_INTERNED_CALLSITES {
-            let target = format!("cap_target_{idx}");
-            log::warn!(target: &target, "fill intern slot");
-        }
-
+        // Exercise `fallback_callsite` directly across concurrent threads without filling the
+        // process-wide `CALLSITE_INDEX` table, so parallel target-filtering tests stay isolated.
         let capture = MemoryJsonCapture::new();
         let barrier = Arc::new(Barrier::new(4));
         let mut handles = Vec::with_capacity(4);
@@ -300,8 +301,16 @@ mod tests {
                 tracing::subscriber::with_default(sub, || {
                     b.wait();
                     let overflow_target = format!("overflow_target_{thread_id}");
-                    log::error!(target: &overflow_target, "concurrent fallback error");
-                    log::trace!(target: &overflow_target, "concurrent fallback trace");
+                    dispatch_fallback_site(
+                        fallback_callsite(tracing_core::Level::ERROR),
+                        &overflow_target,
+                        &format_args!("concurrent fallback error"),
+                    );
+                    dispatch_fallback_site(
+                        fallback_callsite(tracing_core::Level::TRACE),
+                        &overflow_target,
+                        &format_args!("concurrent fallback trace"),
+                    );
                 });
             }));
         }
@@ -310,5 +319,9 @@ mod tests {
         }
         let records = capture.records();
         assert_eq!(records.len(), 8);
+        assert!(records.iter().all(|r| r["target"]
+            .as_str()
+            .unwrap()
+            .starts_with("overflow_target_")));
     }
 }

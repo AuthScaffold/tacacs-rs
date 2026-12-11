@@ -415,6 +415,36 @@ async fn final_rollup_flush_runs_after_listeners_drain_and_before_on_shutdown() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn ready_stop_passes_captured_overall_deadline_and_bounds_stalled_on_shutdown() {
+    let runtime = runtime(bundle()).await;
+    let started = tokio::time::Instant::now();
+    let expected = runtime
+        .service()
+        .shutdown_deadlines()
+        .unwrap()
+        .overall
+        .expires_at();
+    let observed = Arc::new(Mutex::new(None));
+    let observed_clone = Arc::clone(&observed);
+
+    runtime
+        .run_until_with_shutdown(future::ready(()), Vec::new(), Vec::new(), move |deadline| {
+            *observed_clone.lock().unwrap() = Some(deadline);
+            future::pending::<()>()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(*observed.lock().unwrap(), Some(expected));
+    assert!(expected > started, "ready-stop shutdown callback must receive a live budget");
+    assert_eq!(
+        started.elapsed(),
+        expected.duration_since(started),
+        "stalled on_shutdown callback must be bounded by the overall shutdown deadline"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn primary_service_error_survives_stalled_domain_cleanup() {
     let runtime = runtime(bundle()).await;
     let (listener, dropped) = listener(ListenerMode::Stall);
