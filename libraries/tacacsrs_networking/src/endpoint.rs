@@ -30,6 +30,16 @@ pub trait ConnectionGuard: Send + Sync {
     ///
     /// Returns an error when the socket or current host state is not permitted.
     fn check_connected(&self, peer: SocketAddr, local: SocketAddr) -> anyhow::Result<()>;
+
+    /// Classifies an error returned by [`Self::check_destination`] or
+    /// [`Self::check_connected`] into an operational [`FaultCode`](tacacsrs_logging::FaultCode).
+    ///
+    /// Defaults to any explicit [`FaultCode`](tacacsrs_logging::FaultCode) already carried on
+    /// `error`, or [`FaultCode::ConnectionGuardRejected`](tacacsrs_logging::FaultCode::ConnectionGuardRejected).
+    fn classify_rejection(&self, error: &anyhow::Error) -> tacacsrs_logging::FaultCode {
+        tacacsrs_logging::FaultCode::from_error(error)
+            .unwrap_or(tacacsrs_logging::FaultCode::ConnectionGuardRejected)
+    }
 }
 
 /// An immutable endpoint with validated native transport material.

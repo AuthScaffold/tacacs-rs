@@ -1300,7 +1300,7 @@ fn log_crl_fetch_failed(
 #[cold]
 #[inline(never)]
 fn log_decision(path: &VerifiedPath, settings: &RevocationSettings, decision: &FinalDecision) {
-    use tacacsrs_logging::{FaultCode, JsonField};
+    use tacacsrs_logging::JsonField;
 
     if matches!(decision.decision, RevocationDecision::NeedEvidence) {
         return;
@@ -1370,17 +1370,7 @@ fn log_decision(path: &VerifiedPath, settings: &RevocationSettings, decision: &F
             }
         }
         RevocationDecision::Reject(rejection) => {
-            let fault = if rejection.is_revoked() {
-                FaultCode::CertRevoked
-            } else if rejection.reason().contains("nextUpdate") {
-                FaultCode::CrlStaleExpired
-            } else if rejection.reason().contains("no allowed")
-                || rejection.reason().contains("distribution point")
-            {
-                FaultCode::CrlDpUnallowed
-            } else {
-                FaultCode::CrlEvidenceUnavailable
-            };
+            let fault = rejection.fault_code();
             if let Some(endpoint) = path.endpoint_identity() {
                 let server = endpoint.server_fields(path.peer_addr());
                 tracing::warn!(

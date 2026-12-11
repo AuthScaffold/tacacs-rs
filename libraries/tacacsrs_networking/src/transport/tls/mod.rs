@@ -18,9 +18,9 @@ pub use config::{CertificateIdentity, CertificateTrust, CertificateVerification,
 pub(crate) use revocation_hook::RevocationCheck;
 pub use validity::asn1_system_time;
 
-use anyhow::Context;
 use openssl::ssl::{ErrorCode, Ssl, SslContext};
 use openssl::x509::verify::X509CheckFlags;
+use tacacsrs_logging::{FaultCode, ResultFaultExt};
 use tokio::net::TcpStream;
 use tokio_openssl::SslStream;
 
@@ -44,29 +44,34 @@ async fn connect_tls(
     sni_name: Option<&str>,
     revocation: Option<&RevocationCheck>,
 ) -> anyhow::Result<SslStream<TcpStream>> {
-    let mut ssl = Ssl::new(context).context("OpenSSL failed to allocate TLS SSL object")?;
+    let mut ssl = Ssl::new(context).fault_context(
+        FaultCode::TlsHandshakeFailed,
+        "OpenSSL failed to allocate TLS SSL object",
+    )?;
     let hook = revocation
         .map(|check| revocation_hook::HandshakeRevocation::attach(&mut ssl, check, peer_identity))
         .transpose()?;
     ssl.param_mut()
         .set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS | X509CheckFlags::NEVER_CHECK_SUBJECT);
     match peer_identity.parse::<std::net::IpAddr>() {
-        Ok(address) => ssl
-            .param_mut()
-            .set_ip(address)
-            .context("OpenSSL failed to set TLS peer IP verification")?,
-        Err(_) => ssl
-            .param_mut()
-            .set_host(peer_identity)
-            .context("OpenSSL failed to set TLS peer DNS verification")?,
+        Ok(address) => ssl.param_mut().set_ip(address).fault_context(
+            FaultCode::TlsHandshakeFailed,
+            "OpenSSL failed to set TLS peer IP verification",
+        )?,
+        Err(_) => ssl.param_mut().set_host(peer_identity).fault_context(
+            FaultCode::TlsHandshakeFailed,
+            "OpenSSL failed to set TLS peer DNS verification",
+        )?,
     }
     if let Some(name) = sni_name {
         ssl.set_hostname(name)
-            .context("OpenSSL failed to set TLS SNI")?;
+            .fault_context(FaultCode::TlsHandshakeFailed, "OpenSSL failed to set TLS SNI")?;
     }
 
-    let mut stream = SslStream::new(ssl, stream)
-        .context("OpenSSL failed to attach the TLS SSL object to the TCP connection")?;
+    let mut stream = SslStream::new(ssl, stream).fault_context(
+        FaultCode::TlsHandshakeFailed,
+        "OpenSSL failed to attach the TLS SSL object to the TCP connection",
+    )?;
 
     let handshake = loop {
         let result = SslStream::connect(std::pin::Pin::new(&mut stream)).await;
@@ -86,15 +91,19 @@ async fn connect_tls(
     let verify_result = stream.ssl().verify_result();
     let certificate_failed = verify_result != openssl::x509::X509VerifyResult::OK;
     let error = match (handshake, rejection) {
-        (_, Some(rejection)) => anyhow::anyhow!(
+        (_, Some(rejection)) => rejection.fault_code().error(format!(
             "Certificate revocation check rejected the server: {}",
             rejection.reason()
-        ),
+        )),
         (Err(error), None) if certificate_failed => {
-            anyhow::Error::new(error).context("OpenSSL TLS handshake failed")
+            let fault = crate::statistics::classify_verify_result(verify_result.as_raw());
+            anyhow::Error::new(error).context(fault.context("OpenSSL TLS handshake failed"))
         }
         (Err(error), None) => {
-            return Err(anyhow::Error::new(error).context("OpenSSL TLS handshake failed"));
+            let base = anyhow::Error::new(error);
+            let fault = crate::statistics::classify_tls_fault(&base)
+                .unwrap_or(FaultCode::TlsHandshakeFailed);
+            return Err(base.context(fault.context("OpenSSL TLS handshake failed")));
         }
         (Ok(()), None) => return Ok(stream),
     };

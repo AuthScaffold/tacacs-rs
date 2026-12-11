@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
 use crate::connection::{BoxedDedicatedConnection, DedicatedConnection};
-use crate::exchange_error::{ProtocolFailure, protocol_failure};
+use crate::exchange_error::{ProtocolFailure, protocol_reply_failure};
 use crate::session::random_nonzero_session_id;
 use crate::transport::{BoxedTransport, Transport};
 
@@ -163,7 +163,7 @@ impl DedicatedSession {
         let header = packet.header();
 
         if header.session_id != self.session_id || header.seq_no != expected_sequence {
-            return Err(protocol_failure(anyhow::anyhow!(
+            return Err(protocol_reply_failure(anyhow::anyhow!(
                 "unexpected TACACS+ response header: session_id={:#x}, seq_no={}, expected_session_id={:#x}, expected_seq_no={}",
                 header.session_id,
                 header.seq_no,

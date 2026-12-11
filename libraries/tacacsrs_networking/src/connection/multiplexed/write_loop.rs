@@ -1,4 +1,5 @@
 use anyhow::Context;
+use tacacsrs_logging::{FaultCode, ResultFaultExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
@@ -69,7 +70,8 @@ pub(super) async fn run_write_loop(
                 }
             }
             PacketWriteResult::WriteError(error) => {
-                return Err(error).context("failed to write TACACS+ packet");
+                return Err(error)
+                    .fault_context(FaultCode::ConnWriteFailed, "failed to write TACACS+ packet");
             }
         }
     }

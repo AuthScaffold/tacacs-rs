@@ -88,6 +88,12 @@ impl std::fmt::Display for DeadlineElapsed {
 
 impl std::error::Error for DeadlineElapsed {}
 
+impl tacacsrs_logging::FaultClassified for DeadlineElapsed {
+    fn fault_code(&self) -> tacacsrs_logging::FaultCode {
+        tacacsrs_logging::FaultCode::ServerTimeout
+    }
+}
+
 /// Absolute exchange deadline and whether its expiry is evidence about the server.
 #[derive(Debug, Clone, Copy)]
 pub struct ExchangeDeadline {

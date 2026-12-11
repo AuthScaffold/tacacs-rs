@@ -90,6 +90,7 @@ pub(crate) struct Evaluation<'a> {
 enum Status {
     Good { until: SystemTime },
     Stale { until: SystemTime, reason: String },
+    UnallowedDistributionPoint { reason: String },
     Missing { reason: String },
     Revoked { reason: String },
 }
@@ -171,6 +172,9 @@ impl Evaluation<'_> {
         let mut fresh_until = self.now + TRIVIAL_CACHE;
         let mut grace_until: Option<SystemTime> = None;
         let mut inside_grace = true;
+        let mut has_stale = false;
+        let mut has_unallowed_dp = false;
+        let mut has_missing = false;
         let mut problems = Vec::new();
         for status in statuses {
             match status {
@@ -180,11 +184,18 @@ impl Evaluation<'_> {
                         .checked_add(self.settings.soft_fail_grace)
                         .unwrap_or(until);
                     inside_grace &= self.now < end;
+                    has_stale = true;
                     grace_until = Some(grace_until.map_or(end, |current| current.min(end)));
+                    problems.push(reason);
+                }
+                Status::UnallowedDistributionPoint { reason } => {
+                    inside_grace = false;
+                    has_unallowed_dp = true;
                     problems.push(reason);
                 }
                 Status::Missing { reason } => {
                     inside_grace = false;
+                    has_missing = true;
                     problems.push(reason);
                 }
                 Status::Revoked { .. } => {}
@@ -214,11 +225,18 @@ impl Evaluation<'_> {
                 DecisionKind::GraceAccept,
                 grace_until.map_or(recheck, |end| end.min(recheck).min(fresh_until)),
             ),
-            RevocationEnforcement::HardFail | RevocationEnforcement::SoftFail => (
-                RevocationDecision::Reject(RevocationRejection::unverified(problems)),
-                DecisionKind::Unverified,
-                recheck,
-            ),
+            RevocationEnforcement::HardFail | RevocationEnforcement::SoftFail => {
+                let rejection = if has_unallowed_dp && !has_missing && !has_stale {
+                    RevocationRejection::unallowed_distribution_point(problems)
+                } else if has_stale && !has_missing && !has_unallowed_dp {
+                    RevocationRejection::stale(problems)
+                } else if has_unallowed_dp {
+                    RevocationRejection::unallowed_distribution_point(problems)
+                } else {
+                    RevocationRejection::unverified(problems)
+                };
+                (RevocationDecision::Reject(rejection), DecisionKind::Unverified, recheck)
+            }
             RevocationEnforcement::WarnOnly => (
                 RevocationDecision::Accept(format!(
                     "warn-only accepted the server without revocation evidence: {problems}"
@@ -260,7 +278,7 @@ impl Evaluation<'_> {
         };
         let points = allowed_urls(&info.distribution_points, self.settings);
         if points.is_empty() {
-            return Status::Missing {
+            return Status::UnallowedDistributionPoint {
                 reason: format!("{name} has no allowed HTTP CRL distribution point"),
             };
         }

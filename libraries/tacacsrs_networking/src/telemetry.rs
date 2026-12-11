@@ -7,61 +7,73 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tacacsrs_logging::{ConnectionLogFields, EndpointLogIdentity, FaultCode, JsonField, TlsLogFields};
+use tacacsrs_logging::{
+    ConnectionLogFields, EndpointLogIdentity, FaultClassified, FaultCode, JsonField, TlsLogFields,
+};
 
-use crate::exchange_error::ProtocolFailure;
+use crate::exchange_error::{PacketNotSent, ProtocolFailure};
 use crate::routed::{ConnectionRetirementReason, OperationKind};
 use crate::statistics::{CertificateFailure, ServerCounters};
-use crate::{ConnectionFailure, DeadlineElapsed};
+use crate::{ConnectionFailure, DeadlineElapsed, InvalidConversationRequest};
 
-/// Classifies an establishment, transport, or exchange error into a stable [`FaultCode`].
+/// Extracts the operational [`FaultCode`] classified at the error's origin.
+///
+/// Subsystems and injected collaborators (`ConnectionGuard`, `RevocationVerifier`,
+/// DNS resolution, TCP binding, TLS/PSK handshakes, and packet/session codecs)
+/// attach structured [`FaultCode`] metadata or typed [`FaultClassified`] errors at
+/// the failure boundary so classification never inspects rendered error text.
 #[must_use]
 pub fn classify_exchange_fault(error: &anyhow::Error) -> FaultCode {
-    if let Some(tls_fault) = crate::statistics::classify_tls_fault(error) {
-        return tls_fault;
+    if let Some(code) = FaultCode::from_error(error) {
+        return code;
     }
     for cause in error.chain() {
-        if cause.is::<DeadlineElapsed>() || cause.is::<tokio::time::error::Elapsed>() {
+        if let Some(protocol) = cause.downcast_ref::<ProtocolFailure>() {
+            return protocol.fault_code();
+        }
+        if let Some(unsent) = cause.downcast_ref::<PacketNotSent>() {
+            return unsent.fault_code();
+        }
+        if let Some(deadline) = cause.downcast_ref::<DeadlineElapsed>() {
+            return deadline.fault_code();
+        }
+        if cause.is::<tokio::time::error::Elapsed>() {
             return FaultCode::ServerTimeout;
         }
-        if cause.is::<ProtocolFailure>() {
-            return FaultCode::ProtocolReplyInvalid;
+        if let Some(invalid_req) = cause.downcast_ref::<InvalidConversationRequest>() {
+            return invalid_req.fault_code();
         }
         if cause.is::<CertificateFailure>() {
             return FaultCode::TlsClientCertInvalid;
         }
+    }
+    if let Some(tls_fault) = crate::statistics::classify_tls_fault(error) {
+        return tls_fault;
+    }
+    for cause in error.chain() {
         if let Some(io_err) = cause.downcast_ref::<io::Error>() {
-            return match io_err.kind() {
-                io::ErrorKind::ConnectionRefused => FaultCode::TcpConnectRefused,
-                io::ErrorKind::NetworkUnreachable
-                | io::ErrorKind::HostUnreachable
-                | io::ErrorKind::NetworkDown => FaultCode::TcpConnectUnreachable,
-                io::ErrorKind::TimedOut => FaultCode::TcpConnectTimeout,
-                io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::BrokenPipe => FaultCode::ConnClosedMidFlight,
-                _ => FaultCode::TcpConnectFailed,
-            };
+            return classify_io_fault(io_err);
         }
     }
-    let text = format!("{error:#}");
-    if text.contains("multiplexed TACACS+ connection closed") || error.is::<ConnectionFailure>() {
-        return FaultCode::ConnClosedMidFlight;
-    }
-    if text.contains("blocked") || text.contains("guard") || text.contains("not permitted") {
-        return FaultCode::ConnectionGuardRejected;
-    }
-    if text.contains("resolve") || text.contains("DNS") {
-        return FaultCode::DnsResolveFailed;
-    }
-    if text.contains("did not complete within") {
-        return FaultCode::TcpConnectTimeout;
-    }
-    if text.contains("PSK") {
-        return FaultCode::TlsPskHandshakeFailed;
+    if let Some(delivered) = error.downcast_ref::<ConnectionFailure>() {
+        return delivered.fault_code();
     }
     FaultCode::TcpConnectFailed
+}
+
+fn classify_io_fault(io_err: &io::Error) -> FaultCode {
+    match io_err.kind() {
+        io::ErrorKind::ConnectionRefused => FaultCode::TcpConnectRefused,
+        io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkDown => FaultCode::TcpConnectUnreachable,
+        io::ErrorKind::TimedOut => FaultCode::TcpConnectTimeout,
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe => FaultCode::ConnClosedMidFlight,
+        _ => FaultCode::TcpConnectFailed,
+    }
 }
 
 #[derive(Clone, Default)]
@@ -384,5 +396,155 @@ pub(crate) fn log_connection_retired(
                 "Retired TACACS+ connection generation"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CertificateTrust, CertificateVerification, ConnectOptions, ConnectionGuard,
+        PreparedEndpoint, PreparedTransport, PskClientConfig, PskHash, TlsClientConfig,
+    };
+
+    struct LoopTargetGuard;
+
+    impl ConnectionGuard for LoopTargetGuard {
+        fn check_destination(&self, _: SocketAddr) -> anyhow::Result<()> {
+            // Deliberately omits words like "guard", "blocked", or "not permitted"
+            // to prove classification uses the ConnectionGuard contract rather than prose.
+            anyhow::bail!("Upstream connection targets the local TACACS+ proxy")
+        }
+
+        fn check_connected(&self, _: SocketAddr, _: SocketAddr) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct CustomFaultGuard;
+
+    impl ConnectionGuard for CustomFaultGuard {
+        fn check_destination(&self, _: SocketAddr) -> anyhow::Result<()> {
+            anyhow::bail!("administrative shutdown window")
+        }
+
+        fn check_connected(&self, _: SocketAddr, _: SocketAddr) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn classify_rejection(&self, _error: &anyhow::Error) -> FaultCode {
+            FaultCode::ServiceClosed
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_rejections_classify_via_trait_contract_without_prose_matching() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let default_endpoint = PreparedEndpoint::new(
+            addr.try_into().unwrap(),
+            PreparedTransport::Tcp,
+            false,
+            None,
+            ConnectOptions::default(),
+        )
+        .with_connection_guard(LoopTargetGuard);
+        let err = crate::establish::establish_stream(&default_endpoint)
+            .await
+            .err()
+            .expect("loop guard must reject destination");
+        assert_eq!(classify_exchange_fault(&err), FaultCode::ConnectionGuardRejected);
+
+        let custom_endpoint = PreparedEndpoint::new(
+            addr.try_into().unwrap(),
+            PreparedTransport::Tcp,
+            false,
+            None,
+            ConnectOptions::default(),
+        )
+        .with_connection_guard(CustomFaultGuard);
+        let custom_err = crate::establish::establish_stream(&custom_endpoint)
+            .await
+            .err()
+            .expect("custom guard must reject destination");
+        assert_eq!(classify_exchange_fault(&custom_err), FaultCode::ServiceClosed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_tls_handshake_and_psk_handshake_classify_structured_faults() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tls_endpoint = PreparedEndpoint::new(
+            addr.try_into().unwrap(),
+            PreparedTransport::Tls(
+                TlsClientConfig::prepare(
+                    "localhost",
+                    None,
+                    CertificateTrust::Platform,
+                    None,
+                    CertificateVerification::DisabledForDevelopment,
+                )
+                .unwrap(),
+            ),
+            false,
+            None,
+            ConnectOptions::default().with_timeout(Duration::from_secs(1)),
+        );
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let tls_timeout_err = crate::establish::establish_stream(&tls_endpoint)
+            .await
+            .err()
+            .expect("stalled TLS handshake must time out");
+        assert_eq!(classify_exchange_fault(&tls_timeout_err), FaultCode::TlsHandshakeTimeout);
+        peer.abort();
+
+        // Peer immediately closes TCP when PSK ClientHello arrives -> must classify as
+        // TlsPskHandshakeFailed rather than generic TcpConnectFailed or TlsHandshakeFailed.
+        let psk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let psk_addr = psk_listener.local_addr().unwrap();
+        let psk_endpoint = PreparedEndpoint::new(
+            psk_addr.try_into().unwrap(),
+            PreparedTransport::Psk(
+                PskClientConfig::prepare(
+                    "client-id",
+                    b"valid-test-psk-material",
+                    PskHash::Sha256,
+                    &[],
+                    None,
+                )
+                .unwrap(),
+            ),
+            false,
+            None,
+            ConnectOptions::default(),
+        );
+        let psk_peer = tokio::spawn(async move {
+            let (stream, _) = psk_listener.accept().await.unwrap();
+            drop(stream);
+        });
+        let psk_err = crate::establish::establish_stream(&psk_endpoint)
+            .await
+            .err()
+            .expect("closed PSK handshake must fail");
+        psk_peer.await.unwrap();
+        assert_eq!(classify_exchange_fault(&psk_err), FaultCode::TlsPskHandshakeFailed);
+    }
+
+    #[test]
+    fn protocol_framing_and_reply_faults_stay_distinct_under_outer_context() {
+        let frame_err = crate::exchange_error::protocol_frame_failure(anyhow::anyhow!("opaque"))
+            .context("outer wrapper");
+        let reply_err = crate::exchange_error::protocol_reply_failure(anyhow::anyhow!("opaque"))
+            .context("outer wrapper");
+        assert_eq!(classify_exchange_fault(&frame_err), FaultCode::ProtocolFrameInvalid);
+        assert_eq!(classify_exchange_fault(&reply_err), FaultCode::ProtocolReplyInvalid);
     }
 }

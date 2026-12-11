@@ -31,6 +31,12 @@ impl fmt::Display for ConnectionFailure {
     }
 }
 
+impl tacacsrs_logging::FaultClassified for ConnectionFailure {
+    fn fault_code(&self) -> tacacsrs_logging::FaultCode {
+        tacacsrs_logging::FaultCode::ConnClosedMidFlight
+    }
+}
+
 /// Keeps the most significant shutdown failure in `slot`.
 ///
 /// An unmarked error replaces a delivered [`ConnectionFailure`]. Otherwise the

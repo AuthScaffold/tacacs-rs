@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use tacacsrs_logging::{FaultCode, ResultFaultExt};
 
 use crate::destination::connect_tcp;
 use crate::endpoint::{ConnectionGuard, PreparedEndpoint};
@@ -169,6 +170,10 @@ impl ConnectionGuard for CertificateTlsConnectionGuard<'_> {
         }
         self.endpoint
             .validate_client_certificate_dates()
+            .fault_context(
+                FaultCode::TlsClientCertInvalid,
+                "TLS client certificate date validation failed",
+            )
             .context(crate::statistics::CertificateFailure)
     }
 
@@ -177,6 +182,14 @@ impl ConnectionGuard for CertificateTlsConnectionGuard<'_> {
             Some(host_guard) => host_guard.check_connected(peer, local),
             None => Ok(()),
         }
+    }
+
+    fn classify_rejection(&self, error: &anyhow::Error) -> FaultCode {
+        if let Some(code) = FaultCode::from_error(error) {
+            return code;
+        }
+        self.host_guard
+            .map_or(FaultCode::ConnectionGuardRejected, |guard| guard.classify_rejection(error))
     }
 }
 
@@ -187,6 +200,10 @@ pub(crate) async fn establish_transport(
 ) -> Result<BoxedTransport> {
     endpoint
         .validate_client_certificate_dates()
+        .fault_context(
+            FaultCode::TlsClientCertInvalid,
+            "TLS client certificate date validation failed",
+        )
         .context(crate::statistics::CertificateFailure)?;
     establish_transport_inner(endpoint, attempt, execution_deadline).await
 }
@@ -211,16 +228,27 @@ async fn establish_transport_inner(
         (Some(connection), None) => Some(connection),
         (None, execution) => execution.map(crate::RequestDeadline::expires_at),
     };
-    let connection = connect_and_handshake(endpoint, attempt, deadline);
     match timeout {
-        Some(duration) => tokio::time::timeout(duration, connection)
-            .await
-            .with_context(|| {
-                format!(
-                    "Connection to TACACS+ server {address} did not complete within {duration:?}"
-                )
-            })?,
-        None => connection.await,
+        Some(duration) => {
+            match tokio::time::timeout(duration, connect_and_handshake(endpoint, attempt, deadline))
+                .await
+            {
+                Ok(result) => result,
+                Err(elapsed) => {
+                    let fault = if attempt.is_tls() {
+                        FaultCode::TlsHandshakeTimeout
+                    } else {
+                        FaultCode::TcpConnectTimeout
+                    };
+                    Err(elapsed).with_fault_context(fault, || {
+                        format!(
+                            "Connection to TACACS+ server {address} did not complete within {duration:?}"
+                        )
+                    })
+                }
+            }
+        }
+        None => connect_and_handshake(endpoint, attempt, deadline).await,
     }
 }
 

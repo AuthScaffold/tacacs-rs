@@ -4,11 +4,12 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tacacsrs_logging::FaultCode;
 use tacacsrs_protocol::enumerations::{TacacsMajorVersion, TacacsMinorVersion, TacacsType};
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::exchange_error::{PacketNotSent, copy_protocol_failure, protocol_failure};
+use crate::exchange_error::{PacketNotSent, copy_protocol_failure, protocol_reply_failure};
 use crate::single_connect::SingleConnectionState;
 
 use super::{ReservedSessionId, SessionIdAllocator, SharedSession};
@@ -100,7 +101,7 @@ impl ExpectedResponseHeader {
             || header.tacacs_type != self.tacacs_type
             || header.seq_no != self.seq_no
         {
-            return Err(protocol_failure(anyhow::anyhow!(
+            return Err(protocol_reply_failure(anyhow::anyhow!(
                 "unexpected TACACS+ response header for session {:#x}: seq_no={}, type={}, version={:?}.{:?}; expected seq_no={}, type={}, version={:?}.{:?}",
                 header.session_id,
                 header.seq_no,
@@ -317,9 +318,12 @@ impl SessionManager {
         routes: &mut HashMap<u32, SessionRoute>,
         session_id: u32,
     ) -> anyhow::Result<&mut SessionRoute> {
-        let route = routes
-            .get_mut(&session_id)
-            .ok_or_else(|| PacketNotSent::new("multiplexed TACACS+ session route is closed"))?;
+        let route = routes.get_mut(&session_id).ok_or_else(|| {
+            PacketNotSent::new(
+                FaultCode::ConnClosedMidFlight,
+                "multiplexed TACACS+ session route is closed",
+            )
+        })?;
         if route.abort_in_progress
             || route
                 .pending
@@ -327,6 +331,7 @@ impl SessionManager {
                 .is_some_and(|pending| !pending.reply.is_closed())
         {
             return Err(PacketNotSent::new(
+                FaultCode::InvalidClientRequest,
                 "multiplexed TACACS+ session already has an outstanding request",
             )
             .into());
@@ -406,14 +411,17 @@ impl SessionManager {
     fn try_begin_session(&self) -> anyhow::Result<()> {
         // First, check whether the connection accepts new sessions.
         if !self.can_accept_new_sessions.load(Ordering::Acquire) {
-            return Err(anyhow::Error::msg("Connection is not accepting new sessions"));
+            return Err(
+                FaultCode::ConnClosedMidFlight.error("Connection is not accepting new sessions")
+            );
         }
 
         // Check and change the state while holding one lock.
         let mut state = self.connection_state();
         match *state {
             SingleConnectionState::NotSupported | SingleConnectionState::Negotiating => {
-                Err(anyhow::Error::msg("Connection is not accepting new sessions"))
+                Err(FaultCode::ConnClosedMidFlight
+                    .error("Connection is not accepting new sessions"))
             }
             SingleConnectionState::Initial => {
                 *state = SingleConnectionState::Negotiating;

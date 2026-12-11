@@ -4,6 +4,8 @@
 //! per-surface rollup tables can index fixed-size atomic arrays without locks
 //! or hash lookups.
 
+use std::borrow::Cow;
+
 use serde::Serialize;
 
 /// Closed taxonomy of operational fault codes across transport, TLS, CRL, routing, and config.
@@ -260,6 +262,189 @@ impl Serialize for FaultCode {
     }
 }
 
+impl FaultCode {
+    /// Constructs a standalone [`anyhow::Error`] tagged with this [`FaultCode`].
+    ///
+    /// The returned error formats identically to `anyhow::anyhow!(message)` while
+    /// preserving `self` for [`FaultCode::from_error`].
+    #[must_use]
+    pub fn error(self, message: impl Into<Cow<'static, str>>) -> anyhow::Error {
+        anyhow::Error::new(FaultError::new(self, message))
+    }
+
+    /// Tags an existing [`anyhow::Error`] with this [`FaultCode`] without altering
+    /// its `Display` text or `{:#}` source chain.
+    #[must_use]
+    pub fn tag(self, error: anyhow::Error) -> anyhow::Error {
+        if Self::from_error(&error) == Some(self) {
+            error
+        } else {
+            anyhow::Error::new(TaggedFaultError {
+                code: self,
+                source: error,
+            })
+        }
+    }
+
+    /// Creates a [`FaultContext`] suitable for [`anyhow::Context::context`].
+    #[must_use]
+    pub fn context(self, message: impl Into<Cow<'static, str>>) -> FaultContext {
+        FaultContext::new(self, message)
+    }
+
+    /// Extracts an explicit [`FaultCode`] attached via [`FaultContext`], [`FaultError`], or [`Self::tag`].
+    ///
+    /// Outer [`FaultContext`] frames take precedence over inner frames so higher-level
+    /// protocol or transport boundaries can refine low-level I/O causes without string
+    /// inspection.
+    #[must_use]
+    pub fn from_error(error: &anyhow::Error) -> Option<Self> {
+        if let Some(ctx) = error.downcast_ref::<FaultContext>() {
+            return Some(ctx.fault_code());
+        }
+        error.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<FaultError>()
+                .map(FaultClassified::fault_code)
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<TaggedFaultError>()
+                        .map(FaultClassified::fault_code)
+                })
+        })
+    }
+}
+
+#[derive(Debug)]
+struct TaggedFaultError {
+    code: FaultCode,
+    source: anyhow::Error,
+}
+
+impl FaultClassified for TaggedFaultError {
+    fn fault_code(&self) -> FaultCode {
+        self.code
+    }
+}
+
+impl std::fmt::Display for TaggedFaultError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(formatter)
+    }
+}
+
+impl std::error::Error for TaggedFaultError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
+    }
+}
+
+/// Implemented by domain error and context types that classify their own [`FaultCode`].
+pub trait FaultClassified {
+    /// Returns the operational [`FaultCode`] describing this failure.
+    fn fault_code(&self) -> FaultCode;
+}
+
+/// Standalone leaf error carrying an explicit [`FaultCode`] and human-readable message.
+#[derive(Debug, Clone)]
+pub struct FaultError {
+    code: FaultCode,
+    message: Cow<'static, str>,
+}
+
+impl FaultError {
+    /// Creates a classified leaf error with `code` and `message`.
+    #[must_use]
+    pub fn new(code: FaultCode, message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl FaultClassified for FaultError {
+    fn fault_code(&self) -> FaultCode {
+        self.code
+    }
+}
+
+impl std::fmt::Display for FaultError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FaultError {}
+
+/// Context frame attaching an operational [`FaultCode`] to an [`anyhow::Error`]
+/// while rendering `message` transparently in `{}` and `{:#}` output.
+#[derive(Debug, Clone)]
+pub struct FaultContext {
+    code: FaultCode,
+    message: Cow<'static, str>,
+}
+
+impl FaultContext {
+    /// Creates a context frame with `code` and `message`.
+    #[must_use]
+    pub fn new(code: FaultCode, message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl FaultClassified for FaultContext {
+    fn fault_code(&self) -> FaultCode {
+        self.code
+    }
+}
+
+impl std::fmt::Display for FaultContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+/// Attaches a [`FaultCode`] and human-readable context to a `Result` at the failure origin.
+pub trait ResultFaultExt<T> {
+    /// Wraps an error with a static message and [`FaultCode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`anyhow::Error`] carrying `code` and `message` when `self` is `Err`.
+    fn fault_context(self, code: FaultCode, message: &'static str) -> anyhow::Result<T>;
+
+    /// Wraps an error with a lazily evaluated message and [`FaultCode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`anyhow::Error`] carrying `code` and the computed message when `self` is `Err`.
+    fn with_fault_context<F, M>(self, code: FaultCode, f: F) -> anyhow::Result<T>
+    where
+        F: FnOnce() -> M,
+        M: Into<Cow<'static, str>>;
+}
+
+impl<T, E> ResultFaultExt<T> for Result<T, E>
+where
+    Self: anyhow::Context<T, E>,
+{
+    fn fault_context(self, code: FaultCode, message: &'static str) -> anyhow::Result<T> {
+        anyhow::Context::with_context(self, move || FaultContext::new(code, message))
+    }
+
+    fn with_fault_context<F, M>(self, code: FaultCode, f: F) -> anyhow::Result<T>
+    where
+        F: FnOnce() -> M,
+        M: Into<Cow<'static, str>>,
+    {
+        anyhow::Context::with_context(self, move || FaultContext::new(code, f()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +458,35 @@ mod tests {
             assert!(!code.category().is_empty());
         }
         assert_eq!(FaultCode::from_index(FaultCode::COUNT), None);
+    }
+
+    #[test]
+    fn fault_error_and_context_preserve_display_downcast_and_refinement() {
+        let leaf = FaultCode::ConnClosedMidFlight
+            .error("arbitrary transport prose")
+            .context("outer wrapper");
+        assert_eq!(leaf.to_string(), "outer wrapper");
+        assert_eq!(format!("{leaf:#}"), "outer wrapper: arbitrary transport prose");
+        assert_eq!(FaultCode::from_error(&leaf), Some(FaultCode::ConnClosedMidFlight));
+
+        let io_result: Result<(), std::io::Error> =
+            Err(std::io::Error::other("opaque resolver failure"));
+        let dns_err = io_result
+            .fault_context(FaultCode::DnsResolveFailed, "address lookup failed")
+            .unwrap_err()
+            .context("establish failed");
+        assert_eq!(dns_err.to_string(), "establish failed");
+        assert_eq!(
+            format!("{dns_err:#}"),
+            "establish failed: address lookup failed: opaque resolver failure"
+        );
+        assert!(dns_err.chain().any(|cause| cause.is::<std::io::Error>()));
+        assert_eq!(FaultCode::from_error(&dns_err), Some(FaultCode::DnsResolveFailed));
+
+        let refined: Result<(), anyhow::Error> = Err(dns_err);
+        let refined = refined
+            .fault_context(FaultCode::TlsPskHandshakeFailed, "psk wrapper")
+            .unwrap_err();
+        assert_eq!(FaultCode::from_error(&refined), Some(FaultCode::TlsPskHandshakeFailed));
     }
 }

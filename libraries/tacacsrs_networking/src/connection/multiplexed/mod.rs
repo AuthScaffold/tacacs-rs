@@ -20,6 +20,7 @@
 use std::sync::{Arc, OnceLock, Weak};
 
 use anyhow::Context;
+use tacacsrs_logging::{FaultCode, ResultFaultExt};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tacacsrs_secrets::SecretBytes;
@@ -27,7 +28,7 @@ use crate::connection::failure::ConnectionFailure;
 use crate::connection::task::DriverTask;
 
 use crate::codec::{PacketReadResult, PacketReader, PacketWriter};
-use crate::exchange_error::{ProtocolFailure, protocol_failure};
+use crate::exchange_error::{ProtocolFailure, protocol_frame_failure};
 
 mod write_loop;
 
@@ -424,10 +425,13 @@ impl ConnectionRuntime {
             let packet = match read_result {
                 PacketReadResult::Success(packet) => packet,
                 PacketReadResult::HeaderReadError(error) => {
-                    return Err(error).context("failed to read TACACS+ packet header");
+                    return Err(error).fault_context(
+                        FaultCode::ConnClosedMidFlight,
+                        "failed to read TACACS+ packet header",
+                    );
                 }
                 PacketReadResult::HeaderParseError(error) => {
-                    return Err(protocol_failure(
+                    return Err(protocol_frame_failure(
                         error.context("failed to parse TACACS+ packet header"),
                     ));
                 }
@@ -438,7 +442,7 @@ impl ConnectionRuntime {
                 } => {
                     return Err(PacketDispatchError::ProtocolViolation {
                         session_id,
-                        source: protocol_failure(anyhow::anyhow!(
+                        source: protocol_frame_failure(anyhow::anyhow!(
                             "Packet body length {body_length} exceeds maximum {max_length}"
                         )),
                     }
@@ -447,13 +451,16 @@ impl ConnectionRuntime {
                 PacketReadResult::UnencryptedPacket { session_id } => {
                     return Err(PacketDispatchError::ProtocolViolation {
                         session_id,
-                        source: protocol_failure(anyhow::anyhow!(
+                        source: protocol_frame_failure(anyhow::anyhow!(
                             "rejected unencrypted TACACS+ response: a shared secret requires body obfuscation"
                         )),
                     }.into());
                 }
                 PacketReadResult::BodyReadError { error, .. } => {
-                    return Err(error).context("failed to read TACACS+ packet body");
+                    return Err(error).fault_context(
+                        FaultCode::ConnClosedMidFlight,
+                        "failed to read TACACS+ packet body",
+                    );
                 }
                 PacketReadResult::PacketCreateError { session_id, error } => {
                     let correlation = tacacsrs_protocol::header::wire_correlation(session_id);

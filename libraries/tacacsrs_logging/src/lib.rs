@@ -34,7 +34,7 @@ pub use device::{
     update_device_metadata,
 };
 #[doc(inline)]
-pub use fault::FaultCode;
+pub use fault::{FaultClassified, FaultCode, FaultContext, FaultError, ResultFaultExt};
 #[doc(inline)]
 pub use fields::{
     CertLogFields, ConnectionLogFields, ConnectionLogIdentity, CrlLogFields, EndpointLogIdentity,

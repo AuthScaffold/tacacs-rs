@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use tacacsrs_logging::{FaultClassified, FaultCode};
 use tacacsrs_protocol::failure::FailureCategory;
 
 /// A packet rejected before the shared connection writer accepted it.
@@ -11,11 +12,18 @@ use tacacsrs_protocol::failure::FailureCategory;
 #[derive(Debug)]
 pub struct PacketNotSent {
     reason: &'static str,
+    fault: FaultCode,
 }
 
 impl PacketNotSent {
-    pub(crate) const fn new(reason: &'static str) -> Self {
-        Self { reason }
+    pub(crate) const fn new(fault: FaultCode, reason: &'static str) -> Self {
+        Self { reason, fault }
+    }
+}
+
+impl FaultClassified for PacketNotSent {
+    fn fault_code(&self) -> FaultCode {
+        self.fault
     }
 }
 
@@ -29,14 +37,22 @@ impl std::error::Error for PacketNotSent {}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProtocolFailure {
+    fault: FaultCode,
     source: Arc<anyhow::Error>,
 }
 
 impl ProtocolFailure {
-    fn new(source: anyhow::Error) -> Self {
+    fn new(fault: FaultCode, source: anyhow::Error) -> Self {
         Self {
+            fault,
             source: Arc::new(source),
         }
+    }
+}
+
+impl FaultClassified for ProtocolFailure {
+    fn fault_code(&self) -> FaultCode {
+        self.fault
     }
 }
 
@@ -52,8 +68,12 @@ impl std::error::Error for ProtocolFailure {
     }
 }
 
-pub(crate) fn protocol_failure(source: impl Into<anyhow::Error>) -> anyhow::Error {
-    anyhow::Error::new(ProtocolFailure::new(source.into()))
+pub(crate) fn protocol_frame_failure(source: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(ProtocolFailure::new(FaultCode::ProtocolFrameInvalid, source.into()))
+}
+
+pub(crate) fn protocol_reply_failure(source: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(ProtocolFailure::new(FaultCode::ProtocolReplyInvalid, source.into()))
 }
 
 pub(crate) fn copy_protocol_failure(source: &anyhow::Error) -> Option<anyhow::Error> {
@@ -108,13 +128,13 @@ impl FixedExchangeError {
     }
 
     pub(crate) fn protocol_outcome_unknown(source: impl Into<anyhow::Error>) -> Self {
-        Self::outcome_unknown(protocol_failure(source))
+        Self::outcome_unknown(protocol_reply_failure(source))
     }
 
     pub(crate) fn invalid_reply(source: impl Into<anyhow::Error>) -> Self {
         Self {
             state: TransmissionState::InvalidReply,
-            source: protocol_failure(source),
+            source: protocol_reply_failure(source),
         }
     }
 
@@ -122,6 +142,17 @@ impl FixedExchangeError {
     #[must_use]
     pub const fn transmission_state(&self) -> TransmissionState {
         self.state
+    }
+
+    /// Returns the operational [`FaultCode`] classified for this exchange failure.
+    #[must_use]
+    pub fn fault_code(&self) -> FaultCode {
+        match self.state {
+            TransmissionState::InvalidReply => FaultCode::ProtocolReplyInvalid,
+            TransmissionState::NotSent | TransmissionState::OutcomeUnknown => {
+                crate::classify_exchange_fault(&self.source)
+            }
+        }
     }
 
     /// Returns a known failure category from the detailed error chain.
@@ -154,6 +185,12 @@ impl FixedExchangeError {
     #[must_use]
     pub fn into_error(self) -> anyhow::Error {
         self.source
+    }
+}
+
+impl FaultClassified for FixedExchangeError {
+    fn fault_code(&self) -> FaultCode {
+        Self::fault_code(self)
     }
 }
 
@@ -191,11 +228,12 @@ mod tests {
     #[test]
     fn protocol_category_is_independent_of_transmission_state_and_context() {
         let error = FixedExchangeError::outcome_unknown(
-            protocol_failure(anyhow::anyhow!("invalid reply")).context("response rejected"),
+            protocol_reply_failure(anyhow::anyhow!("invalid reply")).context("response rejected"),
         );
 
         assert_eq!(error.transmission_state(), TransmissionState::OutcomeUnknown);
         assert_eq!(error.known_category(), Some(FailureCategory::Protocol));
+        assert_eq!(error.fault_code(), FaultCode::ProtocolReplyInvalid);
         assert_eq!(
             format!("{error:#}"),
             "response rejected: TACACS+ protocol failure: invalid reply"
@@ -205,12 +243,13 @@ mod tests {
     #[test]
     fn copied_protocol_failure_retains_its_detailed_chain() {
         let original =
-            protocol_failure(anyhow::Error::new(TypedRoot).context("header parse failed"));
+            protocol_frame_failure(anyhow::Error::new(TypedRoot).context("header parse failed"));
         let copied = copy_protocol_failure(&original).unwrap();
 
         for error in [&original, &copied] {
             assert!(error.is::<ProtocolFailure>());
             assert!(error.chain().any(is_typed_root));
+            assert_eq!(crate::classify_exchange_fault(error), FaultCode::ProtocolFrameInvalid);
             assert_eq!(
                 format!("{error:#}"),
                 "TACACS+ protocol failure: header parse failed: typed root"

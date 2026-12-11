@@ -135,9 +135,48 @@ where
     Ok(guard)
 }
 
+/// Global fallback subscriber installed lazily by [`build_subscriber`] in test binaries
+/// so parallel threads without a scoped `set_default` return `Interest::sometimes()`
+/// (with `enabled() == false`) instead of poisoning static callsite caches with
+/// `NoSubscriber`'s permanent `Interest::never()`.
+struct ScopedTestFallbackSubscriber;
+
+impl Subscriber for ScopedTestFallbackSubscriber {
+    fn enabled(&self, _metadata: &tracing_core::Metadata<'_>) -> bool {
+        false
+    }
+
+    fn register_callsite(
+        &self,
+        _metadata: &'static tracing_core::Metadata<'static>,
+    ) -> tracing_core::Interest {
+        tracing_core::Interest::sometimes()
+    }
+
+    fn new_span(&self, _span: &tracing_core::span::Attributes<'_>) -> tracing_core::span::Id {
+        tracing_core::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing_core::span::Id, _values: &tracing_core::span::Record<'_>) {}
+
+    fn record_follows_from(
+        &self,
+        _span: &tracing_core::span::Id,
+        _follows: &tracing_core::span::Id,
+    ) {
+    }
+
+    fn event(&self, _event: &tracing_core::Event<'_>) {}
+
+    fn enter(&self, _span: &tracing_core::span::Id) {}
+
+    fn exit(&self, _span: &tracing_core::span::Id) {}
+}
+
 /// Builds a standalone `tracing` subscriber writing compact JSON into `sink`.
 ///
-/// Intended for scoped `tracing::subscriber::with_default` assertions in unit tests.
+/// Intended for scoped `tracing::subscriber::with_default` or `set_default`
+/// assertions in unit tests.
 ///
 /// # Errors
 /// Returns an error if `filter` is invalid.
@@ -151,6 +190,13 @@ pub fn build_subscriber<W>(
 where
     W: LogSink,
 {
+    static FALLBACK: std::sync::Once = std::sync::Once::new();
+    FALLBACK.call_once(|| {
+        let _ = tracing_core::dispatcher::set_global_default(tracing_core::Dispatch::new(
+            ScopedTestFallbackSubscriber,
+        ));
+        tracing_core::callsite::rebuild_interest_cache();
+    });
     let env_filter = parse_env_filter(filter)?;
     let envelope = OverflowEnvelope::new(service, profile, device);
     Ok(tracing_subscriber::registry()

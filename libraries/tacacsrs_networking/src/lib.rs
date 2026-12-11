@@ -86,7 +86,8 @@ pub use transport::tls::{
 };
 pub use revocation::{
     DistributionPointPattern, DistributionPointUrl, RevocationDecision, RevocationEnforcement,
-    RevocationNetwork, RevocationRejection, RevocationSettings, RevocationVerifier, VerifiedPath,
+    RevocationNetwork, RevocationRejection, RevocationRejectionKind, RevocationSettings,
+    RevocationVerifier, VerifiedPath,
 };
 pub use transport::tls_psk::{PskClientConfig, PskHash, PskDheGroup};
 pub use establish::{ConnectOptions, ConnectPreflight, PreparedTransport};

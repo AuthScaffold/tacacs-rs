@@ -523,23 +523,31 @@ pub(crate) enum RevocationEvent {
     PinnedSkip,
 }
 
+pub(crate) const fn classify_verify_result(raw_code: i32) -> tacacsrs_logging::FaultCode {
+    use tacacsrs_logging::FaultCode;
+
+    match raw_code {
+        openssl_sys::X509_V_ERR_CERT_REVOKED => FaultCode::CertRevoked,
+        openssl_sys::X509_V_ERR_APPLICATION_VERIFICATION => FaultCode::CrlEvidenceUnavailable,
+        openssl_sys::X509_V_ERR_CERT_HAS_EXPIRED | openssl_sys::X509_V_ERR_CERT_NOT_YET_VALID => {
+            FaultCode::TlsCertExpired
+        }
+        openssl_sys::X509_V_ERR_HOSTNAME_MISMATCH | openssl_sys::X509_V_ERR_IP_ADDRESS_MISMATCH => {
+            FaultCode::TlsCertIdentityMismatch
+        }
+        openssl_sys::X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+        | openssl_sys::X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE
+        | openssl_sys::X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT
+        | openssl_sys::X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN => FaultCode::TlsUntrustedCa,
+        _ => FaultCode::TlsHandshakeFailed,
+    }
+}
+
 pub(crate) fn classify_tls_fault(error: &anyhow::Error) -> Option<tacacsrs_logging::FaultCode> {
     use tacacsrs_logging::FaultCode;
 
     if let Some(code) = error.downcast_ref::<CertificateVerificationCode>() {
-        return Some(match code.0 {
-            openssl_sys::X509_V_ERR_CERT_REVOKED => FaultCode::CertRevoked,
-            openssl_sys::X509_V_ERR_APPLICATION_VERIFICATION => FaultCode::CrlEvidenceUnavailable,
-            openssl_sys::X509_V_ERR_CERT_HAS_EXPIRED
-            | openssl_sys::X509_V_ERR_CERT_NOT_YET_VALID => FaultCode::TlsCertExpired,
-            openssl_sys::X509_V_ERR_HOSTNAME_MISMATCH
-            | openssl_sys::X509_V_ERR_IP_ADDRESS_MISMATCH => FaultCode::TlsCertIdentityMismatch,
-            openssl_sys::X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
-            | openssl_sys::X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE
-            | openssl_sys::X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT
-            | openssl_sys::X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN => FaultCode::TlsUntrustedCa,
-            _ => FaultCode::TlsHandshakeFailed,
-        });
+        return Some(classify_verify_result(code.0));
     }
     error
         .chain()
