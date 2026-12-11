@@ -55,7 +55,7 @@ impl RequestDeadline {
     /// Returns [`DeadlineElapsed`] when no budget remains.
     pub fn check(self) -> Result<(), DeadlineElapsed> {
         if Instant::now() >= self.0 {
-            Err(DeadlineElapsed)
+            Err(DeadlineElapsed::caller())
         } else {
             Ok(())
         }
@@ -72,13 +72,39 @@ impl RequestDeadline {
         self.check()?;
         tokio::time::timeout_at(self.0, future)
             .await
-            .map_err(|_| DeadlineElapsed)
+            .map_err(|_| DeadlineElapsed::caller())
     }
 }
 
-/// The absolute request budget is exhausted.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub struct DeadlineElapsed;
+/// An execution budget expired.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
+pub struct DeadlineElapsed {
+    server_authoritative: bool,
+}
+
+impl DeadlineElapsed {
+    /// Expiry governed by the overall caller or local request budget.
+    #[must_use]
+    pub const fn caller() -> Self {
+        Self {
+            server_authoritative: false,
+        }
+    }
+
+    /// Expiry governed by the per-attempt upstream server timeout.
+    #[must_use]
+    pub const fn server() -> Self {
+        Self {
+            server_authoritative: true,
+        }
+    }
+
+    /// Returns `true` when the server timeout governed this expiry.
+    #[must_use]
+    pub const fn is_server_authoritative(self) -> bool {
+        self.server_authoritative
+    }
+}
 
 impl std::fmt::Display for DeadlineElapsed {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -90,7 +116,11 @@ impl std::error::Error for DeadlineElapsed {}
 
 impl tacacsrs_logging::FaultClassified for DeadlineElapsed {
     fn fault_code(&self) -> tacacsrs_logging::FaultCode {
-        tacacsrs_logging::FaultCode::ServerTimeout
+        if self.server_authoritative {
+            tacacsrs_logging::FaultCode::ServerTimeout
+        } else {
+            tacacsrs_logging::FaultCode::RequestDeadlineElapsed
+        }
     }
 }
 
@@ -129,6 +159,38 @@ impl ExchangeDeadline {
         } else {
             None
         }
+    }
+
+    /// Returns the [`DeadlineElapsed`] value preserving whether the server timeout was authoritative.
+    #[must_use]
+    pub const fn elapsed(self) -> DeadlineElapsed {
+        if self.server {
+            DeadlineElapsed::server()
+        } else {
+            DeadlineElapsed::caller()
+        }
+    }
+
+    /// Checks expiry while preserving whether the server timeout or caller budget governed it.
+    ///
+    /// # Errors
+    /// Returns [`DeadlineElapsed`] when no budget remains.
+    pub fn check(self) -> Result<(), DeadlineElapsed> {
+        self.deadline.check().map_err(|_| self.elapsed())
+    }
+
+    /// Runs `future` within this deadline while preserving authoritative timeout classification.
+    ///
+    /// # Errors
+    /// Returns [`DeadlineElapsed`] without polling an already-expired stage.
+    pub async fn run<Output>(
+        self,
+        future: impl Future<Output = Output>,
+    ) -> Result<Output, DeadlineElapsed> {
+        self.check()?;
+        tokio::time::timeout_at(self.deadline.0, future)
+            .await
+            .map_err(|_| self.elapsed())
     }
 }
 
@@ -243,13 +305,13 @@ mod tests {
             deadline
                 .run(tokio::time::sleep(Duration::from_secs(3)))
                 .await,
-            Err(DeadlineElapsed)
+            Err(DeadlineElapsed::caller())
         );
         assert_eq!(
             deadline
                 .run(async { panic!("expired work must not run") })
                 .await,
-            Err(DeadlineElapsed)
+            Err(DeadlineElapsed::caller())
         );
     }
 

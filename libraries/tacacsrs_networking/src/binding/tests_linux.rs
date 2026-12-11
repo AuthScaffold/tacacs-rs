@@ -139,7 +139,7 @@ async fn namespace_client() {
     )
     .unwrap();
     let _ = LAB_CAPTURE.set(capture);
-    tracing::subscriber::set_global_default(subscriber).unwrap();
+    let _subscriber_guard = tracing::subscriber::set_default(subscriber);
     if std::env::var_os("TACACSRS_TCP_POLICY_LAB").is_some() {
         transport_policy::run().await;
         return;

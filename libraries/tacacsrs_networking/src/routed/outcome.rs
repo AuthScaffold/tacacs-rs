@@ -740,6 +740,7 @@ fn with_attempt_origins<Output>(
 }
 
 struct PreferenceCommit<Connector: EndpointConnector> {
+    recovered: bool,
     displaced: Vec<Arc<EndpointSlot<Connector>>>,
     opened_rejections: Vec<(Arc<EndpointSlot<Connector>>, u64)>,
 }
@@ -747,6 +748,7 @@ struct PreferenceCommit<Connector: EndpointConnector> {
 impl<Connector: EndpointConnector> Default for PreferenceCommit<Connector> {
     fn default() -> Self {
         Self {
+            recovered: false,
             displaced: Vec::new(),
             opened_rejections: Vec::new(),
         }
@@ -813,6 +815,7 @@ fn commit_established_preference<Connector: EndpointConnector>(
             active.position = position;
         }
         Some(PreferenceCommit {
+            recovered: false,
             displaced,
             opened_rejections,
         })
@@ -907,6 +910,7 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
             }
         }
         Some(PreferenceCommit {
+            recovered: true,
             displaced,
             opened_rejections,
         })
@@ -963,13 +967,12 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         origin: &crate::TransportOrigin,
     ) {
         let slot = &self.catalog.endpoints[index];
-        let was_recovery = trial.is_some();
         let recovery_interval = FailurePolicy::from_request(request).recovery_interval;
-        let (recovered, commit) = self.runtime.with_catalogs(|catalogs| {
+        let commit = self.runtime.with_catalogs(|catalogs| {
             let is_current_published = catalogs.is_current(&self.catalog);
             if trial.is_none() {
                 if !is_current_published {
-                    return (false, PreferenceCommit::default());
+                    return PreferenceCommit::default();
                 }
                 let route = self.catalog.route(operation);
                 let Some(position) = route
@@ -977,10 +980,10 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     .iter()
                     .position(|&candidate| candidate == index)
                 else {
-                    return (false, PreferenceCommit::default());
+                    return PreferenceCommit::default();
                 };
                 if !has_rejections && route.state().position == position {
-                    return (false, PreferenceCommit::default());
+                    return PreferenceCommit::default();
                 }
                 let rejected = if has_rejections {
                     request
@@ -991,7 +994,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 } else {
                     Vec::new()
                 };
-                let commit = commit_established_preference(
+                return commit_established_preference(
                     &self.catalog,
                     slot,
                     route,
@@ -1003,8 +1006,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     origin,
                     &rejected,
                 );
-                return (false, commit);
-            };
+            }
 
             let mut targets = catalogs.retaining(slot).collect::<Vec<_>>();
             if targets.is_empty() && !catalogs.is_published(&self.catalog) {
@@ -1013,7 +1015,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 }
             }
             if targets.is_empty() {
-                return (false, PreferenceCommit::default());
+                return PreferenceCommit::default();
             }
             let rejected = if is_current_published && has_rejections {
                 request
@@ -1024,7 +1026,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             } else {
                 Vec::new()
             };
-            let commit = commit_recovered_preference(
+            commit_recovered_preference(
                 &self.catalog,
                 is_current_published,
                 slot,
@@ -1035,8 +1037,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 request,
                 origin,
                 &rejected,
-            );
-            (was_recovery && trial.is_none(), commit)
+            )
         });
         drop(trial);
         for (rejected_slot, rejected_gen) in &commit.opened_rejections {
@@ -1048,14 +1049,14 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 recovery_interval,
             );
         }
-        if recovered {
+        if commit.recovered {
             crate::telemetry::log_circuit_recovered(
                 slot.endpoint.prepared().log_identity(),
                 operation,
                 generation,
             );
         }
-        let pref_reason = if recovered {
+        let pref_reason = if commit.recovered {
             "recovery"
         } else {
             "failover"

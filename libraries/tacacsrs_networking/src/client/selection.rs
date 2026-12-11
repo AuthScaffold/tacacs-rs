@@ -51,6 +51,7 @@ impl TacacsClient {
         self.create_session_for(None, None).await
     }
 
+    #[cfg(test)]
     pub(super) async fn create_session_until(
         &self,
         deadline: crate::RequestDeadline,
@@ -67,7 +68,7 @@ impl TacacsClient {
             .await
     }
 
-    async fn create_session_for(
+    pub(super) async fn create_session_for(
         &self,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
@@ -103,7 +104,6 @@ impl TacacsClient {
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
     ) -> anyhow::Result<ClientSession> {
-        let execution_deadline = deadline.map(ExchangeDeadline::deadline);
         if !self.endpoint.single_connection() {
             self.check_recorded_transport_failure(observation)?;
             return Ok(ClientSession::dedicated(
@@ -115,7 +115,7 @@ impl TacacsClient {
         loop {
             self.lifecycle.ensure_open()?;
             self.check_recorded_transport_failure(observation)?;
-            if let Some(deadline) = execution_deadline {
+            if let Some(deadline) = deadline {
                 deadline.check()?;
             }
 
@@ -140,11 +140,7 @@ impl TacacsClient {
                         observation.transport(origin)?;
                     }
                     self.single_connection_state
-                        .wait_for_negotiation(
-                            id,
-                            || self.lifecycle.ensure_open(),
-                            execution_deadline,
-                        )
+                        .wait_for_negotiation(id, || self.lifecycle.ensure_open(), deadline)
                         .await?;
                     continue;
                 }
@@ -198,7 +194,7 @@ impl TacacsClient {
             };
 
             self.lifecycle.ensure_open()?;
-            if let Some(deadline) = execution_deadline {
+            if let Some(deadline) = deadline {
                 deadline.check()?;
             }
 
@@ -231,7 +227,7 @@ impl TacacsClient {
                 .lifecycle
                 .establish(self.endpoint.clone(), attempt)
                 .await;
-            if let Some(deadline) = execution_deadline {
+            if let Some(deadline) = deadline {
                 deadline.check()?;
             }
 
@@ -376,8 +372,7 @@ impl TacacsClient {
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
     ) -> anyhow::Result<DedicatedSession> {
-        let deadline_at = deadline.map(ExchangeDeadline::deadline);
-        if let Some(deadline) = deadline_at {
+        if let Some(deadline) = deadline {
             deadline.check()?;
         }
         let cache = self
@@ -391,7 +386,7 @@ impl TacacsClient {
             .lifecycle
             .establish(self.endpoint.clone(), setup)
             .await?;
-        if let Some(deadline) = deadline_at {
+        if let Some(deadline) = deadline {
             deadline.check()?;
         }
 

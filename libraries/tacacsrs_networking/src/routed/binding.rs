@@ -199,13 +199,12 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         Fut: std::future::Future<Output = Result<Output, Error>>,
     {
         let exec_deadline = ExchangeDeadline::earliest(caller_deadline, server_deadline);
-        exec_deadline.deadline().check()?;
+        exec_deadline.check()?;
         let mut observation = self.observe_failure(server_deadline);
         observation.server_authoritative = exec_deadline.server_deadline().is_some();
         // Drop the bounded exchange before consuming or dropping its observer.
         // Setup cancellation either settles the outcome or leaves it with the live poll.
         let result = exec_deadline
-            .deadline()
             .run(async { make_exchange(exec_deadline).await })
             .await;
         if let Ok(result) = &result {

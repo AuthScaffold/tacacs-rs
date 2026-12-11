@@ -106,10 +106,9 @@ impl TacacsClient {
                     self.create_session_observed_until(deadline, observation)
                         .await
                 }
-                None => self.create_session_until(deadline.deadline()).await,
+                None => self.create_session_for(Some(deadline), None).await,
             }
         };
-        let deadline = deadline.deadline();
         let session = deadline
             .run(create)
             .await
@@ -117,13 +116,15 @@ impl TacacsClient {
             .map_err(FixedExchangeError::not_sent)?;
         deadline.check().map_err(FixedExchangeError::not_sent)?;
         let execution = deadline.run(execute_on_session(&session, exchange)).await;
-        if execution.is_err() {
-            session.record_timeout();
+        if let Err(elapsed) = execution {
+            if elapsed.is_server_authoritative() {
+                session.record_timeout();
+            }
         }
         let result = execution
             .map_err(FixedExchangeError::outcome_unknown)
             .and_then(std::convert::identity);
-        let _completed = deadline.run(session.complete()).await;
+        let _completed = deadline.deadline().run(session.complete()).await;
         result
     }
 }

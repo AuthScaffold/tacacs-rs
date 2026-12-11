@@ -179,8 +179,9 @@ mod tests {
         let malformed_reply =
             UpstreamRequestError::invalid_reply(anyhow::anyhow!("malformed reply"))
                 .into_service_error();
-        let deadline = UpstreamRequestError::outcome_unknown(tacacsrs_networking::DeadlineElapsed)
-            .into_service_error();
+        let deadline =
+            UpstreamRequestError::outcome_unknown(tacacsrs_networking::DeadlineElapsed::server())
+                .into_service_error();
         assert_eq!(invalid.message, uncertain.message);
         assert_eq!(invalid.facts.retry_advice(), RetryAdvice::Never);
         assert_eq!(uncertain.facts.retry_advice(), RetryAdvice::Never);

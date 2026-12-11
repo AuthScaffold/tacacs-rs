@@ -116,11 +116,14 @@ impl ClientLifecycle {
                     };
                     tokio::select! {
                         biased;
-                        () = setup.wait_for_expiry() => Err(DeadlineElapsed.into()),
+                        () = setup.wait_for_expiry() => Err(DeadlineElapsed::server().into()),
                         result = std::future::poll_fn(|cx| setup.poll(is_open, || transport.as_mut().poll(cx))) => result,
                         () = expires => {
+                            let elapsed = setup
+                                .exchange_deadline()
+                                .map_or_else(DeadlineElapsed::caller, crate::ExchangeDeadline::elapsed);
                             setup.cancel(is_open());
-                            Err(DeadlineElapsed.into())
+                            Err(elapsed.into())
                         }
                     }
                 };

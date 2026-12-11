@@ -266,12 +266,13 @@ where
                 return Err(error);
             }
             Err(elapsed) => {
+                let fault = tacacsrs_logging::FaultClassified::fault_code(&elapsed);
                 let err = anyhow::Error::from(elapsed);
                 bound_server.record_failure(
                     crate::config::PolicyService::TacacsProxy,
                     request.generation(),
                     request.operation(),
-                    tacacsrs_logging::FaultCode::ServerTimeout,
+                    fault,
                     not_sent_outcome,
                     &err,
                 );

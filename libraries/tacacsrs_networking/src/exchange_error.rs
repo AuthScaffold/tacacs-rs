@@ -261,7 +261,7 @@ mod tests {
     fn transport_and_deadline_errors_have_no_known_category() {
         for error in [
             FixedExchangeError::not_sent(anyhow::anyhow!("connect failed")),
-            FixedExchangeError::outcome_unknown(crate::DeadlineElapsed),
+            FixedExchangeError::outcome_unknown(crate::DeadlineElapsed::server()),
         ] {
             assert_eq!(error.known_category(), None);
         }

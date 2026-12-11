@@ -186,7 +186,9 @@ impl SessionChannel {
                 self.pending = None;
                 Ok(true)
             }
-            Ok(ReplyDelivery::ExpiredBeforeWrite) => Err(session_expired(DeadlineElapsed)),
+            Ok(ReplyDelivery::ExpiredBeforeWrite) => {
+                Err(session_expired(DeadlineElapsed::caller()))
+            }
             Ok(ReplyDelivery::EncodingFailed) => {
                 self.pending = None;
                 Ok(false)
@@ -556,7 +558,7 @@ where
     .await;
     let elapsed = match result {
         Err(ProxyConnectionError::Upstream(error)) if error.is::<DeadlineElapsed>() => {
-            DeadlineElapsed
+            DeadlineElapsed::caller()
         }
         result => return result,
     };
@@ -623,7 +625,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                 &error,
             );
             if deadline.check().is_err() {
-                return Err(session_expired(DeadlineElapsed));
+                return Err(session_expired(DeadlineElapsed::caller()));
             }
             let _delivered = channel
                 .deliver(PreparedReply::LocalError(GENERIC_ADMISSION_ERROR), deadline)
@@ -794,7 +796,7 @@ where
                 if deadline.check().is_err() {
                     budget.exhaust();
                     server_budget.exhaust();
-                    return Err(session_expired(DeadlineElapsed));
+                    return Err(session_expired(DeadlineElapsed::caller()));
                 }
                 let delivery = channel
                     .deliver(PreparedReply::LocalError(GENERIC_ADMISSION_ERROR), deadline)

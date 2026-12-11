@@ -600,4 +600,144 @@ mod tests {
             "repeated last-resort failures on an already-open circuit must not spam routing.circuit.opened"
         );
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn caller_deadline_expiry_and_stale_recovery_permit_do_not_misreport_server_timeout_or_recovery(
+    ) {
+        let capture = tacacsrs_logging::MemoryJsonCapture::new();
+        let subscriber = tacacsrs_logging::build_subscriber(
+            "tacacsrs-agentd",
+            Some("sonic"),
+            "info",
+            tacacsrs_logging::DeviceMetadataSlot::default(),
+            capture.clone(),
+        )
+        .unwrap();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let primary = Arc::new(FakeConnection {
+            address: "primary:49".to_owned(),
+            usable: AtomicBool::new(true),
+            fail_next_request: AtomicBool::new(false),
+        });
+        let secondary = Arc::new(FakeConnection {
+            address: "secondary:49".to_owned(),
+            usable: AtomicBool::new(true),
+            fail_next_request: AtomicBool::new(false),
+        });
+        let connector = Arc::new(FakeConnector::new(HashMap::from([
+            ("primary:49".to_owned(), Arc::clone(&primary)),
+            ("secondary:49".to_owned(), Arc::clone(&secondary)),
+        ])));
+        let state = Arc::new(UpstreamManager::new(
+            vec![test_server("primary:49"), test_server("secondary:49")],
+            connector as Arc<UpstreamConnector>,
+            Duration::from_secs(30),
+            RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+        ));
+        let router = crate::upstream::OperationRouter::new(
+            Arc::clone(&state),
+            crate::config::PolicyService::ClientApi,
+        );
+
+        // 1. Caller deadline expiring before server deadline must classify as RequestDeadlineElapsed.
+        let bound_caller_first = router
+            .capture_request(crate::upstream::OperationKind::Authorization)
+            .bind()
+            .await
+            .unwrap();
+        let caller_short =
+            tacacsrs_networking::RequestDeadline::after(Duration::from_millis(20)).unwrap();
+        let server_long =
+            tacacsrs_networking::RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let caller_elapsed = bound_caller_first
+            .run_exchange_deadlines(
+                caller_short,
+                server_long,
+                crate::upstream::UpstreamRequestError::exchange_failure,
+                |_| std::future::pending::<Result<(), crate::upstream::UpstreamRequestError>>(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::upstream::UpstreamRequestError::outcome_unknown(caller_elapsed).fault_code(),
+            tacacsrs_logging::FaultCode::RequestDeadlineElapsed
+        );
+        drop(bound_caller_first);
+
+        // Server deadline expiring before caller deadline must classify as ServerTimeout.
+        let bound_server_first = router
+            .capture_request(crate::upstream::OperationKind::Authorization)
+            .bind()
+            .await
+            .unwrap();
+        let caller_long =
+            tacacsrs_networking::RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let server_short =
+            tacacsrs_networking::RequestDeadline::after(Duration::from_millis(20)).unwrap();
+        let server_elapsed = bound_server_first
+            .run_exchange_deadlines(
+                caller_long,
+                server_short,
+                crate::upstream::UpstreamRequestError::exchange_failure,
+                |_| std::future::pending::<Result<(), crate::upstream::UpstreamRequestError>>(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::upstream::UpstreamRequestError::outcome_unknown(server_elapsed).fault_code(),
+            tacacsrs_logging::FaultCode::ServerTimeout
+        );
+        drop(bound_server_first);
+
+        // 2. Stale recovery permit superseded by a newer failure must NOT emit routing.circuit.recovered.
+        // Note: `bound_server_first` above already opened `primary:49`'s authorization circuit.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let stale_trial = router
+            .capture_request(crate::upstream::OperationKind::Authorization)
+            .bind()
+            .await
+            .unwrap();
+        assert_eq!(stale_trial.attempt().server_address(), "primary:49");
+        stale_trial.report_outcome(tacacsrs_networking::routed::AttemptOutcome::Challenge);
+
+        let newer_trial = router
+            .capture_request(crate::upstream::OperationKind::Authorization)
+            .bind()
+            .await
+            .unwrap();
+        assert_eq!(newer_trial.attempt().server_address(), "primary:49");
+        newer_trial.note_operation_failure().await;
+        drop(newer_trial);
+
+        stale_trial.report_outcome(tacacsrs_networking::routed::AttemptOutcome::Completed);
+        drop(stale_trial);
+        assert!(
+            capture
+                .records()
+                .iter()
+                .all(|r| r["event"] != "routing.circuit.recovered"),
+            "stale recovery permit must not emit routing.circuit.recovered while circuit stays open"
+        );
+
+        // A genuine subsequent recovery trial DOES close the circuit and emit routing.circuit.recovered.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let valid_trial = router
+            .capture_request(crate::upstream::OperationKind::Authorization)
+            .bind()
+            .await
+            .unwrap();
+        assert_eq!(valid_trial.attempt().server_address(), "primary:49");
+        valid_trial.report_outcome(tacacsrs_networking::routed::AttemptOutcome::Completed);
+        drop(valid_trial);
+
+        let recovered: Vec<_> = capture
+            .records()
+            .into_iter()
+            .filter(|r| r["event"] == "routing.circuit.recovered")
+            .collect();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0]["server"]["name"], "primary:49");
+        assert_eq!(recovered[0]["operation"], "authorization");
+    }
 }

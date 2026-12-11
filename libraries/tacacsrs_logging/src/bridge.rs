@@ -60,6 +60,7 @@ static TARGET_STRINGS: [OnceLock<Box<str>>; MAX_INTERNED_CALLSITES] =
 static CALLSITE_SLOTS: [OnceLock<BridgedCallsite>; MAX_INTERNED_CALLSITES] =
     [const { OnceLock::new() }; MAX_INTERNED_CALLSITES];
 static FALLBACK_SLOTS: [OnceLock<BridgedCallsite>; 5] = [const { OnceLock::new() }; 5];
+static FALLBACK_READY: [OnceLock<&'static BridgedCallsite>; 5] = [const { OnceLock::new() }; 5];
 static CALLSITE_INDEX: OnceLock<RwLock<HashMap<(tracing_core::Level, String), usize>>> =
     OnceLock::new();
 
@@ -84,14 +85,10 @@ const fn level_slot(level: tracing_core::Level) -> usize {
 }
 
 fn fallback_callsite(level: tracing_core::Level) -> &'static BridgedCallsite {
-    let slot = &FALLBACK_SLOTS[level_slot(level)];
-    if let Some(site) = slot.get() {
-        return site;
-    }
-    let site = slot.get_or_init(BridgedCallsite::new);
-    if site
-        .metadata
-        .set(tracing_core::Metadata::new(
+    let idx = level_slot(level);
+    FALLBACK_READY[idx].get_or_init(|| {
+        let site = FALLBACK_SLOTS[idx].get_or_init(BridgedCallsite::new);
+        let _ = site.metadata.set(tracing_core::Metadata::new(
             "log event",
             "log",
             level,
@@ -100,12 +97,10 @@ fn fallback_callsite(level: tracing_core::Level) -> &'static BridgedCallsite {
             None,
             FieldSet::new(FALLBACK_FIELDS, Identifier(site)),
             Kind::EVENT,
-        ))
-        .is_ok()
-    {
+        ));
         tracing_core::callsite::register(site);
-    }
-    site
+        site
+    })
 }
 
 fn resolve_callsite(
@@ -274,5 +269,46 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0]["target"], "other_crate");
         assert_eq!(kept[0]["msg"], "kept other info");
+    }
+
+    #[test]
+    fn concurrent_fallback_after_intern_cap_initializes_metadata_without_race() {
+        use std::sync::{Arc, Barrier};
+
+        install_log_bridge(log::LevelFilter::Trace);
+        // Exhaust MAX_INTERNED_CALLSITES so subsequent targets hit `fallback_callsite`.
+        for idx in 0..MAX_INTERNED_CALLSITES {
+            let target = format!("cap_target_{idx}");
+            log::warn!(target: &target, "fill intern slot");
+        }
+
+        let capture = MemoryJsonCapture::new();
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::with_capacity(4);
+        for thread_id in 0..4 {
+            let b = Arc::clone(&barrier);
+            let cap = capture.clone();
+            handles.push(std::thread::spawn(move || {
+                let sub = build_subscriber(
+                    "tacacsrs-agentd",
+                    None,
+                    "trace",
+                    DeviceMetadataSlot::default(),
+                    cap,
+                )
+                .unwrap();
+                tracing::subscriber::with_default(sub, || {
+                    b.wait();
+                    let overflow_target = format!("overflow_target_{thread_id}");
+                    log::error!(target: &overflow_target, "concurrent fallback error");
+                    log::trace!(target: &overflow_target, "concurrent fallback trace");
+                });
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let records = capture.records();
+        assert_eq!(records.len(), 8);
     }
 }

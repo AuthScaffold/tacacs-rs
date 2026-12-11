@@ -3523,7 +3523,7 @@ mod tests {
                 setup.cancel(true);
             }
             tokio::time::advance(server.remaining()).await;
-            assert!(matches!(exchange.await, Err(DeadlineElapsed)));
+            assert!(matches!(exchange.await, Err(DeadlineElapsed { .. })));
             drop(bound);
             assert_eq!(client.circuit_open("primary", operation), Some(false));
 
@@ -3617,7 +3617,7 @@ mod tests {
             ));
             assert!(futures::poll!(&mut exchange).is_pending());
             tokio::time::advance(deadline.remaining()).await;
-            assert!(matches!(exchange.await, Err(DeadlineElapsed)));
+            assert!(matches!(exchange.await, Err(DeadlineElapsed { .. })));
             drop(bound);
             assert_eq!(client.circuit_open("primary", OperationKind::Accounting), Some(false));
 
@@ -4193,7 +4193,7 @@ mod tests {
         ));
         assert!(futures::poll!(&mut exchange).is_pending());
         tokio::time::advance(deadline.remaining()).await;
-        assert!(matches!(exchange.await, Err(DeadlineElapsed)));
+        assert!(matches!(exchange.await, Err(DeadlineElapsed { .. })));
         drop(bound);
 
         // Reload 1 keeps primary; Reload 2 removes primary while intermediate stays live in its grace period.
@@ -4278,11 +4278,11 @@ mod tests {
                 tokio::time::advance(Duration::from_secs(1)).await;
                 publish(completed_at);
                 tokio::time::advance(Duration::from_secs(4)).await;
-                assert!(matches!(exchange.await, Err(DeadlineElapsed)));
+                assert!(matches!(exchange.await, Err(DeadlineElapsed { .. })));
                 drop(bound);
             } else {
                 tokio::time::advance(Duration::from_secs(5)).await;
-                assert!(matches!(exchange.await, Err(DeadlineElapsed)));
+                assert!(matches!(exchange.await, Err(DeadlineElapsed { .. })));
                 drop(bound);
                 publish(completed_at);
             }
@@ -4335,7 +4335,7 @@ mod tests {
                 |_| std::future::pending::<anyhow::Result<()>>(),
             )
             .await;
-        assert!(matches!(result, Err(DeadlineElapsed)));
+        assert!(matches!(result, Err(DeadlineElapsed { .. })));
         drop(session_bound);
         wait_for_retired(&session_client, 1).await;
         let primary = session_client.endpoint_diagnostics(HOLD).next().unwrap();
