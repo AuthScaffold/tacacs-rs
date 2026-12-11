@@ -69,15 +69,7 @@ impl Reply {
 }
 
 fn directory() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("batch-")
-        .tempdir_in(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target")
-                .canonicalize()
-                .unwrap(),
-        )
-        .unwrap()
+    tempfile::Builder::new().prefix("batch-").tempdir().unwrap()
 }
 
 async fn run_cli(directory: &Path, args: &[String], batch: &Value) -> Output {

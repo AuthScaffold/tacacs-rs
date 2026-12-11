@@ -15,7 +15,7 @@ use tacacsrs_secrets::SecretBytes;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
-use super::client_turn::{ClientTurnOpener, TurnIngressObserver};
+use super::client_turn::{ClaimedTurnWrite, ClientTurnOpener, TurnIngressObserver};
 use super::error::ProxyConnectionError;
 use super::packet_io::DownstreamObfuscation;
 use crate::upstream::ingress::IngressRequest;
@@ -41,29 +41,58 @@ enum ReplyIngress {
     UntrackedError(IngressRequest),
 }
 
+enum ClaimedReplyIngress {
+    Tracked {
+        write: ClaimedTurnWrite,
+        kind: TrackedReplyKind,
+    },
+    UntrackedError(IngressRequest),
+}
+
 impl ReplyIngress {
+    fn claim(self) -> Option<ClaimedReplyIngress> {
+        match self {
+            Self::Tracked { observer, kind } => Some(ClaimedReplyIngress::Tracked {
+                write: observer.claim_write()?,
+                kind,
+            }),
+            Self::UntrackedError(ingress) => Some(ClaimedReplyIngress::UntrackedError(ingress)),
+        }
+    }
+
+    fn on_writer_aborted(self) {
+        match self {
+            Self::Tracked { observer, .. } => observer.fail_unclaimed(false, true),
+            Self::UntrackedError(ingress) => ingress.fail(false, true),
+        }
+    }
+}
+
+impl ClaimedReplyIngress {
     fn on_delivery(self, delivery: Result<ReplyDelivery, &ProxyConnectionError>) {
         match self {
-            Self::Tracked { observer, kind } => match (kind, delivery) {
+            Self::Tracked { write, kind } => match (kind, delivery) {
                 (
                     TrackedReplyKind::Primary(Some(ReplyClassification::Challenge)),
                     Ok(ReplyDelivery::Written),
-                ) => {}
+                )
+                | (TrackedReplyKind::Primary(_), Ok(ReplyDelivery::ExpiredBeforeWrite)) => {
+                    write.release_non_terminal();
+                }
                 (
                     TrackedReplyKind::Primary(Some(ReplyClassification::Terminal(outcome))),
                     Ok(ReplyDelivery::Written),
                 ) => {
-                    observer.complete(outcome);
+                    write.complete(outcome);
                 }
                 (
                     TrackedReplyKind::Primary(None) | TrackedReplyKind::FallbackError,
                     Ok(ReplyDelivery::Written),
                 ) => {
-                    observer.fail(true, false);
+                    write.fail(true, false);
                 }
-                (TrackedReplyKind::Primary(_), Ok(ReplyDelivery::ExpiredBeforeWrite)) => {}
                 (TrackedReplyKind::FallbackError, Ok(ReplyDelivery::ExpiredBeforeWrite))
-                | (_, Ok(ReplyDelivery::EncodingFailed) | Err(_)) => observer.fail(false, true),
+                | (_, Ok(ReplyDelivery::EncodingFailed) | Err(_)) => write.fail(false, true),
             },
             Self::UntrackedError(ingress) => match delivery {
                 Ok(ReplyDelivery::Written) => ingress.fail(true, false),
@@ -71,13 +100,6 @@ impl ReplyIngress {
                     ingress.fail(false, true);
                 }
             },
-        }
-    }
-
-    fn on_writer_aborted(self) {
-        match self {
-            Self::Tracked { observer, .. } => observer.fail(false, true),
-            Self::UntrackedError(ingress) => ingress.fail(false, true),
         }
     }
 }
@@ -191,8 +213,17 @@ where
         if reply
             .acknowledgement
             .as_ref()
-            .is_some_and(|ack| ack.claimed.swap(true, Ordering::Relaxed) || ack.sender.is_closed())
+            .is_some_and(|ack| ack.claimed.swap(true, Ordering::Relaxed))
         {
+            continue;
+        }
+        let claimed_ingress = reply.ingress.and_then(ReplyIngress::claim);
+        if reply
+            .acknowledgement
+            .as_ref()
+            .is_some_and(|ack| ack.sender.is_closed())
+        {
+            drop(claimed_ingress);
             continue;
         }
         let delivery = write_reply(
@@ -203,7 +234,7 @@ where
             reply.deadline,
         )
         .await;
-        if let Some(ingress) = reply.ingress {
+        if let Some(ingress) = claimed_ingress {
             ingress.on_delivery(delivery.as_ref().copied());
         }
         let delivery = match delivery {
@@ -211,8 +242,13 @@ where
             Err(error) => {
                 replies.close();
                 while let Some(queued) = replies.recv().await {
-                    if let Some(ingress) = queued.ingress {
-                        ingress.on_writer_aborted();
+                    let abandoned = queued.acknowledgement.as_ref().is_some_and(|ack| {
+                        ack.claimed.swap(true, Ordering::Relaxed) || ack.sender.is_closed()
+                    });
+                    if !abandoned {
+                        if let Some(ingress) = queued.ingress {
+                            ingress.on_writer_aborted();
+                        }
                     }
                 }
                 return Err(error);

@@ -690,12 +690,13 @@ where
                 log::warn!(
                     "Rejected an invalid continuing proxy request before upstream transmission: {error:#}"
                 );
-                let _delivered = channel
+                let delivery = channel
                     .deliver(PreparedReply::LocalError(GENERIC_VALIDATION_ERROR), deadline)
                     .await;
                 let paused_at = Instant::now();
                 budget.finish_turn_at(turn, paused_at);
                 server_budget.finish_turn_at(server_turn, paused_at);
+                delivery?;
                 return Ok(());
             }
         };
@@ -715,12 +716,13 @@ where
                     server_budget.exhaust();
                     return Err(session_expired(DeadlineElapsed));
                 }
-                let _delivered = channel
+                let delivery = channel
                     .deliver(PreparedReply::LocalError(GENERIC_ADMISSION_ERROR), deadline)
                     .await;
                 let paused_at = Instant::now();
                 budget.finish_turn_at(turn, paused_at);
                 server_budget.finish_turn_at(server_turn, paused_at);
+                delivery?;
                 return Ok(());
             }
         };
