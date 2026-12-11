@@ -36,6 +36,10 @@ impl RoutedOperation for AuthorizationRoute {
         response.status == AuthorizationResponseStatus::Error
     }
 
+    fn outcome(response: &Self::Response) -> tacacsrs_protocol::operations::OperationOutcome {
+        response.status.into()
+    }
+
     fn prepare(request: &Self::Request) -> Result<Self::Exchange, UpstreamRequestError> {
         request
             .exchange()

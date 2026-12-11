@@ -156,7 +156,7 @@ async fn run_batch_mode(cli: &Cli, batch_path: &Path) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(ref endpoint) = cli.service_endpoint {
         let results = batch::execute_batch_via_service(endpoint, &batch_file).await?;
-        return finish_batch(&results);
+        return finish_batch(results);
     }
 
     let required_type = batch_file
@@ -167,11 +167,14 @@ async fn run_batch_mode(cli: &Cli, batch_path: &Path) -> anyhow::Result<()> {
     let results =
         batch::execute_batch(&target.server, cli.dedicated, &batch_file, &options).await?;
 
-    finish_batch(&results)
+    finish_batch(results)
 }
 
-fn finish_batch(results: &[batch::RequestResult]) -> anyhow::Result<()> {
-    batch::print_results_summary(results);
+fn finish_batch(result: batch::BatchResult) -> anyhow::Result<()> {
+    let batch::BatchResult::Requests(results) = result else {
+        return Ok(());
+    };
+    batch::print_results_summary(&results);
 
     // Return error if any requests failed
     let failed_count = results.iter().filter(|r| r.result.is_err()).count();

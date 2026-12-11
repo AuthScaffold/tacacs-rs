@@ -173,6 +173,40 @@ const fn default_privilege_level() -> u8 {
     15
 }
 
+/// A batch failure, distinct from a successful protocol exchange.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RequestFailure {
+    /// The server denied authorization.
+    Denied(String),
+    /// Validation, transport, protocol, or unsupported-operation failure.
+    Execution(String),
+}
+
+impl RequestFailure {
+    /// Adds request context without changing the failure category.
+    pub(super) fn with_context(self, context: impl std::fmt::Display) -> Self {
+        match self {
+            Self::Denied(message) => Self::Denied(format!("{context}: {message}")),
+            Self::Execution(message) => Self::Execution(format!("{context}: {message}")),
+        }
+    }
+}
+
+impl std::fmt::Display for RequestFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(message) => write!(formatter, "denied: {message}"),
+            Self::Execution(message) => write!(formatter, "execution error: {message}"),
+        }
+    }
+}
+
+/// Result of a batch run. Load tests print their own summary.
+pub(crate) enum BatchResult {
+    Requests(Vec<RequestResult>),
+    LoadTest,
+}
+
 /// Result of a single batch request
 #[derive(Debug)]
 pub(crate) struct RequestResult {
@@ -183,20 +217,26 @@ pub(crate) struct RequestResult {
     pub request_type: &'static str,
 
     /// Result of the request (Ok or error message)
-    pub result: Result<String, String>,
+    pub result: Result<String, RequestFailure>,
 }
 
 /// Result of a load test
 #[derive(Debug)]
 pub(super) struct LoadTestResult {
-    /// Total number of requests that ran
+    /// Total number of planned requests
     pub total_requests: usize,
 
     /// Number of successful requests
     pub successful_requests: usize,
 
-    /// Number of failed requests. The value is 0 or 1 because the batch stops after the first failure.
+    /// Number of completed requests that were denied or had an execution error.
     pub failed_requests: usize,
+
+    /// Number of completed requests denied by server policy.
+    pub denied_requests: usize,
+
+    /// Number of completed requests with an execution error.
+    pub execution_errors: usize,
 
     /// Total duration of the load test
     pub duration: Duration,
@@ -211,7 +251,7 @@ pub(super) struct LoadTestResult {
 impl LoadTestResult {
     /// Returns true if the load test completed without failures
     pub(super) const fn is_success(&self) -> bool {
-        self.first_failure.is_none()
+        self.failed_requests == 0
     }
 }
 

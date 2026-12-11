@@ -350,7 +350,9 @@ mod tests {
         };
         assert_eq!(
             reply_classification(&Packet::new(header, body).unwrap()),
-            Some(tacacsrs_protocol::proxy_session::ReplyClassification::TerminalDecision)
+            Some(tacacsrs_protocol::proxy_session::ReplyClassification::Terminal(
+                tacacsrs_protocol::operations::OperationOutcome::PolicyDenial
+            ))
         );
     }
 

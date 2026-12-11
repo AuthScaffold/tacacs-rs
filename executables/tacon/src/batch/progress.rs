@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
-use super::types::{LoadTestResult, RequestResult};
+use super::types::{LoadTestResult, RequestFailure, RequestResult};
 
 /// Configuration for progress display
 #[derive(Clone, Copy)]
@@ -37,6 +37,8 @@ pub(super) struct ProgressTracker {
     pub completed: Arc<AtomicUsize>,
     /// Flag that shows if the run failed
     pub failed: Arc<AtomicBool>,
+    denied: AtomicUsize,
+    execution_errors: AtomicUsize,
     /// Storage for the first failure message
     pub first_failure: Arc<tokio::sync::Mutex<Option<String>>>,
     /// Handle to the progress display task
@@ -108,6 +110,8 @@ impl ProgressTracker {
         Self {
             completed,
             failed,
+            denied: AtomicUsize::new(0),
+            execution_errors: AtomicUsize::new(0),
             first_failure,
             handle: Some(handle),
         }
@@ -119,6 +123,8 @@ impl ProgressTracker {
         Self {
             completed: Arc::new(AtomicUsize::new(0)),
             failed: Arc::new(AtomicBool::new(false)),
+            denied: AtomicUsize::new(0),
+            execution_errors: AtomicUsize::new(0),
             first_failure: Arc::new(tokio::sync::Mutex::new(None)),
             handle: None,
         }
@@ -129,12 +135,24 @@ impl ProgressTracker {
         self.completed.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Records a failure and stores the error message. The tracker keeps only the first message.
-    pub(super) async fn record_failure(&self, message: String) {
+    /// Counts every failure by category and keeps only the first message.
+    pub(super) async fn record_failure(&self, error: RequestFailure) {
+        match &error {
+            RequestFailure::Denied(_) => {
+                self.denied.fetch_add(1, Ordering::Relaxed);
+            }
+            RequestFailure::Execution(_) => {
+                self.execution_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if !self.failed.swap(true, Ordering::Relaxed) {
             let mut failure = self.first_failure.lock().await;
-            *failure = Some(message);
+            *failure = Some(error.to_string());
         }
+    }
+
+    pub(super) fn failure_counts(&self) -> (usize, usize) {
+        (self.denied.load(Ordering::Relaxed), self.execution_errors.load(Ordering::Relaxed))
     }
 
     /// Returns true if the tracker recorded a failure.
@@ -162,10 +180,13 @@ pub(super) fn print_load_test_summary(result: &LoadTestResult) {
     println!("Total requests planned: {}", result.total_requests);
     println!("Successful requests:    {}", result.successful_requests);
     println!("Failed requests:        {}", result.failed_requests);
+    println!("Denied requests:        {}", result.denied_requests);
+    println!("Execution errors:       {}", result.execution_errors);
     println!("Duration:               {:.2?}", result.duration);
     println!("Throughput:             {:.2} requests/second", result.requests_per_second);
 
     if let Some(failure) = &result.first_failure {
+        println!("\nStatus: FAILED");
         println!("\nFirst failure: {failure}");
     } else {
         println!("\nStatus: SUCCESS - All requests completed successfully");
@@ -178,6 +199,11 @@ pub(crate) fn print_results_summary(results: &[RequestResult]) {
 
     let successful = results.iter().filter(|r| r.result.is_ok()).count();
     let failed = results.len() - successful;
+    let denied = results
+        .iter()
+        .filter(|result| matches!(result.result, Err(RequestFailure::Denied(_))))
+        .count();
+    let errors = failed - denied;
 
     for result in results {
         let status = if result.result.is_ok() {
@@ -186,10 +212,11 @@ pub(crate) fn print_results_summary(results: &[RequestResult]) {
             "✗"
         };
         let message = match &result.result {
-            Ok(msg) | Err(msg) => msg.clone(),
+            Ok(msg) => msg.clone(),
+            Err(error) => error.to_string(),
         };
         println!("  [{status}] Request {} ({}): {message}", result.index + 1, result.request_type);
     }
 
-    println!("\nTotal: {successful} succeeded, {failed} failed");
+    println!("\nTotal: {successful} succeeded, {failed} failed ({denied} denied, {errors} errors)");
 }

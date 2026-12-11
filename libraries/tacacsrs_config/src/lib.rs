@@ -73,6 +73,7 @@ pub use generated::tacacsrs::PskDheKeSupportedGroup;
 pub use generated::{crypto_types, keystore, YangConfigRoot};
 
 pub use statistics::{
+    AdmissionStatistics, IngressOperationStatistics, LocalIngressStatistics,
     ConnectionPolicyDiagnostics, ConnectionStatistics, OperationCounters, RoutingStatus,
     ServerDiagnostics, ServerStatistics, ServerOperationalStatistics, OperationalStatistics,
 };

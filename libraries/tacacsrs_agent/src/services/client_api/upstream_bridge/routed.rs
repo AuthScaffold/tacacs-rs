@@ -42,6 +42,7 @@ pub(super) trait RoutedOperation: Send + Sync + 'static {
 
     /// Returns whether a valid response reports an operational server error.
     fn is_server_error(response: &Self::Response) -> bool;
+    fn outcome(response: &Self::Response) -> tacacsrs_protocol::operations::OperationOutcome;
 
     /// Prepares the immutable body before admission.
     fn prepare(request: &Self::Request) -> Result<Self::Exchange, UpstreamRequestError>;
@@ -225,58 +226,70 @@ where
     where
         Operation: RoutedOperation,
     {
+        let ingress = (purpose == RequestPurpose::Operation)
+            .then(|| self.router.begin_ingress(Operation::OPERATION));
         let routing = self.router.capture_request(Operation::OPERATION);
-        let check_deadline = || {
-            routing.deadline().check().map_err(|error| {
-                ServiceError::new(
-                    error.to_string(),
+        let result = async {
+            let check_deadline = || {
+                routing.deadline().check().map_err(|error| {
+                    ServiceError::new(
+                        error.to_string(),
+                        FailureFacts::new(
+                            FailureCategory::Deadline,
+                            FailurePhase::Admission,
+                            DeliveryState::NotSent,
+                        ),
+                    )
+                    .with_runtime_generation(routing.generation())
+                })
+            };
+            check_deadline()?;
+            let prepared = prepare();
+            check_deadline()?;
+            let exchange = prepared.map_err(UpstreamRequestError::into_service_error)?;
+            if !Operation::contributes_operation_health(&exchange)
+                .map_err(UpstreamRequestError::into_service_error)?
+            {
+                routing.exclude_operation_health();
+            }
+            let body_length = exchange.request_body().as_bytes().len();
+            let _admission_permit = routing.admit(body_length).await.map_err(|error| {
+                error
+                    .into_service_error()
+                    .with_runtime_generation(routing.generation())
+            })?;
+
+            let plan = routing.failover_plan();
+            let generation = routing.generation();
+            let mut attempt = RoutedAttempt::<Operation, Connector> {
+                routing,
+                exchange: &exchange,
+                purpose,
+            };
+
+            match run_with_failover(plan, &mut attempt).await {
+                FailoverOutcome::Accepted(response) | FailoverOutcome::Rejected(response) => {
+                    Ok(response)
+                }
+                FailoverOutcome::Failed(error) | FailoverOutcome::Aborted(error) => Err(error),
+                FailoverOutcome::NoAttempt => Err(ServiceError::new(
+                    format!("No TACACS+ server completed the {} request", Operation::NAME),
                     FailureFacts::new(
-                        FailureCategory::Deadline,
-                        FailurePhase::Admission,
+                        FailureCategory::Unavailable,
+                        FailurePhase::Routing,
                         DeliveryState::NotSent,
                     ),
                 )
-                .with_runtime_generation(routing.generation())
-            })
-        };
-        check_deadline()?;
-        let prepared = prepare();
-        check_deadline()?;
-        let exchange = prepared.map_err(UpstreamRequestError::into_service_error)?;
-        if !Operation::contributes_operation_health(&exchange)
-            .map_err(UpstreamRequestError::into_service_error)?
-        {
-            routing.exclude_operation_health();
-        }
-        let body_length = exchange.request_body().as_bytes().len();
-        let _admission_permit = routing.admit(body_length).await.map_err(|error| {
-            error
-                .into_service_error()
-                .with_runtime_generation(routing.generation())
-        })?;
-
-        let plan = routing.failover_plan();
-        let generation = routing.generation();
-        let mut attempt = RoutedAttempt::<Operation, Connector> {
-            routing,
-            exchange: &exchange,
-            purpose,
-        };
-
-        match run_with_failover(plan, &mut attempt).await {
-            FailoverOutcome::Accepted(response) | FailoverOutcome::Rejected(response) => {
-                Ok(response)
+                .with_runtime_generation(generation)),
             }
-            FailoverOutcome::Failed(error) | FailoverOutcome::Aborted(error) => Err(error),
-            FailoverOutcome::NoAttempt => Err(ServiceError::new(
-                format!("No TACACS+ server completed the {} request", Operation::NAME),
-                FailureFacts::new(
-                    FailureCategory::Unavailable,
-                    FailurePhase::Routing,
-                    DeliveryState::NotSent,
-                ),
-            )
-            .with_runtime_generation(generation)),
         }
+        .await;
+        if let Some(ingress) = ingress {
+            match &result {
+                Ok(response) => ingress.complete(Operation::outcome(response)),
+                Err(_) => ingress.fail(),
+            }
+        }
+        result
     }
 }

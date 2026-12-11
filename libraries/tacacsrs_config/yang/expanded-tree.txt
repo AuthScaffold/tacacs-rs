@@ -278,6 +278,27 @@ module: ietf-system-tacacs-plus
        |  |  +--ro trs:unsupported*                       string
        |  +--ro trs:counter-epoch?             uint64
        +--ro trs:runtime-generation?       uint64
+       +--ro trs:local-ingress!
+       |  +--ro trs:discontinuity-time?   yang:date-and-time
+       |  +--ro trs:service-operation* [service operation]
+       |  |  +--ro trs:service                      enumeration
+       |  |  +--ro trs:operation                    enumeration
+       |  |  +--ro trs:requests?                    yang:counter64
+       |  |  +--ro trs:in-flight?                   uint64
+       |  |  +--ro trs:successes?                   yang:counter64
+       |  |  +--ro trs:policy-denials?              yang:counter64
+       |  |  +--ro trs:protocol-errors?             yang:counter64
+       |  |  +--ro trs:unsupported-responses?       yang:counter64
+       |  |  +--ro trs:execution-failures?          yang:counter64
+       |  |  +--ro trs:cancelled?                   yang:counter64
+       |  |  +--ro trs:local-error-replies?         yang:counter64
+       |  |  +--ro trs:downstream-write-failures?   yang:counter64
+       |  +--ro trs:admission* [operation]
+       |     +--ro trs:operation                enumeration
+       |     +--ro trs:active?                  uint64
+       |     +--ro trs:queued?                  uint64
+       |     +--ro trs:queue-full-rejections?   yang:counter64
+       |     +--ro trs:wait-expiries?           yang:counter64
        +--rw trs:certificate-revocation
           +--rw trs:enforcement?                   enumeration
           +--rw trs:soft-fail-grace-seconds?       uint32

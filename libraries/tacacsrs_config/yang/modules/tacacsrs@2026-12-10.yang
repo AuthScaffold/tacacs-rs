@@ -27,7 +27,8 @@ module tacacsrs {
 
   revision 2026-12-10 {
     description
-      "Adds independent per-operation pending admission queue limits.
+      "Adds independent per-operation pending admission queue limits and
+       manager-lifetime local ingress and admission operational statistics.
        The queue defaults to 64 requests regardless of the in-flight limit,
        and zero disables queueing for new requests.";
   }
@@ -341,6 +342,57 @@ module tacacsrs {
       config false;
       type uint64;
       description "Runtime generation captured for this operational snapshot.";
+    }
+  }
+
+  augment "/sys:system/sys-tcs-plus:tacacs-plus" {
+    description "Process-lifetime local ingress and admission observations.";
+    container local-ingress {
+      config false;
+      presence "A local ingress manager supplied its lifetime observations.";
+      description
+        "Bounded read-only manager-lifetime totals across all configured servers.
+         Runtime reloads and endpoint replacement preserve these observations.
+         Samples read independent counters and create no upstream I/O.";
+      leaf discontinuity-time { type yang:date-and-time; description "Start of this ingress manager's counter lifetime."; }
+      list service-operation {
+        key "service operation";
+        max-elements 6;
+        description
+          "Six fixed local service and AAA operation combinations. Each logical
+           request counts once on domain client API entry or when the proxy
+           receives a new session's initial packet (or rejects an oversized
+           initial header), before admission. Incomplete frames and
+           connection-level framing errors before session dispatch are excluded.
+           Interactive turns, upstream retries, and internal watchdog probes
+           remain part of their enclosing session or internal probe path.
+           Success, policy denial, protocol error, unsupported response,
+           execution failure, and cancellation form exclusive terminal outcomes.
+           Client API outcomes record returned domain responses; proxy outcomes
+           require a completed downstream reply write.";
+        leaf service { type enumeration { enum client-api; enum tacacs-proxy; } }
+        leaf operation { type enumeration { enum authentication; enum authorization; enum accounting; } }
+        leaf requests { type yang:counter64; description "Logical local requests entering before admission."; }
+        leaf in-flight { type uint64; description "Requests awaiting a terminal outcome; cancellation releases this gauge."; }
+        leaf successes { type yang:counter64; description "Authentication PASS, authorization PASS ADD or PASS REPL, or accounting SUCCESS."; }
+        leaf policy-denials { type yang:counter64; description "Terminal FAIL replies."; }
+        leaf protocol-errors { type yang:counter64; description "Terminal upstream ERROR replies completed by this service."; }
+        leaf unsupported-responses { type yang:counter64; description "Unsupported FOLLOW or RESTART terminal replies."; }
+        leaf execution-failures { type yang:counter64; description "Local or upstream execution failures, including failed downstream writes."; }
+        leaf cancelled { type yang:counter64; description "Cancelled or abandoned requests without another terminal outcome."; }
+        leaf local-error-replies { type yang:counter64; description "Locally synthesized proxy ERROR replies written downstream; absent for client-api."; }
+        leaf downstream-write-failures { type yang:counter64; description "Failed downstream proxy writes; absent for client-api."; }
+      }
+      list admission {
+        key operation;
+        max-elements 3;
+        description "Shared operation pools retained across runtime policy updates.";
+        leaf operation { type enumeration { enum authentication; enum authorization; enum accounting; } }
+        leaf active { type uint64; description "Reserved concurrency slots, including rate waits while excluding authentication prompt idle time."; }
+        leaf queued { type uint64; description "Current FIFO concurrency waiters."; }
+        leaf queue-full-rejections { type yang:counter64; description "Requests rejected because the FIFO concurrency queue was full."; }
+        leaf wait-expiries { type yang:counter64; description "Admission concurrency or rate-limit waits that expired before admission."; }
+      }
     }
   }
 

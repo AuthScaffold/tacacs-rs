@@ -57,6 +57,8 @@ JSON output is the RFC 7951 operational subtree under
 The `tacacsrs:diagnostics` augmentation describes new observations. Counter64 and
 uint64 values use decimal JSON strings to preserve their full range.
 
+The root `tacacsrs:local-ingress` augmentation reports manager-lifetime logical request outcomes and shared admission pools. Text output includes these totals even when no servers are configured, and `--server` filters only server rows. When talking to an older agent that omits this augmentation, text output displays `Local ingress: unavailable`. The six `service-operation` rows cover `client-api` and `tacacs-proxy` across authentication, authorization, and accounting, while `admission` rows report reserved slots, queued FIFO waiters, full-queue rejections, and wait expiries. See [local ingress and admission](../../docs/agent.md#local-ingress-and-admission) for field semantics.
+
 ### Understanding connection and recovery policy
 
 The `connection-policy` section explains whether a cold connection attempt is eligible, why it is blocked, and how long the effective delay remains. `connection-backoff` follows an actual connection failure; `refresh-cooldown` limits replacement after aggregate operation failure; `endpoint-retired` means that owner no longer accepts new work. These are policy facts. A countdown reaching zero does not schedule a reconnect: a later request or recovery trial must initiate it.

@@ -66,6 +66,7 @@ pub(crate) struct UpstreamManager<
     connect_options: PrepareOptions,
     /// Serializes generation publication and server-availability observations.
     publication: PublicationController,
+    pub(crate) ingress: Arc<crate::upstream::ingress::IngressStatistics>,
 }
 
 #[cfg(test)]
@@ -176,6 +177,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             })),
             connect_options,
             publication: PublicationController::new(health),
+            ingress: crate::upstream::ingress::IngressStatistics::new(),
         })
     }
 
@@ -194,7 +196,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
 
     pub(crate) fn statistics(&self) -> tacacsrs_config::OperationalStatistics {
         let runtime = self.current_runtime();
-        Self::statistics_from_runtime(&runtime, None)
+        self.statistics_from_runtime(&runtime, None)
     }
 
     pub(crate) fn diagnostics_json(
@@ -228,15 +230,22 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             }
         }
         anyhow::ensure!(filter.is_none() || count != 0, "No server matches the requested name");
-        Self::statistics_from_runtime(&runtime, filter).to_yang_json_bounded(limit)
+        self.statistics_from_runtime(&runtime, filter)
+            .to_yang_json_bounded(limit)
     }
 
     fn statistics_from_runtime(
+        &self,
         runtime: &server_set::RuntimeRoutingSnapshot<Connector>,
         filter: Option<&str>,
     ) -> tacacsrs_config::OperationalStatistics {
         tacacsrs_config::OperationalStatistics {
             runtime_generation: runtime.generation,
+            local_ingress: Some({
+                let mut ingress = self.ingress.snapshot();
+                ingress.admission = runtime.admission.statistics();
+                ingress
+            }),
             servers: runtime
                 .server_set
                 .servers

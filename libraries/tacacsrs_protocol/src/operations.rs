@@ -14,13 +14,14 @@
 //!    exchanges, and the response types decode a validated reply with
 //!    `from_reply`.
 //!
-//! Responses and errors are distinct outcomes. A successful operation returns a
+//! Responses and execution errors are distinct outcomes. A completed exchange returns a
 //! response type ([`AccountingOperationResponse`],
 //! [`PapAuthenticationOperationResponse`], or
-//! [`AuthorizationOperationResponse`]). A failed operation returns a
+//! [`AuthorizationOperationResponse`]). An execution failure returns a
 //! [`crate::failure::ServiceError`] with structured failure facts. A reply
-//! status is not a failure: callers interpret [`AuthorizationResponseStatus`]
-//! and the other status enums directly. [`UnchangedExecutionDecision`] shows how
+//! status can still deny the action or report a protocol error. [`OperationOutcome`]
+//! classifies these statuses without changing retry policy. Callers interpret
+//! returned attributes separately. [`UnchangedExecutionDecision`] shows how
 //! a host that cannot apply response attributes turns an authorization reply
 //! into an execute-or-deny decision without inventing an unavailable-service
 //! outcome.
@@ -35,6 +36,7 @@ mod arguments;
 mod authentication;
 mod authorization;
 mod enforcement;
+mod outcome;
 mod wire;
 
 pub use accounting::{AccountingOperation, AccountingOperationResponse, AccountingResponseStatus};
@@ -47,3 +49,4 @@ pub use authorization::{
     AuthorizationResponseStatus,
 };
 pub use enforcement::UnchangedExecutionDecision;
+pub use outcome::OperationOutcome;

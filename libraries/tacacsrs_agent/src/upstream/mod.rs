@@ -27,6 +27,7 @@
 mod admission;
 mod attempt;
 mod connection;
+pub(crate) mod ingress;
 pub(crate) mod manager;
 mod network;
 mod proxy_transport;

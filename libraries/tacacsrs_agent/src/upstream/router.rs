@@ -136,6 +136,20 @@ impl<Connector: EndpointConnector> OperationRouter<Connector> {
         }
     }
 
+    pub(crate) fn begin_ingress(
+        &self,
+        operation: OperationKind,
+    ) -> crate::upstream::ingress::IngressGuard<'_> {
+        self.manager.ingress.begin(self.service, operation)
+    }
+
+    pub(crate) fn start_ingress(
+        &self,
+        operation: OperationKind,
+    ) -> crate::upstream::ingress::IngressRequest {
+        self.manager.ingress.start(self.service, operation)
+    }
+
     pub(crate) fn max_packet_body_length(&self) -> std::num::NonZeroU32 {
         self.manager.max_packet_body_length()
     }

@@ -1,13 +1,14 @@
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use futures::future::join_all;
 use futures::stream::{self, StreamExt};
 
 use tacacsrs_protocol::operations::{
+    AccountingOperationResponse,
     AuthorizationAuthenticationContext as ProtocolAuthenticationContext, AuthorizationOperation,
+    AuthorizationOperationResponse, OperationOutcome,
 };
 
 use crate::backend::Backend;
@@ -15,8 +16,8 @@ use crate::commands::accounting::accounting_operation;
 
 use super::super::progress::{print_load_test_summary, ProgressConfig, ProgressTracker};
 use super::super::types::{
-    AuthorizationAuthenticationContext, AuthorizationRequest, BatchFile, BatchRequest,
-    LoadTestConfig, LoadTestResult, RequestResult,
+    AuthorizationAuthenticationContext, AuthorizationRequest, BatchFile, BatchRequest, BatchResult,
+    LoadTestConfig, LoadTestResult, RequestFailure, RequestResult,
 };
 
 /// Builds an [`AuthorizationOperation`] from a batch authorization request.
@@ -54,7 +55,7 @@ pub(super) fn authorization_operation(
 pub(super) async fn execute_batch_request(
     backend: &Backend,
     request: &BatchRequest,
-) -> Result<String, String> {
+) -> Result<String, RequestFailure> {
     match request {
         BatchRequest::Accounting(req) => {
             let operation = accounting_operation(
@@ -64,12 +65,15 @@ pub(super) async fn execute_batch_request(
                 &req.cmd,
                 Some(&req.cmd_args),
             );
-            format_request_outcome("Accounting", backend.accounting(&operation).await)
+            format_accounting_outcome(backend.accounting(&operation).await)
         }
-        BatchRequest::Authentication(req) => Err(pap_batch_unsupported(&req.user)),
+        BatchRequest::Authentication(req) => {
+            Err(RequestFailure::Execution(pap_batch_unsupported(&req.user)))
+        }
         BatchRequest::Authorization(req) => {
-            let operation = authorization_operation(req).map_err(|error| error.to_string())?;
-            format_request_outcome("Authorization", backend.authorization(&operation).await)
+            let operation = authorization_operation(req)
+                .map_err(|error| execution_failure("Authorization", error))?;
+            format_authorization_outcome(backend.authorization(&operation).await)
         }
     }
 }
@@ -121,7 +125,7 @@ pub(super) async fn run_requests(
 ///
 /// The test repeats every request `repetitions` times and reuses one backend.
 /// After the first failure, pending requests do not start. In-flight requests
-/// finish, and their successes count toward the result.
+/// finish, and every completed outcome counts toward the result.
 pub(super) async fn run_batch_load_test(
     backend: &Backend,
     requests: &[BatchRequest],
@@ -134,17 +138,15 @@ pub(super) async fn run_batch_load_test(
         move |rep, idx, request| {
             let backend = backend.clone();
             async move {
-                execute_batch_request(&backend, request)
+                execute_load_request(&backend, request)
                     .await
-                    .map(|_| ())
                     .map_err(|error| {
-                        format!(
-                            "Request failed at rep {}, request {} ({}): {}",
+                        error.with_context(format!(
+                            "Request failed at rep {}, request {} ({})",
                             rep + 1,
                             idx + 1,
                             request.type_name(),
-                            error
-                        )
+                        ))
                     })
             }
         },
@@ -157,14 +159,18 @@ pub(super) async fn run_batch_load_test(
 /// # Errors
 ///
 /// Returns an error when the load test recorded a failure.
-pub(super) fn finish_load_test(result: LoadTestResult) -> anyhow::Result<Vec<RequestResult>> {
+pub(super) fn finish_load_test(result: LoadTestResult) -> anyhow::Result<BatchResult> {
     print_load_test_summary(&result);
 
     if result.is_success() {
-        Ok(vec![])
+        Ok(BatchResult::LoadTest)
     } else {
         anyhow::bail!("Load test failed: {}", result.first_failure.unwrap_or_default())
     }
+}
+
+pub(super) fn finish_empty_load_test() -> anyhow::Result<BatchResult> {
+    finish_load_test(build_load_test_result(Instant::now(), 0, 0, 0, 0, None))
 }
 
 pub(super) fn pap_batch_unsupported(user: &str) -> String {
@@ -173,13 +179,81 @@ pub(super) fn pap_batch_unsupported(user: &str) -> String {
     )
 }
 
-pub(super) fn format_request_outcome<Response: std::fmt::Debug, Error: std::fmt::Display>(
-    operation: &str,
-    result: Result<Response, Error>,
-) -> Result<String, String> {
-    result
-        .map(|response| format!("{operation} response: {response:?}"))
-        .map_err(|error| format!("{operation} failed: {error:#}"))
+fn execution_failure(operation: &str, error: impl std::fmt::Display) -> RequestFailure {
+    RequestFailure::Execution(format!("{operation} failed: {error:#}"))
+}
+
+async fn execute_load_request(
+    backend: &Backend,
+    request: &BatchRequest,
+) -> Result<(), RequestFailure> {
+    match request {
+        BatchRequest::Accounting(req) => {
+            let operation = accounting_operation(
+                &req.user,
+                &req.port,
+                &req.rem_addr,
+                &req.cmd,
+                Some(&req.cmd_args),
+            );
+            let response = backend
+                .accounting(&operation)
+                .await
+                .map_err(|error| execution_failure("Accounting", error))?;
+            classify_response_lazy(response.status.into(), || {
+                format!("Accounting response: {response:?}")
+            })
+        }
+        BatchRequest::Authentication(req) => {
+            Err(RequestFailure::Execution(pap_batch_unsupported(&req.user)))
+        }
+        BatchRequest::Authorization(req) => {
+            let operation = authorization_operation(req)
+                .map_err(|error| execution_failure("Authorization", error))?;
+            let response = backend
+                .authorization(&operation)
+                .await
+                .map_err(|error| execution_failure("Authorization", error))?;
+            classify_response_lazy(response.status.into(), || {
+                format!("Authorization response: {response:?}")
+            })
+        }
+    }
+}
+
+fn format_accounting_outcome(
+    result: Result<AccountingOperationResponse, impl std::fmt::Display>,
+) -> Result<String, RequestFailure> {
+    let response = result.map_err(|error| execution_failure("Accounting", error))?;
+    let message = format!("Accounting response: {response:?}");
+    classify_response(response.status.into(), message)
+}
+
+fn format_authorization_outcome(
+    result: Result<AuthorizationOperationResponse, impl std::fmt::Display>,
+) -> Result<String, RequestFailure> {
+    let response = result.map_err(|error| execution_failure("Authorization", error))?;
+    let message = format!("Authorization response: {response:?}");
+    classify_response(response.status.into(), message)
+}
+
+fn classify_response(outcome: OperationOutcome, message: String) -> Result<String, RequestFailure> {
+    classify_response_lazy(outcome, || message.clone()).map(|()| message)
+}
+
+fn classify_response_lazy(
+    outcome: OperationOutcome,
+    message: impl FnOnce() -> String,
+) -> Result<(), RequestFailure> {
+    match outcome {
+        OperationOutcome::Success => Ok(()),
+        OperationOutcome::PolicyDenial => Err(RequestFailure::Denied(message())),
+        OperationOutcome::ProtocolError => Err(RequestFailure::Execution(message())),
+        OperationOutcome::Unsupported => Err(RequestFailure::Execution(format!(
+            "referral (FOLLOW) is unsupported; {}",
+            message()
+        ))),
+    }
 }
 
 pub(super) fn load_test_iterations(
@@ -207,7 +281,7 @@ pub(super) async fn run_load_test<'a, I, F, Fut>(
 where
     I: Iterator<Item = (usize, usize, &'a BatchRequest)> + Send,
     F: Fn(usize, usize, &'a BatchRequest) -> Fut + Send + Sync,
-    Fut: Future<Output = Result<(), String>> + Send,
+    Fut: Future<Output = Result<(), RequestFailure>> + Send,
 {
     let start_time = Instant::now();
     let tracker = ProgressTracker::new(ProgressConfig {
@@ -217,25 +291,20 @@ where
 
     stream::iter(iterations)
         .map(|(rep, idx, request)| {
-            let completed = tracker.completed.clone();
-            let failed = tracker.failed.clone();
-            let first_failure = tracker.first_failure.clone();
+            let tracker = &tracker;
             let execution = send_request(rep, idx, request);
 
             async move {
-                if failed.load(Ordering::Relaxed) {
+                if tracker.has_failed() {
                     return;
                 }
 
                 match execution.await {
                     Ok(()) => {
-                        completed.fetch_add(1, Ordering::Relaxed);
+                        tracker.record_success();
                     }
                     Err(error) => {
-                        if !failed.swap(true, Ordering::Relaxed) {
-                            let mut failure = first_failure.lock().await;
-                            *failure = Some(error);
-                        }
+                        tracker.record_failure(error).await;
                     }
                 }
             }
@@ -245,8 +314,16 @@ where
         .await;
 
     let successful_requests = tracker.completed_count();
+    let (denied_requests, execution_errors) = tracker.failure_counts();
     let failure_msg = tracker.finish().await;
-    build_load_test_result(start_time, total_requests, successful_requests, failure_msg)
+    build_load_test_result(
+        start_time,
+        total_requests,
+        successful_requests,
+        denied_requests,
+        execution_errors,
+        failure_msg,
+    )
 }
 
 /// Builds the final load test result from run data.
@@ -254,10 +331,12 @@ fn build_load_test_result(
     start_time: Instant,
     total_requests: usize,
     successful_requests: usize,
+    denied_requests: usize,
+    execution_errors: usize,
     failure_msg: Option<String>,
 ) -> LoadTestResult {
     let duration = start_time.elapsed();
-    let failed_requests = usize::from(failure_msg.is_some());
+    let failed_requests = denied_requests + execution_errors;
     #[allow(clippy::cast_precision_loss)]
     let requests_per_second = if duration.as_secs_f64() > 0.0 {
         successful_requests as f64 / duration.as_secs_f64()
@@ -269,6 +348,8 @@ fn build_load_test_result(
         total_requests,
         successful_requests,
         failed_requests,
+        denied_requests,
+        execution_errors,
         duration,
         first_failure: failure_msg,
         requests_per_second,
@@ -314,10 +395,22 @@ mod tests {
                 direct.clone(),
             ))?;
             assert_eq!(direct, remote);
-            assert_eq!(
-                format_request_outcome("Accounting", Ok::<_, ServiceError>(direct)),
-                format_request_outcome("Accounting", Ok::<_, ServiceError>(remote)),
-            );
+            let outcome = format_accounting_outcome(Ok::<_, ServiceError>(direct));
+            match status {
+                TacacsAccountingStatus::TacPlusAcctStatusSuccess => assert!(outcome.is_ok()),
+                TacacsAccountingStatus::TacPlusAcctStatusError => {
+                    assert!(matches!(outcome, Err(RequestFailure::Execution(_))));
+                }
+                TacacsAccountingStatus::TacPlusAcctStatusFollow => {
+                    assert!(matches!(outcome, Err(RequestFailure::Execution(_))));
+                    assert!(outcome
+                        .as_ref()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unsupported"));
+                }
+            }
+            assert_eq!(outcome, format_accounting_outcome(Ok::<_, ServiceError>(remote)),);
         }
         Ok(())
     }
@@ -344,10 +437,26 @@ mod tests {
                 proto::AuthorizationResponse::from(direct.clone()),
             )?;
             assert_eq!(direct, remote);
-            assert_eq!(
-                format_request_outcome("Authorization", Ok::<_, ServiceError>(direct)),
-                format_request_outcome("Authorization", Ok::<_, ServiceError>(remote)),
-            );
+            let outcome = format_authorization_outcome(Ok::<_, ServiceError>(direct));
+            match status {
+                TacacsAuthorizationStatus::TacPlusPassAdd
+                | TacacsAuthorizationStatus::TacPlusPassRepl => assert!(outcome.is_ok()),
+                TacacsAuthorizationStatus::TacPlusFail => {
+                    assert!(matches!(outcome, Err(RequestFailure::Denied(_))));
+                }
+                TacacsAuthorizationStatus::TacPlusError => {
+                    assert!(matches!(outcome, Err(RequestFailure::Execution(_))));
+                }
+                TacacsAuthorizationStatus::TacPlusFollow => {
+                    assert!(matches!(outcome, Err(RequestFailure::Execution(_))));
+                    assert!(outcome
+                        .as_ref()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unsupported"));
+                }
+            }
+            assert_eq!(outcome, format_authorization_outcome(Ok::<_, ServiceError>(remote)),);
         }
         Ok(())
     }
@@ -366,8 +475,8 @@ mod tests {
             let remote = ServiceError::try_from(proto::ServiceError::from(direct.clone()))?;
             assert_eq!(direct, remote);
             assert_eq!(
-                format_request_outcome("Accounting", Err::<(), _>(direct)),
-                format_request_outcome("Accounting", Err::<(), _>(remote)),
+                format_accounting_outcome(Err(direct)),
+                format_accounting_outcome(Err(remote)),
             );
         }
         Ok(())
@@ -415,9 +524,9 @@ mod load_test_tests {
     use tokio::sync::{Barrier, Notify, Semaphore};
     use tokio::time::timeout;
 
-    use crate::batch::types::{AccountingRequest, BatchRequest};
+    use crate::batch::types::{AccountingRequest, BatchRequest, RequestFailure};
 
-    use super::{build_load_test_result, format_request_outcome, load_test_iterations, run_load_test};
+    use super::{build_load_test_result, execution_failure, load_test_iterations, run_load_test};
 
     fn accounting_request(cmd: &str) -> BatchRequest {
         BatchRequest::Accounting(AccountingRequest {
@@ -442,14 +551,14 @@ mod load_test_tests {
     fn batch_failure_rendering_preserves_the_cause() {
         let error =
             anyhow::anyhow!("connection refused").context("Failed to send accounting request");
-        let message = format_request_outcome("Accounting", Err::<(), _>(error)).unwrap_err();
+        let message = execution_failure("Accounting", error).to_string();
         assert!(message.contains("Failed to send accounting request"));
         assert!(message.contains("connection refused"));
     }
 
     #[test]
     fn build_load_test_result_reports_success_without_failures() {
-        let result = build_load_test_result(Instant::now(), 4, 4, None);
+        let result = build_load_test_result(Instant::now(), 4, 4, 0, 0, None);
         assert!(result.is_success());
         assert_eq!(result.successful_requests, 4);
         assert_eq!(result.failed_requests, 0);
@@ -457,7 +566,7 @@ mod load_test_tests {
 
     #[test]
     fn build_load_test_result_counts_a_single_failure() {
-        let result = build_load_test_result(Instant::now(), 4, 2, Some("boom".to_owned()));
+        let result = build_load_test_result(Instant::now(), 4, 2, 0, 1, Some("boom".to_owned()));
         assert!(!result.is_success());
         assert_eq!(result.successful_requests, 2);
         assert_eq!(result.failed_requests, 1);
@@ -471,7 +580,7 @@ mod load_test_tests {
             requests.len() * 2,
             load_test_iterations(&requests, 2),
             NonZeroUsize::new(4).unwrap(),
-            |_, _, _| async { Ok::<(), String>(()) },
+            |_, _, _| async { Ok::<(), RequestFailure>(()) },
         )
         .await;
         assert!(result.is_success());
@@ -490,7 +599,7 @@ mod load_test_tests {
                 async move {
                     started.fetch_add(1, Ordering::Relaxed);
                     if rep == 2 {
-                        Err(format!("boom at rep {}", rep + 1))
+                        Err(RequestFailure::Execution(format!("boom at rep {}", rep + 1)))
                     } else {
                         Ok(())
                     }
@@ -501,7 +610,7 @@ mod load_test_tests {
         assert_eq!(result.total_requests, 5);
         assert_eq!(result.successful_requests, 2);
         assert_eq!(result.failed_requests, 1);
-        assert_eq!(result.first_failure.as_deref(), Some("boom at rep 3"));
+        assert_eq!(result.first_failure.as_deref(), Some("execution error: boom at rep 3"));
         assert_eq!(started.load(Ordering::Relaxed), 3);
     }
 
@@ -565,7 +674,7 @@ mod load_test_tests {
     }
 
     #[tokio::test]
-    async fn load_test_keeps_the_first_of_concurrent_failures() {
+    async fn load_test_counts_all_concurrent_failure_categories_and_keeps_the_first_message() {
         let requests = vec![accounting_request("a")];
         let started = AtomicUsize::new(0);
         let finished = AtomicUsize::new(0);
@@ -591,7 +700,12 @@ mod load_test_tests {
                         later_failures.acquire().await.unwrap().forget();
                     }
                     finished.fetch_add(1, Ordering::Relaxed);
-                    Err(format!("boom at rep {}", rep + 1))
+                    let message = format!("boom at rep {}", rep + 1);
+                    Err(if rep == 2 {
+                        RequestFailure::Denied(message)
+                    } else {
+                        RequestFailure::Execution(message)
+                    })
                 }
             },
         );
@@ -607,8 +721,10 @@ mod load_test_tests {
         assert!(!result.is_success());
         assert_eq!(result.total_requests, 9);
         assert_eq!(result.successful_requests, 0);
-        assert_eq!(result.failed_requests, 1);
-        assert_eq!(result.first_failure.as_deref(), Some("boom at rep 3"));
+        assert_eq!(result.failed_requests, 3);
+        assert_eq!(result.denied_requests, 1);
+        assert_eq!(result.execution_errors, 2);
+        assert_eq!(result.first_failure.as_deref(), Some("denied: boom at rep 3"));
         assert_eq!(started.load(Ordering::Relaxed), 3);
         assert_eq!(finished.load(Ordering::Relaxed), 3);
     }
@@ -634,7 +750,7 @@ mod load_test_tests {
                     entered.wait().await;
                     if rep == 1 {
                         first_failure.notify_one();
-                        Err("boom".to_owned())
+                        Err(RequestFailure::Execution("boom".to_owned()))
                     } else {
                         later_successes.acquire().await.unwrap().forget();
                         Ok(())
@@ -655,7 +771,9 @@ mod load_test_tests {
         assert_eq!(result.total_requests, 9);
         assert_eq!(result.successful_requests, 2);
         assert_eq!(result.failed_requests, 1);
-        assert_eq!(result.first_failure.as_deref(), Some("boom"));
+        assert_eq!(result.denied_requests, 0);
+        assert_eq!(result.execution_errors, 1);
+        assert_eq!(result.first_failure.as_deref(), Some("execution error: boom"));
         assert_eq!(started.load(Ordering::Relaxed), 3);
     }
 
@@ -677,7 +795,7 @@ mod load_test_tests {
                     let _in_flight = in_flight;
                     started.fetch_add(1, Ordering::Relaxed);
                     entered.wait().await;
-                    pending::<Result<(), String>>().await
+                    pending::<Result<(), RequestFailure>>().await
                 }
             },
         ));

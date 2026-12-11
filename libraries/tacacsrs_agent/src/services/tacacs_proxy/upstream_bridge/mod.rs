@@ -214,13 +214,21 @@ where
                         }
                         // Size rejection cannot bypass session ownership or
                         // generate a second reply while a client turn is closed.
-                        if let Some(turn) = session_turns.get(&session_id) {
-                            if let Err(error) = turn.check_open() {
-                                break Err(ProxyConnectionError::Downstream(anyhow::anyhow!(
-                                    "Downstream TACACS+ session {session_id:#x} {error}"
-                                )));
+                        let operation = crate::upstream::OperationKind::try_from(
+                            oversized.header.tacacs_type,
+                        ).expect("each packet type maps to an operation");
+                        let ingress = if let Some(turn) = session_turns.get(&session_id) {
+                            match turn.claim_open_for_error() {
+                                Ok(ingress) => ingress,
+                                Err(error) => {
+                                    break Err(ProxyConnectionError::Downstream(anyhow::anyhow!(
+                                        "Downstream TACACS+ session {session_id:#x} {error}"
+                                    )));
+                                }
                             }
-                        }
+                        } else {
+                            provider.start_ingress(operation)
+                        };
                         let flags = oversized.header.flags;
                         let obfuscation = if flags.contains(
                             tacacsrs_protocol::enumerations::TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
@@ -229,16 +237,22 @@ where
                         } else {
                             packet_io::DownstreamObfuscation::Obfuscated
                         };
-                        let operation = crate::upstream::OperationKind::try_from(
-                            oversized.header.tacacs_type,
-                        ).expect("each packet type maps to an operation");
-                        let routing = provider.capture_request(operation);
+                        let reply_deadline = match tacacsrs_networking::RequestDeadline::after(timeout) {
+                            Ok(deadline) => deadline,
+                            Err(error) => {
+                                if let Some(ingress) = ingress {
+                                    ingress.fail(false, false);
+                                }
+                                break Err(ProxyConnectionError::Upstream(error));
+                            }
+                        };
                         if let Err(error) = queue_local_error_reply(
                             &reply_sender,
                             &oversized.header,
                             obfuscation,
                             "TACACS+ request body exceeds the configured maximum",
-                            provider.deadline(&routing),
+                            reply_deadline,
+                            ingress,
                         ) {
                             break Err(error);
                         }
@@ -290,30 +304,44 @@ where
 
                 let operation = crate::upstream::OperationKind::try_from(packet.packet.header().tacacs_type)
                     .expect("each packet type maps to an operation");
-                let routing = provider.capture_request(operation);
+                let ingress = provider.start_ingress(operation);
                 if session_turns.len() >= provider.max_sessions_per_connection() {
                     log::debug!("The TACACS+ proxy connection reached its concurrent session limit");
+                    let reply_deadline = match tacacsrs_networking::RequestDeadline::after(timeout) {
+                        Ok(deadline) => deadline,
+                        Err(error) => {
+                            if let Some(ingress) = ingress {
+                                ingress.fail(false, false);
+                            }
+                            break Err(ProxyConnectionError::Upstream(error));
+                        }
+                    };
                     if let Err(error) = queue_local_error_reply(
                         &reply_sender,
                         packet.packet.header(),
                         packet.reply_obfuscation,
                         "The TACACS+ proxy connection reached its concurrent session limit",
-                        provider.deadline(&routing),
+                        reply_deadline,
+                        ingress,
                     ) {
                         break Err(error);
                     }
                     continue;
                 }
+                let routing = provider.capture_request(operation);
                 let reservation = match provider.reserve(&routing, packet.packet.body().len()) {
                     Ok(reservation) => reservation,
                     Err(error) => {
                         log::warn!("Rejected a local proxy {} request before admission: {error}", operation.name());
+                        let reply_deadline = tacacsrs_networking::RequestDeadline::after(timeout)
+                            .unwrap_or_else(|_| provider.deadline(&routing));
                         if let Err(error) = queue_local_error_reply(
                             &reply_sender,
                             packet.packet.header(),
                             packet.reply_obfuscation,
                             GENERIC_ADMISSION_ERROR,
-                            provider.deadline(&routing),
+                            reply_deadline,
+                            ingress,
                         ) {
                             break Err(error);
                         }
@@ -335,7 +363,7 @@ where
                         routing,
                         reservation,
                         packet,
-                        SessionChannel::new(turn_receiver, reply_sender),
+                        SessionChannel::new(turn_receiver, reply_sender).observe(ingress),
                     )
                     .await;
                     (session_id, result)
@@ -359,8 +387,12 @@ fn queue_local_error_reply(
     obfuscation: packet_io::DownstreamObfuscation,
     message: &str,
     deadline: tacacsrs_networking::RequestDeadline,
+    ingress: Option<crate::upstream::ingress::IngressRequest>,
 ) -> Result<(), ProxyConnectionError> {
     let Some(mut reply) = build_local_error_reply(header, message) else {
+        if let Some(ingress) = ingress {
+            ingress.fail(false, false);
+        }
         return Ok(());
     };
     if header
@@ -372,8 +404,9 @@ fn queue_local_error_reply(
         reply = reply.with_flags(flags);
     }
     reply_sender
-        .try_send(SessionReply::new(reply, obfuscation, deadline))
-        .map_err(|_| {
+        .try_send(SessionReply::new(reply, obfuscation, deadline).with_untracked_error(ingress))
+        .map_err(|rejected| {
+            rejected.into_inner().fail_rejected();
             ProxyConnectionError::Downstream(anyhow::anyhow!(
                 "The downstream TACACS+ reply queue is full"
             ))
@@ -475,10 +508,7 @@ where
 
         match action {
             Some(tacacsrs_protocol::proxy_session::ReplyClassification::Challenge) => {}
-            Some(
-                tacacsrs_protocol::proxy_session::ReplyClassification::TerminalDecision
-                | tacacsrs_protocol::proxy_session::ReplyClassification::TerminalError,
-            ) => {
+            Some(tacacsrs_protocol::proxy_session::ReplyClassification::Terminal(_)) => {
                 return Ok(());
             }
             None => {
@@ -649,6 +679,7 @@ mod tests {
     }
 
     struct FakeConversationProvider {
+        ingress: Arc<crate::upstream::ingress::IngressStatistics>,
         conversations: Mutex<VecDeque<FakeProxySession>>,
         strategy: FailoverStrategy,
         eligible_server_count: usize,
@@ -663,6 +694,7 @@ mod tests {
         fn new(conversations: Vec<FakeProxySession>) -> Self {
             let defaults = RuntimePolicy::default();
             Self {
+                ingress: crate::upstream::ingress::IngressStatistics::new(),
                 conversations: Mutex::new(conversations.into()),
                 strategy: FailoverStrategy::DeferredFailover,
                 eligible_server_count: 1,
@@ -681,6 +713,7 @@ mod tests {
         fn ordered(conversations: Vec<FakeProxySession>) -> Self {
             let defaults = RuntimePolicy::default();
             Self {
+                ingress: crate::upstream::ingress::IngressStatistics::new(),
                 conversations: Mutex::new(conversations.into()),
                 strategy: FailoverStrategy::OrderedSafeRetry,
                 eligible_server_count: 2,
@@ -707,6 +740,13 @@ mod tests {
         type Request =
             (FailoverPlan, tacacsrs_networking::ExecutionBudget, tacacsrs_networking::ActiveTurn);
         type Reservation = tacacsrs_networking::admission::AdmissionReservation;
+
+        fn start_ingress(
+            &self,
+            operation: OperationKind,
+        ) -> Option<crate::upstream::ingress::IngressRequest> {
+            Some(self.ingress.start(PolicyService::TacacsProxy, operation))
+        }
 
         fn reserve(
             &self,
@@ -1230,7 +1270,8 @@ mod tests {
                 reply_obfuscation: packet_io::DownstreamObfuscation::Unobfuscated,
                 advertise_single_connect: false,
             },
-            SessionChannel::new(turn_receiver, replies),
+            SessionChannel::new(turn_receiver, replies)
+                .observe(provider.start_ingress(OperationKind::Accounting)),
         );
         tokio::pin!(session);
         std::future::poll_fn(|context| {
@@ -1239,6 +1280,8 @@ mod tests {
         })
         .await;
         assert_eq!(delivered.len(), 1);
+        assert_eq!(provider.ingress.snapshot().service_operations[5].successes, 0);
+        assert_eq!(provider.ingress.snapshot().service_operations[5].in_flight, 1);
         let deadline = tacacsrs_networking::RequestDeadline::after(Duration::from_secs(1)).unwrap();
         let next = provider.admission.acquire(deadline);
         tokio::pin!(next);
@@ -1253,6 +1296,8 @@ mod tests {
         session_result.unwrap();
         writer_result.unwrap();
         next.await.unwrap();
+        assert_eq!(provider.ingress.snapshot().service_operations[5].successes, 1);
+        assert_eq!(provider.ingress.snapshot().service_operations[5].in_flight, 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1378,6 +1423,7 @@ mod tests {
     async fn submillisecond_admission_timeout_sends_fixed_ascii_error() {
         let mut provider = FakeConversationProvider::new(Vec::new());
         provider.forced_admission_timeout = Some(Duration::from_micros(500));
+        let statistics = Arc::clone(&provider.ingress);
         let (mut peer, stream) = tokio::io::duplex(256);
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             stream,
@@ -1400,6 +1446,12 @@ mod tests {
         assert_eq!(reply.status, TacacsAuthenticationStatus::TacPlusAuthenStatusError);
         assert_eq!(reply.server_msg, GENERIC_ADMISSION_ERROR);
         proxy.await.unwrap().unwrap();
+        let row = &statistics.snapshot().service_operations[3];
+        assert_eq!(row.requests, 1);
+        assert_eq!(row.execution_failures, 1);
+        assert_eq!(row.local_error_replies, Some(1));
+        assert_eq!(row.protocol_errors, 0);
+        assert_eq!(row.in_flight, 0);
     }
 
     #[tokio::test]
@@ -2235,7 +2287,405 @@ mod tests {
             Some(TacacsAuthenticationStatus::TacPlusAuthenStatusPass as u8)
         );
         assert_eq!(provider.opened(), 2);
-        proxy_task.abort();
+        proxy_task.await.unwrap().unwrap();
+        let row = &provider.ingress.snapshot().service_operations[3];
+        assert_eq!(row.requests, 1);
+        assert_eq!(row.successes, 1);
+        assert_eq!(row.protocol_errors, 0, "discarded attempt errors are not final outcomes");
+        assert_eq!(row.in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn accounting_ingress_distinguishes_upstream_error_from_synthesized_error() {
+        for status in [
+            Some(TacacsAccountingStatus::TacPlusAcctStatusSuccess),
+            Some(TacacsAccountingStatus::TacPlusAcctStatusError),
+            None,
+        ] {
+            let sessions = status
+                .map(|status| {
+                    FakeProxySession::new(
+                        10,
+                        vec![test_packet(
+                            TacacsType::TacPlusAccounting,
+                            10,
+                            accounting_reply_body(status),
+                        )],
+                    )
+                })
+                .into_iter()
+                .collect();
+            let provider = Arc::new(FakeConversationProvider::new(sessions));
+            let (mut peer, stream) = tokio::io::duplex(256);
+            let proxy = tokio::spawn(proxy_multiplexed_connection(
+                stream,
+                Duration::from_secs(5),
+                None,
+                Arc::clone(&provider),
+            ));
+            write_packet(
+                &mut peer,
+                &test_packet_with_sequence(
+                    TacacsType::TacPlusAccounting,
+                    1,
+                    1,
+                    TacacsFlags::empty(),
+                    Vec::new(),
+                ),
+            )
+            .await;
+            let reply = read_packet(&mut peer).await;
+            proxy.await.unwrap().unwrap();
+            assert_eq!(
+                AccountingReply::status_from_packet(&reply),
+                Some(status.unwrap_or(TacacsAccountingStatus::TacPlusAcctStatusError) as u8)
+            );
+            let row = &provider.ingress.snapshot().service_operations[5];
+            assert_eq!(row.requests, 1);
+            assert_eq!(row.in_flight, 0);
+            assert_eq!(
+                row.successes,
+                u64::from(status == Some(TacacsAccountingStatus::TacPlusAcctStatusSuccess))
+            );
+            assert_eq!(
+                row.protocol_errors,
+                u64::from(status == Some(TacacsAccountingStatus::TacPlusAcctStatusError))
+            );
+            assert_eq!(row.execution_failures, u64::from(status.is_none()));
+            assert_eq!(row.local_error_replies, Some(u64::from(status.is_none())));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_proxy_statistics_do_not_count_local_errors_as_upstream_replies() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for eligible in [true, false] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let mut server = tacacsrs_config::TacacsPlusServerBuilder::new(
+                    "fixture",
+                    crate::runtime::REQUIRED_SERVER_TYPES,
+                    address.ip().to_string(),
+                    address.port(),
+                )
+                .build();
+                if !eligible {
+                    server.server_type = tacacsrs_config::TacacsPlusServerType::AUTHENTICATION;
+                }
+                let manager = Arc::new(UpstreamManager::new(
+                    vec![server],
+                    crate::upstream::NetworkUpstreamConnector::new(
+                        crate::runtime::ProxyLoopGuard::new(None),
+                        Default::default(),
+                    )
+                    .erased(),
+                    Duration::from_secs(30),
+                    crate::runtime::RuntimeHealthPublisher::new(
+                        crate::EnabledServices::TACACS_PROXY,
+                    ),
+                ));
+                let bridge = UpstreamBridge::new(Arc::clone(&manager));
+                let (mut client, stream) = tokio::io::duplex(1024);
+                let upstream = async {
+                    if eligible {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let request = read_packet(&mut stream).await;
+                        write_packet(
+                            &mut stream,
+                            &test_packet(
+                                TacacsType::TacPlusAccounting,
+                                request.header().session_id,
+                                accounting_reply_body(
+                                    TacacsAccountingStatus::TacPlusAcctStatusError,
+                                ),
+                            ),
+                        )
+                        .await;
+                    }
+                };
+                let caller = async {
+                    write_packet(
+                        &mut client,
+                        &test_packet_with_sequence(
+                            TacacsType::TacPlusAccounting,
+                            1,
+                            1,
+                            TacacsFlags::empty(),
+                            Vec::new(),
+                        ),
+                    )
+                    .await;
+                    let reply = read_packet(&mut client).await;
+                    assert_eq!(
+                        AccountingReply::status_from_packet(&reply),
+                        Some(TacacsAccountingStatus::TacPlusAcctStatusError as u8)
+                    );
+                };
+                let (result, (), ()) = tokio::join!(
+                    bridge.handle_connection(stream, "isolated-test".into()),
+                    upstream,
+                    caller,
+                );
+                result.unwrap();
+                let statistics = manager.statistics();
+                assert_eq!(statistics.servers[0].statistics.errors_received, u64::from(eligible));
+                let row = &statistics.local_ingress.unwrap().service_operations[5];
+                assert_eq!(row.requests, 1);
+                assert_eq!(row.protocol_errors, u64::from(eligible));
+                assert_eq!(row.execution_failures, u64::from(!eligible));
+                assert_eq!(row.local_error_replies, Some(u64::from(!eligible)));
+                assert_eq!(row.in_flight, 0);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_request_deadline_records_one_failed_logical_request() {
+        let provider =
+            Arc::new(FakeConversationProvider::new(vec![
+                FakeProxySession::new(10, Vec::new()).with_stall_after_replies()
+            ]));
+        let (mut client, stream) = tokio::io::duplex(1024);
+        let proxy = tokio::spawn(proxy_multiplexed_connection(
+            stream,
+            Duration::from_secs(60),
+            None,
+            Arc::clone(&provider),
+        ));
+        write_packet(
+            &mut client,
+            &test_packet_with_sequence(
+                TacacsType::TacPlusAccounting,
+                1,
+                1,
+                TacacsFlags::empty(),
+                Vec::new(),
+            ),
+        )
+        .await;
+        let reply = read_packet(&mut client).await;
+        proxy.await.unwrap().unwrap();
+        assert!(tacacsrs_protocol::proxy_session::is_validated_error_reply(&reply).unwrap());
+        let row = &provider.ingress.snapshot().service_operations[5];
+        assert_eq!(row.requests, 1);
+        assert_eq!(row.execution_failures, 1);
+        assert_eq!(row.local_error_replies, Some(1));
+        assert_eq!(row.protocol_errors, 0);
+        assert_eq!(row.in_flight, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn downstream_write_failures_record_execution_failures_including_challenges() {
+        for challenge in [false, true] {
+            let reply_packet = if challenge {
+                let body = AuthenticationReply {
+                    status: TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass,
+                    flags: TacacsAuthenticationReplyFlags::empty(),
+                    server_msg: "p".repeat(64),
+                    data: Vec::new(),
+                }
+                .to_bytes()
+                .unwrap();
+                test_packet(TacacsType::TacPlusAuthentication, 10, body)
+            } else {
+                let body = AccountingReply {
+                    status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
+                    server_msg: "o".repeat(64),
+                    data: String::new(),
+                }
+                .to_bytes()
+                .unwrap();
+                test_packet(TacacsType::TacPlusAccounting, 10, body)
+            };
+            let provider = Arc::new(FakeConversationProvider::new(vec![FakeProxySession::new(
+                10,
+                vec![reply_packet],
+            )]));
+            let (mut client, stream) = tokio::io::duplex(48);
+            let proxy = tokio::spawn(proxy_multiplexed_connection(
+                stream,
+                Duration::from_secs(60),
+                None,
+                Arc::clone(&provider),
+            ));
+            let kind = if challenge {
+                TacacsType::TacPlusAuthentication
+            } else {
+                TacacsType::TacPlusAccounting
+            };
+            write_packet(
+                &mut client,
+                &test_packet_with_sequence(kind, 1, 1, TacacsFlags::empty(), Vec::new()),
+            )
+            .await;
+            let _first_byte = client.read_u8().await.unwrap();
+            let result = proxy.await.unwrap();
+            assert!(matches!(result, Err(ProxyConnectionError::Downstream(_))));
+            let index = if challenge {
+                3
+            } else {
+                5
+            };
+            let row = &provider.ingress.snapshot().service_operations[index];
+            assert_eq!(row.requests, 1);
+            assert_eq!(row.successes, 0);
+            assert_eq!(row.cancelled, 0);
+            assert_eq!(row.execution_failures, 1);
+            assert_eq!(row.downstream_write_failures, Some(1));
+            assert_eq!(row.in_flight, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn claimed_terminal_write_completes_on_downstream_half_close() {
+        let body = AccountingReply {
+            status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
+            server_msg: "s".repeat(96),
+            data: String::new(),
+        }
+        .to_bytes()
+        .unwrap();
+        let provider = Arc::new(FakeConversationProvider::new(vec![FakeProxySession::new(
+            10,
+            vec![test_packet(TacacsType::TacPlusAccounting, 10, body)],
+        )]));
+        let (mut client, stream) = tokio::io::duplex(48);
+        let proxy = tokio::spawn(proxy_multiplexed_connection(
+            stream,
+            Duration::from_secs(5),
+            None,
+            Arc::clone(&provider),
+        ));
+        write_packet(
+            &mut client,
+            &test_packet_with_sequence(
+                TacacsType::TacPlusAccounting,
+                1,
+                1,
+                TacacsFlags::empty(),
+                Vec::new(),
+            ),
+        )
+        .await;
+        // Wait until the writer claims the reply and begins writing into the bounded duplex pipe.
+        let first_byte = client.read_u8().await.unwrap();
+        // Half-close the client write side so the proxy read loop sees EOF and aborts session_tasks
+        // before the blocked writer finishes flushing the remaining reply bytes.
+        client.shutdown().await.unwrap();
+        let mut remainder = Vec::new();
+        client.read_to_end(&mut remainder).await.unwrap();
+        let mut full_reply = vec![first_byte];
+        full_reply.extend_from_slice(&remainder);
+        assert_eq!(full_reply[0], 0xc0);
+        proxy.await.unwrap().unwrap();
+        let row = &provider.ingress.snapshot().service_operations[5];
+        assert_eq!(row.requests, 1);
+        assert_eq!(row.successes, 1);
+        assert_eq!(row.cancelled, 0);
+        assert_eq!(row.in_flight, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn continuation_error_delivery_expiry_triggers_fallback_error_and_records_failure() {
+        for admission_failure in [false, true] {
+            let prompt = test_packet(
+                TacacsType::TacPlusAuthentication,
+                10,
+                authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass),
+            );
+            let provider = Arc::new(FakeConversationProvider::new(vec![FakeProxySession::new(
+                10,
+                vec![prompt],
+            )]));
+            let (turn_sender, turn_receiver) = client_turn();
+            let (reply_tx, mut reply_rx) = mpsc::channel(4);
+            let routing = provider.capture_request(OperationKind::Authentication);
+            let reservation = provider.reserve(&routing, 0).unwrap();
+            let ingress = provider.start_ingress(OperationKind::Authentication);
+            let session = tokio::spawn({
+                let provider = Arc::clone(&provider);
+                let reply_tx = reply_tx.clone();
+                async move {
+                    run_proxy_session(
+                        1,
+                        Duration::from_secs(5),
+                        provider.as_ref(),
+                        routing,
+                        reservation,
+                        SessionPacket {
+                            packet: test_packet_with_sequence(
+                                TacacsType::TacPlusAuthentication,
+                                1,
+                                1,
+                                TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                                Vec::new(),
+                            ),
+                            reply_obfuscation: packet_io::DownstreamObfuscation::Unobfuscated,
+                            advertise_single_connect: true,
+                        },
+                        SessionChannel::new(turn_receiver, reply_tx).observe(ingress),
+                    )
+                    .await
+                }
+            });
+
+            // Deliver the initial GETPASS prompt through a single-packet writer run so the client
+            // turn opens, then hold `reply_rx` idle while the continuation ERROR expires in queue.
+            let first_reply = reply_rx.recv().await.unwrap();
+            let (single_tx, single_rx) = mpsc::channel(1);
+            single_tx.send(first_reply).await.unwrap();
+            drop(single_tx);
+            let (writer_stream, mut peer_prompt) = tokio::io::duplex(256);
+            run_downstream_writer(writer_stream, None, single_rx)
+                .await
+                .unwrap();
+            let _prompt = read_packet(&mut peer_prompt).await;
+
+            if admission_failure {
+                provider.admission.update(0, 0);
+            }
+            let bad_or_valid_seq = if admission_failure {
+                3
+            } else {
+                5
+            };
+            let continuation = raw_packet(
+                TacacsType::TacPlusAuthentication,
+                TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                1,
+                bad_or_valid_seq,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                vec![0, 0, 0, 0, 0],
+            );
+            turn_sender
+                .deliver(SessionPacket {
+                    packet: continuation,
+                    reply_obfuscation: packet_io::DownstreamObfuscation::Unobfuscated,
+                    advertise_single_connect: true,
+                })
+                .unwrap();
+            tokio::task::yield_now().await;
+            // Let the 30s turn budget expire before the writer drains the queued LocalError.
+            tokio::time::advance(Duration::from_secs(30)).await;
+            tokio::task::yield_now().await;
+
+            let (writer_stream, mut peer_fallback) = tokio::io::duplex(256);
+            let writer = tokio::spawn(run_downstream_writer(writer_stream, None, reply_rx));
+            session.await.unwrap().unwrap();
+            drop(reply_tx);
+            writer.await.unwrap().unwrap();
+            let fallback = read_packet(&mut peer_fallback).await;
+            assert!(tacacsrs_protocol::proxy_session::is_validated_error_reply(&fallback).unwrap());
+
+            let row = &provider.ingress.snapshot().service_operations[3];
+            assert_eq!(row.requests, 1);
+            assert_eq!(row.execution_failures, 1);
+            assert_eq!(row.local_error_replies, Some(1));
+            assert_eq!(row.cancelled, 0);
+            assert_eq!(row.in_flight, 0);
+        }
     }
 
     #[tokio::test]

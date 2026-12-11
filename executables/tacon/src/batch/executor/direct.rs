@@ -8,10 +8,12 @@ use tacacsrs_config::TacacsPlusServer;
 
 use crate::connection::DirectOptions;
 
-use super::common::{announce_batch, finish_load_test, run_batch_load_test, run_requests};
+use super::common::{
+    announce_batch, finish_empty_load_test, finish_load_test, run_batch_load_test, run_requests,
+};
 use super::dedicated::{connection_failure_results, establish_dedicated_backend};
 use super::multiplexed::establish_multiplexed_backend;
-use super::super::types::{BatchFile, LoadTestConfig, RequestResult};
+use super::super::types::{BatchFile, BatchResult, LoadTestConfig};
 
 #[derive(Clone, Copy)]
 enum ExecutionMode {
@@ -58,11 +60,20 @@ pub(crate) async fn execute_batch(
     dedicated: bool,
     batch: &BatchFile,
     options: &DirectOptions,
-) -> anyhow::Result<Vec<RequestResult>> {
+) -> anyhow::Result<BatchResult> {
     announce_batch(batch);
 
+    if batch
+        .metadata
+        .load_test
+        .as_ref()
+        .is_some_and(|config| batch.requests.is_empty() || config.repetitions == 0)
+    {
+        return finish_empty_load_test();
+    }
+
     if batch.requests.is_empty() {
-        return Ok(vec![]);
+        return Ok(BatchResult::Requests(vec![]));
     }
 
     let mode = determine_execution_mode(dedicated, server.single_connection);
@@ -93,7 +104,7 @@ pub(crate) async fn execute_batch(
         }
     };
 
-    Ok(results)
+    Ok(BatchResult::Requests(results))
 }
 
 /// Runs a load test from a batch file over the selected direct mode.
@@ -103,7 +114,7 @@ async fn run_direct_load_test(
     load_config: &LoadTestConfig,
     mode: ExecutionMode,
     options: &DirectOptions,
-) -> anyhow::Result<Vec<RequestResult>> {
+) -> anyhow::Result<BatchResult> {
     let mode_label = mode.label();
     log::info!(
         "Load testing mode ({mode_label}): {} repetitions, max {} parallel",
