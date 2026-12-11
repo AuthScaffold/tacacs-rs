@@ -81,7 +81,11 @@ pub(super) async fn execute_batch_request(
 /// Logs and prints the batch description, if the file provides one.
 pub(super) fn announce_batch(batch: &BatchFile) {
     if let Some(description) = &batch.metadata.description {
-        log::info!("Running batch: {description}");
+        tracing::info!(
+            event = "cli.batch.announced",
+            description = %description,
+            "Running batch"
+        );
         println!("Batch: {description}");
     }
 }
@@ -110,7 +114,11 @@ pub(super) async fn run_requests(
     } else {
         let mut results = Vec::with_capacity(requests.len());
         for (index, request) in requests.iter().enumerate() {
-            log::info!("Running request {}/{}", index + 1, requests.len());
+            tracing::debug!(
+                request_index = index + 1,
+                total_requests = requests.len(),
+                "Running sequential batch request"
+            );
             results.push(RequestResult {
                 index,
                 request_type: request.type_name(),

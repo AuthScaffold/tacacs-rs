@@ -12,6 +12,23 @@ struct CircuitState {
     recovery_trial_active: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CircuitOpenOutcome {
+    StaleRevision,
+    Opened,
+    HoldExtended,
+}
+
+impl CircuitOpenOutcome {
+    pub(super) const fn changed(self) -> bool {
+        !matches!(self, Self::StaleRevision)
+    }
+
+    pub(super) const fn should_log_open(self) -> bool {
+        matches!(self, Self::Opened)
+    }
+}
+
 /// Circuit state shared by callers of one endpoint operation.
 #[derive(Debug, Default)]
 pub(super) struct OperationCircuit {
@@ -61,12 +78,14 @@ impl OperationCircuit {
             .is_some()
     }
 
-    pub(super) fn open(&self) {
+    pub(super) fn open(&self) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let newly_opened = state.opened_at.is_none();
         self.open_locked(&mut state);
+        newly_opened
     }
 
     #[cfg(test)]
@@ -80,17 +99,25 @@ impl OperationCircuit {
     /// Opens the circuit if no other outcome changed it after `revision`.
     ///
     /// An already open circuit, including an active or challenge-released
-    /// recovery trial at `revision`, restarts its recovery interval.
-    pub(super) fn open_if_unchanged(&self, revision: u64) -> bool {
+    /// recovery trial at `revision`, restarts its recovery interval. Returns
+    /// [`CircuitOpenOutcome::Opened`] only for a genuine closed-to-open
+    /// transition and [`CircuitOpenOutcome::HoldExtended`] when resetting an
+    /// already-open circuit's hold interval.
+    pub(super) fn open_if_unchanged(&self, revision: u64) -> CircuitOpenOutcome {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.revision != revision {
-            return false;
+            return CircuitOpenOutcome::StaleRevision;
         }
+        let was_closed = state.opened_at.is_none();
         self.open_locked(&mut state);
-        true
+        if was_closed {
+            CircuitOpenOutcome::Opened
+        } else {
+            CircuitOpenOutcome::HoldExtended
+        }
     }
 
     fn open_locked(&self, state: &mut CircuitState) {
@@ -214,7 +241,7 @@ mod tests {
         circuit.open();
         let revision = circuit.revision();
         let trial = circuit.try_begin_recovery(Duration::ZERO).unwrap();
-        assert!(!circuit.open_if_unchanged(revision));
+        assert_eq!(circuit.open_if_unchanged(revision), CircuitOpenOutcome::StaleRevision);
         assert_eq!(trial.succeed(), circuit.closed_revision());
         assert!(!circuit.is_open());
     }
@@ -242,7 +269,10 @@ mod tests {
             circuit.open();
             let current = circuit.try_begin_recovery(Duration::ZERO).unwrap();
             if reopen {
-                assert!(!circuit.open_if_unchanged(stale.revision()));
+                assert_eq!(
+                    circuit.open_if_unchanged(stale.revision()),
+                    CircuitOpenOutcome::StaleRevision
+                );
             }
             drop(stale);
             assert!(circuit.try_begin_recovery(Duration::ZERO).is_none());
@@ -296,7 +326,7 @@ mod tests {
             .try_begin_recovery(Duration::ZERO)
             .expect("another request can claim the recovery trial");
         assert!(circuit.trial_active());
-        assert!(!circuit.open_if_unchanged(revision));
+        assert_eq!(circuit.open_if_unchanged(revision), CircuitOpenOutcome::StaleRevision);
         assert!(recovery.succeed().is_none(), "an old completion cannot close a new trial");
         drop(next);
         assert!(circuit.is_open());
@@ -318,7 +348,15 @@ mod tests {
         let interval = Duration::from_secs(10);
         for release_first in [false, true] {
             let circuit = Arc::new(OperationCircuit::default());
-            circuit.open();
+            assert_eq!(circuit.open_if_unchanged(circuit.revision()), CircuitOpenOutcome::Opened);
+            // Repeated last-resort failures on an already-open circuit extend the hold without
+            // reporting another fresh open transition.
+            for _ in 0..5 {
+                assert_eq!(
+                    circuit.open_if_unchanged(circuit.revision()),
+                    CircuitOpenOutcome::HoldExtended
+                );
+            }
             tokio::time::advance(interval).await;
 
             let mut trial = circuit.try_begin_recovery(interval).unwrap();
@@ -326,7 +364,7 @@ mod tests {
             if release_first {
                 trial.release_admission();
             }
-            assert!(circuit.open_if_unchanged(revision));
+            assert_eq!(circuit.open_if_unchanged(revision), CircuitOpenOutcome::HoldExtended);
             drop(trial);
 
             assert!(circuit.is_open());

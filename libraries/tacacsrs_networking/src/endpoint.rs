@@ -30,6 +30,16 @@ pub trait ConnectionGuard: Send + Sync {
     ///
     /// Returns an error when the socket or current host state is not permitted.
     fn check_connected(&self, peer: SocketAddr, local: SocketAddr) -> anyhow::Result<()>;
+
+    /// Classifies an error returned by [`Self::check_destination`] or
+    /// [`Self::check_connected`] into an operational [`FaultCode`](tacacsrs_logging::FaultCode).
+    ///
+    /// Defaults to any explicit [`FaultCode`](tacacsrs_logging::FaultCode) already carried on
+    /// `error`, or [`FaultCode::ConnectionGuardRejected`](tacacsrs_logging::FaultCode::ConnectionGuardRejected).
+    fn classify_rejection(&self, error: &anyhow::Error) -> tacacsrs_logging::FaultCode {
+        tacacsrs_logging::FaultCode::from_error(error)
+            .unwrap_or(tacacsrs_logging::FaultCode::ConnectionGuardRejected)
+    }
 }
 
 /// An immutable endpoint with validated native transport material.
@@ -48,6 +58,7 @@ pub struct PreparedEndpoint {
     pub(crate) revocation_verifier: Option<Arc<dyn crate::RevocationVerifier>>,
     pub(crate) counters: crate::ServerCounters,
     pub(crate) preparation_payload: crate::PreparationPayload,
+    pub(crate) log_identity: Arc<tacacsrs_logging::EndpointLogIdentity>,
 }
 
 impl PreparedEndpoint {
@@ -85,6 +96,33 @@ impl PreparedEndpoint {
         obfuscation_key: Option<SecretBytes>,
         options: ConnectOptions,
     ) -> Self {
+        let transport_label = match &transport {
+            PreparedTransport::Tcp => "tcp",
+            PreparedTransport::Tls(cfg)
+                if cfg.verification() == crate::CertificateVerification::DisabledForDevelopment =>
+            {
+                "tls-insecure"
+            }
+            PreparedTransport::Tls(_) => "tls",
+            PreparedTransport::Psk(_) => "psk",
+        };
+        let client_cert_sha256 = match &transport {
+            PreparedTransport::Tls(cfg) => cfg.client_certificate_sha256().map(Arc::from),
+            PreparedTransport::Tcp | PreparedTransport::Psk(_) => None,
+        };
+        let binding = options.local_binding();
+        let (source_ip, source_iface) = match binding.source() {
+            Some(crate::SourceBinding::Ip(ip)) => (Some(*ip), None),
+            Some(crate::SourceBinding::Interface(iface)) => (None, Some(iface.as_str())),
+            None => (None, None),
+        };
+        let mut log_identity =
+            tacacsrs_logging::EndpointLogIdentity::new(address.to_string(), transport_label);
+        log_identity.vrf = binding.vrf().map(Arc::from);
+        log_identity.interface = binding.egress_interface().or(source_iface).map(Arc::from);
+        log_identity.source_ip = source_ip;
+        log_identity.client_cert_sha256 = client_cert_sha256;
+
         Self {
             address,
             single_connection,
@@ -96,7 +134,27 @@ impl PreparedEndpoint {
             revocation_verifier: None,
             counters: crate::ServerCounters::default(),
             preparation_payload: crate::PreparationPayload::default(),
+            log_identity: Arc::new(log_identity),
         }
+    }
+
+    /// Associates a logical configured server name with this prepared endpoint.
+    #[must_use]
+    pub fn with_server_name(mut self, name: impl Into<Arc<str>>) -> Self {
+        Arc::make_mut(&mut self.log_identity).name = Some(name.into());
+        self
+    }
+
+    /// Returns the logical server name, if one was configured.
+    #[must_use]
+    pub fn server_name(&self) -> Option<&str> {
+        self.log_identity.name.as_deref()
+    }
+
+    /// Returns the pre-allocated structured logging identity for this endpoint.
+    #[must_use]
+    pub fn log_identity(&self) -> &Arc<tacacsrs_logging::EndpointLogIdentity> {
+        &self.log_identity
     }
 
     /// Records whether the configured server accepts accounting requests.

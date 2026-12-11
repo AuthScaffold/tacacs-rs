@@ -2,9 +2,9 @@
 
 This chapter explains how TACACS-rs reports problems and how you find their cause. It covers log output and verbosity, the error facts that the local IPC API returns, the difference between a TACACS+ denial and a failure, the exit codes of the command-line tools, the health states of the agent, and the statistics that help you debug a server. The last section lists common symptoms with their likely causes and the checks that confirm them.
 
-## Logging and verbosity
+## Structured JSON logging and verbosity
 
-`tacacsrs-agentd`, `tacon`, `session-wrapper`, and `tacacsrs-agent-ipc-emulatord` write logs with `env_logger` to standard error. Under systemd, the journal collects this output, so `journalctl -u tacacsrs-agentd.service` shows the agent logs. The `-v` flag sets the default level, and each additional `-v` increases it. The [agent debugging](agent.md#debugging) and [tacon debugging](tacon.md#debugging) sections list the same levels:
+`tacacsrs-agentd`, `tacon`, `session-wrapper`, and `tacacsrs-agent-ipc-emulatord` write single-line compact JSON records (`v: 1` NDJSON) to standard error through [`tacacsrs-logging`](../libraries/tacacsrs_logging/README.md). Under systemd, the journal collects each JSON line, so `journalctl -u tacacsrs-agentd.service -o cat` yields newline-delimited JSON suitable for `jq`, Splunk, or Kusto ingestion across large switch fleets. The `-v` flag enables logging and sets the default filter level, and each additional `-v` raises it:
 
 | Flag | Default level |
 | --- | --- |
@@ -14,15 +14,35 @@ This chapter explains how TACACS-rs reports problems and how you find their caus
 | `-vvv` | `debug` |
 | `-vvvv` or more | `trace` |
 
-If you give at least one `-v`, the `RUST_LOG` environment variable overrides the default level and accepts the usual `env_logger` filters, for example `RUST_LOG=tacacsrs_networking=debug`. `RUST_LOG_STYLE` controls color output. Without `-v`, the program ignores both variables because no logger exists. Handshake revocation decisions use the `tacacsrs_networking::revocation` log target, so you can raise that target alone.
+If you pass at least one `-v`, the `RUST_LOG` environment variable overrides the default level and accepts `tracing_subscriber::EnvFilter` directives, for example `RUST_LOG=warn,tacacsrs_networking=debug`. Without `-v`, the program ignores `RUST_LOG` because no subscriber is installed. Handshake and CRL revocation events use the `tacacsrs_networking::revocation` target, so you can raise that target independently.
 
-The KubeSONiC profile of `tacacsrs-agentd` configures logging differently. It reads the filter from `TACACSD_LOG_FILTER` (default `info`) and the style from `TACACSD_LOG_STYLE` (`auto`, `always`, or `never`), and it ignores `RUST_LOG` and `RUST_LOG_STYLE`. An invalid filter stops startup with the error "The configured log filter is invalid". See the [tacacsrs-kubesonic README](../libraries/tacacsrs_kubesonic/README.md).
+The KubeSONiC profile of `tacacsrs-agentd` reads its filter from `TACACSD_LOG_FILTER` (default `info`) and ignores `RUST_LOG`. `TACACSD_LOG_STYLE` remains accepted (`auto`, `always`, or `never`) for container configuration compatibility, though JSON output never emits ANSI escape codes. An invalid filter stops startup with the error "The configured log filter is invalid". See the [tacacsrs-kubesonic README](../libraries/tacacsrs_kubesonic/README.md).
 
-A build of `tacacsrs-agentd` with the `console` feature and `RUSTFLAGS="--cfg tokio_unstable"` replaces the logger with the Tokio Console subscriber. Without the `tokio_unstable` flag, the `console` feature prints a notice and uses the standard logger.
+A build of `tacacsrs-agentd` with the `console` feature and `RUSTFLAGS="--cfg tokio_unstable"` replaces the JSON subscriber with the Tokio Console subscriber. Without the `tokio_unstable` flag, the `console` feature prints a notice and installs the standard JSON subscriber.
 
-`tacacsrs-agentd` never writes log records on a runtime thread. The daemon runs one Tokio worker by default, so a slow stderr consumer, such as a full journal pipe, would otherwise stall every client connection. The logger places each formatted record in a queue of 1024 records, and a dedicated `log-writer` thread writes the queue to standard error. If the queue is full, the logger discards the record. The next record that the thread writes is preceded by `tacacsrs-agentd: dropped N log records because the log queue was full`, so a gap in the log is always visible. On an orderly shutdown, the agent writes every queued record before the process exits. Records logged after that point are discarded.
+### JSON record envelope and operational objects
 
-Secret-bearing types redact their values in debug output, so `debug` and `trace` logs do not contain shared secrets, passwords, or key material from TACACS-rs. Legacy clients behind the proxy have their own debug options, which can log passwords. See [behavioral differences](legacy-clients.md#behavioral-differences).
+Every emitted record uses schema version `1` and carries the process, device, and domain object fields needed to pinpoint affected switches and upstream servers without inspecting AAA payloads:
+
+| Field | Description |
+| --- | --- |
+| `v` | Schema version (`1`) |
+| `ts` | UTC RFC 3339 timestamp with millisecond precision |
+| `level` | `ERROR`, `WARN`, `INFO`, `DEBUG`, or `TRACE` |
+| `event` | Dotted semantic event name, for example `upstream.connection.established`, `revocation.decision.rejected`, or `upstream.failure.summary` |
+| `code` | Stable uppercase event or fault code, for example `CONN_IDLE_EOF`, `CERT_REVOKED`, `CRL_SIGNATURE_MISMATCH`, or `SERVER_REPLY_ERROR` |
+| `msg` | Concise human-readable summary |
+| `service` and `profile` | Process name (such as `tacacsrs-agentd`) and active profile (`sonic`, `kubesonic`, `file`, or `inline`) |
+| `device` | Hostname from the operating system, enriched from ConfigDB `DEVICE_METADATA|localhost` (`host`, `hwsku`, `role`, `deployment_id`, `subtype`) on SONiC and KubeSONiC |
+| `server` | Configured server identity (`name`, `addr`, connected `peer_addr`, `transport`, `vrf`, `interface`, `source_ip`) |
+| `conn` | Upstream connection state (`id` matching `tacacsrs-agent-health statistics`, `mode`, `single_connect`, `active_sessions`, `sessions_served`, `age_ms`) |
+| `tls`, `cert`, and `crl` | Negotiated TLS version/cipher/SNI, leaf certificate `subject`/`issuer`/`serial`/`sha256`, and CRL distribution point `url`/`next_update`/`retry_after_ms` |
+
+Upstream AAA servers record individual transaction decisions and user audit trails, so `tacacsrs-agentd` does not log routine successful AAA requests or inspect `user`, `port`, `rem_addr`, or command arguments on request hot paths. Instead, the daemon logs cold operational transitions (connection establishment and closure, single-connect negotiation, TLS and CRL verification issues, circuit breaker opening and recovery, route preference changes, and configuration reloads) and aggregates repeated failures into 10-second windows. When a server or local admission limit fails, the first occurrence in a window immediately emits an `upstream.request.failed` or `ingress.request.rejected` `WARN` record, and subsequent matching failures increment lock-free atomic counters that flush as a single `upstream.failure.summary` or `ingress.rejection.summary` `WARN` record reporting `count`, `suppressed`, `terminal_failures`, and `failover_rescued`.
+
+`tacacsrs-agentd` never writes log records on an async worker thread. The logger places each formatted JSON line into a bounded queue of 1024 records, and a dedicated `log-writer` thread writes the queue to standard error so a stalled journal pipe cannot block traffic. If the queue fills, the writer drops new records without blocking and emits a valid JSON `logging.queue.dropped` (`LOG_QUEUE_OVERFLOW`) warning with the `dropped` count before the next record. On orderly shutdown, the host flushes active failure rollups and drains queued log records within the shutdown deadline.
+
+Secret-bearing types redact their values, and operational logs omit usernames, passwords, shared secrets, PSK keys, and command arguments. Legacy clients behind the proxy have their own debug options, which can log passwords. See [behavioral differences](legacy-clients.md#behavioral-differences).
 
 ## Error reporting surfaces
 
@@ -140,25 +160,25 @@ Each subsection names an observable sign, the likely cause, and the checks that 
 
 ### TLS handshake or certificate identity failure
 
-If TLS connections fail, the agent logs "Failed to establish TLS connection" or "OpenSSL TLS handshake failed", and the TLS counters in the statistics increase. The likely causes are an untrusted issuer, an expired certificate, or a peer identity that does not match. The agent matches the configured `domain-name`, or the `address` when no domain name is set, against the DNS and IP address subject alternative names of the server certificate. A certificate that carries the name only in its common name fails.
+If TLS connections fail, the agent emits an `upstream.connection.failed` JSON warning with `server` context and a specific fault `code` (`TLS_UNTRUSTED_CA`, `TLS_CERT_EXPIRED`, `TLS_CERT_IDENTITY_MISMATCH`, `TLS_PROTOCOL_CIPHER_MISMATCH`, `TLS_CLIENT_CERT_INVALID`, or `TLS_PSK_HANDSHAKE_FAILED`), and the TLS counters in the statistics increase. The agent matches the configured `domain-name`, or the `address` when no domain name is set, against the DNS and IP address subject alternative names of the server certificate. A certificate that carries the name only in its common name fails.
 
 Check these items:
 
-1. Run `tacacsrs-agent-health statistics --server NAME` and see which TLS counter increases, for example `tls-untrusted-ca` or `tls-expired-certificates`.
+1. Filter journal JSON records for the failing server with `journalctl -u tacacsrs-agentd.service -o cat | jq 'select(.event == "upstream.connection.failed")'` or run `tacacsrs-agent-health statistics --server NAME` to inspect the TLS counters.
 2. Inspect the server certificate with `openssl s_client -connect HOST:300` and compare its subject alternative names with the configuration. See [certificate peer identity](configuration.md#certificate-peer-identity).
 3. Confirm that the trust bag contains the issuing CA, or the exact end-entity certificate for pinned trust. See [certificate trust](configuration.md#certificate-trust).
 4. For PSK servers, confirm that the identity, key, hash, and key exchange groups match the server. See [TACACS+/TLS PSK-DHE augmentation](configuration.md#tacacstls-psk-dhe-augmentation).
 
 ### CRL check rejects a server
 
-If revocation enforcement rejects a server, the handshake fails with "Certificate revocation check rejected the server" and the log shows "Rejected TLS server ... during revocation check" under the `tacacsrs_networking::revocation` target. The likely causes are a listed certificate, an unreachable distribution point, a distribution point outside the allowlist, or a CRL past its `nextUpdate` under `hard-fail`.
+If revocation enforcement rejects a server, the handshake fails with "Certificate revocation check rejected the server" and the log contains a `revocation.decision.rejected` JSON warning with `code` (`CERT_REVOKED`, `CRL_STALE_EXPIRED`, `CRL_DP_UNALLOWED`, or `CRL_EVIDENCE_UNAVAILABLE`), `server`, `cert` (`subject`, `serial`, `sha256`), and `revocation.enforcement`. If a downloaded CRL does not match the issuer public key, the verifier logs `revocation.crl.signature_mismatch` (`CRL_SIGNATURE_MISMATCH`) with `crl.url`.
 
 Check these items:
 
-1. Look for "CRL fetch from ... failed; retrying after ..." in the log. The fetch uses HTTP only and does not follow redirects.
+1. Inspect `revocation.crl.fetch_failed`, `revocation.crl.stale_fetched`, and `revocation.crl.signature_mismatch` events in the journal. Fetches use HTTP only and do not follow redirects.
 2. Confirm that the distribution point URL in the certificate matches the allowlist, and that its address is not loopback, link-local, or multicast.
 3. Compare `tls-revoked-certificates` with `revocation-unverified-accepts` in the statistics.
-4. Review the enforcement mode in [certificate revocation](configuration.md#certificate-revocation). A temporary switch to `warn-only` accepts servers without CRL evidence and still rejects a listed certificate.
+4. Review the enforcement mode in [certificate revocation](configuration.md#certificate-revocation). A temporary switch to `warn-only` accepts servers without CRL evidence (`revocation.decision.degraded_accept`) and still rejects a listed certificate.
 
 ### Local socket is missing or access is denied
 

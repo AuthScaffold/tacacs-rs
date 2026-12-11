@@ -22,9 +22,13 @@ where
     let (listener, socket_guard) = prepare_unix_listener(path, options.socket_mode()).await?;
     bound.mark_bound();
 
-    log::info!(
-        "The TACACS+ proxy listener accepts clients on Unix domain socket {}",
-        path.display()
+    tracing::info!(
+        event = "listener.tacacs_proxy.started",
+        code = "PROXY_LISTENER_STARTED",
+        transport = "unix",
+        socket.path = %path.display(),
+        max_connections = options.max_connections,
+        "TACACS+ proxy listener accepting Unix domain socket clients"
     );
     let result = accept_loop(
         listener,

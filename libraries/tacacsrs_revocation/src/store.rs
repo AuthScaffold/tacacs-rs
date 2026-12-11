@@ -102,7 +102,10 @@ impl Store {
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(url, _)| url.clone())
             {
-                log::debug!("Evicted CRL evidence for {oldest} because the cache is full");
+                tracing::debug!(
+                    crl_url = %oldest,
+                    "Evicted oldest CRL evidence because in-memory store reached capacity"
+                );
                 self.entries.remove(&oldest);
             }
         }

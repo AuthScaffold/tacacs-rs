@@ -1,8 +1,11 @@
 {
   "description": "Architecture rules for the tacacs-rs workspace. The allowlist names the production workspace edges that Cargo can resolve. The guards preserve external and transitive dependency boundaries. Rules track the real workspace packages.",
   "allowed_workspace_edges": {
+    "tacacsrs-logging": [],
     "tacacsrs-secrets": [],
-    "tacacsrs-unix-socket": [],
+    "tacacsrs-unix-socket": [
+      "tacacsrs-logging"
+    ],
     "tacacsrs-lifecycle": [],
     "tacacsrs-composition": [
       "tacacsrs-lifecycle"
@@ -11,10 +14,12 @@
       "tacacsrs-secrets"
     ],
     "tacacsrs-networking": [
+      "tacacsrs-logging",
       "tacacsrs-protocol",
       "tacacsrs-secrets"
     ],
     "tacacsrs-ipc": [
+      "tacacsrs-logging",
       "tacacsrs-protocol",
       "tacacsrs-secrets",
       "tacacsrs-unix-socket"
@@ -23,10 +28,12 @@
       "tacacsrs-secrets"
     ],
     "tacacsrs-revocation": [
+      "tacacsrs-logging",
       "tacacsrs-networking"
     ],
     "tacacsrs-config": [
       "tacacsrs-credential-resolution",
+      "tacacsrs-logging",
       "tacacsrs-networking",
       "tacacsrs-protocol",
       "tacacsrs-secrets"
@@ -39,6 +46,7 @@
       "tacacsrs-composition",
       "tacacsrs-config",
       "tacacsrs-credential-resolution",
+      "tacacsrs-logging",
       "tacacsrs-provider"
     ],
     "tacacsrs-kubesonic": [
@@ -46,6 +54,7 @@
       "tacacsrs-config",
       "tacacsrs-credential-resolution",
       "tacacsrs-lifecycle",
+      "tacacsrs-logging",
       "tacacsrs-provider",
       "tacacsrs-secrets"
     ],
@@ -55,6 +64,7 @@
       "tacacsrs-credential-resolution",
       "tacacsrs-ipc",
       "tacacsrs-lifecycle",
+      "tacacsrs-logging",
       "tacacsrs-networking",
       "tacacsrs-protocol",
       "tacacsrs-provider",
@@ -67,6 +77,7 @@
     ],
     "tacacsrs-agent-ipc-emulator": [
       "tacacsrs-ipc",
+      "tacacsrs-logging",
       "tacacsrs-protocol"
     ],
     "tacacsrs-testkit": [
@@ -78,6 +89,7 @@
     "tacon": [
       "tacacsrs-config",
       "tacacsrs-ipc",
+      "tacacsrs-logging",
       "tacacsrs-networking",
       "tacacsrs-protocol",
       "tacacsrs-revocation",
@@ -85,6 +97,7 @@
     ],
     "session-wrapper": [
       "tacacsrs-ipc",
+      "tacacsrs-logging",
       "tacacsrs-protocol"
     ],
     "tacacsrs-agentd": [
@@ -92,6 +105,7 @@
       "tacacsrs-composition",
       "tacacsrs-config",
       "tacacsrs-lifecycle",
+      "tacacsrs-logging",
       "tacacsrs-networking",
       "tacacsrs-secrets",
       "tacacsrs-sonic",
@@ -103,10 +117,34 @@
     ],
     "tacacsrs-agent-ipc-emulatord": [
       "tacacsrs-agent-ipc-emulator",
-      "tacacsrs-ipc"
+      "tacacsrs-ipc",
+      "tacacsrs-logging"
     ]
   },
   "forbidden_dependency_guards": [
+    {
+      "name": "logging-leaf",
+      "description": "Keep the structured logging package portable and free of async runtime, TLS, IPC, store, dependency injection, and workspace code.",
+      "roots": [
+        "tacacsrs-logging"
+      ],
+      "forbidden": [
+        "tokio",
+        "openssl",
+        "tonic",
+        "prost",
+        "redis",
+        "dill",
+        "clap",
+        "health-checks",
+        "tacacsrs-secrets",
+        "tacacsrs-protocol",
+        "tacacsrs-networking",
+        "tacacsrs-config",
+        "tacacsrs-agent",
+        "tacacsrs-ipc"
+      ]
+    },
     {
       "name": "provider-interface",
       "description": "Keep shared provider contracts independent of providers, process setup, lifecycle hosting, and IPC hosting.",

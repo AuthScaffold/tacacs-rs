@@ -1,4 +1,5 @@
 use anyhow::Context;
+use tacacsrs_logging::{FaultCode, ResultFaultExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
@@ -20,20 +21,14 @@ pub(super) async fn run_write_loop(
         let outbound = tokio::select! {
             biased;
             () = connection.wait_for_close() => {
-                log::info!(
-                    target: "tacacsrs_networking::connection::multiplexed::write_loop",
-                    "Received close signal. Stopping the write handler."
-                );
+                tracing::debug!("Write loop received close signal; shutting down writer");
                 let _ = writer.shutdown().await;
                 return Ok(());
             }
 
             packet = receiver.recv() => {
                 if let Some(packet) = packet { packet } else {
-                    log::info!(
-                        target: "tacacsrs_networking::connection::multiplexed::write_loop",
-                        "Channel closed. Stopping the write handler."
-                    );
+                    tracing::debug!("Outbound channel closed; shutting down writer");
                     let _ = writer.shutdown().await;
                     return Ok(());
                 }
@@ -58,29 +53,25 @@ pub(super) async fn run_write_loop(
             packet
         };
 
-        let correlation = tacacsrs_protocol::header::wire_correlation(packet.header().session_id);
-
-        log::trace!(
-            target: "tacacsrs_networking::connection::multiplexed::write_loop",
-            "Received packet for correlation {correlation} to send on the connection"
-        );
+        let session_id = packet.header().session_id;
+        if tracing::enabled!(tracing::Level::TRACE) {
+            let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
+            tracing::trace!(session_id = %correlation, "Sending TACACS+ packet on multiplexed connection");
+        }
 
         match packet_writer.write_packet(writer, packet).await {
             PacketWriteResult::Success => {
                 if let Some(completion) = abort_written.take() {
                     let _ = completion.send(());
                 }
-                log::trace!(
-                    target: "tacacsrs_networking::connection::multiplexed::write_loop",
-                    "Sent packet for correlation {correlation}"
-                );
+                if tracing::enabled!(tracing::Level::TRACE) {
+                    let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
+                    tracing::trace!(session_id = %correlation, "Sent TACACS+ packet");
+                }
             }
             PacketWriteResult::WriteError(error) => {
-                log::error!(
-                    target: "tacacsrs_networking::connection::multiplexed::write_loop",
-                    "Failed to write packet for correlation {correlation}: {error}"
-                );
-                return Err(error).context("failed to write TACACS+ packet");
+                return Err(error)
+                    .fault_context(FaultCode::ConnWriteFailed, "failed to write TACACS+ packet");
             }
         }
     }

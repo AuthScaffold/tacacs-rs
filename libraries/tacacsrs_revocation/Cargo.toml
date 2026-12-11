@@ -9,6 +9,7 @@ publish = false
 description = "CRL revocation verifier for TACACS+ TLS connections."
 
 [dependencies]
+tacacsrs-logging = { path = "../tacacsrs_logging" }
 tacacsrs-networking = { path = "../tacacsrs_networking" }
 anyhow = "1.0.102"
 async-trait = "0.1.89"
@@ -16,9 +17,9 @@ der = { version = "0.8.3", default-features = false, features = ["alloc", "deriv
 http-body-util = "0.1.5"
 hyper = { version = "1.11", features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
-log = "0.4.30"
 openssl = "0.10.80"
 tokio = { version = "1.52.3", features = ["macros", "net", "rt", "sync", "time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 x509-cert = { version = "0.3.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]

@@ -24,6 +24,7 @@ mod source_guard;
 mod statistics;
 mod systemd;
 mod tacacs_proxy;
+mod telemetry;
 mod watchdog;
 
 pub use client_api::add_client_api;
@@ -32,4 +33,5 @@ pub use source_guard::add_invalid_source_shutdown;
 pub use statistics::{add_statistics, StatisticsFile};
 pub use systemd::{add_systemd, SystemdIntegration, SystemdMode};
 pub use tacacs_proxy::add_tacacs_proxy;
+pub(crate) use telemetry::add_operational_telemetry;
 pub use watchdog::{add_upstream_watchdog, UpstreamWatchdogOptions};

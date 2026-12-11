@@ -255,7 +255,11 @@ where
             }
         };
         if delivery == ReplyDelivery::EncodingFailed {
-            log::warn!("Could not encode a TACACS+ reply in the downstream connection mode");
+            tracing::warn!(
+                event = "proxy.reply.encode_failed",
+                code = tacacsrs_logging::FaultCode::DownstreamIoFailed.as_str(),
+                "Could not encode TACACS+ reply in downstream connection mode"
+            );
         }
         if delivery == ReplyDelivery::Written {
             if let Some(next_turn) = reply.next_turn {

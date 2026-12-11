@@ -8,13 +8,14 @@ repository.workspace = true
 description = "TACACS+ TCP and TLS connections with certificate and PSK support."
 
 [dependencies]
+tacacsrs-logging = { path = "../tacacsrs_logging" }
 tacacsrs-secrets = { path = "../tacacsrs_secrets" }
 anyhow = { version = "1.0.102", features = ["backtrace"] }
 async-trait = "0.1.89"
 tokio = { version = "1.52.3", features = ["io-util", "macros", "net", "parking_lot", "rt", "rt-multi-thread", "sync", "time"] }
 tacacsrs-protocol = { path = "../tacacsrs_protocol" }
 rand = "0.10.1"
-log = "0.4.30"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 parking_lot = "0.12.5"
 openssl = "0.10.80"
 openssl-sys = "0.9.116"

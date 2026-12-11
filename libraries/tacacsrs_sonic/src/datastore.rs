@@ -155,9 +155,13 @@ impl SonicObservation {
                 async move {
                     load_observed_snapshot(&settings, listener_patch.as_ref())
                         .await
-                        .map_err(|_| {
-                            log::warn!(
-                                "Rejected ConfigDB candidate. Keeping the previous configuration"
+                        .map_err(|error| {
+                            tracing::warn!(
+                                event = "config.candidate.rejected",
+                                code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
+                                datastore.name = "sonic-configdb",
+                                error = %format_args!("{error:#}"),
+                                "Rejected SONiC ConfigDB candidate; keeping previous configuration"
                             );
                         })
                 }
@@ -216,7 +220,15 @@ async fn reload_with_retry(settings: &SonicConnection) -> anyhow::Result<Reloade
         match try_reload(settings).await {
             Ok(snapshot) => return Ok(snapshot),
             Err(err) => {
-                log::warn!("SONiC ConfigDB reload attempt {attempt}/{MAX_ATTEMPTS} failed");
+                tracing::warn!(
+                    event = "config.datastore.reload_retry",
+                    code = tacacsrs_logging::FaultCode::DatastoreUnavailable.as_str(),
+                    datastore.name = "sonic-configdb",
+                    attempt,
+                    max_attempts = MAX_ATTEMPTS,
+                    error = %format_args!("{err:#}"),
+                    "SONiC ConfigDB reload attempt failed"
+                );
                 last_err = Some(err);
                 if attempt < MAX_ATTEMPTS {
                     tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;

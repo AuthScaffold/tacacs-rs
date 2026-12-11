@@ -74,7 +74,8 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 );
                 self.publication.available(observation);
                 Ok(BoundServer {
-                    server: Arc::clone(&runtime.server_set.servers[binding.index()].server),
+                    prepared: Arc::clone(&runtime.server_set.servers[binding.index()]),
+                    #[cfg(test)]
                     index: binding.index(),
                     binding,
                 })

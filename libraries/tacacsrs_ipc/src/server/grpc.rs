@@ -50,22 +50,24 @@ impl<H: Handler> TacacsAgent for GrpcService<H> {
     ) -> Result<Response<proto::PapAuthenticationReply>, Status> {
         let request =
             PapAuthenticationOperation::try_from(request.into_inner()).map_err(|error| {
-                log::warn!("Invalid IPC PAP authentication request: {error}");
+                tracing::debug!(
+                    event = "ipc.request.invalid",
+                    code = tacacsrs_logging::FaultCode::InvalidClientRequest.as_str(),
+                    operation = "authentication",
+                    error = %error,
+                    "Rejected invalid IPC PAP authentication request"
+                );
                 Status::invalid_argument(error.to_string())
             })?;
         let _request_guard = self.request_tracker.start_request();
-        log::debug!("Received an IPC PAP authentication request for user={:?}", request.user);
 
         let result = match self.handler.authenticate_pap(request).await {
             Ok(response) => proto::PapAuthenticationReply {
                 result: Some(proto::pap_authentication_reply::Result::Response(response.into())),
             },
-            Err(error) => {
-                log::warn!("IPC PAP authentication request failed: {error:?}");
-                proto::PapAuthenticationReply {
-                    result: Some(proto::pap_authentication_reply::Result::Error(error.into())),
-                }
-            }
+            Err(error) => proto::PapAuthenticationReply {
+                result: Some(proto::pap_authentication_reply::Result::Error(error.into())),
+            },
         };
         Ok(Response::new(result))
     }
@@ -81,28 +83,23 @@ impl<H: Handler> TacacsAgent for GrpcService<H> {
         request: Request<proto::AccountingRequest>,
     ) -> Result<Response<proto::AccountingReply>, Status> {
         let request = AccountingOperation::try_from(request.into_inner()).map_err(|error| {
-            log::warn!("Invalid IPC accounting request: {error}");
+            tracing::debug!(
+                event = "ipc.request.invalid",
+                code = tacacsrs_logging::FaultCode::InvalidClientRequest.as_str(),
+                operation = "accounting",
+                error = %error,
+                "Rejected invalid IPC accounting request"
+            );
             Status::invalid_argument(error.to_string())
         })?;
         let _request_guard = self.request_tracker.start_request();
-        log::debug!("Received an IPC accounting request: user={:?}", request.user);
         let result = match self.handler.accounting(request).await {
-            Ok(response) => {
-                log::debug!(
-                    "IPC accounting request is complete: server={:?}, status={:?}",
-                    response.server,
-                    response.status,
-                );
-                proto::AccountingReply {
-                    result: Some(proto::accounting_reply::Result::Response(response.into())),
-                }
-            }
-            Err(error) => {
-                log::warn!("IPC accounting request failed: {error:?}");
-                proto::AccountingReply {
-                    result: Some(proto::accounting_reply::Result::Error(error.into())),
-                }
-            }
+            Ok(response) => proto::AccountingReply {
+                result: Some(proto::accounting_reply::Result::Response(response.into())),
+            },
+            Err(error) => proto::AccountingReply {
+                result: Some(proto::accounting_reply::Result::Error(error.into())),
+            },
         };
         Ok(Response::new(result))
     }
@@ -116,33 +113,24 @@ impl<H: Handler> TacacsAgent for GrpcService<H> {
         request: Request<proto::AuthorizationRequest>,
     ) -> Result<Response<proto::AuthorizationReply>, Status> {
         let request = AuthorizationOperation::try_from(request.into_inner()).map_err(|error| {
-            log::warn!("Invalid IPC authorization request: {error}");
+            tracing::debug!(
+                event = "ipc.request.invalid",
+                code = tacacsrs_logging::FaultCode::InvalidClientRequest.as_str(),
+                operation = "authorization",
+                error = %error,
+                "Rejected invalid IPC authorization request"
+            );
             Status::invalid_argument(error.to_string())
         })?;
         let _request_guard = self.request_tracker.start_request();
-        log::debug!(
-            "Received an IPC authorization request: user={:?}, service={:?}",
-            request.user,
-            request.service().unwrap_or("<missing>"),
-        );
 
         let result = match self.handler.authorization(request).await {
-            Ok(response) => {
-                log::debug!(
-                    "IPC authorization request is complete: server={:?}, status={:?}",
-                    response.server,
-                    response.status,
-                );
-                proto::AuthorizationReply {
-                    result: Some(proto::authorization_reply::Result::Response(response.into())),
-                }
-            }
-            Err(error) => {
-                log::warn!("IPC authorization request failed: {error:?}");
-                proto::AuthorizationReply {
-                    result: Some(proto::authorization_reply::Result::Error(error.into())),
-                }
-            }
+            Ok(response) => proto::AuthorizationReply {
+                result: Some(proto::authorization_reply::Result::Response(response.into())),
+            },
+            Err(error) => proto::AuthorizationReply {
+                result: Some(proto::authorization_reply::Result::Error(error.into())),
+            },
         };
         Ok(Response::new(result))
     }
@@ -150,7 +138,7 @@ impl<H: Handler> TacacsAgent for GrpcService<H> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use tacacsrs_protocol::failure::{
         DeliveryState, FailureCategory, FailureFacts, FailurePhase, ServiceError,
@@ -208,25 +196,19 @@ mod tests {
         }
     }
 
-    struct CapturedLogs(Mutex<Vec<String>>);
-
-    impl log::Log for CapturedLogs {
-        fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
-            true
-        }
-
-        fn log(&self, record: &log::Record<'_>) {
-            self.0.lock().unwrap().push(record.args().to_string());
-        }
-
-        fn flush(&self) {}
-    }
-
     #[tokio::test]
-    async fn request_logs_escape_fields_and_omit_commands_and_passwords() {
-        static LOGS: CapturedLogs = CapturedLogs(Mutex::new(Vec::new()));
-        log::set_logger(&LOGS).unwrap();
-        log::set_max_level(log::LevelFilter::Debug);
+    async fn request_logs_omit_users_commands_and_passwords_and_escape_invalid_inputs() {
+        let capture = tacacsrs_logging::MemoryJsonCapture::new();
+        let subscriber = tacacsrs_logging::build_subscriber(
+            "tacacsrs-agentd",
+            Some("test"),
+            "trace",
+            tacacsrs_logging::DeviceMetadataSlot::default(),
+            capture.clone(),
+        )
+        .unwrap();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
         let service =
             GrpcService::new(Arc::new(FailingHandler), Arc::new(RequestTracker::default()));
         let user = "log-injection-user\n\r\x1b[31m\u{2028}forged-entry";
@@ -273,22 +255,33 @@ mod tests {
             .await
             .unwrap();
 
-        let logs = LOGS.0.lock().unwrap();
-        for message in logs.iter() {
-            assert!(!message.contains("sensitive-command"));
-            assert!(!message.contains("command-secret"));
-            assert!(!message.contains(password));
-        }
-        let requests: Vec<_> = logs
-            .iter()
-            .filter(|message| message.starts_with("Received an IPC"))
-            .filter(|message| message.contains("log-injection-user"))
-            .collect();
-        assert_eq!(requests.len(), 3);
-        for message in requests {
-            assert!(!message.contains(['\n', '\r', '\x1b', '\u{2028}']));
-            assert!(message.contains("\\n\\r"));
-        }
+        assert!(
+            capture.records().is_empty(),
+            "hot-path gRPC adapter must not emit per-request logs"
+        );
+
+        // Trigger an invalid protobuf request to verify structured JSON escaping and non-leakage.
+        let invalid = proto::PapAuthenticationRequest {
+            user: user.to_owned(),
+            password: password.as_bytes().to_vec(),
+            port: "tty0".to_owned(),
+            remote_address: "127.0.0.1".to_owned(),
+            privilege_level: 999,
+        };
+        assert!(service
+            .authenticate_pap(Request::new(invalid))
+            .await
+            .is_err());
+
+        let records = capture.records();
+        assert_eq!(records.len(), 1);
+        let serialized = records[0].to_string();
+        assert_eq!(records[0]["event"], "ipc.request.invalid");
+        assert_eq!(records[0]["operation"], "authentication");
+        assert!(!serialized.contains("log-injection-user"));
+        assert!(!serialized.contains("sensitive-command"));
+        assert!(!serialized.contains("command-secret"));
+        assert!(!serialized.contains(password));
     }
 
     #[tokio::test]

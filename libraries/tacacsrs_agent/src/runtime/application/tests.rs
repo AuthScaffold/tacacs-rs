@@ -328,6 +328,122 @@ async fn cooperative_services_allow_normal_and_forced_listener_cleanup() {
     }
 }
 
+#[tokio::test]
+async fn final_rollup_flush_runs_after_listeners_drain_and_before_on_shutdown() {
+    struct DrainingFailureListener {
+        service: Arc<TacacsClientService>,
+    }
+
+    #[async_trait]
+    impl RuntimeListenerService for DrainingFailureListener {
+        fn name(&self) -> &'static str {
+            "draining failure listener"
+        }
+
+        fn service(&self) -> Option<RuntimeService> {
+            Some(RuntimeService::ClientApi)
+        }
+
+        async fn serve(
+            self: Box<Self>,
+            shutdown: ShutdownReceiver,
+            health: RuntimeHealthPublisher,
+        ) -> anyhow::Result<()> {
+            let registration = ListenerRegistration::new(health, RuntimeService::ClientApi);
+            registration.mark_bound();
+            shutdown.wait().await;
+            // Yield so HostedServices (which receive cancellation at the same time) finish first,
+            // then record suppressed failures during listener drain!
+            tokio::task::yield_now().await;
+            for _ in 0..4 {
+                let _ = self
+                    .service
+                    .client_api_handle()
+                    .authorization(crate::test_support::build_authorization_request())
+                    .await;
+            }
+            Ok(())
+        }
+    }
+
+    let capture = tacacsrs_logging::MemoryJsonCapture::new();
+    let subscriber = tacacsrs_logging::build_subscriber(
+        "tacacsrs-agentd",
+        Some("sonic"),
+        "warn",
+        tacacsrs_logging::DeviceMetadataSlot::default(),
+        capture.clone(),
+    )
+    .unwrap();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let mut source = bundle();
+    source.datastore = Arc::new(StaticDatastore::new(TacacsPlus::default()));
+    let runtime = runtime(source).await;
+    let service = runtime.service().clone();
+    let bound_health = runtime.health();
+    let listener: Box<dyn RuntimeListenerService> = Box::new(DrainingFailureListener { service });
+    let telemetry = hosted("Telemetry fixture", |shutdown| async move {
+        shutdown.requested().await;
+        Ok(())
+    });
+
+    let stop = async move {
+        let mut rx = bound_health.subscribe();
+        let _ = rx
+            .wait_for(|s| s.listener(RuntimeService::ClientApi) == ListenerState::Bound)
+            .await;
+    };
+    let summary_seen_before_on_shutdown = Arc::new(AtomicBool::new(false));
+    let seen_clone = Arc::clone(&summary_seen_before_on_shutdown);
+    let capture_clone = capture.clone();
+
+    runtime
+        .run_until_with_shutdown(stop, vec![listener], vec![telemetry], move |_| async move {
+            let has_summary = capture_clone.records().iter().any(|r| {
+                r["event"] == "ingress.rejection.summary" && r["count"] == 4 && r["suppressed"] == 3
+            });
+            seen_clone.store(has_summary, Ordering::Release);
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        summary_seen_before_on_shutdown.load(Ordering::Acquire),
+        "final rollup flush must run after listener draining and before on_shutdown closes log output"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_stop_passes_captured_overall_deadline_and_bounds_stalled_on_shutdown() {
+    let runtime = runtime(bundle()).await;
+    let started = tokio::time::Instant::now();
+    let expected = runtime
+        .service()
+        .shutdown_deadlines()
+        .unwrap()
+        .overall
+        .expires_at();
+    let observed = Arc::new(Mutex::new(None));
+    let observed_clone = Arc::clone(&observed);
+
+    runtime
+        .run_until_with_shutdown(future::ready(()), Vec::new(), Vec::new(), move |deadline| {
+            *observed_clone.lock().unwrap() = Some(deadline);
+            future::pending::<()>()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(*observed.lock().unwrap(), Some(expected));
+    assert!(expected > started, "ready-stop shutdown callback must receive a live budget");
+    assert_eq!(
+        started.elapsed(),
+        expected.duration_since(started),
+        "stalled on_shutdown callback must be bounded by the overall shutdown deadline"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn primary_service_error_survives_stalled_domain_cleanup() {
     let runtime = runtime(bundle()).await;

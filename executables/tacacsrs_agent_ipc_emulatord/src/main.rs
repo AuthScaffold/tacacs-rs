@@ -2,12 +2,13 @@
 compile_error!("tacacsrs-agent-ipc-emulatord supports Linux GNU only");
 
 use std::path::PathBuf;
-use std::io::Write;
 use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
 use tacacsrs_ipc::IpcEndpoint;
+use tacacsrs_logging::{LogWriterGuard, ProcessLogConfig, install_stderr};
 use tacacsrs_agent_ipc_emulator::{EmulatorPolicy, IpcEmulator};
 
 #[derive(Debug, Parser)]
@@ -35,39 +36,21 @@ struct Cli {
     quiet: bool,
 }
 
-fn init_logger(verbose: u8, quiet: bool) {
+fn init_logger(verbose: u8, quiet: bool) -> Option<LogWriterGuard> {
     if quiet {
-        return;
+        return None;
     }
-    let level = match verbose {
+    let default_filter = match verbose {
         0 | 1 => "warn,tacacsrs_agent_ipc_emulatord=info,tacacsrs_agent_ipc_emulator=info",
         2 => "warn,tacacsrs_agent_ipc_emulatord=debug,tacacsrs_agent_ipc_emulator=debug",
         3 => "warn,tacacsrs_agent_ipc_emulatord=trace,tacacsrs_agent_ipc_emulator=trace",
         _ => "trace",
     };
-    let show_target = verbose >= 2;
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
-        .format(move |formatter, record| {
-            if show_target {
-                writeln!(
-                    formatter,
-                    "{} {:<5} {}: {}",
-                    formatter.timestamp_millis(),
-                    record.level(),
-                    record.target(),
-                    record.args()
-                )
-            } else {
-                writeln!(
-                    formatter,
-                    "{} {:<5} {}",
-                    formatter.timestamp_millis(),
-                    record.level(),
-                    record.args()
-                )
-            }
-        })
-        .try_init();
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(env) if !env.trim().is_empty() => env,
+        _ => default_filter.to_owned(),
+    };
+    install_stderr(&ProcessLogConfig::new("tacacsrs-agent-ipc-emulatord", filter)).ok()
 }
 
 fn endpoint_string(endpoint: &IpcEndpoint) -> String {
@@ -80,43 +63,54 @@ fn endpoint_string(endpoint: &IpcEndpoint) -> String {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    init_logger(cli.verbose, cli.quiet);
+    let log_guard = init_logger(cli.verbose, cli.quiet);
 
-    let endpoint = IpcEndpoint::from_str(&cli.listen_endpoint)
-        .with_context(|| format!("Listen endpoint is invalid: {}", cli.listen_endpoint))?;
-    log::info!(
-        "Starting IPC emulator: policy={} data={} listen_endpoint={}",
-        cli.policy.display(),
-        cli.data
-            .as_ref()
-            .map_or_else(|| "<none>".to_owned(), |path| path.display().to_string()),
-        cli.listen_endpoint
-    );
-    let policy = match &cli.data {
-        Some(data) => EmulatorPolicy::from_files_async(&cli.policy, data)
+    let result = async {
+        let endpoint = IpcEndpoint::from_str(&cli.listen_endpoint)
+            .with_context(|| format!("Listen endpoint is invalid: {}", cli.listen_endpoint))?;
+        tracing::info!(
+            event = "emulator.starting",
+            policy = %cli.policy.display(),
+            data = cli.data.as_ref().map(|p| p.display().to_string()),
+            listen_endpoint = %cli.listen_endpoint,
+            "Starting IPC emulator"
+        );
+        let policy = match &cli.data {
+            Some(data) => EmulatorPolicy::from_files_async(&cli.policy, data)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to load IPC emulator policy from {} with data from {}",
+                        cli.policy.display(),
+                        data.display()
+                    )
+                }),
+            None => EmulatorPolicy::from_file_async(&cli.policy)
+                .await
+                .with_context(|| {
+                    format!("Failed to load IPC emulator policy from {}", cli.policy.display())
+                }),
+        }?;
+        let (emulator, bound_endpoint) = IpcEmulator::from_policy_at_endpoint(policy, endpoint)
             .await
             .with_context(|| {
-                format!(
-                    "Failed to load IPC emulator policy from {} with data from {}",
-                    cli.policy.display(),
-                    data.display()
-                )
-            }),
-        None => EmulatorPolicy::from_file_async(&cli.policy)
-            .await
-            .with_context(|| {
-                format!("Failed to load IPC emulator policy from {}", cli.policy.display())
-            }),
-    }?;
-    let (emulator, bound_endpoint) = IpcEmulator::from_policy_at_endpoint(policy, endpoint)
-        .await
-        .with_context(|| format!("Failed to start IPC emulator from {}", cli.policy.display()))?;
+                format!("Failed to start IPC emulator from {}", cli.policy.display())
+            })?;
 
-    println!("{}", endpoint_string(&bound_endpoint));
-    log::info!(
-        "IPC emulator is ready: endpoint={} policy={}",
-        endpoint_string(&bound_endpoint),
-        cli.policy.display()
-    );
-    emulator.wait().await
+        let bound_text = endpoint_string(&bound_endpoint);
+        println!("{bound_text}");
+        tracing::info!(
+            event = "emulator.ready",
+            endpoint = %bound_text,
+            policy = %cli.policy.display(),
+            "IPC emulator is ready"
+        );
+        emulator.wait().await
+    }
+    .await;
+
+    if let Some(guard) = log_guard {
+        guard.shutdown_timeout(Duration::from_secs(1));
+    }
+    result
 }

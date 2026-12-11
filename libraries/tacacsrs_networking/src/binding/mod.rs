@@ -229,8 +229,14 @@ pub(crate) async fn connect(
                 let Some(unavailable) = error.downcast_ref::<Unavailable>() else {
                     return Err(error);
                 };
-                log::warn!(
-                    "TACACS+ local binding fallback for {destination}: {unavailable}. Retrying with reduced local constraints"
+                tracing::warn!(
+                    event = "upstream.binding.fallback",
+                    code = "LOCAL_BINDING_FALLBACK",
+                    destination = %destination,
+                    vrf = current.vrf(),
+                    interface = current.egress_interface(),
+                    reason = %unavailable,
+                    "Local TCP binding constraint unavailable; retrying with reduced constraints"
                 );
                 current.relax(unavailable.scope);
             }
@@ -260,7 +266,12 @@ async fn attempt(destination: SocketAddr, binding: &LocalBinding) -> anyhow::Res
         match linux::ConnectEvidence::new(&socket) {
             Ok(evidence) => Some(evidence),
             Err(error) => {
-                log::warn!("Cannot retain TCP routing evidence. Local constraints remain mandatory: {error}");
+                tracing::warn!(
+                    event = "upstream.binding.evidence_unavailable",
+                    destination = %destination,
+                    error = %error,
+                    "Cannot retain TCP routing evidence; local constraints remain mandatory"
+                );
                 None
             }
         }
@@ -281,7 +292,12 @@ async fn attempt(destination: SocketAddr, binding: &LocalBinding) -> anyhow::Res
                     match evidence.no_segments_sent() {
                         Ok(true) => return Err(unavailable(Scope::Route, error)),
                         Ok(false) => {}
-                        Err(evidence_error) => log::warn!("Cannot classify TCP routing failure. Retaining local constraints: {evidence_error}"),
+                        Err(evidence_error) => tracing::warn!(
+                            event = "upstream.binding.evidence_unavailable",
+                            destination = %destination,
+                            error = %evidence_error,
+                            "Cannot classify TCP routing failure; retaining local constraints"
+                        ),
                     }
                 }
             }

@@ -48,9 +48,12 @@ pub(crate) async fn execute_batch_via_service(
     }
 
     let request_count = batch.requests.len();
-    log::info!(
-        "Processing {request_count} requests through central service (parallel: {})",
-        batch.metadata.parallel
+    tracing::info!(
+        event = "cli.batch.processing",
+        request_count,
+        parallel = batch.metadata.parallel,
+        mode = "service",
+        "Processing batch requests through central service"
     );
 
     Ok(BatchResult::Requests(
@@ -64,10 +67,12 @@ async fn run_service_load_test(
     batch: &BatchFile,
     load_config: &LoadTestConfig,
 ) -> anyhow::Result<BatchResult> {
-    log::info!(
-        "Service load testing mode enabled: {} repetitions, max {} parallel",
-        load_config.repetitions,
-        load_config.max_parallel
+    tracing::info!(
+        event = "cli.load_test.started",
+        mode = "service",
+        repetitions = load_config.repetitions,
+        max_parallel = load_config.max_parallel,
+        "Service load testing mode enabled"
     );
     println!(
         "\n=== Load Testing Mode (Central Service) ===\nRepetitions: {}\nMax parallel: {}\nTotal requests: {}",

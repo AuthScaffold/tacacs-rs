@@ -50,7 +50,12 @@ pub(crate) fn write(
     limit: u64,
 ) -> Result<()> {
     if u64::try_from(crl.der.len()).unwrap_or(u64::MAX) > limit {
-        log::debug!("Did not cache the CRL from {url} because it exceeds the size limit");
+        tracing::debug!(
+            crl_url = url,
+            bytes = crl.der.len(),
+            max_bytes = limit,
+            "Did not cache CRL on disk because it exceeds size limit"
+        );
         return Ok(());
     }
     fs::create_dir_all(directory)
@@ -85,7 +90,11 @@ pub(crate) fn load(directory: &Path, limit: u64) -> Vec<CachedFile> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) => {
-            log::debug!("Could not read the CRL cache {}: {error}", directory.display());
+            tracing::debug!(
+                cache_dir = %directory.display(),
+                error = %error,
+                "Could not read CRL disk cache directory"
+            );
             return Vec::new();
         }
     };
@@ -111,7 +120,13 @@ pub(crate) fn load(directory: &Path, limit: u64) -> Vec<CachedFile> {
         match read(&path, &name, limit) {
             Ok(file) => files.push(file),
             Err(error) => {
-                log::warn!("Rejected the cached CRL {}: {error:#}", path.display());
+                tracing::warn!(
+                    event = "revocation.cache.entry_rejected",
+                    code = tacacsrs_logging::FaultCode::CrlParseInvalid.as_str(),
+                    path = %path.display(),
+                    error = %format_args!("{error:#}"),
+                    "Rejected invalid cached CRL file"
+                );
                 let _ = fs::remove_file(&path);
             }
         }

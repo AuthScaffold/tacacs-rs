@@ -93,8 +93,12 @@ async fn supervise_refresh_until(
         match outcome {
             Ok(()) => return Ok(()),
             Err(error) => {
-                log::error!(
-                    "CRL revocation refresh task terminated unexpectedly; restarting in {restart_delay:?}: {error}"
+                tracing::error!(
+                    event = "revocation.refresh.crashed",
+                    code = tacacsrs_logging::FaultCode::InternalError.as_str(),
+                    restart_delay_ms = u64::try_from(restart_delay.as_millis()).unwrap_or(u64::MAX),
+                    error = %error,
+                    "CRL revocation refresh task terminated unexpectedly; scheduling restart"
                 );
                 tokio::select! {
                     () = tokio::time::sleep(restart_delay) => {}

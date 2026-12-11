@@ -27,10 +27,8 @@ pub(super) trait RoutedOperation: Send + Sync + 'static {
     /// Client API response type for the operation.
     type Response: Send;
 
-    /// Lowercase operation name for log messages.
+    /// Lowercase operation name for error messages.
     const NAME: &'static str;
-    /// Operation name with display capitalization for log messages.
-    const DISPLAY_NAME: &'static str;
     /// TACACS+ operation used for routing and circuit isolation.
     const OPERATION: OperationKind;
     /// Sends the operation through the selected server attempt.
@@ -60,6 +58,7 @@ where
     Operation: RoutedOperation,
 {
     routing: RequestRouting<Connector>,
+    plan: tacacsrs_networking::retry::FailoverPlan,
     exchange: &'request Operation::Exchange,
     purpose: RequestPurpose,
 }
@@ -81,6 +80,18 @@ impl<Operation: RoutedOperation, Connector: EndpointConnector>
             .and_then(NonZeroU32::new);
         error
     }
+
+    fn classify_failure_outcome(
+        &self,
+        attempt_index: usize,
+        disposition: AttemptDisposition,
+    ) -> tacacsrs_logging::FailureOutcome {
+        if self.plan.retry_after(attempt_index + 1, disposition) && self.routing.has_untried() {
+            tacacsrs_logging::FailureOutcome::FailoverRescued
+        } else {
+            tacacsrs_logging::FailureOutcome::TerminalFailure
+        }
+    }
 }
 
 #[async_trait]
@@ -101,12 +112,20 @@ where
         let bound_server = match self.routing.bind().await {
             Ok(bound_server) => bound_server,
             Err(error) => {
-                log::warn!("Failed to bind a client API request to a TACACS+ server: {error:#}");
                 let category = if error.is::<tacacsrs_networking::DeadlineElapsed>() {
                     FailureCategory::Deadline
                 } else {
                     FailureCategory::Unavailable
                 };
+                if self.purpose == RequestPurpose::Operation {
+                    let fault = if category == FailureCategory::Deadline {
+                        tacacsrs_logging::FaultCode::RequestDeadlineElapsed
+                    } else {
+                        tacacsrs_logging::FaultCode::NoEligibleServer
+                    };
+                    self.routing
+                        .record_local_rejection(fault, &format_args!("{error:#}"));
+                }
                 let error = ServiceError::new(
                     error.to_string(),
                     FailureFacts::new(category, FailurePhase::Routing, DeliveryState::NotSent),
@@ -117,14 +136,6 @@ where
                 };
             }
         };
-
-        log::debug!(
-            "Sending an {} request to {} (server index {}, attempt {})",
-            Operation::NAME,
-            bound_server.attempt().server_address(),
-            bound_server.index,
-            attempt_index + 1,
-        );
 
         let deadline = self.routing.deadline();
         if let Err(error) = deadline.check() {
@@ -163,6 +174,16 @@ where
             }
             Ok(response) if Operation::is_server_error(&response) => {
                 bound_server.report_outcome(AttemptOutcome::ServerError);
+                let outcome =
+                    self.classify_failure_outcome(attempt_index, AttemptDisposition::ServerError);
+                bound_server.record_failure(
+                    crate::config::PolicyService::ClientApi,
+                    self.routing.generation(),
+                    Operation::OPERATION,
+                    tacacsrs_logging::FaultCode::ServerReplyError,
+                    outcome,
+                    &"TACACS+ server returned ERROR status",
+                );
                 Attempt::Rejected(response)
             }
             Ok(response) => {
@@ -171,12 +192,18 @@ where
             }
             Err(error) => {
                 let disposition = error.disposition();
-                if disposition.is_some() {
-                    log::warn!(
-                        "{} request failed on {}: {error:#}",
-                        Operation::DISPLAY_NAME,
-                        bound_server.attempt().server_address(),
-                    );
+                if self.purpose == RequestPurpose::Operation {
+                    if let Some(disp) = disposition {
+                        let outcome = self.classify_failure_outcome(attempt_index, disp);
+                        bound_server.record_failure(
+                            crate::config::PolicyService::ClientApi,
+                            self.routing.generation(),
+                            Operation::OPERATION,
+                            error.fault_code(),
+                            outcome,
+                            &error,
+                        );
+                    }
                 }
                 let service_error = self.with_attempt_context(
                     error
@@ -254,6 +281,10 @@ where
             }
             let body_length = exchange.request_body().as_bytes().len();
             let _admission_permit = routing.admit(body_length).await.map_err(|error| {
+                if purpose == RequestPurpose::Operation {
+                    let fault = crate::upstream::telemetry::classify_admission_fault(&error);
+                    routing.record_local_rejection(fault, &error);
+                }
                 error
                     .into_service_error()
                     .with_runtime_generation(routing.generation())
@@ -263,6 +294,7 @@ where
             let generation = routing.generation();
             let mut attempt = RoutedAttempt::<Operation, Connector> {
                 routing,
+                plan,
                 exchange: &exchange,
                 purpose,
             };

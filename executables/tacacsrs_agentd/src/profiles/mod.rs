@@ -109,10 +109,11 @@ impl SelectedProfile {
     /// Returns a source or option validation error.
     pub(crate) fn from_cli(
         cli: Cli,
+        profile_name: &'static str,
         configure_source: impl FnOnce(&Cli, &mut HostApplicationBuilder) -> anyhow::Result<()>,
     ) -> anyhow::Result<Self> {
         let host = HostOptions {
-            process: ProcessOptions::from_cli(&cli),
+            process: ProcessOptions::from_cli(&cli, profile_name),
             statistics_file: cli.statistics_file.clone(),
             upstream_watchdog_interval: cli
                 .upstream_watchdog_interval_seconds
@@ -246,7 +247,7 @@ mod tests {
     #[tokio::test]
     async fn added_registration_drives_background_notifications_through_shared_startup() {
         fn parse(cli: Cli) -> anyhow::Result<SelectedProfile> {
-            SelectedProfile::from_cli(cli, |_, builder| {
+            SelectedProfile::from_cli(cli, "fixture", |_, builder| {
                 builder.with_datastore_source(DatastoreSourceConfig::new(
                     Arc::new(NotificationSource),
                     LocalServicesInput::Fixed(LocalServices {
@@ -373,7 +374,7 @@ mod tests {
         let dropped = Arc::new(AtomicBool::new(false));
         let owner = Preparation(dropped.clone());
         let (entered, started) = tokio::sync::oneshot::channel();
-        let profile = SelectedProfile::from_cli(cli, move |_, builder| {
+        let profile = SelectedProfile::from_cli(cli, "fixture", move |_, builder| {
             builder.with_source_loader(async move {
                 let _owner = owner;
                 entered.send(()).unwrap();

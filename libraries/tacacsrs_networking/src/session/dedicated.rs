@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
 use crate::connection::{BoxedDedicatedConnection, DedicatedConnection};
-use crate::exchange_error::{ProtocolFailure, protocol_failure};
+use crate::exchange_error::{ProtocolFailure, protocol_reply_failure};
 use crate::session::random_nonzero_session_id;
 use crate::transport::{BoxedTransport, Transport};
 
@@ -27,13 +27,14 @@ pub(crate) struct DedicatedSession {
 impl DedicatedSession {
     #[cfg(test)]
     pub(crate) fn new(transport: BoxedTransport, obfuscation_key: Option<&[u8]>) -> Self {
-        Self::new_with_limit(transport, obfuscation_key, crate::PacketBodyLimit::default())
+        Self::new_with_limit(transport, obfuscation_key, crate::PacketBodyLimit::default(), None)
     }
 
     pub(crate) fn new_with_limit(
         transport: BoxedTransport,
         obfuscation_key: Option<&[u8]>,
         max_body_length: crate::PacketBodyLimit,
+        endpoint_identity: Option<std::sync::Arc<tacacsrs_logging::EndpointLogIdentity>>,
     ) -> Self {
         Self {
             counters: transport.counters(),
@@ -41,6 +42,7 @@ impl DedicatedSession {
                 transport,
                 obfuscation_key,
                 max_body_length,
+                endpoint_identity,
             ))),
             session_id: random_nonzero_session_id(),
             expected_response_sequence: Mutex::new(None),
@@ -163,7 +165,7 @@ impl DedicatedSession {
         let header = packet.header();
 
         if header.session_id != self.session_id || header.seq_no != expected_sequence {
-            return Err(protocol_failure(anyhow::anyhow!(
+            return Err(protocol_reply_failure(anyhow::anyhow!(
                 "unexpected TACACS+ response header: session_id={:#x}, seq_no={}, expected_session_id={:#x}, expected_seq_no={}",
                 header.session_id,
                 header.seq_no,

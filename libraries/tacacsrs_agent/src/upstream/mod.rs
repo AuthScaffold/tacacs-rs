@@ -33,6 +33,7 @@ mod network;
 mod proxy_transport;
 mod revocation;
 mod router;
+pub(crate) mod telemetry;
 
 pub(crate) use connection::UpstreamAttempt;
 #[cfg(test)]

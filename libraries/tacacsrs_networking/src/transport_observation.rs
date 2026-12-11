@@ -410,6 +410,10 @@ impl SetupProgress {
         self.owner_deadline.map(ExchangeDeadline::deadline)
     }
 
+    pub(crate) const fn exchange_deadline(&self) -> Option<ExchangeDeadline> {
+        self.owner_deadline
+    }
+
     fn completion(&self) -> Option<&SetupCompletion> {
         self.origin()?.completion()
     }
@@ -472,7 +476,9 @@ impl SetupProgress {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            RequestDeadline::at(server_deadline).check()?;
+            if Instant::now() >= server_deadline {
+                return Err(DeadlineElapsed::server().into());
+            }
             if state
                 .abandoned_at
                 .is_none_or(|abandoned| server_deadline <= abandoned)
@@ -486,7 +492,7 @@ impl SetupProgress {
                 });
             }
         } else if let Some(deadline) = deadline {
-            deadline.deadline().check()?;
+            deadline.check()?;
         }
         Ok(SetupDeadline {
             setup: self,
@@ -562,7 +568,7 @@ impl SetupProgress {
             self.complete(SetupCompletion::Expired);
         }
         if matches!(self.completion(), Some(SetupCompletion::Expired)) {
-            return Err(DeadlineElapsed.into());
+            return Err(DeadlineElapsed::server().into());
         }
         if matches!(self.completion(), Some(SetupCompletion::Cancelled)) {
             return Err(SetupCancelled.into());
@@ -572,7 +578,10 @@ impl SetupProgress {
             .is_some_and(|deadline| now >= deadline.expires_at())
         {
             self.complete(SetupCompletion::Cancelled);
-            return Err(DeadlineElapsed.into());
+            let elapsed = self
+                .owner_deadline
+                .map_or_else(DeadlineElapsed::caller, ExchangeDeadline::elapsed);
+            return Err(elapsed.into());
         }
         Ok(())
     }
@@ -649,13 +658,15 @@ impl SetupProgress {
                     Some(SetupCompletion::Failed) => {
                         anyhow::bail!("The pending TACACS+ connection setup failed");
                     }
-                    Some(SetupCompletion::Expired) => return Err(DeadlineElapsed.into()),
+                    Some(SetupCompletion::Expired) => {
+                        return Err(DeadlineElapsed::server().into());
+                    }
                     _ if state.released => return Ok(()),
                     _ => {}
                 }
             }
             match deadline {
-                Some(deadline) => deadline.deadline().run(changed).await?,
+                Some(deadline) => deadline.run(changed).await?,
                 None => changed.await,
             }
         }

@@ -236,11 +236,16 @@ enum DenySource {
 async fn connect_ipc_client(endpoint: &IpcEndpoint) -> Option<ServiceClient> {
     match ServiceClient::connect(endpoint.clone()).await {
         Ok(client) => {
-            log::debug!("connected to TACACS+ agent at {endpoint:?}");
+            tracing::debug!(endpoint = ?endpoint, "Connected to TACACS+ agent");
             Some(client)
         }
         Err(err) => {
-            log::warn!("failed to connect to TACACS+ agent: {err:#}");
+            tracing::warn!(
+                event = "session_wrapper.ipc.connect_failed",
+                endpoint = ?endpoint,
+                error = %format_args!("{err:#}"),
+                "Failed to connect to TACACS+ agent"
+            );
             None
         }
     }
@@ -273,7 +278,7 @@ async fn get_or_connect_ipc_client(
 async fn clear_cached_ipc_client(client: &SharedIpcClient) {
     let mut cached = client.lock().await;
     if cached.take().is_some() {
-        log::debug!("cleared cached TACACS+ agent IPC client after authorization failure");
+        tracing::debug!("Cleared cached TACACS+ agent IPC client after authorization failure");
     }
 }
 
@@ -309,25 +314,40 @@ async fn ipc_authorize(
     let operation = match builder.build() {
         Ok(operation) => operation,
         Err(err) => {
-            log::warn!("failed to build IPC authorization request for {exec_path:?}: {err:#}");
+            tracing::warn!(
+                event = "session_wrapper.ipc.request_invalid",
+                exec_path,
+                error = %format_args!("{err:#}"),
+                "Failed to build IPC authorization request"
+            );
             return None;
         }
     };
 
     match time::timeout(config.authorization_timeout, client.send_authorization(operation)).await {
         Err(_) => {
-            log::warn!("IPC authorization call timed out for {exec_path:?}");
+            tracing::warn!(
+                event = "session_wrapper.ipc.timeout",
+                exec_path,
+                "IPC authorization call timed out"
+            );
             None
         }
         Ok(Err(err)) => {
-            log::warn!("IPC authorization call failed for {exec_path:?}: {err:#}");
+            tracing::warn!(
+                event = "session_wrapper.ipc.failed",
+                exec_path,
+                error = %format_args!("{err:#}"),
+                "IPC authorization call failed"
+            );
             None
         }
         Ok(Ok(response)) => {
-            log::debug!(
-                "IPC authorization for {exec_path:?}: status={:?} server={:?}",
-                response.status,
-                response.server
+            tracing::debug!(
+                exec_path,
+                status = ?response.status,
+                server = %response.server,
+                "Received IPC authorization reply"
             );
             Some(map_authorization_response(&response, exec_path))
         }
@@ -379,12 +399,20 @@ fn map_authorization_response(
 fn fail_policy_decision(policy: FailPolicy, exec_path: &str) -> AuthDecision {
     match policy {
         FailPolicy::Open => {
-            log::warn!("IPC unavailable, fail-open: allowing {exec_path:?}");
+            tracing::warn!(
+                event = "session_wrapper.policy.fail_open",
+                exec_path,
+                "IPC unavailable; fail-open policy allowing execution"
+            );
             AuthDecision::Allow
         }
         FailPolicy::Closed => {
             let reason = format!("IPC unavailable, fail-closed: denying {exec_path:?}");
-            log::warn!("{reason}");
+            tracing::warn!(
+                event = "session_wrapper.policy.fail_closed",
+                exec_path,
+                "IPC unavailable; fail-closed policy denying execution"
+            );
             AuthDecision::Deny(DenyDecision {
                 source: DenySource::ServiceUnavailableFailClosed,
                 reason,
@@ -435,13 +463,19 @@ async fn handle_one_notification(
         Ok(info) => info,
         Err(err) => {
             if check_notification_valid(notif_fd, req.id).is_err() {
-                log::debug!(
-                    "Notification {id} from pid {pid} became invalid before the memory read. The supervisor skips it.",
-                    id = req.id
+                tracing::debug!(
+                    notif_id = req.id,
+                    pid,
+                    "Seccomp notification expired before memory read"
                 );
                 return Ok(());
             }
-            log::warn!("failed to read exec args from pid {pid}: {err:#}");
+            tracing::warn!(
+                event = "session_wrapper.proc.read_failed",
+                pid,
+                error = %format_args!("{err:#}"),
+                "Failed to read exec arguments from target process memory"
+            );
             let decision = fail_policy_decision(config.fail_policy, "<unreadable>");
             return apply_decision(
                 DecisionContext {
@@ -459,16 +493,22 @@ async fn handle_one_notification(
     };
 
     let (exec_path, exec_args, filename_addr) = exec_info;
-    log::debug!("pid {pid} exec: {exec_path:?} args={exec_args:?}");
+    tracing::debug!(pid, exec_path = %exec_path, "Intercepted process exec");
 
     // Step 2: Fast-path allowlist lookup (O(1) HashSet lookup).
     if allowlist.is_allowed(&exec_path) {
-        log::debug!("allowlist hit for {exec_path:?}: allowing without IPC");
+        tracing::debug!(exec_path = %exec_path, "Allowlist hit; allowing without IPC");
 
         // TOCTOU re-read: Make sure that a racing thread did not swap the path
         // between the initial read and this response.
         if let Err(err) = verify_exec_path_unchanged(pid, filename_addr, &exec_path) {
-            log::warn!("{err:#}");
+            tracing::warn!(
+                event = "session_wrapper.seccomp.toctou_denied",
+                pid,
+                exec_path = %exec_path,
+                error = %format_args!("{err:#}"),
+                "Denied exec after TOCTOU path change"
+            );
             eprintln!("session-wrapper: exec denied (TOCTOU): {exec_path}");
             let resp = ScmpNotifResp::new_error(req.id, -libc::EPERM, ScmpNotifRespFlags::empty());
             if let Err(err) = send_response(notif_fd, resp) {
@@ -525,8 +565,11 @@ fn verify_exec_path_if_available(
     if let Some(filename_addr) = filename_addr {
         verify_exec_path_unchanged(pid, filename_addr, exec_path)
     } else {
-        log::warn!(
-            "allowing exec of {exec_path:?} for pid {pid} without TOCTOU verification: filename address unknown"
+        tracing::warn!(
+            event = "session_wrapper.seccomp.toctou_unverified",
+            pid,
+            exec_path,
+            "Allowing exec without TOCTOU verification because filename address is unknown"
         );
         Ok(())
     }
@@ -565,7 +608,13 @@ fn apply_decision(context: DecisionContext<'_>, decision: &AuthDecision) -> Resu
             if let Err(err) =
                 verify_exec_path_if_available(context.pid, context.filename_addr, context.exec_path)
             {
-                log::warn!("{err:#}");
+                tracing::warn!(
+                    event = "session_wrapper.seccomp.toctou_denied",
+                    pid = context.pid,
+                    exec_path = context.exec_path,
+                    error = %format_args!("{err:#}"),
+                    "Denied exec after TOCTOU path change"
+                );
                 eprintln!("session-wrapper: exec denied (TOCTOU): {}", context.exec_path);
                 let resp = ScmpNotifResp::new_error(
                     context.req.id,
@@ -578,7 +627,11 @@ fn apply_decision(context: DecisionContext<'_>, decision: &AuthDecision) -> Resu
                 return Ok(());
             }
 
-            log::debug!("allowing exec of {:?} for pid {}", context.exec_path, context.req.pid);
+            tracing::debug!(
+                exec_path = context.exec_path,
+                pid = context.req.pid,
+                "Allowing authorized exec"
+            );
             let resp = ScmpNotifResp::new_continue(context.req.id, ScmpNotifRespFlags::empty());
             // `SECCOMP_USER_NOTIF_FLAG_CONTINUE` tells the kernel to proceed with
             // the original execve as if no filter existed — the only correct
@@ -588,16 +641,13 @@ fn apply_decision(context: DecisionContext<'_>, decision: &AuthDecision) -> Resu
             }
         }
         AuthDecision::Deny(ref deny) => {
-            log::warn!(
-                "deny event: user={:?} command={:?} args={:?} server={:?} server_response={:?} \
-                 fail_policy={:?} reason={}",
-                context.config.user,
-                context.exec_path,
-                context.exec_args,
-                deny.server,
-                deny.server_message,
-                deny.fail_policy,
-                deny.reason,
+            tracing::warn!(
+                event = "session_wrapper.exec.denied",
+                exec_path = context.exec_path,
+                server = deny.server.as_deref(),
+                fail_policy = ?deny.fail_policy,
+                reason = %deny.reason,
+                "Denied process execution"
             );
 
             let command = command_display(context.exec_path, context.exec_args);
@@ -614,9 +664,11 @@ fn apply_decision(context: DecisionContext<'_>, decision: &AuthDecision) -> Resu
             };
 
             if let Err(err) = write_process_stderr(context.req.pid, &stderr_message) {
-                log::warn!(
-                    "failed to write deny message to target stderr for pid {}: {err:#}",
-                    context.req.pid
+                tracing::warn!(
+                    event = "session_wrapper.stderr.write_failed",
+                    pid = context.req.pid,
+                    error = %format_args!("{err:#}"),
+                    "Failed to write denial message to target process stderr"
                 );
             }
 
@@ -638,8 +690,10 @@ fn apply_decision(context: DecisionContext<'_>, decision: &AuthDecision) -> Resu
 /// expected race. The supervisor does not propagate it as an error.
 fn log_or_propagate_send_error(err: anyhow::Error, notif_fd: ScmpFd, id: u64) -> Result<()> {
     if check_notification_valid(notif_fd, id).is_err() {
-        log::debug!(
-            "Notification {id} expired before the response. The supervisor ignores the response error: {err:#}"
+        tracing::debug!(
+            notif_id = id,
+            error = %format_args!("{err:#}"),
+            "Seccomp notification expired before response"
         );
         Ok(())
     } else {
@@ -678,7 +732,10 @@ fn notification_receiver(notif_fd: ScmpFd, tx: mpsc::Sender<ScmpNotifReq>) {
                 }
             }
             Err(err) => {
-                log::debug!("notification receiver exiting (fd closed or error): {err:#}");
+                tracing::debug!(
+                    error = %format_args!("{err:#}"),
+                    "Seccomp notification receiver exiting"
+                );
                 break;
             }
         }
@@ -701,7 +758,7 @@ fn watch_control_socket(control_fd: ScmpFd) -> Result<()> {
     // an error frame (setup failure). No multi-message loop is needed.
     match read_child_setup_status_fd(control_fd).context("failed to read child setup status")? {
         ChildSetupStatus::ControlClosed => {
-            log::debug!("child setup control socket closed (exec boundary reached)");
+            tracing::debug!("Child setup control socket closed at exec boundary");
             Ok(())
         }
         ChildSetupStatus::Failed(message) => {
@@ -719,7 +776,7 @@ fn watch_control_socket(control_fd: ScmpFd) -> Result<()> {
 fn reap_children() -> Result<bool> {
     let status = reap_available_children()?;
     for reaped in &status.reaped {
-        log::debug!("reaped child process {} status {}", reaped.pid, reaped.status);
+        tracing::debug!(pid = reaped.pid, status = reaped.status, "Reaped child process");
     }
     Ok(status.has_children)
 }
@@ -748,10 +805,11 @@ pub(crate) async fn run_supervisor(
     allowlist: Arc<Allowlist>,
     config: Arc<SupervisorConfig>,
 ) -> Result<()> {
-    log::info!(
-        "starting supervisor for child {} (fail-policy={:?})",
-        session.child_pid(),
-        config.fail_policy,
+    tracing::info!(
+        event = "session_wrapper.supervisor.starting",
+        child_pid = session.child_pid(),
+        fail_policy = ?config.fail_policy,
+        "Starting seccomp session supervisor"
     );
 
     // Connect to the TACACS+ agent. Failure is non-fatal: the shared cache
@@ -853,17 +911,19 @@ async fn dispatch_loop(
                         if let Err(e) =
                             handle_one_notification(notif_fd, req, al, cfg, cl).await
                         {
-                            log::warn!("notification handler for pid {pid} failed: {e:#}");
+                            tracing::warn!(
+                                event = "session_wrapper.handler.failed",
+                                pid,
+                                error = %format_args!("{e:#}"),
+                                "Seccomp notification handler failed"
+                            );
                         }
                     });
                 } else {
                     // Receiver thread exited: notification fd is closed.
                     // All processes holding the filter exited.
                     notifications_open = false;
-                    log::debug!(
-                        "notification receiver channel closed \
-                         (all supervised processes exited)"
-                    );
+                    tracing::debug!("Notification receiver channel closed");
                 }
             }
 
@@ -882,7 +942,11 @@ async fn dispatch_loop(
             // ── Handler task completed ──────────────────────────────────────
             Some(result) = handler_tasks.join_next() => {
                 if let Err(e) = result {
-                    log::warn!("notification handler task panicked: {e}");
+                    tracing::warn!(
+                        event = "session_wrapper.handler.panicked",
+                        error = %e,
+                        "Seccomp notification handler task panicked"
+                    );
                 }
             }
 
@@ -906,7 +970,10 @@ async fn dispatch_loop(
         }
     }
 
-    log::info!("The supervisor exits because all supervised processes exited");
+    tracing::info!(
+        event = "session_wrapper.supervisor.stopped",
+        "Supervisor exiting after all supervised processes exited"
+    );
     Ok(())
 }
 

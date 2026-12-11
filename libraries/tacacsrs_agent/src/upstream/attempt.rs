@@ -24,6 +24,7 @@ enum AttemptFailureKind {
 pub(crate) struct UpstreamRequestError {
     kind: AttemptFailureKind,
     category: Option<FailureCategory>,
+    fault: tacacsrs_logging::FaultCode,
     source: anyhow::Error,
 }
 
@@ -32,15 +33,19 @@ impl UpstreamRequestError {
         Self {
             kind: AttemptFailureKind::InvalidRequest,
             category: None,
+            fault: tacacsrs_logging::FaultCode::InvalidClientRequest,
             source: source.into(),
         }
     }
 
     pub(crate) fn outcome_unknown(source: impl Into<anyhow::Error>) -> Self {
+        let source = source.into();
+        let fault = tacacsrs_networking::classify_exchange_fault(&source);
         Self {
             kind: AttemptFailureKind::OutcomeUnknown,
             category: None,
-            source: source.into(),
+            fault,
+            source,
         }
     }
 
@@ -48,6 +53,7 @@ impl UpstreamRequestError {
         Self {
             kind: AttemptFailureKind::InvalidReply,
             category: Some(FailureCategory::Protocol),
+            fault: tacacsrs_logging::FaultCode::ProtocolReplyInvalid,
             source: source.into(),
         }
     }
@@ -57,6 +63,7 @@ impl UpstreamRequestError {
         Self {
             kind: AttemptFailureKind::OutcomeUnknown,
             category: Some(FailureCategory::Protocol),
+            fault: tacacsrs_logging::FaultCode::ProtocolFrameInvalid,
             source: source.into(),
         }
     }
@@ -68,9 +75,11 @@ impl UpstreamRequestError {
             TransmissionState::InvalidReply => AttemptFailureKind::InvalidReply,
         };
         let category = error.known_category();
+        let fault = error.fault_code();
         Self {
             kind,
             category,
+            fault,
             source: error.into_error().context(context),
         }
     }
@@ -102,6 +111,11 @@ impl UpstreamRequestError {
     #[must_use]
     pub(crate) fn is_timeout(&self) -> bool {
         tacacsrs_networking::routed::is_anyhow_timeout(&self.source)
+    }
+
+    #[must_use]
+    pub(crate) const fn fault_code(&self) -> tacacsrs_logging::FaultCode {
+        self.fault
     }
 
     pub(crate) fn into_service_error(self) -> ServiceError {
@@ -165,8 +179,9 @@ mod tests {
         let malformed_reply =
             UpstreamRequestError::invalid_reply(anyhow::anyhow!("malformed reply"))
                 .into_service_error();
-        let deadline = UpstreamRequestError::outcome_unknown(tacacsrs_networking::DeadlineElapsed)
-            .into_service_error();
+        let deadline =
+            UpstreamRequestError::outcome_unknown(tacacsrs_networking::DeadlineElapsed::server())
+                .into_service_error();
         assert_eq!(invalid.message, uncertain.message);
         assert_eq!(invalid.facts.retry_advice(), RetryAdvice::Never);
         assert_eq!(uncertain.facts.retry_advice(), RetryAdvice::Never);
@@ -183,6 +198,7 @@ mod tests {
         let unsent = UpstreamRequestError {
             kind: AttemptFailureKind::NotSent,
             category: None,
+            fault: tacacsrs_logging::FaultCode::TcpConnectFailed,
             source: anyhow::anyhow!("failure"),
         }
         .into_service_error();

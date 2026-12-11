@@ -6,6 +6,7 @@
 use anyhow::{Context, Result};
 use openssl::ssl::Ssl;
 use openssl::ssl::SslContext;
+use tacacsrs_logging::{FaultCode, ResultFaultExt};
 use tokio::net::TcpStream;
 use tokio_openssl::SslStream;
 
@@ -116,26 +117,33 @@ impl PskClientConfig {
         address: &impl std::fmt::Display,
         stream: TcpStream,
     ) -> Result<SslStream<TcpStream>> {
-        let mut ssl = Ssl::new(&self.ssl_context).with_context(|| {
-            format!(
-                "OpenSSL failed to allocate TLS 1.3 PSK SSL object for {address} (hash: {})",
-                self.hash_name
-            )
-        })?;
+        let mut ssl = Ssl::new(&self.ssl_context).with_fault_context(
+            FaultCode::TlsPskHandshakeFailed,
+            || {
+                format!(
+                    "OpenSSL failed to allocate TLS 1.3 PSK SSL object for {address} (hash: {})",
+                    self.hash_name
+                )
+            },
+        )?;
 
         if let Some(server_name) = &self.server_name {
-            ssl.set_hostname(server_name).with_context(|| {
-                format!("OpenSSL failed to set TLS 1.3 PSK SNI for {address} (SNI configured)")
-            })?;
+            ssl.set_hostname(server_name)
+                .with_fault_context(FaultCode::TlsPskHandshakeFailed, || {
+                    format!("OpenSSL failed to set TLS 1.3 PSK SNI for {address} (SNI configured)")
+                })?;
         }
 
-        let mut tls_stream = SslStream::new(ssl, stream).with_context(|| {
-            format!("OpenSSL failed to attach the TLS 1.3 PSK SSL object to the TCP connection for {address}")
-        })?;
+        let mut tls_stream = SslStream::new(ssl, stream).with_fault_context(
+            FaultCode::TlsPskHandshakeFailed,
+            || {
+                format!("OpenSSL failed to attach the TLS 1.3 PSK SSL object to the TCP connection for {address}")
+            },
+        )?;
 
         tokio_openssl::SslStream::connect(std::pin::Pin::new(&mut tls_stream))
             .await
-            .with_context(|| {
+            .with_fault_context(FaultCode::TlsPskHandshakeFailed, || {
                 format!(
                     "OpenSSL TLS 1.3 PSK handshake failed for {address} (hash: {}, groups: {})",
                     self.hash_name,
@@ -143,34 +151,43 @@ impl PskClientConfig {
                 )
             })?;
 
-        anyhow::ensure!(
-            tls_stream.ssl().session_reused(),
-            "TLS 1.3 peer did not authenticate with the configured PSK"
-        );
-        let negotiated_dhe = super::ffi::negotiated_key_exchange_uses_dhe(tls_stream.ssl())?;
-        anyhow::ensure!(
-            negotiated_dhe == self.psk_dhe_ke_groups.is_some(),
-            "TLS 1.3 PSK key-exchange mode mismatch: expected {}, negotiated {}",
-            if self.psk_dhe_ke_groups.is_some() {
-                "PSK-DHE"
-            } else {
-                "PSK-only"
-            },
-            if negotiated_dhe {
-                "PSK-DHE"
-            } else {
-                "PSK-only"
-            },
-        );
+        if !tls_stream.ssl().session_reused() {
+            return Err(FaultCode::TlsPskHandshakeFailed
+                .error("TLS 1.3 peer did not authenticate with the configured PSK"));
+        }
+        let negotiated_dhe = super::ffi::negotiated_key_exchange_uses_dhe(tls_stream.ssl())
+            .fault_context(
+                FaultCode::TlsPskHandshakeFailed,
+                "Failed to inspect negotiated TLS 1.3 PSK key exchange",
+            )?;
+        if negotiated_dhe != self.psk_dhe_ke_groups.is_some() {
+            return Err(FaultCode::TlsPskHandshakeFailed.error(format!(
+                "TLS 1.3 PSK key-exchange mode mismatch: expected {}, negotiated {}",
+                if self.psk_dhe_ke_groups.is_some() {
+                    "PSK-DHE"
+                } else {
+                    "PSK-only"
+                },
+                if negotiated_dhe {
+                    "PSK-DHE"
+                } else {
+                    "PSK-only"
+                },
+            )));
+        }
 
-        log::info!(
-            target: module_path!(),
-            "TLS 1.3 PSK connection established (address: {address}, hash: {}, groups: {})",
-            self.hash_name,
-            format_groups(self.psk_dhe_ke_groups.as_ref())
+        tracing::debug!(
+            server.addr = %address,
+            psk.hash = self.hash_name,
+            psk.groups = format_groups(self.psk_dhe_ke_groups.as_ref()),
+            "TLS 1.3 PSK handshake completed"
         );
 
         Ok(tls_stream)
+    }
+
+    pub(crate) fn sni_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
     }
 }
 

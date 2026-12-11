@@ -149,7 +149,7 @@ impl NegotiationState {
         &self,
         id: u64,
         is_open: impl Fn() -> anyhow::Result<()>,
-        deadline: Option<crate::RequestDeadline>,
+        deadline: Option<crate::ExchangeDeadline>,
     ) -> anyhow::Result<()> {
         loop {
             let notified = self.settled.notified();

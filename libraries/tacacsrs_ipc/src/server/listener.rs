@@ -129,7 +129,14 @@ where
     tokio::pin!(health_task);
     on_bound();
 
-    log::info!("The IPC listener accepts clients on Unix domain socket {}", path.display());
+    tracing::info!(
+        event = "listener.client_api.started",
+        code = "IPC_LISTENER_STARTED",
+        socket.path = %path.display(),
+        max_connections = options.max_connections,
+        max_streams = options.max_client_api_streams,
+        "IPC listener accepting clients on Unix domain socket"
+    );
 
     let server = tonic::transport::Server::builder();
     let serving = server
@@ -159,7 +166,12 @@ where
         () = &mut health_task => { serving.await.with_context(|| format!("Unix IPC server {} failed", path.display()))?; }
     }
 
-    log::info!("Received a shutdown signal; draining active IPC requests");
+    tracing::info!(
+        event = "listener.client_api.draining",
+        code = "IPC_LISTENER_DRAINING",
+        socket.path = %path.display(),
+        "Shutdown requested; draining active IPC requests"
+    );
     request_tracker.wait_for_active_requests().await;
     socket_guard.cleanup().await?;
     Ok(())

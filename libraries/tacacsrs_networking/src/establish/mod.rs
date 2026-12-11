@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use tacacsrs_logging::{FaultCode, ResultFaultExt};
 
 use crate::destination::connect_tcp;
 use crate::endpoint::{ConnectionGuard, PreparedEndpoint};
@@ -128,11 +129,30 @@ impl ConnectOptions {
 /// - the TCP connect and handshake together exceed the connection timeout
 #[cfg(test)]
 pub(crate) async fn establish_stream(endpoint: &PreparedEndpoint) -> Result<BoxedTransport> {
+    use crate::transport::Transport as _;
+    let started_at = tokio::time::Instant::now();
     let mut attempt = crate::statistics::ConnectionAttempt::new(endpoint.counters());
     match establish_transport(endpoint, &mut attempt, None).await {
-        Ok(transport) => Ok(attempt.complete_transport(transport)),
+        Ok(transport) => {
+            let transport = attempt.complete_transport(transport);
+            crate::telemetry::log_connection_established(
+                endpoint.log_identity(),
+                transport.counters().as_ref(),
+                transport.handshake_telemetry(),
+            );
+            Ok(transport)
+        }
         Err(error) => {
+            let peer = attempt.peer_addr();
+            let is_tls = attempt.is_tls();
             attempt.failed_error(&error);
+            crate::telemetry::log_connection_failed(
+                endpoint.log_identity(),
+                peer,
+                started_at.elapsed(),
+                is_tls,
+                &error,
+            );
             Err(error)
         }
     }
@@ -150,6 +170,10 @@ impl ConnectionGuard for CertificateTlsConnectionGuard<'_> {
         }
         self.endpoint
             .validate_client_certificate_dates()
+            .fault_context(
+                FaultCode::TlsClientCertInvalid,
+                "TLS client certificate date validation failed",
+            )
             .context(crate::statistics::CertificateFailure)
     }
 
@@ -158,6 +182,14 @@ impl ConnectionGuard for CertificateTlsConnectionGuard<'_> {
             Some(host_guard) => host_guard.check_connected(peer, local),
             None => Ok(()),
         }
+    }
+
+    fn classify_rejection(&self, error: &anyhow::Error) -> FaultCode {
+        if let Some(code) = FaultCode::from_error(error) {
+            return code;
+        }
+        self.host_guard
+            .map_or(FaultCode::ConnectionGuardRejected, |guard| guard.classify_rejection(error))
     }
 }
 
@@ -168,6 +200,10 @@ pub(crate) async fn establish_transport(
 ) -> Result<BoxedTransport> {
     endpoint
         .validate_client_certificate_dates()
+        .fault_context(
+            FaultCode::TlsClientCertInvalid,
+            "TLS client certificate date validation failed",
+        )
         .context(crate::statistics::CertificateFailure)?;
     establish_transport_inner(endpoint, attempt, execution_deadline).await
 }
@@ -179,9 +215,12 @@ async fn establish_transport_inner(
 ) -> Result<BoxedTransport> {
     let address = endpoint.address();
     let timeout = endpoint.options.timeout;
-    log::debug!(
-        "Connecting to TACACS+ server {address} (security: {}, timeout: {timeout:?})",
-        endpoint.security_label(),
+    tracing::debug!(
+        server.name = endpoint.server_name(),
+        server.addr = %address,
+        server.transport = endpoint.log_identity().transport,
+        timeout_ms = timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        "Opening TACACS+ server transport"
     );
     let connection_deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
     let deadline = match (connection_deadline, execution_deadline) {
@@ -189,16 +228,27 @@ async fn establish_transport_inner(
         (Some(connection), None) => Some(connection),
         (None, execution) => execution.map(crate::RequestDeadline::expires_at),
     };
-    let connection = connect_and_handshake(endpoint, attempt, deadline);
     match timeout {
-        Some(duration) => tokio::time::timeout(duration, connection)
-            .await
-            .with_context(|| {
-                format!(
-                    "Connection to TACACS+ server {address} did not complete within {duration:?}"
-                )
-            })?,
-        None => connection.await,
+        Some(duration) => {
+            match tokio::time::timeout(duration, connect_and_handshake(endpoint, attempt, deadline))
+                .await
+            {
+                Ok(result) => result,
+                Err(elapsed) => {
+                    let fault = if attempt.is_tls() {
+                        FaultCode::TlsHandshakeTimeout
+                    } else {
+                        FaultCode::TcpConnectTimeout
+                    };
+                    Err(elapsed).with_fault_context(fault, || {
+                        format!(
+                            "Connection to TACACS+ server {address} did not complete within {duration:?}"
+                        )
+                    })
+                }
+            }
+        }
+        None => connect_and_handshake(endpoint, attempt, deadline).await,
     }
 }
 
@@ -225,16 +275,27 @@ async fn connect_and_handshake(
         .as_ref()
         .map(|guard| guard as &dyn ConnectionGuard)
         .or(endpoint.connection_guard.as_deref());
+    let tcp_started = tokio::time::Instant::now();
     let tcp_stream = connect_tcp(address, connection_guard, &options.binding)
         .await
         .with_context(|| format!("Failed to establish TCP connection to {address}"))?;
+    let connect_ms = u64::try_from(tcp_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let peer_addr = tcp_stream.peer_addr().ok();
+    let local_addr = tcp_stream.local_addr().ok();
 
-    log::debug!("TCP connection to {address} established");
     attempt.connected();
-    attempt.peer(tcp_stream.peer_addr().ok());
+    attempt.peer(peer_addr);
 
     match &endpoint.transport {
-        PreparedTransport::Tcp => Ok(BoxedTransport::new(tcp_stream)),
+        PreparedTransport::Tcp => Ok(BoxedTransport::new(tcp_stream).with_handshake_telemetry(
+            crate::telemetry::HandshakeTelemetry {
+                local_addr,
+                connect_ms,
+                handshake_ms: None,
+                sni: None,
+                peer_cert_sha256: None,
+            },
+        )),
         PreparedTransport::Tls(config) => {
             attempt.handshake();
             let revocation =
@@ -249,14 +310,39 @@ async fn connect_and_handshake(
                         ),
                         deadline,
                         counters: endpoint.counters(),
+                        endpoint_identity: std::sync::Arc::clone(endpoint.log_identity()),
+                        peer_addr,
                     });
-            config.connect(tcp_stream, revocation.as_ref()).await
+            let hs_started = tokio::time::Instant::now();
+            let (transport, peer_cert_sha256) = config
+                .connect_with_digest(tcp_stream, revocation.as_ref())
+                .await?;
+            let handshake_ms =
+                Some(u64::try_from(hs_started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            Ok(transport.with_handshake_telemetry(crate::telemetry::HandshakeTelemetry {
+                local_addr,
+                connect_ms,
+                handshake_ms,
+                sni: config.sni_name().map(str::to_owned),
+                peer_cert_sha256,
+            }))
         }
         PreparedTransport::Psk(config) => {
             attempt.handshake();
+            let hs_started = tokio::time::Instant::now();
             let stream = config.connect(address, tcp_stream).await?;
+            let handshake_ms =
+                Some(u64::try_from(hs_started.elapsed().as_millis()).unwrap_or(u64::MAX));
             let details = crate::TlsDetails::from_ssl(stream.ssl());
-            Ok(BoxedTransport::new(stream).with_tls_details(details))
+            Ok(BoxedTransport::new(stream)
+                .with_tls_details(details)
+                .with_handshake_telemetry(crate::telemetry::HandshakeTelemetry {
+                    local_addr,
+                    connect_ms,
+                    handshake_ms,
+                    sni: config.sni_name().map(str::to_owned),
+                    peer_cert_sha256: None,
+                }))
         }
     }
 }

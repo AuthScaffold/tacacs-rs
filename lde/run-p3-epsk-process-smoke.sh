@@ -206,7 +206,7 @@ redis-cli -p "$redis_port" -n "$redis_db" HSET \
 agent_pid=$!
 
 wait_for_readiness
-wait_for_log_count 1 'Reloaded the TACACS+ server set: 1 server(s)'
+wait_for_log_count 1 '"event":"config.publication.applied".*"server_count":1'
 tacacs_exchange "initial EPSK generation"
 
 # For immutable-ID rotation, select a new credential object with the same key.
@@ -214,7 +214,7 @@ tacacs_exchange "initial EPSK generation"
 write_object object-b
 redis-cli -p "$redis_port" -n "$redis_db" HSET \
     "TACPLUS_SERVER_TLS|${upstream_host}" psk_secret_ref object-b >/dev/null
-wait_for_log_count 2 'Reloaded the TACACS+ server set: 1 server(s)'
+wait_for_log_count 2 '"event":"config.publication.applied".*"server_count":1'
 wait_for_readiness
 tacacs_exchange "immutable-ID rotation"
 
@@ -227,7 +227,7 @@ else
 fi
 chmod 0640 "$temporary"
 mv -f "$temporary" "$epsk_root/object-b"
-wait_for_log_count 3 'Reloaded the TACACS+ server set: 1 server(s)'
+wait_for_log_count 3 '"event":"config.publication.applied".*"server_count":1'
 wait_for_readiness
 tacacs_exchange "same-ID atomic replacement"
 
@@ -243,10 +243,10 @@ fi
 # Reject an invalid replacement. The agent completes a new session with the previous valid key.
 redis-cli -p "$redis_port" -n "$redis_db" HSET \
     "TACPLUS_SERVER_TLS|${upstream_host}" psk_secret_ref missing-object >/dev/null
-wait_for_log_count 1 'configuration candidate was rejected\|Failed to prepare or publish the configuration candidate'
+wait_for_log_count 1 '"event":"config.publication.failed"\|"event":"config.candidate.rejected"'
 wait_for_readiness
 tacacs_exchange "rejected-candidate fallback"
-[[ "$(grep -c 'Reloaded the TACACS+ server set: 1 server(s)' "$agent_log")" -eq 3 ]]
+[[ "$(grep -c '"event":"config.publication.applied".*"server_count":1' "$agent_log")" -eq 3 ]]
 
 for forbidden in \
     "$psk_hex" \

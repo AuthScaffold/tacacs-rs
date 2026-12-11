@@ -7,10 +7,12 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::num::NonZeroU16;
 
 use anyhow::{Context as _, ensure};
+use tacacsrs_logging::{FaultCode, ResultFaultExt};
 
 use crate::endpoint::ConnectionGuard;
 
@@ -213,38 +215,74 @@ async fn connect_resolved(
             continue;
         }
         if let Some(guard) = guard {
-            guard.check_destination(server_address)?;
+            if let Err(error) = guard.check_destination(server_address) {
+                return Err(attach_guard_fault(guard, error));
+            }
         }
         match crate::binding::connect(server_address, binding).await {
             Ok(stream) => {
                 if let Some(guard) = guard {
-                    guard.check_connected(
-                        stream
-                            .peer_addr()
-                            .context("inspect connected TACACS+ peer")?,
-                        stream
-                            .local_addr()
-                            .context("inspect connected TACACS+ local address")?,
+                    let peer = stream.peer_addr().fault_context(
+                        FaultCode::TcpConnectFailed,
+                        "inspect connected TACACS+ peer",
                     )?;
+                    let local = stream.local_addr().fault_context(
+                        FaultCode::TcpConnectFailed,
+                        "inspect connected TACACS+ local address",
+                    )?;
+                    if let Err(error) = guard.check_connected(peer, local) {
+                        return Err(attach_guard_fault(guard, error));
+                    }
                 }
-                log::info!(
-                    target: "tacacsrs_networking::destination::connect_tcp",
-                    "Connected to TACACS+ server {server_address}");
+                tracing::debug!(
+                    peer_addr = %server_address,
+                    "TCP socket connected to candidate TACACS+ address"
+                );
                 return Ok(stream);
             }
             Err(e) => {
-                log::error!(
-                    target: "tacacsrs_networking::destination::connect_tcp",
-                    "Failed to connect to TACACS+ server {server_address}: {e}");
+                tracing::debug!(
+                    peer_addr = %server_address,
+                    error = %e,
+                    "Candidate TACACS+ TCP address connect attempt failed"
+                );
                 last_error = Some(e);
             }
         }
     }
 
     match last_error {
-        Some(error) => Err(error).context("Failed to connect to any TACACS+ server address"),
-        None => Err(anyhow::Error::msg("Failed to connect to any TACACS+ server address")),
+        Some(error) => {
+            let code =
+                FaultCode::from_error(&error).unwrap_or_else(|| classify_connect_io_error(&error));
+            Err(error).fault_context(code, "Failed to connect to any TACACS+ server address")
+        }
+        None => {
+            Err(FaultCode::TcpConnectFailed
+                .error("Failed to connect to any TACACS+ server address"))
+        }
     }
+}
+
+fn attach_guard_fault(guard: &dyn ConnectionGuard, error: anyhow::Error) -> anyhow::Error {
+    let code = guard.classify_rejection(&error);
+    code.tag(error)
+}
+
+fn classify_connect_io_error(error: &anyhow::Error) -> FaultCode {
+    for cause in error.chain() {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            return match io_err.kind() {
+                io::ErrorKind::ConnectionRefused => FaultCode::TcpConnectRefused,
+                io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkDown => FaultCode::TcpConnectUnreachable,
+                io::ErrorKind::TimedOut => FaultCode::TcpConnectTimeout,
+                _ => FaultCode::TcpConnectFailed,
+            };
+        }
+    }
+    FaultCode::TcpConnectFailed
 }
 
 /// Resolves server addresses off the runtime threads.
@@ -253,9 +291,13 @@ async fn connect_resolved(
 /// the worker thread.
 async fn resolve_server_addresses(address: &ServerAddress) -> anyhow::Result<Vec<SocketAddr>> {
     let address = address.clone();
-    tokio::task::spawn_blocking(move || address.resolve())
+    let target = address.clone();
+    let resolved = tokio::task::spawn_blocking(move || address.resolve())
         .await
-        .context("The TACACS+ address resolution task failed")?
+        .fault_context(FaultCode::DnsResolveFailed, "The TACACS+ address resolution task failed")?;
+    resolved.with_fault_context(FaultCode::DnsResolveFailed, || {
+        format!("Failed to resolve TACACS+ server address {target}")
+    })
 }
 
 #[cfg(test)]

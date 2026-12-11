@@ -121,6 +121,10 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         self.runtime.generation
     }
 
+    pub(crate) const fn operation(&self) -> OperationKind {
+        self.operation
+    }
+
     pub(crate) fn reserve_at(
         &self,
         body_length: usize,
@@ -265,9 +269,10 @@ impl EndpointConnector for ServiceConnector {
 pub(crate) struct BoundServer<
     Connector: EndpointConnector = crate::upstream::NetworkUpstreamConnector,
 > {
-    pub(super) server: Arc<TacacsPlusServer>,
+    pub(super) prepared: Arc<PreparedServer>,
     pub(super) binding: BoundEndpoint<Connector>,
     /// Index in the service server list.
+    #[cfg(test)]
     pub(crate) index: usize,
 }
 
@@ -283,6 +288,20 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
 
     pub(crate) fn report_outcome(&self, outcome: AttemptOutcome) {
         self.binding.report_outcome(outcome);
+    }
+
+    #[inline]
+    pub(crate) fn record_failure(
+        &self,
+        service: PolicyService,
+        config_gen: u64,
+        operation: OperationKind,
+        fault: tacacsrs_logging::FaultCode,
+        outcome: tacacsrs_logging::FailureOutcome,
+        detail: &dyn std::fmt::Display,
+    ) {
+        self.prepared
+            .record_failure(service, config_gen, operation, fault, outcome, detail);
     }
 
     #[cfg(test)]
@@ -313,7 +332,7 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
 
     /// Returns the configured upstream server selected for this request.
     pub(crate) fn server(&self) -> &TacacsPlusServer {
-        &self.server
+        &self.prepared.server
     }
 
     /// Returns the timeout configured on the selected upstream server.

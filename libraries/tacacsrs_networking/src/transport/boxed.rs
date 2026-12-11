@@ -32,6 +32,7 @@ pub(crate) struct BoxedTransport {
     counters: Option<crate::ServerCounters>,
     connection_record: Option<std::sync::Arc<crate::statistics::ConnectionRecord>>,
     tls_details: Option<crate::TlsDetails>,
+    handshake_telemetry: Option<crate::telemetry::HandshakeTelemetry>,
 }
 
 impl BoxedTransport {
@@ -43,6 +44,7 @@ impl BoxedTransport {
             counters,
             connection_record: None,
             tls_details: None,
+            handshake_telemetry: None,
         }
     }
 
@@ -66,6 +68,18 @@ impl BoxedTransport {
 
     pub(crate) fn tls_details(&self) -> Option<crate::TlsDetails> {
         self.tls_details.clone()
+    }
+
+    pub(crate) fn with_handshake_telemetry(
+        mut self,
+        telemetry: crate::telemetry::HandshakeTelemetry,
+    ) -> Self {
+        self.handshake_telemetry = Some(telemetry);
+        self
+    }
+
+    pub(crate) fn handshake_telemetry(&self) -> Option<&crate::telemetry::HandshakeTelemetry> {
+        self.handshake_telemetry.as_ref()
     }
 }
 

@@ -43,7 +43,7 @@ impl RequestTracker {
     pub(crate) async fn wait_for_active_requests(&self) {
         loop {
             if self.active_requests.load(Ordering::Relaxed) == 0 {
-                log::debug!("All active request handlers have finished");
+                tracing::debug!("All active IPC request handlers have finished");
                 return;
             }
 
@@ -53,11 +53,11 @@ impl RequestTracker {
 
             let active_requests = self.active_requests.load(Ordering::Relaxed);
             if active_requests == 0 {
-                log::debug!("All active request handlers have finished");
+                tracing::debug!("All active IPC request handlers have finished");
                 return;
             }
 
-            log::debug!("Waiting for {active_requests} active request handler(s) to finish");
+            tracing::debug!(active_requests, "Waiting for active IPC request handlers to finish");
             notified.await;
         }
     }

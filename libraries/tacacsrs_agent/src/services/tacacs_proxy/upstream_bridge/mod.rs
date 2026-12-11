@@ -97,7 +97,7 @@ where
         let transport = self.upstream_manager.proxy_transport_settings();
         let router =
             OperationRouter::new(Arc::clone(&self.upstream_manager), PolicyService::TacacsProxy);
-        log::debug!("Accepted TACACS+ proxy client {peer_label}");
+        tracing::debug!(downstream.peer = %peer_label, "Accepted TACACS+ proxy client");
         match proxy_multiplexed_connection(
             stream,
             transport.read_timeout(),
@@ -110,7 +110,11 @@ where
             // Client resets, malformed frames, and idle timeouts are normal
             // client behavior. They are not agent faults.
             Err(ProxyConnectionError::Downstream(error)) => {
-                log::info!("Closed TACACS+ proxy client {peer_label}: {error:#}");
+                tracing::debug!(
+                    downstream.peer = %peer_label,
+                    error = %format_args!("{error:#}"),
+                    "Closed downstream TACACS+ proxy client connection"
+                );
                 Ok(())
             }
             Err(ProxyConnectionError::Upstream(error)) => Err(error),
@@ -168,10 +172,9 @@ where
                         // One failed session must not end the other sessions
                         // that share a single-connect connection.
                         session_turns.remove(&session_id);
-                        let correlation =
-                            tacacsrs_protocol::header::wire_correlation(session_id);
-                        log::warn!(
-                            "Ended TACACS+ proxy session {correlation} without a reply: {error:#}"
+                        tracing::debug!(
+                            error = %format_args!("{error:#}"),
+                            "Ended TACACS+ proxy session without a reply"
                         );
                         if matches!(mode, DownstreamConnectionMode::Dedicated(_)) {
                             break Ok(());
@@ -192,14 +195,10 @@ where
                 let received = match packet_result {
                     Ok(Some(packet)) => packet,
                     Ok(None) => {
-                        if session_tasks.is_empty() {
-                            log::debug!("The TACACS+ proxy client closed the connection");
-                        } else {
-                            log::debug!(
-                                "The TACACS+ proxy client closed the connection with {} sessions in flight",
-                                session_tasks.len()
-                            );
-                        }
+                        tracing::debug!(
+                            in_flight_sessions = session_tasks.len(),
+                            "Downstream TACACS+ proxy client closed connection"
+                        );
                         break Ok(());
                     }
                     Err(ProxyConnectionError::Downstream(error)) => {
@@ -207,7 +206,6 @@ where
                             Ok(oversized) => oversized,
                             Err(error) => break Err(ProxyConnectionError::Downstream(error)),
                         };
-                        log::warn!("Rejected a local proxy request before reading its body: {oversized}");
                         let session_id = oversized.header.session_id;
                         if let Err(error) = mode.validate_session_id(session_id) {
                             break Err(error);
@@ -217,6 +215,12 @@ where
                         let operation = crate::upstream::OperationKind::try_from(
                             oversized.header.tacacs_type,
                         ).expect("each packet type maps to an operation");
+                        provider.record_local_rejection(
+                            operation,
+                            0,
+                            tacacsrs_logging::FaultCode::AdmissionBodyTooLarge,
+                            &oversized,
+                        );
                         let ingress = if let Some(turn) = session_turns.get(&session_id) {
                             match turn.claim_open_for_error() {
                                 Ok(ingress) => ingress,
@@ -293,10 +297,12 @@ where
                             )));
                         }
                         Err(TurnError::SessionEnded) => {
-                            log::debug!(
-                                "Discarded a late packet for TACACS+ session {}",
-                                tacacsrs_protocol::header::wire_correlation(session_id),
-                            );
+                            if tracing::enabled!(tracing::Level::DEBUG) {
+                                tracing::debug!(
+                                    session_id = %tacacsrs_protocol::header::wire_correlation(session_id),
+                                    "Discarded late packet for ended TACACS+ proxy session"
+                                );
+                            }
                         }
                     }
                     continue;
@@ -306,7 +312,7 @@ where
                     .expect("each packet type maps to an operation");
                 let ingress = provider.start_ingress(operation);
                 if session_turns.len() >= provider.max_sessions_per_connection() {
-                    log::debug!("The TACACS+ proxy connection reached its concurrent session limit");
+                    tracing::debug!("TACACS+ proxy connection reached its concurrent session limit");
                     let reply_deadline = match tacacsrs_networking::RequestDeadline::after(timeout) {
                         Ok(deadline) => deadline,
                         Err(error) => {
@@ -332,7 +338,12 @@ where
                 let reservation = match provider.reserve(&routing, packet.packet.body().len()) {
                     Ok(reservation) => reservation,
                     Err(error) => {
-                        log::warn!("Rejected a local proxy {} request before admission: {error}", operation.name());
+                        provider.record_local_rejection(
+                            operation,
+                            provider.generation(&routing),
+                            crate::upstream::telemetry::classify_admission_fault(&error),
+                            &error,
+                        );
                         let reply_deadline = tacacsrs_networking::RequestDeadline::after(timeout)
                             .unwrap_or_else(|_| provider.deadline(&routing));
                         if let Err(error) = queue_local_error_reply(
@@ -512,7 +523,11 @@ where
                 return Ok(());
             }
             None => {
-                log::warn!("Closing the TACACS+ proxy session because the reply is invalid");
+                tracing::warn!(
+                    event = "proxy.reply.invalid",
+                    code = tacacsrs_logging::FaultCode::ProtocolReplyInvalid.as_str(),
+                    "Closing TACACS+ proxy session because reply classification is invalid"
+                );
                 return Ok(());
             }
         }

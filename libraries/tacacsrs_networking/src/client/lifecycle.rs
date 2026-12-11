@@ -9,7 +9,7 @@ use crate::{DeadlineElapsed, PreparedEndpoint, RequestDeadline};
 use crate::connection::failure::record_failure;
 use crate::connection::task::DriverTask;
 use crate::statistics::ConnectionAttempt;
-use crate::transport::BoxedTransport;
+use crate::transport::{BoxedTransport, Transport as _};
 use crate::transport::managed::{TransportActivity, TransportControl};
 use crate::transport_observation::{SetupCancelled, SetupProgress};
 
@@ -99,6 +99,7 @@ impl ClientLifecycle {
                         .upgrade()
                         .is_some_and(|client| client.ensure_open().is_ok())
                 };
+                let setup_started = tokio::time::Instant::now();
                 let mut stats = ConnectionAttempt::new(endpoint.counters())
                     .with_setup_origin(setup.origin().cloned());
                 let result = {
@@ -115,25 +116,44 @@ impl ClientLifecycle {
                     };
                     tokio::select! {
                         biased;
-                        () = setup.wait_for_expiry() => Err(DeadlineElapsed.into()),
+                        () = setup.wait_for_expiry() => Err(DeadlineElapsed::server().into()),
                         result = std::future::poll_fn(|cx| setup.poll(is_open, || transport.as_mut().poll(cx))) => result,
                         () = expires => {
+                            let elapsed = setup
+                                .exchange_deadline()
+                                .map_or_else(DeadlineElapsed::caller, crate::ExchangeDeadline::elapsed);
                             setup.cancel(is_open());
-                            Err(DeadlineElapsed.into())
+                            Err(elapsed.into())
                         }
                     }
                 };
                 let result = match result {
                     Ok(transport) => {
                         let transport = stats.complete_transport(transport);
+                        crate::telemetry::log_connection_established(
+                            endpoint.log_identity(),
+                            transport.counters().as_ref(),
+                            transport.handshake_telemetry(),
+                        );
                         lifecycle
                             .upgrade()
                             .context(SetupCancelled)
                             .and_then(|lifecycle| lifecycle.register(transport))
                     }
                     Err(error) => {
+                        let peer = stats.peer_addr();
+                        let is_tls = stats.is_tls();
                         if !error.is::<DeadlineElapsed>() && !error.is::<SetupCancelled>() {
                             stats.failed_error(&error);
+                        }
+                        if !error.is::<SetupCancelled>() {
+                            crate::telemetry::log_connection_failed(
+                                endpoint.log_identity(),
+                                peer,
+                                setup_started.elapsed(),
+                                is_tls,
+                                &error,
+                            );
                         }
                         Err(error.context(format!(
                             "Failed to connect to TACACS+ server {}",

@@ -513,29 +513,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 
 [[package]]
-name = "env_filter"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "288efae2d67fb0418d01f837feb55c7a9cdc4c5db38d3dee91324a1c7ec6fd31"
-dependencies = [
- "log",
- "regex",
-]
-
-[[package]]
-name = "env_logger"
-version = "0.11.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82bdfc6e01c305a3ea46ed815b06ac0b379d7c5eac588fa4464048d731c4dcdf"
-dependencies = [
- "anstream",
- "anstyle",
- "env_filter",
- "jiff 1.0.3",
- "log",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1113,22 +1090,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2b005715dcbeb0089a3c0dab99f2ff1cc3b2525323552703d648585d342a383"
 dependencies = [
  "defmt",
- "jiff-core 0.1.0",
- "jiff-static 0.2.38",
- "log",
- "portable-atomic",
- "portable-atomic-util",
- "serde_core",
-]
-
-[[package]]
-name = "jiff"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
-dependencies = [
- "jiff-core 1.0.2",
- "jiff-static 1.0.3",
+ "jiff-core",
+ "jiff-static",
  "log",
  "portable-atomic",
  "portable-atomic-util",
@@ -1145,36 +1108,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "jiff-core"
-version = "1.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d44c923edf2bf456a982253f1a9ee1f6e89e421dffd0065d9b9a581da0def58f"
-dependencies = [
- "log",
-]
-
-[[package]]
 name = "jiff-static"
 version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cc9817253cf7c7ee4684451bd327e88d6f3658014e54a29198625590650695c"
 dependencies = [
- "jiff-core 0.1.0",
+ "jiff-core",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "jiff-static"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
-dependencies = [
- "jiff-core 1.0.2",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -2069,14 +2011,14 @@ version = "0.0.0-dev"
 dependencies = [
  "anyhow",
  "clap",
- "env_logger",
  "libc",
  "libseccomp",
- "log",
  "tacacsrs-ipc",
+ "tacacsrs-logging",
  "tacacsrs-protocol",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2220,7 +2162,6 @@ dependencies = [
  "dill",
  "futures-util",
  "if-addrs",
- "log",
  "rand",
  "serde_json",
  "tacacsrs-composition",
@@ -2228,6 +2169,7 @@ dependencies = [
  "tacacsrs-credential-resolution",
  "tacacsrs-ipc",
  "tacacsrs-lifecycle",
+ "tacacsrs-logging",
  "tacacsrs-networking",
  "tacacsrs-protocol",
  "tacacsrs-provider",
@@ -2236,6 +2178,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -2258,7 +2201,6 @@ name = "tacacsrs-agent-ipc-emulator"
 version = "0.0.0-dev"
 dependencies = [
  "anyhow",
- "log",
  "prost",
  "protoc-bin-vendored",
  "regorus",
@@ -2272,6 +2214,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tracing",
 ]
 
 [[package]]
@@ -2280,11 +2223,11 @@ version = "0.0.0-dev"
 dependencies = [
  "anyhow",
  "clap",
- "env_logger",
- "log",
  "tacacsrs-agent-ipc-emulator",
  "tacacsrs-ipc",
+ "tacacsrs-logging",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2297,9 +2240,6 @@ dependencies = [
  "clap_mangen",
  "console-subscriber",
  "dill",
- "env_filter",
- "env_logger",
- "log",
  "openssl",
  "serde_json",
  "tacacsrs-agent",
@@ -2308,6 +2248,7 @@ dependencies = [
  "tacacsrs-ipc",
  "tacacsrs-kubesonic",
  "tacacsrs-lifecycle",
+ "tacacsrs-logging",
  "tacacsrs-networking",
  "tacacsrs-protocol",
  "tacacsrs-revocation",
@@ -2316,6 +2257,7 @@ dependencies = [
  "tacacsrs-testkit",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -2349,11 +2291,9 @@ dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.2",
  "console-subscriber",
- "env_logger",
  "futures-core",
  "futures-util",
- "jiff 0.2.38",
- "log",
+ "jiff",
  "notify",
  "openssl",
  "rustls-pki-types",
@@ -2362,12 +2302,14 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "tacacsrs-credential-resolution",
+ "tacacsrs-logging",
  "tacacsrs-networking",
  "tacacsrs-protocol",
  "tacacsrs-secrets",
  "tokio",
  "tokio-openssl",
  "tokio-stream",
+ "tracing",
 ]
 
 [[package]]
@@ -2389,9 +2331,9 @@ dependencies = [
  "async-trait",
  "http",
  "hyper-util",
- "log",
  "prost",
  "protoc-bin-vendored",
+ "tacacsrs-logging",
  "tacacsrs-protocol",
  "tacacsrs-secrets",
  "tacacsrs-unix-socket",
@@ -2402,6 +2344,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -2413,7 +2356,6 @@ dependencies = [
  "dill",
  "futures-util",
  "libc",
- "log",
  "notify",
  "redis",
  "rustls-pki-types",
@@ -2422,11 +2364,13 @@ dependencies = [
  "tacacsrs-config",
  "tacacsrs-credential-resolution",
  "tacacsrs-lifecycle",
+ "tacacsrs-logging",
  "tacacsrs-provider",
  "tacacsrs-secrets",
  "tempfile",
  "tokio",
  "tokio-stream",
+ "tracing",
  "x509-cert",
  "zeroize",
 ]
@@ -2443,6 +2387,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tacacsrs-logging"
+version = "0.0.0-dev"
+dependencies = [
+ "anyhow",
+ "itoa",
+ "log",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-core",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "tacacsrs-networking"
 version = "0.0.0-dev"
 dependencies = [
@@ -2452,16 +2410,17 @@ dependencies = [
  "futures",
  "futures-util",
  "libc",
- "log",
  "openssl",
  "openssl-sys",
  "parking_lot",
  "rand",
  "rtnetlink",
+ "tacacsrs-logging",
  "tacacsrs-protocol",
  "tacacsrs-secrets",
  "tokio",
  "tokio-openssl",
+ "tracing",
  "url",
 ]
 
@@ -2496,12 +2455,13 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "log",
  "openssl",
+ "tacacsrs-logging",
  "tacacsrs-networking",
  "tempfile",
  "tokio",
  "tokio-openssl",
+ "tracing",
  "x509-cert",
 ]
 
@@ -2524,7 +2484,6 @@ dependencies = [
  "async-trait",
  "clap",
  "futures-util",
- "log",
  "notify",
  "redis",
  "rustix",
@@ -2532,10 +2491,12 @@ dependencies = [
  "tacacsrs-composition",
  "tacacsrs-config",
  "tacacsrs-credential-resolution",
+ "tacacsrs-logging",
  "tacacsrs-provider",
  "tempfile",
  "tokio",
  "tokio-stream",
+ "tracing",
  "zeroize",
 ]
 
@@ -2567,9 +2528,9 @@ name = "tacacsrs-unix-socket"
 version = "0.0.0-dev"
 dependencies = [
  "anyhow",
- "log",
  "rustix",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2579,15 +2540,14 @@ dependencies = [
  "anyhow",
  "clap",
  "clap_mangen",
- "env_logger",
  "futures",
- "log",
  "openssl",
  "rpassword",
  "serde",
  "serde_json",
  "tacacsrs-config",
  "tacacsrs-ipc",
+ "tacacsrs-logging",
  "tacacsrs-networking",
  "tacacsrs-protocol",
  "tacacsrs-revocation",
@@ -2596,6 +2556,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-openssl",
+ "tracing",
 ]
 
 [[package]]

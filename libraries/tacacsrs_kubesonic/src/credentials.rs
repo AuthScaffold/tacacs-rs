@@ -324,7 +324,11 @@ impl CredentialChangeSource for MountedCredentials {
                     return;
                 }
                 if event.is_err() {
-                    log::warn!("Mounted credential notifications are unavailable");
+                    tracing::warn!(
+                        event = "credentials.watch.degraded",
+                        code = tacacsrs_logging::FaultCode::CredentialResolutionFailed.as_str(),
+                        "Mounted credential notifications are unavailable"
+                    );
                 }
                 sender.send_replace(event.is_err());
             },

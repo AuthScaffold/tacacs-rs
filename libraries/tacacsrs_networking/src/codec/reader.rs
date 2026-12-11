@@ -107,6 +107,7 @@ pub struct PacketReader {
     obfuscation_key: Option<SecretBytes>,
     max_body_length: PacketBodyLimit,
     counters: Option<crate::ServerCounters>,
+    endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
 }
 
 impl PacketReader {
@@ -123,6 +124,7 @@ impl PacketReader {
             obfuscation_key,
             max_body_length: PacketBodyLimit::fixed(DEFAULT_PACKET_BODY_LIMIT),
             counters: None,
+            endpoint_identity: None,
         }
     }
 
@@ -135,6 +137,14 @@ impl PacketReader {
 
     pub(crate) fn with_counters(mut self, counters: Option<crate::ServerCounters>) -> Self {
         self.counters = counters;
+        self
+    }
+
+    pub(crate) fn with_endpoint_identity(
+        mut self,
+        endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+    ) -> Self {
+        self.endpoint_identity = endpoint_identity;
         self
     }
 
@@ -180,17 +190,18 @@ impl PacketReader {
         };
 
         let session_id = header.session_id;
-        let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
         let max_body_length = self.max_body_length.get();
 
         // Check the body length before allocation. This check prevents:
         // 1. Memory-exhaustion denial-of-service attacks from malicious peers.
         // 2. Allocation panics on 32-bit platforms or oversized frames.
         if header.length > max_body_length {
-            log::warn!(
-                target: "tacacsrs_networking::codec::reader::read_packet",
-                "Rejected packet with excessive body length: correlation {}, body length {}, maximum {}",
-                correlation, header.length, max_body_length
+            crate::telemetry::log_packet_rejected(
+                self.endpoint_identity.as_deref(),
+                self.counters.as_ref(),
+                session_id,
+                Some((header.length, max_body_length)),
+                "Rejected TACACS+ packet with excessive body length",
             );
             return PacketReadResult::BodyLengthExceeded {
                 session_id,
@@ -204,9 +215,12 @@ impl PacketReader {
                 .flags
                 .contains(TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG)
         {
-            log::warn!(
-                target: "tacacsrs_networking::codec::reader::read_packet",
-                "Rejected unencrypted packet for correlation {correlation}: a shared secret requires body obfuscation"
+            crate::telemetry::log_packet_rejected(
+                self.endpoint_identity.as_deref(),
+                self.counters.as_ref(),
+                session_id,
+                None,
+                "Rejected unencrypted TACACS+ packet when shared secret requires obfuscation",
             );
             return PacketReadResult::UnencryptedPacket { session_id };
         }
@@ -217,11 +231,14 @@ impl PacketReader {
             return PacketReadResult::HeaderParseError(error);
         }
 
-        log::trace!(
-            target: "tacacsrs_networking::codec::reader::read_packet",
-            "Received header for correlation {}. Reading a body of {} bytes",
-            correlation, header.length
-        );
+        if tracing::enabled!(tracing::Level::TRACE) {
+            let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
+            tracing::trace!(
+                session_id = %correlation,
+                body_length = header.length,
+                "Received TACACS+ packet header"
+            );
+        }
 
         let Ok(body_length) = usize::try_from(header.length) else {
             return PacketReadResult::BodyLengthExceeded {
@@ -246,11 +263,6 @@ impl PacketReader {
             };
         }
 
-        log::trace!(
-            target: "tacacsrs_networking::codec::reader::read_packet",
-            "Received body for correlation {correlation}"
-        );
-
         // Create the packet.
         let mut packet = match Packet::new(header, body_buffer) {
             Ok(packet) => packet,
@@ -264,10 +276,6 @@ impl PacketReader {
 
         if let Some(key) = &self.obfuscation_key {
             packet = packet.to_deobfuscated(key.expose_secret());
-            log::trace!(
-                target: "tacacsrs_networking::codec::reader::read_packet",
-                "Deobfuscated packet for correlation {correlation}"
-            );
         }
 
         if let Some(counters) = &self.counters {

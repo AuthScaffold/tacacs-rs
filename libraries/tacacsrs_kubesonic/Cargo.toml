@@ -13,7 +13,6 @@ async-trait = "0.1"
 dill = { version = "0.18.0", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 libc = "0.2"
-log = "0.4"
 notify = "8.2.0"
 redis = { version = "1.7", default-features = false, features = ["aio", "tokio-comp"] }
 rustls-pki-types = "1.14.1"
@@ -22,10 +21,12 @@ tacacsrs-composition = { path = "../tacacsrs_composition" }
 tacacsrs-config = { path = "../tacacsrs_config" }
 tacacsrs-credential-resolution = { path = "../tacacsrs_credential_resolution" }
 tacacsrs-lifecycle = { path = "../tacacsrs_lifecycle" }
+tacacsrs-logging = { path = "../tacacsrs_logging" }
 tacacsrs-provider = { path = "../tacacsrs_provider" }
 tacacsrs-secrets = { path = "../tacacsrs_secrets" }
 tokio = { version = "1.52.3", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-stream = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 x509-cert = { version = "0.3.1", default-features = false, features = ["std"] }
 zeroize = "1.9.0"
 

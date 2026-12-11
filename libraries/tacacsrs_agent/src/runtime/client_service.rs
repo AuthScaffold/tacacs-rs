@@ -131,6 +131,13 @@ pub struct DiagnosticsHandle {
 }
 
 impl DiagnosticsHandle {
+    /// Flushes any suppressed failure rollup buckets into structured summary log events.
+    pub fn flush_failure_rollups(&self, window_secs: u64) {
+        if let Some(manager) = self.manager.upgrade() {
+            manager.flush_failure_rollups(window_secs);
+        }
+    }
+
     /// Reads bounded RFC 7951 operational JSON, optionally selecting an exact server name.
     /// # Errors
     /// Returns an error for an unknown server, oversized metadata, or an oversized response.

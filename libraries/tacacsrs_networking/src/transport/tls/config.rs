@@ -218,7 +218,12 @@ impl TlsClientConfig {
             .build()
             .context("Failed to build TLS configuration")?;
         if verification == CertificateVerification::DisabledForDevelopment {
-            log::warn!("TLS certificate verification is disabled for development; server impersonation is possible");
+            tracing::warn!(
+                event = "tls.config.verification_disabled",
+                code = "TLS_VERIFICATION_DISABLED",
+                peer_identity,
+                "TLS certificate verification is disabled for development; server impersonation is possible"
+            );
         }
         Ok(Self {
             context,
@@ -252,11 +257,26 @@ impl TlsClientConfig {
         Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
+    pub(crate) fn sni_name(&self) -> Option<&str> {
+        self.sni_name.as_deref()
+    }
+
+    #[cfg(test)]
     pub(crate) async fn connect(
         &self,
         tcp_stream: TcpStream,
         revocation: Option<&RevocationCheck>,
     ) -> Result<BoxedTransport> {
+        self.connect_with_digest(tcp_stream, revocation)
+            .await
+            .map(|(transport, _)| transport)
+    }
+
+    pub(crate) async fn connect_with_digest(
+        &self,
+        tcp_stream: TcpStream,
+        revocation: Option<&RevocationCheck>,
+    ) -> Result<(BoxedTransport, Option<String>)> {
         self.validate_client_certificate_dates()
             .context(crate::statistics::CertificateFailure)?;
         let stream = connect_tls(
@@ -281,8 +301,12 @@ impl TlsClientConfig {
                     .context(crate::statistics::CertificateFailure));
             }
         }
+        let peer_sha256 = peer
+            .digest(openssl::hash::MessageDigest::sha256())
+            .ok()
+            .map(|digest| digest.iter().map(|byte| format!("{byte:02x}")).collect());
         let details = crate::TlsDetails::from_ssl(stream.ssl());
-        Ok(BoxedTransport::new(stream).with_tls_details(details))
+        Ok((BoxedTransport::new(stream).with_tls_details(details), peer_sha256))
     }
 }
 

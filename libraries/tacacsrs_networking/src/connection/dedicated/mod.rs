@@ -5,14 +5,14 @@
 //! Request/reply body construction belongs to fixed exchange descriptors or
 //! mutable client conversations layered above this runtime.
 
-use anyhow::Context;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
+use tacacsrs_logging::{FaultCode, ResultFaultExt};
 use tacacsrs_protocol::packet::Packet;
 use tacacsrs_secrets::SecretBytes;
 
 use crate::codec::{PacketReadResult, PacketReader, PacketWriteResult, PacketWriter};
-use crate::exchange_error::protocol_failure;
+use crate::exchange_error::protocol_frame_failure;
 use crate::transport::Transport;
 
 /// A TACACS+ connection that carries packet exchanges over one
@@ -43,13 +43,14 @@ where
     where
         T: Transport<ReadHalf = R, WriteHalf = W>,
     {
-        Self::new_with_limit(transport, obfuscation_key, crate::PacketBodyLimit::default())
+        Self::new_with_limit(transport, obfuscation_key, crate::PacketBodyLimit::default(), None)
     }
 
     pub(crate) fn new_with_limit<T>(
         transport: T,
         obfuscation_key: Option<&[u8]>,
         max_body_length: crate::PacketBodyLimit,
+        endpoint_identity: Option<std::sync::Arc<tacacsrs_logging::EndpointLogIdentity>>,
     ) -> Self
     where
         T: Transport<ReadHalf = R, WriteHalf = W>,
@@ -62,7 +63,8 @@ where
             writer_half,
             reader: PacketReader::new(key.clone())
                 .with_max_body_length(max_body_length)
-                .with_counters(counters.clone()),
+                .with_counters(counters.clone())
+                .with_endpoint_identity(endpoint_identity),
             writer: PacketWriter::new(key).with_counters(counters),
         }
     }
@@ -79,9 +81,8 @@ where
             .await
         {
             PacketWriteResult::Success => Ok(()),
-            PacketWriteResult::WriteError(error) => {
-                Err(error).context("failed to write TACACS+ packet")
-            }
+            PacketWriteResult::WriteError(error) => Err(error)
+                .fault_context(FaultCode::ConnWriteFailed, "failed to write TACACS+ packet"),
         }
     }
 
@@ -94,28 +95,33 @@ where
     pub(crate) async fn read_packet(&mut self) -> anyhow::Result<Packet> {
         match self.reader.read_packet(&mut self.reader_half).await {
             PacketReadResult::Success(packet) => Ok(packet),
-            PacketReadResult::HeaderReadError(error) => {
-                Err(error).context("failed to read TACACS+ response header")
-            }
-            PacketReadResult::HeaderParseError(error) => {
-                Err(protocol_failure(error.context("failed to parse TACACS+ response header")))
-            }
-            PacketReadResult::BodyReadError { error, .. } => {
-                Err(error).context("failed to read TACACS+ response body")
-            }
+            PacketReadResult::HeaderReadError(error) => Err(error).fault_context(
+                FaultCode::ConnClosedMidFlight,
+                "failed to read TACACS+ response header",
+            ),
+            PacketReadResult::HeaderParseError(error) => Err(protocol_frame_failure(
+                error.context("failed to parse TACACS+ response header"),
+            )),
+            PacketReadResult::BodyReadError { error, .. } => Err(error).fault_context(
+                FaultCode::ConnClosedMidFlight,
+                "failed to read TACACS+ response body",
+            ),
             PacketReadResult::BodyLengthExceeded {
                 body_length,
                 max_length,
                 ..
-            } => Err(protocol_failure(anyhow::anyhow!(
+            } => Err(protocol_frame_failure(anyhow::anyhow!(
                 "response body length {body_length} exceeds maximum {max_length}"
             ))),
-            PacketReadResult::UnencryptedPacket { .. } => Err(protocol_failure(anyhow::anyhow!(
+            PacketReadResult::UnencryptedPacket { .. } => {
+                Err(protocol_frame_failure(anyhow::anyhow!(
                 "rejected unencrypted TACACS+ response: a shared secret requires body obfuscation"
-            ))),
-            PacketReadResult::PacketCreateError { error, .. } => {
-                Err(error).context("failed to create packet from response")
+            )))
             }
+            PacketReadResult::PacketCreateError { error, .. } => Err(error).fault_context(
+                FaultCode::ProtocolFrameInvalid,
+                "failed to create packet from response",
+            ),
         }
     }
 

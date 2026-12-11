@@ -1,14 +1,23 @@
 //! Mutable TACACS+ client conversations.
 
 use anyhow::Context;
+use tacacsrs_logging::{FaultClassified, FaultCode};
 use tacacsrs_protocol::conversation::ConversationState;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
+
+use crate::exchange_error::protocol_reply_failure;
 
 use super::ClientSession;
 
 /// A request the conversation rejected before submitting it to the transport.
 #[derive(Debug)]
 pub struct InvalidConversationRequest(anyhow::Error);
+
+impl FaultClassified for InvalidConversationRequest {
+    fn fault_code(&self) -> FaultCode {
+        FaultCode::InvalidClientRequest
+    }
+}
 
 impl std::fmt::Display for InvalidConversationRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -132,7 +141,7 @@ impl ClientConversation {
         let response = session.round_trip(request).await?;
         if let Err(error) = self.state.validate_response(response.header()) {
             session.reject_reply_header().await;
-            return Err(error);
+            return Err(protocol_reply_failure(error));
         }
         session.record_terminal_reply(&response);
         Ok(response)

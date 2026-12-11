@@ -109,7 +109,12 @@ impl ConfigSupervisor {
                             == ChangeNotificationMode::Continuous,
                     )
                     .await;
-                log::warn!("Datastore '{}' observation could not start", self.datastore.label());
+                tracing::warn!(
+                    event = "config.datastore.unavailable",
+                    code = tacacsrs_logging::FaultCode::DatastoreUnavailable.as_str(),
+                    datastore.name = self.datastore.label(),
+                    "Datastore observation could not start"
+                );
                 return Err(());
             };
             *current = Some(opened);
@@ -134,7 +139,12 @@ impl ConfigSupervisor {
                         == ChangeNotificationMode::Continuous,
                 )
                 .await;
-            log::warn!("Datastore '{}' observation ended", self.datastore.label());
+            tracing::warn!(
+                event = "config.datastore.disconnected",
+                code = tacacsrs_logging::FaultCode::DatastoreUnavailable.as_str(),
+                datastore.name = self.datastore.label(),
+                "Datastore observation stream ended"
+            );
             Err(())
         }
     }
@@ -163,9 +173,13 @@ impl ConfigSupervisor {
             Some(source) => match self.service.prepare_local_services_candidate(source) {
                 Ok(local) => local,
                 Err(error) => {
-                    log::warn!(
-                        "Datastore '{}' local services were rejected: {error:#}",
-                        self.datastore.label(),
+                    tracing::warn!(
+                        event = "config.candidate.rejected",
+                        code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
+                        datastore.name = self.datastore.label(),
+                        config.section = "local_services",
+                        error = %format_args!("{error:#}"),
+                        "Rejected datastore local services section"
                     );
                     return None;
                 }
@@ -179,9 +193,13 @@ impl ConfigSupervisor {
                     policy: Arc::new(policy),
                 }),
                 Err(error) => {
-                    log::warn!(
-                        "Datastore '{}' runtime policy was rejected: {error:#}",
-                        self.datastore.label(),
+                    tracing::warn!(
+                        event = "config.candidate.rejected",
+                        code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
+                        datastore.name = self.datastore.label(),
+                        config.section = "runtime_policy",
+                        error = %format_args!("{error:#}"),
+                        "Rejected datastore runtime policy section"
                     );
                     return None;
                 }
@@ -190,9 +208,13 @@ impl ConfigSupervisor {
         let revocation = match tacacsrs_config::revocation_settings(&change.config) {
             Ok(settings) => settings,
             Err(error) => {
-                log::warn!(
-                    "Datastore '{}' certificate revocation settings were rejected: {error:#}",
-                    self.datastore.label(),
+                tracing::warn!(
+                    event = "config.candidate.rejected",
+                    code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
+                    datastore.name = self.datastore.label(),
+                    config.section = "certificate_revocation",
+                    error = %format_args!("{error:#}"),
+                    "Rejected datastore certificate revocation settings"
                 );
                 return None;
             }
@@ -236,7 +258,12 @@ impl ConfigSupervisor {
             .admit_observation_at(source, admission, policy)
             .await;
         if selected.is_none() {
-            log::warn!("Datastore has no upstreams or previously published source; waiting for configuration");
+            tracing::warn!(
+                event = "config.servers.empty",
+                code = tacacsrs_logging::FaultCode::NoEligibleServer.as_str(),
+                datastore.name = self.datastore.label(),
+                "Datastore has no upstreams or previously published source; waiting for configuration"
+            );
             self.service.publish_sections(local).await;
         }
         self.health
@@ -293,9 +320,13 @@ impl ConfigSupervisor {
         let (attempt, preparation) = match accepted {
             Ok(accepted) => accepted,
             Err(error) => {
-                log::warn!(
-                    "Datastore '{}' configuration candidate was rejected during filtering or projection acceptance: {error:#}",
-                    self.datastore.label(),
+                tracing::warn!(
+                    event = "config.candidate.rejected",
+                    code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
+                    datastore.name = self.datastore.label(),
+                    config.section = "tacacs_plus",
+                    error = %format_args!("{error:#}"),
+                    "Configuration candidate rejected during filtering or projection acceptance"
                 );
                 return if coordinator.reject_source(revision, &self.health).await {
                     Err(())
@@ -311,9 +342,11 @@ impl ConfigSupervisor {
             .materialize_and_publish_in(coordinator, attempt, Some(preparation))
             .await;
         apply.map_err(|_| {
-            log::warn!(
-                "Failed to prepare or publish the configuration candidate from datastore '{}'",
-                self.datastore.label(),
+            tracing::warn!(
+                event = "config.publication.failed",
+                code = tacacsrs_logging::FaultCode::CredentialResolutionFailed.as_str(),
+                datastore.name = self.datastore.label(),
+                "Failed to materialize or publish configuration candidate"
             );
         })
     }

@@ -23,7 +23,6 @@ impl RoutedOperation for AccountingRoute {
     type Response = AccountingOperationResponse;
 
     const NAME: &'static str = "accounting";
-    const DISPLAY_NAME: &'static str = "Accounting";
     const OPERATION: OperationKind = OperationKind::Accounting;
     async fn send<Attempt: UpstreamAttempt + ?Sized>(
         attempt: &Attempt,

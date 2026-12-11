@@ -184,11 +184,18 @@ impl PolicyObservation for FilePolicyObservation {
         else {
             return Ok(None);
         };
-        Ok(Some(if let Ok(policy) = candidate {
-            PolicyChange::Changed(Arc::new(policy))
-        } else {
-            log::warn!("Rejected runtime policy candidate from {}", self.source.path.display());
-            PolicyChange::CandidateRejected
+        Ok(Some(match candidate {
+            Ok(policy) => PolicyChange::Changed(Arc::new(policy)),
+            Err(error) => {
+                tracing::warn!(
+                    event = "config.policy.rejected",
+                    code = tacacsrs_logging::FaultCode::ConfigCandidateInvalid.as_str(),
+                    path = %self.source.path.display(),
+                    error = %format_args!("{error:#}"),
+                    "Rejected runtime policy candidate"
+                );
+                PolicyChange::CandidateRejected
+            }
         }))
     }
 }

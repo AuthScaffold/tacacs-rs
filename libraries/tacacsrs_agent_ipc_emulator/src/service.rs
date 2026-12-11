@@ -41,7 +41,12 @@ impl AgentService {
         log_decision(rpc, fields.get("command"), decision.as_ref());
         if let Some(decision) = &decision {
             if let Some(delay_ms) = decision.delay_ms {
-                log::info!("{rpc} delaying response by {delay_ms} ms");
+                tracing::info!(
+                    event = "emulator.response.delayed",
+                    rpc = %rpc,
+                    delay_ms,
+                    "Delaying IPC emulator response"
+                );
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
         }
@@ -141,40 +146,65 @@ impl TacacsAgent for AgentService {
 }
 
 fn log_request(rpc: IpcRpc, fields: &BTreeMap<String, Value>) {
-    log::info!("{rpc} request {}", request_summary(fields));
-    log::debug!("{rpc} request fields {}", json_object(fields));
+    tracing::info!(
+        event = "emulator.request.received",
+        rpc = %rpc,
+        summary = %request_summary(fields),
+        "Received IPC emulator request"
+    );
+    tracing::debug!(
+        event = "emulator.request.fields",
+        rpc = %rpc,
+        fields = %json_object(fields),
+        "Decoded IPC emulator request fields"
+    );
 }
 
 fn log_decision(rpc: IpcRpc, command: Option<&Value>, decision: Option<&EvaluatedDecision>) {
     if let Some(decision) = decision {
-        log::info!("{rpc} policy decision: {}", response_summary(&decision.response));
+        tracing::info!(
+            event = "emulator.policy.decision",
+            rpc = %rpc,
+            decision = %response_summary(&decision.response),
+            "Evaluated IPC emulator policy decision"
+        );
     } else {
         let command = command.map_or_else(|| "<none>".to_owned(), json_value);
-        log::warn!("{rpc} policy returned no decision: command={command}");
+        tracing::warn!(
+            event = "emulator.policy.undefined",
+            rpc = %rpc,
+            command = %command,
+            "IPC emulator policy returned no decision"
+        );
     }
 }
 
 fn log_response(rpc: IpcRpc, response: &ResponseBody) {
-    log::info!(
-        "{rpc} response: status={} server={} message={}",
-        response.status,
-        display_text(&response.server),
-        display_text(&response.server_message)
+    tracing::info!(
+        event = "emulator.response.sent",
+        rpc = %rpc,
+        status = %response.status,
+        server = %display_text(&response.server),
+        server_message = %display_text(&response.server_message),
+        "Returning IPC emulator response"
     );
     if !response.args.is_empty() {
-        log::debug!(
-            "{rpc} authorization response arguments: {}",
-            authorization_args_summary(response)
+        tracing::debug!(
+            rpc = %rpc,
+            args = %authorization_args_summary(response),
+            "Returning IPC emulator authorization arguments"
         );
     }
 }
 
 fn log_error_response(rpc: IpcRpc, error: &crate::policy::ErrorBody) {
-    log::warn!(
-        "{rpc} service error: retriable={} server={} message={}",
-        error.retriable,
-        display_text(&error.server),
-        display_text(&error.message)
+    tracing::warn!(
+        event = "emulator.response.service_error",
+        rpc = %rpc,
+        retriable = error.retriable,
+        server = %display_text(&error.server),
+        error_message = %display_text(&error.message),
+        "Returning IPC emulator service error"
     );
 }
 
@@ -277,7 +307,10 @@ impl TacacsAgentMockController for ControllerService {
             .await
             .replace_policy(policy)
             .map_err(|error| Status::invalid_argument(format!("Invalid policy: {error}")))?;
-        log::info!("controller loaded an OPA/Rego policy");
+        tracing::info!(
+            event = "emulator.controller.policy_loaded",
+            "Controller loaded OPA/Rego policy"
+        );
         Ok(Response::new(controller::LoadPolicyReply {}))
     }
 
@@ -285,7 +318,10 @@ impl TacacsAgentMockController for ControllerService {
         &self,
         _request: Request<controller::ResetStateRequest>,
     ) -> Result<Response<controller::ResetStateReply>, Status> {
-        log::info!("controller reset captured requests");
+        tracing::info!(
+            event = "emulator.controller.state_reset",
+            "Controller reset captured requests"
+        );
         self.state.lock().await.reset();
         Ok(Response::new(controller::ResetStateReply {}))
     }
@@ -303,7 +339,7 @@ impl TacacsAgentMockController for ControllerService {
             .map(controller::CapturedIpcRequest::try_from)
             .collect::<anyhow::Result<Vec<_>>>()
             .map_err(|error| Status::internal(error.to_string()))?;
-        log::debug!("controller returned {} captured requests", requests.len());
+        tracing::debug!(count = requests.len(), "Controller queried captured requests");
         Ok(Response::new(controller::GetCapturedRequestsReply { requests }))
     }
 
@@ -311,7 +347,10 @@ impl TacacsAgentMockController for ControllerService {
         &self,
         _request: Request<controller::ShutdownRequest>,
     ) -> Result<Response<controller::ShutdownReply>, Status> {
-        log::info!("controller requested graceful shutdown");
+        tracing::info!(
+            event = "emulator.controller.shutdown",
+            "Controller requested graceful shutdown"
+        );
         send_shutdown(&self.shutdown_sender).await;
         Ok(Response::new(controller::ShutdownReply {}))
     }

@@ -59,7 +59,7 @@ impl AsyncWrite for MockWriteHalf {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        log::debug!("Mock write half: sending {} byte(s) to the write processor", buf.len());
+        tracing::trace!(bytes = buf.len(), "Mock write half forwarding bytes");
         self.write_tx.send(buf.to_vec()).map_err(|_| {
             io::Error::new(io::ErrorKind::BrokenPipe, "mock write processor stopped")
         })?;
