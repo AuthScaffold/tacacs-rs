@@ -78,6 +78,15 @@ impl SharedConnectionCache {
         self.transport_epoch.advance()
     }
 
+    /// Allocates a sibling transport origin sharing the active pool generation's epoch.
+    pub(crate) fn begin_sibling_transport(&self) -> Option<crate::TransportOrigin> {
+        if self.closed.load(Ordering::Acquire) || self.confirmed_epoch.load(Ordering::Acquire) == 0
+        {
+            return None;
+        }
+        Some(self.transport_epoch.sibling_origin())
+    }
+
     pub(crate) fn transport_epoch(&self) -> u64 {
         self.confirmed_epoch.load(Ordering::Acquire)
     }
@@ -96,24 +105,6 @@ impl SharedConnectionCache {
                 .is_some_and(|recorded| recorded.same_source(&origin))
         });
         matches!(still_recorded, Some(true)).then_some(origin)
-    }
-
-    /// Synchronously checks whether at least one pooled connection has free new-session window slots.
-    pub(crate) fn has_immediate_pooled_capacity(&self) -> bool {
-        if self.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        let mirrors = self
-            .live_mirrors
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        mirrors.iter().filter_map(Weak::upgrade).any(|conn| {
-            if !conn.can_create_sessions() || conn.driver_finished() {
-                return false;
-            }
-            let (load, window) = conn.load_and_window();
-            load < window
-        })
     }
 
     /// Synchronous count of live pooled connections.
@@ -342,11 +333,31 @@ impl SharedConnectionCache {
         self.generation.fetch_add(1, Ordering::AcqRel);
         if !slots.is_empty() {
             self.confirmed_epoch.store(0, Ordering::Release);
+            self.transport_epoch.invalidate();
             for connection in slots.drain(..) {
                 self.retain_retiring(connection);
             }
         }
         self.sync_mirrors(&slots);
+    }
+
+    /// Gracefully moves an orphan-saturated connection out of `slots` into `retiring`
+    /// without marking the endpoint transport failed or cancelling active sessions.
+    pub(crate) async fn retire_draining_if_same(
+        &self,
+        connection: &Arc<MultiplexedConnection>,
+        on_pool_empty: impl FnOnce() + Send,
+    ) {
+        let mut slots = self.slots.write().await;
+        if let Some(pos) = slots.iter().position(|c| Arc::ptr_eq(c, connection)) {
+            let removed = slots.remove(pos);
+            if slots.is_empty() {
+                on_pool_empty();
+                self.confirmed_epoch.store(0, Ordering::Release);
+            }
+            self.sync_mirrors(&slots);
+            self.retain_retiring(removed);
+        }
     }
 
     /// Removes `connection` if still present; invokes `rejected` only if the pool becomes empty.

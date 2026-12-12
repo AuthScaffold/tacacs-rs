@@ -136,8 +136,7 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         if runtime.server_set.client.eligible_count(operation) == 0 {
             return Err(AdmissionError::NoEligibleServer { operation });
         }
-        let immediate = runtime.server_set.client.has_immediate_capacity(operation);
-        runtime.admission.reserve(operation, deadline, immediate)
+        runtime.admission.reserve(operation, deadline)
     }
 
     pub(crate) fn reserve(
@@ -161,10 +160,9 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
             .await
             .and_then(|endpoint| endpoint.prepared().connection_timeout())
             .unwrap_or(Duration::ZERO);
-        let immediate = runtime.server_set.client.has_immediate_capacity(operation);
         runtime
             .admission
-            .admit_reserved(operation, reservation, deadline, wait_timeout, immediate)
+            .admit_reserved(operation, reservation, deadline, wait_timeout)
             .await
     }
 
@@ -251,15 +249,14 @@ impl EndpointConnector for ServiceConnector {
     }
 
     fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+        if !connection.tracks_wire_slots() {
+            tacacsrs_networking::admission::notify_wire_slot_acquired();
+        }
         self.0.start_attempt(connection)
     }
 
     fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
         self.0.shared_transport_epoch(connection)
-    }
-
-    fn has_immediate_capacity(&self, connection: &Self::Connection) -> bool {
-        self.0.has_immediate_capacity(connection)
     }
 
     fn transport_failure_origin(

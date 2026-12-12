@@ -151,32 +151,6 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             .map(|index| &self.catalog.endpoints[index].endpoint)
     }
 
-    /// Synchronously reports whether an eligible endpoint has immediate wire/connection capacity.
-    #[must_use]
-    pub fn has_immediate_capacity(&self, operation: OperationKind) -> bool {
-        if self.runtime.ensure_open().is_err() {
-            return false;
-        }
-        let route = self.catalog.route(operation);
-        if route.indices.is_empty() {
-            return false;
-        }
-        if let Some(active_idx) = route.active_index() {
-            let slot = &self.catalog.endpoints[active_idx];
-            if slot.lifecycle.ensure_open().is_ok() {
-                let state = slot.state();
-                if let Some(ref cached) = state.connection {
-                    if self.connector.has_immediate_capacity(&cached.connection) {
-                        return true;
-                    }
-                } else if state.health.can_connect() {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     /// Retires cached connections absent from a published replacement catalog.
     ///
     /// Existing bindings retain their connection handles and can finish.

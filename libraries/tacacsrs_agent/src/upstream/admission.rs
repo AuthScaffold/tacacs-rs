@@ -110,9 +110,12 @@ impl AdmissionRegistry {
         deadline: RequestDeadline,
         wait_timeout: Duration,
     ) -> Result<AdmissionPermit, AdmissionError> {
-        let reservation = self.reserve(operation, deadline, true)?;
-        self.admit_reserved(operation, reservation, deadline, wait_timeout, true)
-            .await
+        let reservation = self.reserve(operation, deadline)?;
+        let permit = self
+            .admit_reserved(operation, reservation, deadline, wait_timeout)
+            .await?;
+        permit.mark_wire_active();
+        Ok(permit)
     }
 
     pub(crate) async fn admit_reserved(
@@ -121,7 +124,6 @@ impl AdmissionRegistry {
         mut ticket: QueueTicket,
         deadline: RequestDeadline,
         wait_timeout: Duration,
-        immediate_wire_available: bool,
     ) -> Result<AdmissionPermit, AdmissionError> {
         let wait_deadline = deadline.capped(wait_timeout);
         let index = operation.index();
@@ -168,7 +170,7 @@ impl AdmissionRegistry {
         }
 
         ticket
-            .finish_admission(wait_deadline, immediate_wire_available)
+            .finish_rate_admission(wait_deadline)
             .map_err(|error| map_wait_error(error, wait_timeout))
     }
 
@@ -200,10 +202,20 @@ impl AdmissionRegistry {
         &self,
         operation: OperationKind,
         deadline: RequestDeadline,
-        immediate_wire_available: bool,
     ) -> Result<QueueTicket, AdmissionError> {
         self.operations[operation.index()]
-            .reserve(deadline, immediate_wire_available)
+            .reserve(deadline)
+            .map_err(|error| map_wait_error(error, Duration::ZERO))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_queued(
+        &self,
+        operation: OperationKind,
+        deadline: RequestDeadline,
+    ) -> Result<QueueTicket, AdmissionError> {
+        self.operations[operation.index()]
+            .reserve_queued(deadline)
             .map_err(|error| map_wait_error(error, Duration::ZERO))
     }
 }
@@ -412,21 +424,21 @@ mod tests {
         );
 
         let first = registry
-            .reserve(OperationKind::Authentication, deadline(), false)
+            .reserve_queued(OperationKind::Authentication, deadline())
             .unwrap();
         let second = registry
-            .reserve(OperationKind::Authentication, deadline(), false)
+            .reserve_queued(OperationKind::Authentication, deadline())
             .unwrap();
         assert!(matches!(
-            registry.reserve(OperationKind::Authentication, deadline(), false),
+            registry.reserve_queued(OperationKind::Authentication, deadline()),
             Err(AdmissionError::Full)
         ));
         assert!(matches!(
-            registry.reserve(OperationKind::Authorization, deadline(), false),
+            registry.reserve_queued(OperationKind::Authorization, deadline()),
             Err(AdmissionError::Full)
         ));
         let accounting = registry
-            .reserve(OperationKind::Accounting, deadline(), false)
+            .reserve_queued(OperationKind::Accounting, deadline())
             .unwrap();
 
         registry.update(&prepare(0, 12));
@@ -440,7 +452,7 @@ mod tests {
         );
         drop(first);
         assert!(matches!(
-            registry.reserve(OperationKind::Authentication, deadline(), false),
+            registry.reserve_queued(OperationKind::Authentication, deadline()),
             Err(AdmissionError::Full)
         ));
         let second_permit = registry
@@ -449,7 +461,6 @@ mod tests {
                 second,
                 deadline(),
                 Duration::from_secs(10),
-                false,
             )
             .await
             .unwrap();

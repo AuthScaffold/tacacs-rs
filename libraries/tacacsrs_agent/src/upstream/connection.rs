@@ -23,8 +23,9 @@ pub(crate) trait UpstreamConnection: Send + Sync {
     fn start_attempt(self: Arc<Self>) -> Arc<dyn UpstreamAttempt>;
     fn shared_transport_epoch(&self) -> Option<u64>;
     fn transport_failure_origin(&self) -> Option<tacacsrs_networking::TransportOrigin>;
-    fn has_immediate_capacity(&self) -> bool {
-        true
+    #[cfg(test)]
+    fn tracks_wire_slots(&self) -> bool {
+        false
     }
 
     /// Stops this cached connection from accepting new TACACS+ sessions.

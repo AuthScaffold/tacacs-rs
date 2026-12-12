@@ -201,9 +201,15 @@ where
                 Attempt::Accepted(response)
             }
             Err(error) => {
+                let is_overload = error.is_local_overload();
                 let disposition = error.disposition();
                 if self.purpose == RequestPurpose::Operation {
-                    if let Some(disp) = disposition {
+                    if is_overload {
+                        self.routing.record_local_rejection(
+                            tacacsrs_logging::FaultCode::AdmissionQueueFull,
+                            &error,
+                        );
+                    } else if let Some(disp) = disposition {
                         let outcome = self.classify_failure_outcome(attempt_index, disp);
                         bound_server.record_failure(
                             crate::config::PolicyService::ClientApi,
@@ -215,12 +221,15 @@ where
                         );
                     }
                 }
-                let service_error = self.with_attempt_context(
-                    error
-                        .into_service_error()
-                        .with_server(bound_server.attempt().server_address()),
-                    attempt_index,
-                );
+                let base_error = error.into_service_error();
+                let service_error = if is_overload {
+                    base_error.with_runtime_generation(self.routing.generation())
+                } else {
+                    self.with_attempt_context(
+                        base_error.with_server(bound_server.attempt().server_address()),
+                        attempt_index,
+                    )
+                };
                 match disposition {
                     Some(disposition) => Attempt::Failed {
                         error: service_error,

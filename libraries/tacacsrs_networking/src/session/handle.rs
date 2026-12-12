@@ -14,10 +14,7 @@ pub(crate) struct ClientSession {
 
 enum ClientSessionInner {
     Shared(SharedSession),
-    Dedicated {
-        session: Box<DedicatedSession>,
-        slot_permit: std::sync::Mutex<Option<crate::scheduler::DedicatedSlotPermit>>,
-    },
+    Dedicated { session: Box<DedicatedSession> },
 }
 
 impl ClientSession {
@@ -48,10 +45,10 @@ impl ClientSession {
         session: DedicatedSession,
         permit: Option<crate::scheduler::DedicatedSlotPermit>,
     ) -> Self {
+        session.attach_permit(permit);
         Self {
             inner: ClientSessionInner::Dedicated {
                 session: Box::new(session),
-                slot_permit: std::sync::Mutex::new(permit),
             },
             counters: None,
             counted: std::sync::atomic::AtomicBool::new(false),
@@ -156,53 +153,22 @@ impl ClientSession {
         if let Some(counters) = &self.counters {
             counters.invalid_reply(operation);
         }
-        if let ClientSessionInner::Dedicated {
-            session,
-            slot_permit,
-        } = &self.inner
-        {
+        if let ClientSessionInner::Dedicated { session } = &self.inner {
             session.reject_malformed_response().await;
-            drop(
-                slot_permit
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take(),
-            );
         }
     }
 
     /// Closes a dedicated connection after a reply header that does not match the request.
     pub(crate) async fn reject_reply_header(&self) {
-        if let ClientSessionInner::Dedicated {
-            session,
-            slot_permit,
-        } = &self.inner
-        {
+        if let ClientSessionInner::Dedicated { session } = &self.inner {
             session.reject_malformed_response().await;
-            drop(
-                slot_permit
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take(),
-            );
         }
     }
 
     pub(crate) async fn complete(&self) {
         match &self.inner {
             ClientSessionInner::Shared(session) => session.complete(),
-            ClientSessionInner::Dedicated {
-                session,
-                slot_permit,
-            } => {
-                session.complete().await;
-                drop(
-                    slot_permit
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take(),
-                );
-            }
+            ClientSessionInner::Dedicated { session } => session.complete().await,
         }
     }
 }

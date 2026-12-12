@@ -1128,3 +1128,368 @@ async fn archetype_e_work_conserving_idle_and_weighted_fair_under_contention() {
 
     server_task.abort();
 }
+
+/// Regression test for dedicated concurrency cap: both `TacacsClient::from_prepared` and
+/// `with_operation_weights` must enforce `max_connections` concurrently open sockets when
+/// `single_connection` is disabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dedicated_mode_enforces_max_connections_across_both_constructors() {
+    for attach_weights in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let open_sockets = Arc::new(AtomicUsize::new(0));
+        let peak_sockets = Arc::new(AtomicUsize::new(0));
+
+        let srv_open = Arc::clone(&open_sockets);
+        let srv_peak = Arc::clone(&peak_sockets);
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let cur = srv_open.fetch_add(1, Ordering::SeqCst) + 1;
+                srv_peak.fetch_max(cur, Ordering::SeqCst);
+                let open_ref = Arc::clone(&srv_open);
+                tokio::spawn(async move {
+                    let reader = PacketReader::new(None);
+                    let writer = PacketWriter::new(None);
+                    if let PacketReadResult::Success(pkt) = reader.read_packet(&mut stream).await {
+                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        let _ = writer
+                            .write_packet(&mut stream, build_reply(&pkt, false))
+                            .await;
+                    }
+                    let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut [0_u8; 1]).await;
+                    open_ref.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let endpoint = PreparedEndpoint::new(
+            ServerAddress::new(&addr.ip().to_string(), addr.port()).unwrap(),
+            PreparedTransport::Tcp,
+            false,
+            None,
+            ConnectOptions::default()
+                .with_timeout(Duration::from_secs(5))
+                .with_pool_options(PoolOptions::new(3, 14, CongestionControl::Fixed).unwrap()),
+        );
+        let mut client = TacacsClient::connect_prepared(endpoint).await.unwrap();
+        if attach_weights {
+            client = client.with_operation_weights(Arc::new(SharedOperationWeights::default()));
+        }
+        let client = Arc::new(client);
+
+        let barrier = Arc::new(Barrier::new(18));
+        let mut tasks = JoinSet::new();
+        for i in 0..18 {
+            let client = Arc::clone(&client);
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                barrier.wait().await;
+                client
+                    .execute(&accounting_exchange(&format!("ded-{i}")))
+                    .await
+                    .unwrap();
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            res.unwrap();
+        }
+        assert!(
+            peak_sockets.load(Ordering::SeqCst) <= 3,
+            "dedicated concurrent sockets exceeded max_connections=3 (attach_weights={attach_weights}): got {}",
+            peak_sockets.load(Ordering::SeqCst)
+        );
+        server_task.abort();
+    }
+}
+
+/// Regression test for sibling scale-out epoch fencing: spawning a secondary connection
+/// must NOT invalidate `TransportOrigin::with_current` for the primary connection when
+/// the entire pool subsequently drops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scale_out_sibling_preserves_primary_transport_origin_fencing_on_full_pool_drop() {
+    use tacacsrs_networking::routed::ConnectionRetirementReason;
+
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = backup_listener.local_addr().unwrap();
+
+    let kill_primary = Arc::new(Notify::new());
+    let primary_conns = Arc::new(AtomicUsize::new(0));
+    let kill_srv = Arc::clone(&kill_primary);
+    let conns_srv = Arc::clone(&primary_conns);
+    let primary_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = primary_listener.accept().await {
+            conns_srv.fetch_add(1, Ordering::SeqCst);
+            let kill = Arc::clone(&kill_srv);
+            tokio::spawn(async move {
+                let (mut r, mut w) = stream.into_split();
+                let reader = PacketReader::new(None);
+                let writer = PacketWriter::new(None);
+                let mut first = true;
+                loop {
+                    tokio::select! {
+                        () = kill.notified() => {
+                            if let Ok(reunited) = r.reunite(w) {
+                                send_rst_and_drop(reunited);
+                            }
+                            return;
+                        }
+                        pkt = reader.read_packet(&mut r) => {
+                            let PacketReadResult::Success(pkt) = pkt else { return };
+                            let sc = first;
+                            first = false;
+                            tokio::time::sleep(Duration::from_millis(35)).await;
+                            if !matches!(writer.write_packet(&mut w, build_reply(&pkt, sc)).await, PacketWriteResult::Success) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let backup_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = backup_listener.accept().await {
+            tokio::spawn(async move {
+                let reader = PacketReader::new(None);
+                let writer = PacketWriter::new(None);
+                let mut first = true;
+                while let PacketReadResult::Success(pkt) = reader.read_packet(&mut stream).await {
+                    let sc = first;
+                    first = false;
+                    let _ = writer
+                        .write_packet(&mut stream, build_reply(&pkt, sc))
+                        .await;
+                }
+            });
+        }
+    });
+
+    let primary_ep = Endpoint::new(
+        "primary",
+        PreparedEndpoint::new(
+            ServerAddress::new(&primary_addr.ip().to_string(), primary_addr.port()).unwrap(),
+            PreparedTransport::Tcp,
+            true,
+            None,
+            ConnectOptions::default()
+                .with_timeout(Duration::from_millis(500))
+                .with_pool_options(PoolOptions::new(2, 2, CongestionControl::Fixed).unwrap()),
+        ),
+        OperationKind::ALL,
+    );
+    let backup_ep = Endpoint::new(
+        "backup",
+        PreparedEndpoint::new(
+            ServerAddress::new(&backup_addr.ip().to_string(), backup_addr.port()).unwrap(),
+            PreparedTransport::Tcp,
+            true,
+            None,
+            ConnectOptions::default().with_timeout(Duration::from_millis(500)),
+        ),
+        OperationKind::ALL,
+    );
+    let routed = RoutedClient::new(vec![primary_ep, backup_ep]);
+    let hold = Duration::from_secs(30);
+
+    // 1. Negotiate single-connect on primary, then burst 8 requests to trigger scale-out to 2 sockets.
+    let b0 = routed.bind(OperationKind::Accounting, hold).await.unwrap();
+    b0.attempt()
+        .execute_classified_until(
+            &accounting_exchange("warm"),
+            RequestDeadline::after(Duration::from_secs(2)).unwrap(),
+        )
+        .await
+        .unwrap();
+    b0.note_success().await;
+
+    let mut burst = JoinSet::new();
+    for i in 0..8 {
+        let routed = routed.clone();
+        burst.spawn(async move {
+            let b = routed.bind(OperationKind::Accounting, hold).await.unwrap();
+            b.attempt()
+                .execute_classified_until(
+                    &accounting_exchange(&format!("scale-{i}")),
+                    RequestDeadline::after(Duration::from_secs(2)).unwrap(),
+                )
+                .await
+                .unwrap();
+            b.note_success().await;
+        });
+    }
+    while let Some(res) = burst.join_next().await {
+        res.unwrap();
+    }
+    assert_eq!(
+        primary_conns.load(Ordering::SeqCst),
+        2,
+        "primary must have scaled out to 2 sockets"
+    );
+
+    // 2. Kill primary listener + RST both sockets simultaneously; primary's TransportFailure
+    // must still be recorded (not lost due to scale-out advancing TransportEpoch!).
+    primary_task.abort();
+    kill_primary.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Trigger retirement/failover via routed request.
+    for _ in 0..2 {
+        if let Ok(bound) = routed.bind(OperationKind::Accounting, hold).await {
+            if bound
+                .attempt()
+                .execute_classified_until(
+                    &accounting_exchange("post-drop"),
+                    RequestDeadline::after(Duration::from_millis(500)).unwrap(),
+                )
+                .await
+                .is_ok()
+            {
+                bound.note_success().await;
+            } else {
+                bound
+                    .observe_failure(RequestDeadline::after(Duration::from_millis(500)).unwrap())
+                    .fail();
+            }
+        }
+    }
+    let primary_diag = routed.endpoint_diagnostics(hold).next().unwrap();
+    assert_eq!(
+        primary_diag.last_retirement.map(|r| r.reason),
+        Some(ConnectionRetirementReason::TransportFailure),
+        "primary pool drop after scale-out must record TransportFailure"
+    );
+
+    let rescued = routed.bind(OperationKind::Accounting, hold).await.unwrap();
+    assert_eq!(rescued.endpoint().name(), "backup");
+    rescued
+        .attempt()
+        .execute_classified_until(
+            &accounting_exchange("on-backup"),
+            RequestDeadline::after(Duration::from_secs(2)).unwrap(),
+        )
+        .await
+        .unwrap();
+    backup_task.abort();
+}
+
+/// Regression test for >1s delayed orphan waves: orphaned routes must retain their wire credit
+/// for as long as the socket stays open so a second wave after 1.1s never exceeds the 64-packet
+/// server cliff, while graceful orphan rotation replaces the saturated socket cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_delayed_orphan_wave_never_recycles_open_socket_credits_past_cliff() {
+    const CLIFF: usize = 64;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cliff_resets = Arc::new(AtomicUsize::new(0));
+    let delay_ms = Arc::new(AtomicUsize::new(10));
+
+    let srv_resets = Arc::clone(&cliff_resets);
+    let srv_delay = Arc::clone(&delay_ms);
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let resets = Arc::clone(&srv_resets);
+            let delay = Arc::clone(&srv_delay);
+            tokio::spawn(async move {
+                let (mut r, mut w) = stream.into_split();
+                let (tx, mut rx) = mpsc::unbounded_channel::<Packet>();
+                let in_flight = Arc::new(AtomicUsize::new(0));
+                let in_flight_w = Arc::clone(&in_flight);
+                let writer_job = tokio::spawn(async move {
+                    let writer = PacketWriter::new(None);
+                    while let Some(reply) = rx.recv().await {
+                        if !matches!(
+                            writer.write_packet(&mut w, reply).await,
+                            PacketWriteResult::Success
+                        ) {
+                            break;
+                        }
+                        in_flight_w.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    w
+                });
+
+                let reader = PacketReader::new(None);
+                let mut first = true;
+                while let PacketReadResult::Success(pkt) = reader.read_packet(&mut r).await {
+                    let sc = first;
+                    first = false;
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    if cur > CLIFF {
+                        resets.fetch_add(1, Ordering::SeqCst);
+                        drop(tx);
+                        if let Ok(w) = writer_job.await {
+                            if let Ok(reunited) = r.reunite(w) {
+                                send_rst_and_drop(reunited);
+                            }
+                        }
+                        return;
+                    }
+                    let tx = tx.clone();
+                    let d = u64::try_from(delay.load(Ordering::Relaxed)).unwrap();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(d)).await;
+                        let _ = tx.send(build_reply(&pkt, sc));
+                    });
+                }
+            });
+        }
+    });
+
+    let endpoint = PreparedEndpoint::new(
+        ServerAddress::new(&addr.ip().to_string(), addr.port()).unwrap(),
+        PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default()
+            .with_timeout(Duration::from_secs(5))
+            .with_pool_options(PoolOptions::new(1, 48, CongestionControl::Fixed).unwrap()),
+    );
+    let client = Arc::new(TacacsClient::connect_prepared(endpoint).await.unwrap());
+    client.execute(&accounting_exchange("warm")).await.unwrap();
+
+    // Server stalls for 1500ms (> 1000ms!); 48 callers time out at 40ms, leaving 48 orphans on socket 1.
+    delay_ms.store(1500, Ordering::Relaxed);
+    let mut wave1 = JoinSet::new();
+    for i in 0..48 {
+        let client = Arc::clone(&client);
+        wave1.spawn(async move {
+            let d = RequestDeadline::after(Duration::from_millis(40)).unwrap();
+            let _ = client
+                .execute_classified_until(&accounting_exchange(&format!("w1-{i}")), d)
+                .await;
+        });
+    }
+    while let Some(res) = wave1.join_next().await {
+        res.unwrap();
+    }
+
+    // Sleep 1100ms: past 1s orphan threshold while the 48 Wave 1 replies are STILL pending (400ms left)!
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    delay_ms.store(15, Ordering::Relaxed);
+
+    // Wave 2: 48 normal-budget requests must succeed on a cleanly rotated socket with ZERO cliff resets!
+    let mut wave2 = JoinSet::new();
+    for i in 0..48 {
+        let client = Arc::clone(&client);
+        wave2.spawn(async move {
+            let d = RequestDeadline::after(Duration::from_secs(5)).unwrap();
+            client
+                .execute_classified_until(&authorization_exchange(&format!("w2-{i}")), d)
+                .await
+                .unwrap();
+        });
+    }
+    while let Some(res) = wave2.join_next().await {
+        res.unwrap();
+    }
+    assert_eq!(
+        cliff_resets.load(Ordering::SeqCst),
+        0,
+        "delayed >1s orphans must never recycle wire credits on an open socket past the 64-packet cliff"
+    );
+    server_task.abort();
+}

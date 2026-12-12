@@ -55,6 +55,7 @@ impl TacacsClient {
             Err(err)
                 if err.transmission_state() == crate::TransmissionState::NotSent
                     && !err.is_timeout()
+                    && !err.is_queue_full()
                     && self.shared_connection.live_pooled_count() > 0 =>
             {
                 self.execute_classified_once(operation, exchange).await
@@ -132,6 +133,7 @@ impl TacacsClient {
             Err(err)
                 if err.transmission_state() == crate::TransmissionState::NotSent
                     && !err.is_timeout()
+                    && !err.is_queue_full()
                     && self.shared_connection.live_pooled_count() > 0 =>
             {
                 self.execute_classified_until_once(operation, exchange, deadline, observation)

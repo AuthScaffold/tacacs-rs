@@ -273,14 +273,24 @@ where
         {
             Ok(Ok(conversation)) => conversation,
             Ok(Err(error)) => {
-                bound_server.record_failure(
-                    crate::config::PolicyService::TacacsProxy,
-                    request.generation(),
-                    request.operation(),
-                    tacacsrs_networking::classify_exchange_fault(&error),
-                    not_sent_outcome,
-                    &format_args!("{error:#}"),
-                );
+                if error
+                    .chain()
+                    .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
+                {
+                    request.record_local_rejection(
+                        tacacsrs_logging::FaultCode::AdmissionQueueFull,
+                        &format_args!("{error:#}"),
+                    );
+                } else {
+                    bound_server.record_failure(
+                        crate::config::PolicyService::TacacsProxy,
+                        request.generation(),
+                        request.operation(),
+                        tacacsrs_networking::classify_exchange_fault(&error),
+                        not_sent_outcome,
+                        &format_args!("{error:#}"),
+                    );
+                }
                 return Err(error);
             }
             Err(elapsed) => {

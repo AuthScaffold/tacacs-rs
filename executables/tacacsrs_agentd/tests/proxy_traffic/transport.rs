@@ -919,8 +919,9 @@ fn ipc_options(strategy: &str, deadline_seconds: u64, backup_servers: Vec<Socket
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipc_and_proxy_traffic_share_upstream_connections() {
     let upstream = Upstream::start(SingleConnect::Accept).await;
-    let daemon =
-        Daemon::start(upstream.address(), ipc_options("deferred-failover", 5, Vec::new())).await;
+    let mut options = ipc_options("deferred-failover", 5, Vec::new());
+    options.connect_timeout_seconds = 5;
+    let daemon = Daemon::start(upstream.address(), options).await;
     let socket = daemon.socket();
     const IPC_CLIENTS: usize = 8;
     const IPC_OPERATIONS: usize = 30;
@@ -975,6 +976,7 @@ async fn runtime_policy_accounting_watchdog_preflight_promotes_even_on_error_rep
     }));
 
     let mut options = ipc_options("deferred-failover", 5, Vec::new());
+    options.connect_timeout_seconds = 5;
     options.policy["connect-preflight"] = serde_json::json!("accounting-watchdog");
     let daemon = Daemon::start(upstream.address(), options).await;
 

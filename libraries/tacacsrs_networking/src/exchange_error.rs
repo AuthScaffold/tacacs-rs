@@ -29,8 +29,23 @@ impl PacketNotSent {
     where
         E: std::error::Error + Send + Sync + 'static,
     {
+        Self::with_reason_and_source(
+            fault,
+            "TACACS+ packet deadline expired before wire transmission",
+            source,
+        )
+    }
+
+    pub(crate) fn with_reason_and_source<E>(
+        fault: FaultCode,
+        reason: &'static str,
+        source: E,
+    ) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
         Self {
-            reason: "TACACS+ packet deadline expired before wire transmission",
+            reason,
             fault,
             source: Some(Box::new(source)),
         }
@@ -177,12 +192,24 @@ impl FixedExchangeError {
         }
     }
 
+    /// Returns whether this error represents a local admission queue-full rejection.
+    #[must_use]
+    pub fn is_queue_full(&self) -> bool {
+        self.source
+            .chain()
+            .any(|cause| cause.is::<crate::admission::QueueFullError>())
+    }
+
     /// Returns a known failure category from the detailed error chain.
     #[must_use]
     pub fn known_category(&self) -> Option<FailureCategory> {
-        self.source
-            .is::<ProtocolFailure>()
-            .then_some(FailureCategory::Protocol)
+        if self.is_queue_full() {
+            Some(FailureCategory::Overloaded)
+        } else if self.source.is::<ProtocolFailure>() {
+            Some(FailureCategory::Protocol)
+        } else {
+            None
+        }
     }
 
     /// Returns whether this error was caused by an elapsed deadline or timer.
@@ -194,7 +221,9 @@ impl FixedExchangeError {
     /// Classifies this error for routed failure reporting.
     #[must_use]
     pub fn exchange_failure(&self) -> crate::routed::ExchangeFailure {
-        if self.state == TransmissionState::InvalidReply {
+        if self.is_queue_full() {
+            crate::routed::ExchangeFailure::LocalRejection
+        } else if self.state == TransmissionState::InvalidReply {
             crate::routed::ExchangeFailure::InvalidReply
         } else if self.is_timeout() {
             crate::routed::ExchangeFailure::TimedOut

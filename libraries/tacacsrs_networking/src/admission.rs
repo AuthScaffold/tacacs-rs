@@ -567,6 +567,9 @@ struct QueueBudgetState {
     closed: bool,
     active: usize,
     queued: usize,
+    next_seq: u64,
+    pending_rate: std::collections::BTreeSet<u64>,
+    pending_wire: std::collections::BTreeSet<u64>,
     queue_full_rejections: u64,
 }
 
@@ -602,6 +605,9 @@ impl OperationQueueBudget {
                 closed: false,
                 active: 0,
                 queued: 0,
+                next_seq: 1,
+                pending_rate: std::collections::BTreeSet::new(),
+                pending_wire: std::collections::BTreeSet::new(),
                 queue_full_rejections: 0,
             }),
             wait_expiries: AtomicU64::new(0),
@@ -644,21 +650,33 @@ impl OperationQueueBudget {
 
     /// Reserves an admission ticket before spawning or dispatching a new request.
     ///
-    /// When `immediate_available` is `true` and no requests are currently queued,
-    /// the ticket starts optimistically in `active` state (permitting zero-queue
-    /// configurations when upstream capacity is immediately free). If the caller
-    /// subsequently encounters rate pacing or wire contention, [`QueueTicket::enter_wait`]
-    /// transitions it into the bounded `queued` pool.
+    /// When `queued == 0`, starts optimistically active so uncontended traffic
+    /// succeeds even with `queued_limit == 0`; any subsequent rate-pacing or
+    /// upstream wire contention atomically enforces `queued < queued_limit` via
+    /// [`QueueTicket::enter_wait`] or internal wire-wait admission before suspending.
+    /// When `queued > 0` (or `force_queued` is `true`), enters `queued` immediately.
     ///
     /// # Errors
     /// Returns [`AdmissionError::Closed`], [`AdmissionError::Full`], or [`AdmissionError::Expired`].
-    pub fn reserve(
+    pub fn reserve(&self, deadline: RequestDeadline) -> Result<QueueTicket, AdmissionError> {
+        self.reserve_inner(deadline, false)
+    }
+
+    /// Reserves an explicitly queued admission ticket (`queued += 1`).
+    ///
+    /// # Errors
+    /// Returns [`AdmissionError::Closed`], [`AdmissionError::Full`], or [`AdmissionError::Expired`].
+    pub fn reserve_queued(&self, deadline: RequestDeadline) -> Result<QueueTicket, AdmissionError> {
+        self.reserve_inner(deadline, true)
+    }
+
+    fn reserve_inner(
         &self,
         deadline: RequestDeadline,
-        immediate_available: bool,
+        force_queued: bool,
     ) -> Result<QueueTicket, AdmissionError> {
         deadline.check().map_err(|_| self.0.record_expiry())?;
-        let mode = {
+        let (seq, phase) = {
             let mut state = self
                 .0
                 .state
@@ -667,23 +685,34 @@ impl OperationQueueBudget {
             if state.closed {
                 return Err(AdmissionError::Closed);
             }
-            if immediate_available && state.queued == 0 {
+            let seq = state.next_seq;
+            if !force_queued && state.queued == 0 {
+                state.next_seq = state.next_seq.wrapping_add(1);
+                state.pending_rate.insert(seq);
+                state.pending_wire.insert(seq);
                 state.active += 1;
-                TicketMode::Active
+                (seq, PHASE_OPTIMISTIC_ACTIVE)
             } else {
                 if state.queued >= state.queued_limit {
                     state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
                     return Err(AdmissionError::Full);
                 }
+                state.next_seq = state.next_seq.wrapping_add(1);
+                state.pending_rate.insert(seq);
+                state.pending_wire.insert(seq);
                 state.queued += 1;
-                TicketMode::Queued
+                (seq, PHASE_QUEUED)
             }
         };
         Ok(QueueTicket {
-            budget: Arc::clone(&self.0),
-            deadline,
-            mode,
-            expired_recorded: false,
+            slot: Arc::new(RequestAdmissionSlot {
+                budget: Arc::clone(&self.0),
+                seq,
+                deadline,
+                phase: AtomicU8::new(phase),
+                expired_recorded: std::sync::atomic::AtomicBool::new(false),
+            }),
+            consumed: false,
         })
     }
 
@@ -706,61 +735,235 @@ impl OperationQueueBudget {
             return Err(AdmissionError::Closed);
         }
         state.active += 1;
+        drop(state);
         Ok(ActivePermit {
-            budget: Arc::clone(&self.0),
-            deferred: None,
+            slot: Arc::new(RequestAdmissionSlot {
+                budget: Arc::clone(&self.0),
+                seq: 0,
+                deadline,
+                phase: AtomicU8::new(PHASE_WIRE_ACTIVE),
+                expired_recorded: std::sync::atomic::AtomicBool::new(false),
+            }),
         })
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TicketMode {
-    Active,
-    Queued,
-    Consumed,
+/// Error returned when a request encounters upstream contention and the operation's
+/// `max-queued-requests` wait room is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueFullError;
+
+impl std::fmt::Display for QueueFullError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The TACACS+ request admission queue is full")
+    }
 }
 
-struct DeferredQueueSlot {
+impl std::error::Error for QueueFullError {}
+
+impl tacacsrs_logging::FaultClassified for QueueFullError {
+    fn fault_code(&self) -> tacacsrs_logging::FaultCode {
+        tacacsrs_logging::FaultCode::AdmissionQueueFull
+    }
+}
+
+const PHASE_OPTIMISTIC_ACTIVE: u8 = 0;
+const PHASE_QUEUED: u8 = 1;
+const PHASE_WIRE_ACTIVE: u8 = 2;
+const PHASE_RELEASED: u8 = 3;
+const PHASE_REJECTED_FULL: u8 = 4;
+
+struct RequestAdmissionSlot {
     budget: Arc<QueueBudgetInner>,
+    seq: u64,
     deadline: RequestDeadline,
-    // 0 = Queued, 1 = Active
+    /// Mutated exclusively while holding `budget.state` so `active` and `queued`
+    /// counters remain in exact lockstep with slot phases at all times.
     phase: AtomicU8,
+    expired_recorded: std::sync::atomic::AtomicBool,
 }
 
-impl DeferredQueueSlot {
-    fn mark_active(&self) {
-        if self
-            .phase
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let mut state = self
-                .budget
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.queued = state.queued.saturating_sub(1);
-            state.active += 1;
+impl RequestAdmissionSlot {
+    fn record_expiry(&self) -> AdmissionError {
+        if !self.expired_recorded.swap(true, Ordering::Relaxed) {
+            self.budget.wait_expiries.fetch_add(1, Ordering::Relaxed);
+        }
+        AdmissionError::Expired
+    }
+
+    fn enter_wait(
+        &self,
+        stage_deadline: Option<RequestDeadline>,
+        wire_barrier: bool,
+    ) -> Result<(), AdmissionError> {
+        let effective = stage_deadline.map_or(self.deadline, |stage| {
+            RequestDeadline::at(stage.expires_at().min(self.deadline.expires_at()))
+        });
+        if effective.check().is_err() {
+            let err = self.record_expiry();
+            self.release();
+            return Err(err);
+        }
+        let mut state = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.phase.load(Ordering::Acquire) {
+            PHASE_QUEUED => {
+                if state.closed {
+                    return Err(AdmissionError::Closed);
+                }
+                Ok(())
+            }
+            PHASE_OPTIMISTIC_ACTIVE | PHASE_WIRE_ACTIVE => {
+                if state.closed {
+                    state.pending_rate.remove(&self.seq);
+                    state.pending_wire.remove(&self.seq);
+                    state.active -= 1;
+                    self.phase.store(PHASE_RELEASED, Ordering::Release);
+                    return Err(AdmissionError::Closed);
+                }
+                let arrival_rank = if self.seq != 0 {
+                    if wire_barrier {
+                        state.pending_wire.insert(self.seq);
+                        state.pending_wire.range(..=self.seq).count()
+                    } else {
+                        state.pending_rate.insert(self.seq);
+                        state.pending_rate.range(..=self.seq).count()
+                    }
+                } else {
+                    state.queued.saturating_add(1)
+                };
+                if state.queued >= state.queued_limit || arrival_rank > state.queued_limit {
+                    state.pending_rate.remove(&self.seq);
+                    state.pending_wire.remove(&self.seq);
+                    state.active -= 1;
+                    state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
+                    self.phase.store(PHASE_REJECTED_FULL, Ordering::Release);
+                    return Err(AdmissionError::Full);
+                }
+                state.active -= 1;
+                state.queued += 1;
+                self.phase.store(PHASE_QUEUED, Ordering::Release);
+                Ok(())
+            }
+            PHASE_REJECTED_FULL => Err(AdmissionError::Full),
+            _ => Err(AdmissionError::Closed),
+        }
+    }
+
+    fn mark_wire_active(&self) {
+        let cur = self.phase.load(Ordering::Acquire);
+        if matches!(cur, PHASE_WIRE_ACTIVE | PHASE_RELEASED | PHASE_REJECTED_FULL) {
+            return;
+        }
+        let mut state = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.phase.load(Ordering::Acquire) {
+            PHASE_OPTIMISTIC_ACTIVE => {
+                state.pending_rate.remove(&self.seq);
+                state.pending_wire.remove(&self.seq);
+                self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
+            }
+            PHASE_QUEUED => {
+                state.pending_rate.remove(&self.seq);
+                state.pending_wire.remove(&self.seq);
+                state.queued -= 1;
+                state.active += 1;
+                self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+
+    fn release(&self) {
+        if matches!(self.phase.load(Ordering::Acquire), PHASE_RELEASED | PHASE_REJECTED_FULL) {
+            return;
+        }
+        let expired_now = self.deadline.check().is_err();
+        let mut state = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending_rate.remove(&self.seq);
+        state.pending_wire.remove(&self.seq);
+        match self.phase.load(Ordering::Acquire) {
+            PHASE_OPTIMISTIC_ACTIVE | PHASE_WIRE_ACTIVE => {
+                state.active -= 1;
+                self.phase.store(PHASE_RELEASED, Ordering::Release);
+            }
+            PHASE_QUEUED => {
+                if expired_now && !self.expired_recorded.swap(true, Ordering::Relaxed) {
+                    self.budget.wait_expiries.fetch_add(1, Ordering::Relaxed);
+                }
+                state.queued -= 1;
+                self.phase.store(PHASE_RELEASED, Ordering::Release);
+            }
+            _ => {}
         }
     }
 }
 
 tokio::task_local! {
-    static CURRENT_DEFERRED_SLOT: Arc<DeferredQueueSlot>;
+    static CURRENT_ADMISSION_SLOT: Arc<RequestAdmissionSlot>;
 }
 
-/// Promotes any deferred [`ActivePermit`] in the current task from `queued` to `active`
+/// Enters the current task's operation wait queue before suspending on upstream contention.
+///
+/// # Errors
+/// Returns [`PacketNotSent`](crate::PacketNotSent) wrapping [`QueueFullError`] or
+/// [`DeadlineElapsed`](crate::DeadlineElapsed) when the queue is full, closed, or expired.
+pub(crate) fn enter_wire_wait_queue(
+    deadline: Option<crate::ExchangeDeadline>,
+) -> anyhow::Result<()> {
+    use tacacsrs_logging::{FaultClassified as _, FaultCode};
+    if let Some(d) = deadline {
+        if let Err(elapsed) = d.check() {
+            let _ = CURRENT_ADMISSION_SLOT.try_with(|slot| {
+                let _ = slot.record_expiry();
+                slot.release();
+            });
+            return Err(crate::PacketNotSent::from_source(elapsed.fault_code(), elapsed).into());
+        }
+    }
+    let req_deadline = deadline.map(crate::ExchangeDeadline::deadline);
+    let outcome = CURRENT_ADMISSION_SLOT.try_with(|slot| slot.enter_wait(req_deadline, true));
+    match outcome {
+        Ok(Ok(())) | Err(_) => Ok(()),
+        Ok(Err(AdmissionError::Full)) => Err(crate::PacketNotSent::with_reason_and_source(
+            FaultCode::AdmissionQueueFull,
+            "The TACACS+ request admission queue is full",
+            QueueFullError,
+        )
+        .into()),
+        Ok(Err(AdmissionError::Closed)) => Err(crate::PacketNotSent::new(
+            FaultCode::ServiceClosed,
+            "The TACACS+ admission pool is closed",
+        )
+        .into()),
+        Ok(Err(AdmissionError::Expired)) => {
+            let elapsed = deadline
+                .map_or_else(crate::DeadlineElapsed::caller, crate::ExchangeDeadline::elapsed);
+            Err(crate::PacketNotSent::from_source(elapsed.fault_code(), elapsed).into())
+        }
+    }
+}
+
+/// Promotes any deferred [`ActivePermit`] in the current task to `WireActive`
 /// once a physical wire or dedicated connection slot is acquired.
 pub fn notify_wire_slot_acquired() {
-    let _ = CURRENT_DEFERRED_SLOT.try_with(|slot| slot.mark_active());
+    let _ = CURRENT_ADMISSION_SLOT.try_with(|slot| slot.mark_wire_active());
 }
 
 /// Bounded pre-dispatch ticket that tracks whether a request is waiting (`queued`) or `active`.
 pub struct QueueTicket {
-    budget: Arc<QueueBudgetInner>,
-    deadline: RequestDeadline,
-    mode: TicketMode,
-    expired_recorded: bool,
+    slot: Arc<RequestAdmissionSlot>,
+    consumed: bool,
 }
 
 impl QueueTicket {
@@ -770,173 +973,89 @@ impl QueueTicket {
     /// Returns [`AdmissionError::Full`] if `queued >= queued_limit`, [`AdmissionError::Closed`]
     /// if closed, or [`AdmissionError::Expired`] if `deadline` elapsed.
     pub fn enter_wait(&mut self, deadline: RequestDeadline) -> Result<(), AdmissionError> {
-        self.deadline = RequestDeadline::at(self.deadline.expires_at().min(deadline.expires_at()));
-        if self.deadline.check().is_err() {
-            return Err(self.record_expiry());
-        }
-        let mut state = self
-            .budget
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.closed {
-            return Err(AdmissionError::Closed);
-        }
-        if self.mode == TicketMode::Active {
-            if state.queued >= state.queued_limit {
-                state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
-                return Err(AdmissionError::Full);
-            }
-            state.active -= 1;
-            state.queued += 1;
-            self.mode = TicketMode::Queued;
-        }
-        Ok(())
+        self.slot.enter_wait(Some(deadline), false)
     }
 
     /// Records a wait expiry once on this ticket and returns [`AdmissionError::Expired`].
     pub fn record_expiry(&mut self) -> AdmissionError {
-        if !self.expired_recorded {
-            self.expired_recorded = true;
-            self.budget.wait_expiries.fetch_add(1, Ordering::Relaxed);
-        }
-        AdmissionError::Expired
+        self.slot.record_expiry()
     }
 
-    /// Promotes the ticket into an [`ActivePermit`] immediately once rate pacing finishes.
+    /// Completes pre-dispatch rate pacing without prematurely releasing `queued` state.
+    ///
+    /// The returned [`ActivePermit`] preserves `Queued` or `OptimisticActive` state
+    /// until the upstream session slot is physically acquired (or rejected on contention).
     ///
     /// # Errors
     /// Returns [`AdmissionError::Closed`] or [`AdmissionError::Expired`].
-    pub fn activate(self, deadline: RequestDeadline) -> Result<ActivePermit, AdmissionError> {
-        self.finish_admission(deadline, true)
-    }
-
-    /// Completes pre-dispatch admission.
-    ///
-    /// When `immediate_wire_available` is `true`, transitions `queued -> active`
-    /// immediately with zero extra allocation. When `false`, retains `queued`
-    /// occupancy until [`notify_wire_slot_acquired`] or [`ActivePermit::mark_wire_active`]
-    /// fires when a physical wire slot is acquired.
-    ///
-    /// # Errors
-    /// Returns [`AdmissionError::Closed`], [`AdmissionError::Full`], or [`AdmissionError::Expired`].
-    pub fn finish_admission(
+    pub fn finish_rate_admission(
         mut self,
-        deadline: RequestDeadline,
-        immediate_wire_available: bool,
+        stage_deadline: RequestDeadline,
     ) -> Result<ActivePermit, AdmissionError> {
-        self.deadline = RequestDeadline::at(self.deadline.expires_at().min(deadline.expires_at()));
-        if self.deadline.check().is_err() {
-            return Err(self.record_expiry());
+        self.consumed = true;
+        let slot = Arc::clone(&self.slot);
+        let effective =
+            RequestDeadline::at(stage_deadline.expires_at().min(slot.deadline.expires_at()));
+        if effective.check().is_err() {
+            let err = slot.record_expiry();
+            slot.release();
+            return Err(err);
         }
-        if !immediate_wire_available {
-            self.enter_wait(self.deadline)?;
-            self.mode = TicketMode::Consumed;
-            return Ok(ActivePermit {
-                budget: Arc::clone(&self.budget),
-                deferred: Some(Arc::new(DeferredQueueSlot {
-                    budget: Arc::clone(&self.budget),
-                    deadline: self.deadline,
-                    phase: AtomicU8::new(0),
-                })),
-            });
-        }
-        let mut state = self
-            .budget
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.closed {
+        let closed = {
+            let mut state = slot
+                .budget
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.phase.load(Ordering::Acquire) != PHASE_QUEUED {
+                state.pending_rate.remove(&slot.seq);
+            }
+            state.closed
+        };
+        if closed {
+            slot.release();
             return Err(AdmissionError::Closed);
         }
-        match self.mode {
-            TicketMode::Active => {}
-            TicketMode::Queued => {
-                state.queued -= 1;
-                state.active += 1;
-            }
-            TicketMode::Consumed => unreachable!("finish_admission consumes self once"),
-        }
-        self.mode = TicketMode::Consumed;
-        Ok(ActivePermit {
-            budget: Arc::clone(&self.budget),
-            deferred: None,
-        })
+        Ok(ActivePermit { slot })
     }
 }
 
 impl Drop for QueueTicket {
     fn drop(&mut self) {
-        match self.mode {
-            TicketMode::Consumed => {}
-            TicketMode::Active => {
-                self.budget
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .active -= 1;
-            }
-            TicketMode::Queued => {
-                if !self.expired_recorded && self.deadline.check().is_err() {
-                    self.budget.wait_expiries.fetch_add(1, Ordering::Relaxed);
-                }
-                self.budget
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .queued -= 1;
-            }
+        if !self.consumed {
+            self.slot.release();
         }
     }
 }
 
-/// RAII guard for one admitted request; tracks deferred `queued -> active` wire slot transition and releases synchronously on drop.
+/// RAII guard for one admitted request; enforces `queued <= max_queued_requests` across
+/// upstream contention and releases synchronously on drop.
 pub struct ActivePermit {
-    budget: Arc<QueueBudgetInner>,
-    deferred: Option<Arc<DeferredQueueSlot>>,
+    slot: Arc<RequestAdmissionSlot>,
 }
 
 impl ActivePermit {
-    /// Transitions a deferred permit from `queued` to `active` if not already active.
+    /// Transitions the permit to `WireActive` once an upstream session or mock connection is bound.
     pub fn mark_wire_active(&self) {
-        if let Some(slot) = &self.deferred {
-            slot.mark_active();
-        }
+        self.slot.mark_wire_active();
     }
 
-    /// Runs `future` so [`notify_wire_slot_acquired`] promotes any deferred `queued` slot
-    /// the instant a physical upstream session is acquired.
+    /// Scopes this permit's admission slot around `future` so upstream contention
+    /// barriers and [`notify_wire_slot_acquired`] enforce exact queue bounds.
     pub async fn scope_wire_activation<F: Future>(&self, future: F) -> F::Output {
-        match &self.deferred {
-            Some(slot) if slot.phase.load(Ordering::Relaxed) == 0 => {
-                CURRENT_DEFERRED_SLOT.scope(Arc::clone(slot), future).await
-            }
-            _ => future.await,
+        if self.slot.phase.load(Ordering::Acquire) == PHASE_WIRE_ACTIVE {
+            future.await
+        } else {
+            CURRENT_ADMISSION_SLOT
+                .scope(Arc::clone(&self.slot), future)
+                .await
         }
     }
 }
 
 impl Drop for ActivePermit {
     fn drop(&mut self) {
-        match &self.deferred {
-            Some(slot) if slot.phase.load(Ordering::Acquire) == 0 => {
-                if slot.deadline.check().is_err() {
-                    slot.budget.wait_expiries.fetch_add(1, Ordering::Relaxed);
-                }
-                slot.budget
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .queued -= 1;
-            }
-            _ => {
-                self.budget
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .active -= 1;
-            }
-        }
+        self.slot.release();
     }
 }
 

@@ -17,16 +17,12 @@ use crate::single_connect::SingleConnectionState;
 
 use super::{ReservedSessionId, SessionIdAllocator, SharedSession};
 
-/// Default quarantine retention for orphaned session IDs.
+/// Default delay before rotating a connection whose window is saturated by unanswered orphans.
 #[cfg(test)]
 const DEFAULT_ORPHAN_WEDGE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Duration an unanswered timed-out request retains a physical `wire_in_flight` slot
-/// before releasing concurrency while keeping its `u32` session ID quarantined.
-const ORPHAN_WIRE_SLOT_HOLD: Duration = Duration::from_secs(1);
-
-/// Maximum quarantined orphaned session IDs retained on one connection.
-const MAX_QUARANTINED_ORPHANS: usize = 128;
+/// Minimum age before an orphan-saturated connection gracefully rotates out of the pool.
+const ORPHAN_ROTATION_DELAY: Duration = Duration::from_secs(1);
 
 /// The reply side of one outstanding request.
 type ReplySender = oneshot::Sender<anyhow::Result<Packet>>;
@@ -87,7 +83,6 @@ enum RoutePhase {
     },
     Orphaned {
         orphaned_at: Instant,
-        holds_wire_slot: bool,
         expected: ExpectedResponseHeader,
     },
     AbortQueued {
@@ -253,6 +248,23 @@ struct ManagerState {
     pool_options: PoolOptions,
 }
 
+impl ManagerState {
+    fn live_load_and_window(&self) -> (usize, usize, usize) {
+        let max_new = self
+            .congestion
+            .max_new_session_window()
+            .min(self.pool_options.hard_in_flight_limit());
+        let physical_headroom = max_new.saturating_sub(self.orphaned_in_flight);
+        let live_in_flight = self.wire_in_flight.saturating_sub(self.orphaned_in_flight);
+        let load = live_in_flight
+            .saturating_add(self.queued_initial_live)
+            .saturating_add(self.unstarted_sessions);
+        let effective_live_window = self.congestion.effective_window().min(physical_headroom);
+        let soft_pack = PoolOptions::soft_pack_limit(physical_headroom);
+        (load, effective_live_window, soft_pack)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct SessionManager {
     state: Mutex<ManagerState>,
@@ -383,12 +395,12 @@ impl SessionManager {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn sync_counters(&self, wire: usize, orphaned: usize, window: usize) {
+    fn publish_wire_state(&self, state: &ManagerState) {
         if let Some(ref counters) = self.counters {
             counters.update_connection_wire_state(
-                u64::try_from(wire).unwrap_or(u64::MAX),
-                u64::try_from(orphaned).unwrap_or(u64::MAX),
-                u64::try_from(window).ok(),
+                u64::try_from(state.wire_in_flight).unwrap_or(u64::MAX),
+                u64::try_from(state.orphaned_in_flight).unwrap_or(u64::MAX),
+                u64::try_from(state.congestion.effective_window()).ok(),
             );
         }
     }
@@ -427,21 +439,9 @@ impl SessionManager {
         (state.routes.len(), state.wire_in_flight)
     }
 
-    /// Current committed new-session load and effective new-session window `(load, window)`.
-    pub(crate) fn load_and_window(&self) -> (usize, usize) {
-        let (load, window, _) = self.load_window_and_soft_pack();
-        (load, window)
-    }
-
     /// Current `(load, effective_window, soft_pack_limit)` for pooled bin-packing.
     pub(crate) fn load_window_and_soft_pack(&self) -> (usize, usize, usize) {
-        let state = self.lock_state();
-        let load = state
-            .wire_in_flight
-            .saturating_add(state.queued_initial_live)
-            .saturating_add(state.unstarted_sessions);
-        let soft_pack = PoolOptions::soft_pack_limit(state.congestion.max_new_session_window());
-        (load, state.congestion.effective_window(), soft_pack)
+        self.lock_state().live_load_and_window()
     }
 
     /// Last instant a valid reply arrived on this connection, if any.
@@ -518,10 +518,9 @@ impl SessionManager {
         state.orphaned_in_flight = 0;
         state.queued_initial_live = 0;
         state.unstarted_sessions = 0;
-        let window = state.congestion.effective_window();
         self.can_accept_new_sessions.store(false, Ordering::Release);
+        self.publish_wire_state(&state);
         drop(state);
-        self.sync_counters(0, 0, window);
         self.write_notify.notify_waiters();
         self.close_notify.notify_waiters();
         self.notify_capacity();
@@ -641,16 +640,15 @@ impl SessionManager {
 
     /// Cancels an unsent request (`returns true` -> `PacketNotSent`) or transitions an
     /// already-transmitted request to `Orphaned` (`returns false` -> `OutcomeUnknown`),
-    /// retaining its wire in-flight slot during [`ORPHAN_WIRE_SLOT_HOLD`] and quarantining its session ID.
+    /// strictly retaining its wire in-flight slot and session ID until the late reply arrives
+    /// or the socket closes.
     pub(crate) fn cancel_or_orphan_round_trip(&self, session_id: u32, ticket: u64) -> bool {
         let mut notify_cap = false;
-        let mut sync: Option<(usize, usize, usize)> = None;
         let mut wake_orphan_timer = false;
 
         let was_unsent = {
             let mut guard = self.lock_state();
             let state = &mut *guard;
-            let window = state.congestion.effective_window();
             let Some(route) = state.routes.get_mut(&session_id) else {
                 return false;
             };
@@ -680,23 +678,17 @@ impl SessionManager {
                     let expected = *expected;
                     route.phase = RoutePhase::Orphaned {
                         orphaned_at: Instant::now(),
-                        holds_wire_slot: true,
                         expected,
                     };
                     state.orphaned_in_flight += 1;
-                    if state.orphaned_in_flight == 1 {
-                        wake_orphan_timer = true;
-                    }
-                    sync = Some((state.wire_in_flight, state.orphaned_in_flight, window));
+                    wake_orphan_timer = true;
+                    self.publish_wire_state(state);
                     false
                 }
                 _ => false,
             }
         };
 
-        if let Some((wire, orphaned, window)) = sync {
-            self.sync_counters(wire, orphaned, window);
-        }
         if notify_cap {
             self.notify_capacity();
         }
@@ -730,9 +722,6 @@ impl SessionManager {
         }
         state.wire_in_flight += 1;
         let in_flight_at_send = state.wire_in_flight;
-        let wire = state.wire_in_flight;
-        let orphaned = state.orphaned_in_flight;
-        let window = state.congestion.effective_window();
         route.phase = RoutePhase::InFlight {
             ticket,
             sent_at: Instant::now(),
@@ -741,8 +730,8 @@ impl SessionManager {
             expected,
             reply,
         };
+        self.publish_wire_state(state);
         drop(guard);
-        self.sync_counters(wire, orphaned, window);
         Ok(receiver)
     }
 
@@ -781,174 +770,162 @@ impl SessionManager {
     /// by `wire_in_flight`). Initial packets (`START`) are pulled only while
     /// `wire_in_flight < effective_window`.
     pub(crate) fn poll_next_outbound(&self) -> OutboundPoll<'_> {
-        let mut sync: Option<(usize, usize, usize)> = None;
-        let outcome = {
-            let mut guard = self.lock_state();
-            let state = &mut *guard;
-            if state.writer_closed {
-                return OutboundPoll::Close;
-            }
-            let hard_limit = state.pool_options.hard_in_flight_limit();
-            let effective_new_limit = state.congestion.effective_window().min(hard_limit);
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
+        if state.writer_closed {
+            return OutboundPoll::Close;
+        }
+        let hard_limit = state.pool_options.hard_in_flight_limit();
+        let max_new = state.congestion.max_new_session_window().min(hard_limit);
+        let live_in_flight = state
+            .wire_in_flight
+            .saturating_sub(state.orphaned_in_flight);
+        let (_, effective_live_limit, _) = state.live_load_and_window();
 
-            // 1. Express lane: ABORTs always send; CONTINUEs send when wire_in_flight < hard_limit.
-            let mut express_found = None;
-            let mut express_abort_sid = None;
-            let express_len = state.express_queue.len();
-            for _ in 0..express_len {
-                let Some((session_id, ticket)) = state.express_queue.pop_front() else {
-                    break;
-                };
-                let can_pull = match state.routes.get(&session_id).map(|r| &r.phase) {
-                    Some(RoutePhase::AbortQueued { ticket: t, .. }) if *t == ticket => true,
-                    Some(RoutePhase::Queued { ticket: t, .. }) if *t == ticket => {
-                        if state.wire_in_flight < hard_limit {
-                            true
-                        } else {
-                            state.express_queue.push_front((session_id, ticket));
-                            break;
-                        }
-                    }
-                    _ => false,
-                };
-                if !can_pull {
-                    continue;
-                }
-                let route = state.routes.get_mut(&session_id).expect("checked above");
-                let closed_session = route.session_closed;
-                match std::mem::replace(&mut route.phase, RoutePhase::Idle) {
-                    RoutePhase::AbortQueued {
-                        packet,
-                        abort_written,
-                        ..
-                    } => {
-                        route.phase = RoutePhase::AbortWriting;
-                        state.active_writes += 1;
-                        express_abort_sid = Some(session_id);
-                        express_found = Some(PulledOutbound {
-                            packet,
-                            abort_written: Some(abort_written),
-                        });
+        // 1. Express lane: ABORTs always send; CONTINUEs send when wire_in_flight < hard_limit.
+        let mut express_found = None;
+        let mut express_abort_sid = None;
+        let express_len = state.express_queue.len();
+        for _ in 0..express_len {
+            let Some((session_id, ticket)) = state.express_queue.pop_front() else {
+                break;
+            };
+            let can_pull = match state.routes.get(&session_id).map(|r| &r.phase) {
+                Some(RoutePhase::AbortQueued { ticket: t, .. }) if *t == ticket => true,
+                Some(RoutePhase::Queued { ticket: t, .. }) if *t == ticket => {
+                    if state.wire_in_flight < hard_limit {
+                        true
+                    } else {
+                        state.express_queue.push_front((session_id, ticket));
                         break;
                     }
-                    RoutePhase::Queued {
+                }
+                _ => false,
+            };
+            if !can_pull {
+                continue;
+            }
+            let route = state.routes.get_mut(&session_id).expect("checked above");
+            let closed_session = route.session_closed;
+            match std::mem::replace(&mut route.phase, RoutePhase::Idle) {
+                RoutePhase::AbortQueued {
+                    packet,
+                    abort_written,
+                    ..
+                } => {
+                    route.phase = RoutePhase::AbortWriting;
+                    state.active_writes += 1;
+                    express_abort_sid = Some(session_id);
+                    express_found = Some(PulledOutbound {
+                        packet,
+                        abort_written: Some(abort_written),
+                    });
+                    break;
+                }
+                RoutePhase::Queued {
+                    ticket,
+                    expected,
+                    packet,
+                    reply,
+                    ..
+                } => {
+                    if reply.is_closed() {
+                        if closed_session {
+                            state.routes.remove(&session_id);
+                        }
+                        continue;
+                    }
+                    let in_flight_at_send = state.wire_in_flight + 1;
+                    let delivered_at_send = state.delivered_total;
+                    route.phase = RoutePhase::InFlight {
+                        ticket,
+                        sent_at: Instant::now(),
+                        in_flight_at_send,
+                        delivered_at_send,
+                        expected,
+                        reply,
+                    };
+                    state.wire_in_flight = in_flight_at_send;
+                    state.active_writes += 1;
+                    self.publish_wire_state(state);
+                    express_found = Some(PulledOutbound {
+                        packet,
+                        abort_written: None,
+                    });
+                    break;
+                }
+                other => {
+                    route.phase = other;
+                }
+            }
+        }
+
+        if let Some(pulled) = express_found {
+            OutboundPoll::Ready(pulled, ActiveWriteGuard(self, express_abort_sid))
+        } else {
+            // 2. Initial lane: pull when both active cwnd and physical server cliff allow.
+            let mut initial_found = None;
+            if live_in_flight < effective_live_limit && state.wire_in_flight < max_new {
+                while let Some((session_id, ticket)) = state.initial_queue.pop_front() {
+                    let matches_ticket = matches!(
+                        state.routes.get(&session_id).map(|r| &r.phase),
+                        Some(RoutePhase::Queued { ticket: t, .. }) if *t == ticket
+                    );
+                    if !matches_ticket {
+                        continue;
+                    }
+                    state.queued_initial_live = state.queued_initial_live.saturating_sub(1);
+                    let in_flight_next = state.wire_in_flight + 1;
+                    let delivered_at_send = state.delivered_total;
+                    let route = state.routes.get_mut(&session_id).expect("checked above");
+                    let closed_session = route.session_closed;
+                    let RoutePhase::Queued {
                         ticket,
                         expected,
                         packet,
                         reply,
                         ..
-                    } => {
-                        if reply.is_closed() {
-                            if closed_session {
-                                state.routes.remove(&session_id);
-                            }
-                            continue;
+                    } = std::mem::replace(&mut route.phase, RoutePhase::Idle)
+                    else {
+                        unreachable!()
+                    };
+                    if reply.is_closed() {
+                        if closed_session {
+                            state.routes.remove(&session_id);
                         }
-                        let in_flight_at_send = state.wire_in_flight + 1;
-                        let delivered_at_send = state.delivered_total;
-                        route.phase = RoutePhase::InFlight {
-                            ticket,
-                            sent_at: Instant::now(),
-                            in_flight_at_send,
-                            delivered_at_send,
-                            expected,
-                            reply,
-                        };
-                        state.wire_in_flight = in_flight_at_send;
-                        state.active_writes += 1;
-                        sync = Some((
-                            state.wire_in_flight,
-                            state.orphaned_in_flight,
-                            effective_new_limit,
-                        ));
-                        express_found = Some(PulledOutbound {
-                            packet,
-                            abort_written: None,
-                        });
-                        break;
+                        continue;
                     }
-                    other => {
-                        route.phase = other;
-                    }
+                    route.phase = RoutePhase::InFlight {
+                        ticket,
+                        sent_at: Instant::now(),
+                        in_flight_at_send: in_flight_next,
+                        delivered_at_send,
+                        expected,
+                        reply,
+                    };
+                    state.wire_in_flight = in_flight_next;
+                    state.active_writes += 1;
+                    self.publish_wire_state(state);
+                    initial_found = Some(PulledOutbound {
+                        packet,
+                        abort_written: None,
+                    });
+                    break;
                 }
             }
 
-            if let Some(pulled) = express_found {
-                OutboundPoll::Ready(pulled, ActiveWriteGuard(self, express_abort_sid))
+            if let Some(pulled) = initial_found {
+                OutboundPoll::Ready(pulled, ActiveWriteGuard(self, None))
+            } else if !state.routes.values().any(SessionRoute::is_live_session)
+                && state.active_writes == 0
+                && (!self.can_accept_new_sessions.load(Ordering::Acquire)
+                    || *self.connection_state() == SingleConnectionState::NotSupported)
+            {
+                OutboundPoll::Close
             } else {
-                // 2. Initial lane: pull when wire_in_flight < effective_new_limit.
-                let mut initial_found = None;
-                if state.wire_in_flight < effective_new_limit {
-                    while let Some((session_id, ticket)) = state.initial_queue.pop_front() {
-                        let matches_ticket = matches!(
-                            state.routes.get(&session_id).map(|r| &r.phase),
-                            Some(RoutePhase::Queued { ticket: t, .. }) if *t == ticket
-                        );
-                        if !matches_ticket {
-                            continue;
-                        }
-                        state.queued_initial_live = state.queued_initial_live.saturating_sub(1);
-                        let in_flight_next = state.wire_in_flight + 1;
-                        let delivered_at_send = state.delivered_total;
-                        let route = state.routes.get_mut(&session_id).expect("checked above");
-                        let closed_session = route.session_closed;
-                        let RoutePhase::Queued {
-                            ticket,
-                            expected,
-                            packet,
-                            reply,
-                            ..
-                        } = std::mem::replace(&mut route.phase, RoutePhase::Idle)
-                        else {
-                            unreachable!()
-                        };
-                        if reply.is_closed() {
-                            if closed_session {
-                                state.routes.remove(&session_id);
-                            }
-                            continue;
-                        }
-                        route.phase = RoutePhase::InFlight {
-                            ticket,
-                            sent_at: Instant::now(),
-                            in_flight_at_send: in_flight_next,
-                            delivered_at_send,
-                            expected,
-                            reply,
-                        };
-                        state.wire_in_flight = in_flight_next;
-                        state.active_writes += 1;
-                        sync = Some((
-                            state.wire_in_flight,
-                            state.orphaned_in_flight,
-                            effective_new_limit,
-                        ));
-                        initial_found = Some(PulledOutbound {
-                            packet,
-                            abort_written: None,
-                        });
-                        break;
-                    }
-                }
-
-                if let Some(pulled) = initial_found {
-                    OutboundPoll::Ready(pulled, ActiveWriteGuard(self, None))
-                } else if !state.routes.values().any(SessionRoute::is_live_session)
-                    && state.active_writes == 0
-                    && (!self.can_accept_new_sessions.load(Ordering::Acquire)
-                        || *self.connection_state() == SingleConnectionState::NotSupported)
-                {
-                    OutboundPoll::Close
-                } else {
-                    OutboundPoll::Pending
-                }
+                OutboundPoll::Pending
             }
-        };
-
-        if let Some((wire, orphaned, window)) = sync {
-            self.sync_counters(wire, orphaned, window);
         }
-        outcome
     }
 
     pub(crate) fn write_notified(&self) -> tokio::sync::futures::Notified<'_> {
@@ -1077,14 +1054,7 @@ impl SessionManager {
                     *conn_state = SingleConnectionState::Negotiating;
                 }
                 SingleConnectionState::Supported => {
-                    let committed = state
-                        .wire_in_flight
-                        .saturating_add(state.queued_initial_live)
-                        .saturating_add(state.unstarted_sessions);
-                    let limit = state
-                        .congestion
-                        .effective_window()
-                        .min(state.pool_options.hard_in_flight_limit());
+                    let (committed, limit, _) = state.live_load_and_window();
                     if committed >= limit {
                         return Ok(None);
                     }
@@ -1116,13 +1086,11 @@ impl SessionManager {
 
     pub(crate) fn remove_session(&self, session_id: u32) {
         let mut notify_cap = false;
-        let mut sync: Option<(usize, usize, usize)> = None;
         let mut wake_wedge = false;
 
         let became_empty = {
             let mut guard = self.lock_state();
             let state = &mut *guard;
-            let window = state.congestion.effective_window();
             let Some(route) = state.routes.get_mut(&session_id) else {
                 return;
             };
@@ -1151,18 +1119,15 @@ impl SessionManager {
                     false
                 }
                 RoutePhase::InFlight { expected, .. } => {
-                    // Retain the route and ReservedSessionId while the packet is on the wire!
+                    // Strictly retain both wire_in_flight credit and ReservedSessionId until reply or close.
                     let expected = *expected;
                     route.phase = RoutePhase::Orphaned {
                         orphaned_at: Instant::now(),
-                        holds_wire_slot: true,
                         expected,
                     };
                     state.orphaned_in_flight += 1;
-                    if state.orphaned_in_flight == 1 {
-                        wake_wedge = true;
-                    }
-                    sync = Some((state.wire_in_flight, state.orphaned_in_flight, window));
+                    wake_wedge = true;
+                    self.publish_wire_state(state);
                     !state.routes.values().any(SessionRoute::is_live_session)
                         && state.active_writes == 0
                 }
@@ -1173,9 +1138,6 @@ impl SessionManager {
             }
         };
 
-        if let Some((wire, orphaned, window)) = sync {
-            self.sync_counters(wire, orphaned, window);
-        }
         if notify_cap {
             self.notify_capacity();
         }
@@ -1212,85 +1174,45 @@ impl SessionManager {
         }
     }
 
-    /// Releases `wire_in_flight` slots held by aged orphans and prunes expired quarantine entries.
-    fn expire_aged_orphans(&self) -> Option<Instant> {
-        let now = Instant::now();
-        let mut released = false;
-        let mut sync: Option<(usize, usize, usize)> = None;
-        let mut next_deadline: Option<Instant> = None;
-
-        {
-            let mut guard = self.lock_state();
-            let state = &mut *guard;
-            let retention = self.orphan_wedge_timeout;
-            let mut quarantined = Vec::new();
-
-            state.routes.retain(|&sid, route| match &mut route.phase {
-                RoutePhase::Orphaned {
-                    orphaned_at,
-                    holds_wire_slot,
-                    ..
-                } => {
-                    let age = now.saturating_duration_since(*orphaned_at);
-                    if *holds_wire_slot {
-                        if age >= ORPHAN_WIRE_SLOT_HOLD {
-                            *holds_wire_slot = false;
-                            state.wire_in_flight = state.wire_in_flight.saturating_sub(1);
-                            state.orphaned_in_flight = state.orphaned_in_flight.saturating_sub(1);
-                            released = true;
-                        } else if let Some(due) = orphaned_at.checked_add(ORPHAN_WIRE_SLOT_HOLD) {
-                            next_deadline = Some(next_deadline.map_or(due, |prev| prev.min(due)));
-                        }
-                    }
-                    if age >= retention {
-                        false
-                    } else {
-                        if !*holds_wire_slot {
-                            quarantined.push((sid, *orphaned_at));
-                        }
-                        true
-                    }
-                }
-                _ => true,
-            });
-
-            if quarantined.len() > MAX_QUARANTINED_ORPHANS {
-                quarantined.sort_by_key(|&(_, at)| at);
-                let excess = quarantined.len() - MAX_QUARANTINED_ORPHANS;
-                for (sid, _) in quarantined.into_iter().take(excess) {
-                    state.routes.remove(&sid);
-                }
-            }
-
-            if released {
-                sync = Some((
-                    state.wire_in_flight,
-                    state.orphaned_in_flight,
-                    state.congestion.effective_window(),
-                ));
-            }
+    /// Computes when this connection should gracefully rotate out of the pool because
+    /// unanswered orphans consume at least half of its new-session window.
+    fn orphan_rotation_deadline(&self) -> Option<Instant> {
+        if !self.can_accept_new_sessions.load(Ordering::Acquire) {
+            return None;
         }
-
-        if let Some((wire, orphaned, window)) = sync {
-            self.sync_counters(wire, orphaned, window);
-            self.write_notify.notify_one();
-            self.notify_capacity();
+        let state = self.lock_state();
+        let _ = self.orphan_wedge_timeout;
+        let max_new = state.congestion.max_new_session_window();
+        if state.orphaned_in_flight.saturating_mul(4) < max_new.saturating_mul(3).max(4) {
+            return None;
         }
-        next_deadline
+        let earliest = state
+            .routes
+            .values()
+            .filter_map(|route| match route.phase {
+                RoutePhase::Orphaned { orphaned_at, .. } => Some(orphaned_at),
+                _ => None,
+            })
+            .min()?;
+        earliest.checked_add(ORPHAN_ROTATION_DELAY)
     }
 
-    /// Waits until the next active orphan's `ORPHAN_WIRE_SLOT_HOLD` expires and releases its wire slot.
-    pub(crate) async fn wait_for_orphan_slot_expiry(&self) {
+    /// Waits until unanswered orphans saturate half the connection window past [`ORPHAN_ROTATION_DELAY`].
+    pub(crate) async fn wait_for_orphan_rotation(&self) {
         loop {
             let notified = self.close_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            match self.expire_aged_orphans() {
+            match self.orphan_rotation_deadline() {
                 Some(deadline) => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
                     tokio::select! {
                         () = tokio::time::sleep_until(deadline) => {
-                            self.expire_aged_orphans();
-                            return;
+                            if self.orphan_rotation_deadline().is_some_and(|d| Instant::now() >= d) {
+                                return;
+                            }
                         }
                         () = &mut notified => {}
                     }
@@ -1336,7 +1258,7 @@ impl SessionManager {
     }
 
     fn close_all_sessions(&self, protocol: Option<(Option<u32>, &anyhow::Error)>) {
-        let (routes, window) = {
+        let routes = {
             let mut state = self.lock_state();
             state.writer_closed = true;
             state.express_queue.clear();
@@ -1345,9 +1267,9 @@ impl SessionManager {
             state.orphaned_in_flight = 0;
             state.queued_initial_live = 0;
             state.unstarted_sessions = 0;
-            (std::mem::take(&mut state.routes), state.congestion.effective_window())
+            self.publish_wire_state(&state);
+            std::mem::take(&mut state.routes)
         };
-        self.sync_counters(0, 0, window);
         let session_count = routes.len();
         for (id, route) in routes {
             match route.phase {
@@ -1391,7 +1313,7 @@ impl SessionManager {
         let session_id = packet.header().session_id;
         let now = Instant::now();
         let mut should_signal_close = false;
-        let (reply_tx, wire, orphaned, window) = {
+        let reply_tx = {
             let mut guard = self.lock_state();
             let state = &mut *guard;
             let route = state
@@ -1433,44 +1355,34 @@ impl SessionManager {
                         in_flight_at_send,
                         completed_in_rtt,
                     );
+                    self.publish_wire_state(state);
                     if closed_session {
-                        should_signal_close = state.routes.is_empty() && state.active_writes == 0;
+                        should_signal_close =
+                            !state.routes.values().any(SessionRoute::is_live_session)
+                                && state.active_writes == 0;
                     }
-                    (
-                        Some(reply),
-                        state.wire_in_flight,
-                        state.orphaned_in_flight,
-                        state.congestion.effective_window(),
-                    )
+                    Some(reply)
                 }
                 RoutePhase::Orphaned {
                     orphaned_at,
-                    holds_wire_slot,
                     expected,
                 } => {
                     if let Err(source) = expected.validate(&packet) {
                         route.phase = RoutePhase::Orphaned {
                             orphaned_at,
-                            holds_wire_slot,
                             expected,
                         };
                         return Err(PacketDispatchError::ProtocolViolation { session_id, source });
                     }
                     state.routes.remove(&session_id);
-                    if holds_wire_slot {
-                        state.wire_in_flight = state.wire_in_flight.saturating_sub(1);
-                        state.orphaned_in_flight = state.orphaned_in_flight.saturating_sub(1);
-                    }
+                    state.wire_in_flight = state.wire_in_flight.saturating_sub(1);
+                    state.orphaned_in_flight = state.orphaned_in_flight.saturating_sub(1);
                     state.delivered_total = state.delivered_total.wrapping_add(1);
                     state.last_reply_at = Some(now);
+                    self.publish_wire_state(state);
                     should_signal_close = !state.routes.values().any(SessionRoute::is_live_session)
                         && state.active_writes == 0;
-                    (
-                        None,
-                        state.wire_in_flight,
-                        state.orphaned_in_flight,
-                        state.congestion.effective_window(),
-                    )
+                    None
                 }
                 other => {
                     route.phase = other;
@@ -1479,7 +1391,6 @@ impl SessionManager {
             }
         };
 
-        self.sync_counters(wire, orphaned, window);
         self.write_notify.notify_one();
         self.notify_capacity();
         if should_signal_close {

@@ -132,6 +132,7 @@ impl TacacsClient {
         if let Some(permit) = self.turn_scheduler.try_acquire_dedicated_fast() {
             return Ok(permit);
         }
+        crate::admission::enter_wire_wait_queue(deadline)?;
         let _ticket = self.turn_scheduler.enqueue(operation)?;
         loop {
             let notified = self.turn_scheduler.notify_handle().notified();
@@ -207,8 +208,13 @@ impl TacacsClient {
 
             match result {
                 Ok(transport) => {
+                    let Some(origin) = shared_connection.begin_sibling_transport() else {
+                        let mut guard =
+                            scale_out_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.dialling = false;
+                        return Ok(());
+                    };
                     let counters = transport.counters();
-                    let origin = shared_connection.begin_transport();
                     let conn = Arc::new(MultiplexedConnection::new_scale_out(
                         Some(Arc::clone(endpoint.log_identity())),
                         endpoint.obfuscation_key.clone(),
@@ -381,6 +387,7 @@ impl TacacsClient {
                     if self.single_connection_state() == SingleConnectionState::Supported
                         && self.shared_connection.live_pooled_count() > 0
                     {
+                        crate::admission::enter_wire_wait_queue(deadline)?;
                         let mut ticket = self.turn_scheduler.enqueue(operation)?;
                         let waited = loop {
                             let notified = self.capacity_notify.notified();
@@ -455,6 +462,7 @@ impl TacacsClient {
                     if let Some(observation) = observation {
                         observation.transport(origin)?;
                     }
+                    crate::admission::enter_wire_wait_queue(deadline)?;
                     self.single_connection_state
                         .wait_for_negotiation(id, || self.lifecycle.ensure_open(), deadline)
                         .await?;
@@ -491,6 +499,7 @@ impl TacacsClient {
             };
 
             if !owner {
+                crate::admission::enter_wire_wait_queue(deadline)?;
                 attempt
                     .wait(
                         || self.lifecycle.ensure_open().is_ok(),

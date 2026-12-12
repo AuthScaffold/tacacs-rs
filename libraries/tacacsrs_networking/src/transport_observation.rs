@@ -100,6 +100,34 @@ pub struct TransportEpoch {
 }
 
 impl TransportEpoch {
+    /// Captures a sibling socket identity within the active pool generation.
+    ///
+    /// Unlike [`Self::advance`], this preserves `current.epoch` so surviving
+    /// pool members remain valid in [`TransportOrigin::with_current`], while
+    /// allocating an independent [`EpochProgress`] setup stamp for the new socket.
+    #[must_use]
+    pub(crate) fn sibling_origin(&self) -> TransportOrigin {
+        let current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        TransportOrigin {
+            epoch: Some(current.epoch),
+            progress: Some(Arc::default()),
+            current: Some(Arc::clone(&self.current)),
+        }
+    }
+
+    /// Invalidates the current pool generation without starting a new socket setup.
+    pub(crate) fn invalidate(&self) {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.epoch = current.epoch.wrapping_add(1);
+        current.progress = Arc::default();
+    }
+
     /// Captures the current transport identity without advancing it.
     #[must_use]
     pub fn current_origin(&self) -> TransportOrigin {

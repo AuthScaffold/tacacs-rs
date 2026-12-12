@@ -138,14 +138,6 @@ impl TurnScheduler {
         state.selected.is_some() || state.queues.iter().any(|q| !q.is_empty())
     }
 
-    pub(crate) fn has_free_dedicated_slot(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        !state.closed
-            && state.selected.is_none()
-            && state.queues.iter().all(VecDeque::is_empty)
-            && state.dedicated_in_use < state.max_dedicated
-    }
-
     /// Fast-path dedicated slot claim when no waiters are queued and capacity is free.
     pub(crate) fn try_acquire_dedicated_fast(self: &Arc<Self>) -> Option<DedicatedSlotPermit> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);

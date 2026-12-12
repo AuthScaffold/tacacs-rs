@@ -181,6 +181,7 @@ pub struct DiagnosticsSnapshot {
 pub(super) struct ConnectionScope {
     details: ConnectionDetails,
     reason: AtomicU8,
+    disconnected: std::sync::atomic::AtomicBool,
     wire_in_flight: std::sync::atomic::AtomicU64,
     orphaned_in_flight: std::sync::atomic::AtomicU64,
 }
@@ -235,6 +236,7 @@ impl ServerCounters {
             Some(Arc::new(ConnectionScope {
                 details,
                 reason: AtomicU8::new(0),
+                disconnected: std::sync::atomic::AtomicBool::new(false),
                 wire_in_flight: std::sync::atomic::AtomicU64::new(0),
                 orphaned_in_flight: std::sync::atomic::AtomicU64::new(0),
             })),
@@ -264,6 +266,9 @@ impl ServerCounters {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if scope.disconnected.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let diagnostics = &mut snapshot.diagnostics;
         let lingering_wire = scope.wire_in_flight.swap(0, Ordering::AcqRel);
         let lingering_orphan = scope.orphaned_in_flight.swap(0, Ordering::AcqRel);
@@ -316,6 +321,9 @@ impl ServerCounters {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let diagnostics = &mut snapshot.diagnostics;
         if let Some(scope) = &self.1 {
+            if scope.disconnected.load(Ordering::Acquire) {
+                return;
+            }
             let prev_wire = scope.wire_in_flight.swap(wire_in_flight, Ordering::AcqRel);
             let prev_orphan = scope
                 .orphaned_in_flight
@@ -893,5 +901,31 @@ mod tests {
         assert_eq!(snapshot.read_errors, 1);
         assert_eq!(snapshot.write_errors, 0);
         assert_eq!(snapshot.peer_disconnects, 1);
+    }
+
+    #[test]
+    fn post_disconnect_wire_updates_cannot_resurrect_expected_or_orphaned_gauges() {
+        let owner = ServerCounters::default();
+        let conn = owner.for_connection(None, None);
+        let late_clone = conn.clone();
+        let record = ConnectionRecord::new(conn);
+
+        late_clone.update_connection_wire_state(8, 3, Some(28));
+        assert_eq!(owner.snapshot().diagnostics.expected_replies, 8);
+        assert_eq!(owner.snapshot().diagnostics.orphaned_in_flight, 3);
+
+        record.close(false);
+        let closed_snap = owner.snapshot().diagnostics;
+        assert_eq!(closed_snap.connected, 0);
+        assert_eq!(closed_snap.expected_replies, 0);
+        assert_eq!(closed_snap.orphaned_in_flight, 0);
+
+        // Late/stale wire-state publication on a cloned handle after disconnect must be fenced out.
+        late_clone.update_connection_wire_state(12, 5, Some(28));
+        let after_late = owner.snapshot().diagnostics;
+        assert_eq!(after_late.connected, 0);
+        assert_eq!(after_late.expected_replies, 0);
+        assert_eq!(after_late.orphaned_in_flight, 0);
+        assert!(after_late.connections.is_empty());
     }
 }

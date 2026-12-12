@@ -71,9 +71,6 @@ impl tacacsrs_networking::routed::EndpointConnector for NetworkUpstreamConnector
     fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
         connection.shared_transport_epoch()
     }
-    fn has_immediate_capacity(&self, connection: &Self::Connection) -> bool {
-        connection.has_immediate_capacity()
-    }
     fn close(&self, connection: &Self::Connection) {
         connection.close();
     }
@@ -163,9 +160,6 @@ impl tacacsrs_networking::routed::EndpointConnector for ErasedNetworkConnector {
     fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
         connection.shared_transport_epoch()
     }
-    fn has_immediate_capacity(&self, connection: &Self::Connection) -> bool {
-        connection.has_immediate_capacity()
-    }
     fn transport_failure_origin(
         &self,
         connection: &Self::Connection,
@@ -205,8 +199,9 @@ impl UpstreamConnection for TacacsUpstreamConnection {
         self.connection.shared_transport_epoch()
     }
 
-    fn has_immediate_capacity(&self) -> bool {
-        self.connection.has_immediate_capacity()
+    #[cfg(test)]
+    fn tracks_wire_slots(&self) -> bool {
+        true
     }
 
     fn transport_failure_origin(&self) -> Option<tacacsrs_networking::TransportOrigin> {

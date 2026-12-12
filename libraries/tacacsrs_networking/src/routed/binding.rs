@@ -39,7 +39,11 @@ pub fn is_anyhow_timeout(error: &anyhow::Error) -> bool {
 /// Classifies an [`anyhow::Error`] from a conversation or transport operation.
 #[must_use]
 pub fn classify_anyhow_exchange_error(error: &anyhow::Error) -> ExchangeFailure {
-    if error.is::<crate::InvalidConversationRequest>() || error.is::<SetupCancelled>() {
+    if error.chain().any(|cause| {
+        cause.is::<crate::InvalidConversationRequest>()
+            || cause.is::<SetupCancelled>()
+            || cause.is::<crate::admission::QueueFullError>()
+    }) {
         ExchangeFailure::LocalRejection
     } else if is_anyhow_timeout(error) {
         ExchangeFailure::TimedOut

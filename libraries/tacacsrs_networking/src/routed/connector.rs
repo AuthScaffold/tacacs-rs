@@ -60,11 +60,6 @@ pub trait EndpointConnector: Send + Sync + 'static {
     /// Return `None` when sessions do not share one transport.
     fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64>;
 
-    /// Synchronously reports whether an already-cached connection has immediate wire/pool capacity.
-    fn has_immediate_capacity(&self, _connection: &Self::Connection) -> bool {
-        true
-    }
-
     /// Permanently rejects new work on this connection owner.
     fn close(&self, connection: &Self::Connection);
 
@@ -166,10 +161,6 @@ impl EndpointConnector for NativeConnector {
 
     fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
         connection.shared_transport_epoch()
-    }
-
-    fn has_immediate_capacity(&self, connection: &Self::Connection) -> bool {
-        connection.has_immediate_capacity()
     }
 
     fn close(&self, connection: &Self::Connection) {

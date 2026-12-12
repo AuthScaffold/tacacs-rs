@@ -101,16 +101,13 @@ impl TacacsClient {
     fn from_prepared(endpoint: PreparedEndpoint) -> Self {
         let single_connection_enabled = endpoint.single_connection();
         let max_conns = usize::from(endpoint.pool_options().max_connections().get());
-        let max_dedicated = max_conns
-            .saturating_mul(endpoint.pool_options().hard_in_flight_limit())
-            .max(1);
         endpoint
             .counters()
             .set_effective_max_connections(endpoint.pool_options().max_connections().get());
         let capacity_notify = Arc::new(tokio::sync::Notify::new());
         let weights = endpoint.operation_weights().cloned().unwrap_or_default();
         let turn_scheduler =
-            TurnScheduler::new(max_dedicated, Arc::clone(&weights), Arc::clone(&capacity_notify));
+            TurnScheduler::new(max_conns, Arc::clone(&weights), Arc::clone(&capacity_notify));
         Self {
             endpoint,
             lifecycle: Arc::default(),
@@ -145,29 +142,6 @@ impl TacacsClient {
             TurnScheduler::new(max_conns, Arc::clone(&weights), Arc::clone(&self.capacity_notify));
         self.weights = weights;
         self
-    }
-
-    /// Synchronously reports whether an arriving request can claim wire/connection capacity immediately.
-    #[must_use]
-    pub fn has_immediate_capacity(&self) -> bool {
-        if self.lifecycle.ensure_open().is_err() || self.turn_scheduler.has_waiters() {
-            return false;
-        }
-        if !self.endpoint.single_connection() {
-            return self.turn_scheduler.has_free_dedicated_slot();
-        }
-        match self.single_connection_state() {
-            SingleConnectionState::NotSupported => self.turn_scheduler.has_free_dedicated_slot(),
-            SingleConnectionState::Supported => {
-                self.shared_connection.has_immediate_pooled_capacity()
-            }
-            SingleConnectionState::Negotiating => false,
-            SingleConnectionState::Initial => self
-                .pending_connect
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_none(),
-        }
     }
 
     /// Creates a client and optionally performs the configured preflight.

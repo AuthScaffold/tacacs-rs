@@ -341,6 +341,17 @@ impl MultiplexedConnection {
         }
     }
 
+    async fn rotate_orphan_saturated_from_cache(self: &Arc<Self>) {
+        self.session_manager.disable_new_sessions();
+        if let Some((cache, state)) = &self.cache_eviction {
+            if let (Some(cache), Some(state)) = (cache.upgrade(), state.upgrade()) {
+                cache
+                    .retire_draining_if_same(self, || state.update(SingleConnectionState::Initial))
+                    .await;
+            }
+        }
+    }
+
     async fn evict_from_cache(self: &Arc<Self>) {
         if let Some((cache, state)) = &self.cache_eviction {
             if let (Some(cache), Some(state)) = (cache.upgrade(), state.upgrade()) {
@@ -524,7 +535,12 @@ impl ConnectionRuntime {
                     return Ok(MultiplexedCloseReason::Retired);
                 }
 
-                () = self.session_manager.wait_for_orphan_slot_expiry() => {
+                () = self.session_manager.wait_for_orphan_rotation() => {
+                    if let Some(conn) = owner.and_then(Weak::upgrade) {
+                        conn.rotate_orphan_saturated_from_cache().await;
+                    } else {
+                        self.session_manager.disable_new_sessions();
+                    }
                     continue;
                 }
 
@@ -654,10 +670,6 @@ impl MultiplexedConnection {
 
     pub(crate) fn retire_if_idle(&self) -> bool {
         self.session_manager.retire_if_idle()
-    }
-
-    pub(crate) fn load_and_window(&self) -> (usize, usize) {
-        self.session_manager.load_and_window()
     }
 
     pub(crate) fn load_window_and_soft_pack(&self) -> (usize, usize, usize) {

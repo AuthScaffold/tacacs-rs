@@ -390,6 +390,12 @@ where
         {
             Ok(conversation) => conversation,
             Err(error) => {
+                if error
+                    .chain()
+                    .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
+                {
+                    return Attempt::Aborted(error);
+                }
                 return Attempt::Failed {
                     error: error.context("Failed to open a TACACS+ server session"),
                     disposition: AttemptDisposition::NotSent,
@@ -675,8 +681,16 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
             };
             let FirstReply { packet, kind } = match outcome {
                 Ok(value) => value,
-                Err(_error) => {
-                    return (PreparedReply::LocalError(GENERIC_UPSTREAM_ERROR), None);
+                Err(error) => {
+                    let msg = if error
+                        .chain()
+                        .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
+                    {
+                        GENERIC_ADMISSION_ERROR
+                    } else {
+                        GENERIC_UPSTREAM_ERROR
+                    };
+                    return (PreparedReply::LocalError(msg), None);
                 }
             };
 
