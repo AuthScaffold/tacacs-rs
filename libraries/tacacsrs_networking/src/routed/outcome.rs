@@ -49,7 +49,7 @@ pub(super) struct OutcomeReporter<Connector: EndpointConnector> {
     operation: OperationKind,
     generation: u64,
     pub(super) attempt: Arc<Connector::Attempt>,
-    request: Arc<Mutex<AttemptState>>,
+    pub(super) request: Arc<Mutex<AttemptState>>,
     state: Mutex<Option<ReportState>>,
 }
 
@@ -635,10 +635,20 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                     }
                 }
                 FailureKind::Transport => {
+                    if origin.is_some_and(crate::TransportOrigin::is_isolated_member_failure)
+                        && state.connection.as_ref().is_some_and(|cached| {
+                            cached.generation == failed_generation
+                                && connector
+                                    .transport_failure_origin(&cached.connection)
+                                    .is_none()
+                        })
+                    {
+                        return None;
+                    }
                     let transport_epoch = origin
                         .and_then(crate::TransportOrigin::shared_epoch)
                         .or_else(|| state.health.transport_epoch());
-                    state
+                    let reconnect_cooldown = state
                         .health
                         .transport_failure(failed_generation, policy.recovery_interval);
                     let (detached, newly_opened) = self.detach_failed_generation(
@@ -651,7 +661,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                     let retired_generation = detached.is_some().then_some(RetiredGeneration {
                         generation: failed_generation,
                         reason: super::ConnectionRetirementReason::TransportFailure,
-                        cooldown: policy.recovery_interval,
+                        cooldown: reconnect_cooldown,
                         transport_epoch,
                         aggregate_evidence: None,
                     });

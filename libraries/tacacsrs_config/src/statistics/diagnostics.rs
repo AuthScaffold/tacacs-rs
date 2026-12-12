@@ -3,7 +3,7 @@
 use serde::Serialize;
 use tacacsrs_networking::{ConnectionDetails, DiagnosticsSnapshot, OperationStatistics};
 
-use super::{counter64, timestamp};
+use super::{counter64, optional_counter64, timestamp};
 use super::routing::{ConnectionPolicyDiagnostics, RoutingStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -19,6 +19,12 @@ pub struct ConnectionStatistics {
     pub established_at: Option<std::time::SystemTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub single_connect: Option<bool>,
+    #[serde(serialize_with = "counter64")]
+    pub wire_in_flight: u64,
+    #[serde(serialize_with = "counter64")]
+    pub orphaned_in_flight: u64,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "optional_counter64")]
+    pub effective_window: Option<u64>,
     pub tls_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_version: Option<String>,
@@ -42,6 +48,9 @@ impl From<ConnectionDetails> for ConnectionStatistics {
             }),
             established_at: Some(value.established_at),
             single_connect: value.single_connect,
+            wire_in_flight: value.wire_in_flight,
+            orphaned_in_flight: value.orphaned_in_flight,
+            effective_window: value.effective_window,
             tls_enabled: value.tls.is_some(),
             tls_version: value.tls.as_ref().map(|tls| tls.version.clone()),
             tls_cipher: value.tls.as_ref().and_then(|tls| tls.cipher.clone()),
@@ -91,6 +100,10 @@ pub struct ServerDiagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routing_instance: Option<String>,
     pub configured_single_connect: bool,
+    pub configured_max_connections: u16,
+    pub effective_max_connections: u16,
+    pub configured_max_in_flight_per_connection: u16,
+    pub configured_congestion_control: &'static str,
     pub connection_timeout_seconds: u16,
     /// Lowercase hex SHA-256 digest of the prepared DER client certificate.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,6 +118,8 @@ pub struct ServerDiagnostics {
     pub connected: u64,
     #[serde(serialize_with = "counter64")]
     pub expected_replies: u64,
+    #[serde(serialize_with = "counter64")]
+    pub orphaned_in_flight: u64,
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "timestamp")]
     pub last_attempt: Option<std::time::SystemTime>,
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "timestamp")]
@@ -197,6 +212,12 @@ impl ServerDiagnostics {
             source_address: server.source_ip.clone(),
             routing_instance: server.vrf_instance.clone(),
             configured_single_connect: server.single_connection,
+            configured_max_connections: server.max_connections,
+            effective_max_connections: value
+                .effective_max_connections
+                .unwrap_or(server.max_connections),
+            configured_max_in_flight_per_connection: server.max_in_flight_per_connection,
+            configured_congestion_control: server.congestion_control.as_rfc7951_str(),
             connection_timeout_seconds: server.timeout,
             client_certificate_sha256: None,
             state: if value.connected > 0 {
@@ -213,6 +234,7 @@ impl ServerDiagnostics {
             connecting: value.connecting,
             connected: value.connected,
             expected_replies: value.expected_replies,
+            orphaned_in_flight: value.orphaned_in_flight,
             last_attempt: value.last_attempt,
             last_success: value.last_success,
             last_disconnect: value.last_disconnect,

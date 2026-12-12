@@ -38,6 +38,12 @@ pub trait TacacsPlusServerExt {
 
     /// Returns true when this server is configured for all requested service types.
     fn supports_server_type(&self, server_type: TacacsPlusServerType) -> bool;
+
+    /// Projects the server's connection-pool and congestion-control settings.
+    ///
+    /// # Errors
+    /// Returns an error if `max_connections` or `max_in_flight_per_connection` falls outside its valid range.
+    fn pool_options(&self) -> anyhow::Result<tacacsrs_networking::PoolOptions>;
 }
 
 impl TacacsPlusServerExt for TacacsPlusServer {
@@ -66,6 +72,22 @@ impl TacacsPlusServerExt for TacacsPlusServer {
     fn supports_server_type(&self, server_type: TacacsPlusServerType) -> bool {
         self.server_type.contains(server_type)
     }
+
+    fn pool_options(&self) -> anyhow::Result<tacacsrs_networking::PoolOptions> {
+        let mode = match self.congestion_control {
+            crate::tacacsrs::CongestionControlMode::Adaptive => {
+                tacacsrs_networking::CongestionControl::Adaptive
+            }
+            crate::tacacsrs::CongestionControlMode::Fixed => {
+                tacacsrs_networking::CongestionControl::Fixed
+            }
+        };
+        tacacsrs_networking::PoolOptions::new(
+            self.max_connections,
+            self.max_in_flight_per_connection,
+            mode,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -90,6 +112,9 @@ mod tests {
             egress_interface: None,
             binding_policy: crate::tacacsrs::BindingPolicy::BestEffort,
             single_connection: false,
+            max_connections: 4,
+            max_in_flight_per_connection: 56,
+            congestion_control: crate::tacacsrs::CongestionControlMode::Adaptive,
             timeout: 5,
         }
     }

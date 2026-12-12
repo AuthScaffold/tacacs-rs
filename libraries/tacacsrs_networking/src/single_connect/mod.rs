@@ -38,7 +38,7 @@ mod promotion;
 mod state;
 mod tracker;
 
-pub(crate) use cache::SharedConnectionCache;
+pub(crate) use cache::{PooledAcquire, SharedConnectionCache};
 pub(crate) use promotion::FirstReplyPublication;
 pub(crate) use state::{NegotiationState, SingleConnectionState};
 pub(crate) use tracker::SingleConnectFlag;

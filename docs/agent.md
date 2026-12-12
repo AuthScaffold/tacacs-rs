@@ -338,23 +338,23 @@ An omitted field uses its generated YANG default. This example enables same-requ
         "connect-preflight": "disabled",
         "authentication": {
             "max-body-length": 4096,
-            "max-in-flight-requests": 64,
-            "max-queued-requests": 64,
+            "weight": 4,
+            "max-queued-requests": 256,
             "max-packets-per-second": 128,
             "request-timeout-seconds": 30,
             "prompt-idle-timeout-seconds": 120
         },
         "authorization": {
             "max-body-length": 16384,
-            "max-in-flight-requests": 64,
-            "max-queued-requests": 64,
+            "weight": 2,
+            "max-queued-requests": 256,
             "max-packets-per-second": 256,
             "request-timeout-seconds": 30
         },
         "accounting": {
             "max-body-length": 16384,
-            "max-in-flight-requests": 64,
-            "max-queued-requests": 64,
+            "weight": 1,
+            "max-queued-requests": 256,
             "max-packets-per-second": 512,
             "request-timeout-seconds": 30
         }
@@ -362,9 +362,9 @@ An omitted field uses its generated YANG default. This example enables same-requ
 }
 ```
 
-The default document is `{"tacacsrs:runtime-policy":{}}`. The module-qualified container is required. Unknown fields, trailing JSON, zero recovery or request intervals, zero packet rates, zero body or session limits, and operation body limits that exceed `max-packet-body-length` are rejected. `upstream-connection-idle-timeout-seconds` accepts zero for immediate unused-connection eviction. Recovery seconds, idle retention seconds, packet rates, body lengths, and in-flight request limits are unsigned 32-bit values; `max-proxy-sessions-per-connection` is an unsigned 16-bit value. An omitted operation or field uses the corresponding YANG default, including authentication's smaller body and packet-rate limits. `max-packet-body-length` (default: 65536) bounds raw frame allocations on downstream proxy connections and upstream server replies, and updates apply at runtime.
+The default document is `{"tacacsrs:runtime-policy":{}}`. The module-qualified container is required. Unknown fields, trailing JSON, zero recovery or request intervals, zero packet rates, zero body or session limits, scheduler weights outside `1..=1024`, and operation body limits that exceed `max-packet-body-length` are rejected. `upstream-connection-idle-timeout-seconds` accepts zero for immediate unused-connection eviction. Recovery seconds, idle retention seconds, packet rates, body lengths, and `max-queued-requests` are unsigned 32-bit values; `weight` and `max-proxy-sessions-per-connection` are unsigned 16-bit values. An omitted operation or field uses the corresponding YANG default, including authentication's smaller body and packet-rate limits. `max-packet-body-length` (default: 65536) bounds raw frame allocations on downstream proxy connections and upstream server replies, and updates apply at runtime.
 
-The resource is defined by the [project YANG augmentation](../libraries/tacacsrs_config/yang/modules/tacacsrs@2026-12-10.yang) under `ietf-system:system`. It is a sibling of the upstream `tacacs-plus` resource, not a field inside the server list. The policy file remains an independently watched resource. Policy and server changes use the shared runtime-generation publication boundary.
+The resource is defined by the [project YANG augmentation](../libraries/tacacsrs_config/yang/modules/tacacsrs@2026-12-11.yang) under `ietf-system:system`. It is a sibling of the upstream `tacacs-plus` resource. The policy file remains an independently watched resource, and policy and server changes use the shared runtime-generation publication boundary.
 
 `shutdown-timeout-seconds` bounds graceful teardown and defaults to 30 seconds. Its minimum is one second. The daemon captures the applied value when cleanup begins. Service drain and both peer tasks share that absolute deadline. Sequential cleanup steps do not receive new budgets, and policy changes cannot extend cleanup already in progress.
 
@@ -374,13 +374,11 @@ The resource is defined by the [project YANG augmentation](../libraries/tacacsrs
 
 The daemon validates client-certificate dates during preparation and before each new connection. It validates peer certificates in the native TLS handshake. These TLS checks do not reauthenticate established connections. Provider validity can withdraw the catalog and shorten request deadlines. In KubeSONiC, the mounted credential provider derives that validity from the client certificate chain. Source staleness and administrative revocation remain independent limits. CRL freshness affects only new connections. See [certificate revocation](#certificate-revocation).
 
-IPC and proxy clients share each operation's in-flight request capacity, bounded first-in, first-out (FIFO) admission queue, and token-bucket packet rate limiters. `max-in-flight-requests` caps active admissions for that operation. The independent `max-queued-requests` caps additional pending admission reservations, including reservations made before a task starts. Both settings default to 64 per operation. Queue capacity accepts unsigned 32-bit values from 0 through 4294967295. Zero permits only immediate admission to an active slot; it does not bypass packet rate limits. If immediate admission is unavailable and the queue is full, the service returns an overload error without upstream I/O or failover for that request. Queue capacity does not change listener connection or per-connection session limits.
+IPC and proxy clients share each operation's bounded `max-queued-requests` admission budget (default 256), token-bucket packet rate limiters, and work-conserving `weight` (`4` for authentication, `2` for authorization, `1` for accounting) on each upstream server's scheduler. Physical upstream concurrency is bounded per server by `tacacsrs:max-connections` (default 4) and `tacacsrs:max-in-flight-per-connection` (default 56, reserving up to 8 express slots for pinned `CONTINUE` and `ABORT` packets above 48 general slots) with optional `adaptive` congestion control. Queue capacity accepts unsigned 32-bit values from 0 through 4294967295; zero permits only immediate dispatch when wire and burst capacity are available. When wire or burst capacity is saturated and the operation queue is full, the service returns an overload error without upstream I/O or failover.
 
-Live updates retain the shared pools across routing generations. Reducing either limit does not cancel active work or discard queued requests. Existing waiters keep FIFO order and leave the queue on admission, cancellation, or deadline expiry. New callers cannot bypass existing waiters, and new reservations are rejected while the pending count meets or exceeds the updated queue limit. Active admission resumes only when the active count is below the updated in-flight limit.
+Live updates retain the shared queue budgets, rate limiters, and atomic operation weights across routing generations. Reducing `max-queued-requests` preserves active work and existing queued requests while rejecting new queued waiters until occupancy drops below the updated ceiling.
 
-Previously, the pending queue capacity always equaled `max-in-flight-requests`. An omitted `max-queued-requests` now means 64, even when the configuration sets a different in-flight limit. To retain an existing custom queue capacity, explicitly set `max-queued-requests` to that operation's previous `max-in-flight-requests` value. For example, 8 in-flight requests and 32 queued requests permit up to 8 active admissions plus 32 waiters.
-
-After a request acquires an in-flight slot, its admission consumes one token from the operation's `max-packets-per-second` limiter (defaults: 128 for authentication, 256 for authorization, 512 for accounting), then one token from `max-upstream-packets-per-second` (default: 512). Each limiter allows a one-second burst and paces traffic within the admission wait budget. The raw proxy charges admission once for the first packet of a session and again for each admitted `CONTINUE`. A first-packet retry reuses that admission, so these settings do not cap every upstream transmission individually. The session holds the slot through the reply write and releases it while waiting for the next client packet. `local-services/max-connections` and `runtime-policy/max-proxy-sessions-per-connection` separately bound open connections and per-connection sessions.
+During admission, each new request consumes one token from the operation's `max-packets-per-second` limiter (defaults: 128 for authentication, 256 for authorization, 512 for accounting) and one token from `max-upstream-packets-per-second` (default: 512), then acquires a wire slot through the selected server's smooth weighted round-robin scheduler. Pinned authentication `CONTINUE` packets bypass `max-queued-requests` while still observing packet rate limits and using reserved express wire slots. Each proxy turn releases its active upstream slot as soon as the server round trip finishes, before awaiting downstream client socket delivery or prompt input. `local-services/max-connections` and `runtime-policy/max-proxy-sessions-per-connection` separately bound open listener connections and per-connection sessions.
 
 Each operation also has an active `request-timeout-seconds` budget, with a generated default of 30 seconds and a minimum of one second. The request captures its budget before admission. Admission, connection setup, retries, and active proxy round trips consume that budget. For multi-packet authentication sessions, downstream prompt wait uses `authentication/prompt-idle-timeout-seconds` (default: 120 seconds) per server challenge and pauses the active request budget until the next `CONTINUE` packet arrives. The active server timeout can shorten the admission wait. The selected server timeout can shorten an exchange attempt. Neither a retry nor a policy reload extends an existing session's captured budgets.
 
@@ -714,7 +712,7 @@ Repeated `invalid-replies` on one server usually mean that the server and the ag
 
 ## Connection reuse
 
-When an upstream server confirms single-connect support, the daemon maintains one connection to that server and multiplexes TACACS+ sessions over it. Authentication, authorization, and accounting share the connection. A valid request-level `ERROR` ends its session without closing this reusable connection. If the server denies single-connect during negotiation, or dedicated mode is configured, each session uses its own connection and closes it on completion.
+When an upstream server confirms single-connect support, the daemon maintains a bounded pool of up to `tacacsrs:max-connections` (default: 4) connections to that server, packing low-volume traffic onto the warm primary connection and scaling out additional connections when load exceeds 75% of the per-connection window (`tacacsrs:max-in-flight-per-connection`, default: 56). Authentication, authorization, and accounting share the pool. A valid request-level `ERROR` ends its session without closing these reusable connections. Extra spillover connections scale back in automatically after 15 seconds of inactivity. If the server denies single-connect during negotiation, or dedicated mode is configured, each session uses its own connection and closes it on completion.
 
 `upstream-connection-idle-timeout-seconds` controls the warm connection cache. Its default is 60 seconds. A connection becomes unused when no operation prefers its server and no session or binding still holds it. The daemon keeps an unused connection available for that period, then retires it without waiting for another request. Zero evicts an unused connection immediately. A preferred connection remains cached even when it carries no traffic.
 
@@ -756,7 +754,7 @@ Aggregate failure removes the connection from the reusable cache and opens the e
 
 Last resort selects a server; it does not inherently require a fresh connection. A usable warm connection is reused even when the affected operation is on hold. After aggregate failure retires a generation, a later request can make one immediate fresh-connection trial if no healthy alternative is available. The same request never revisits an endpoint it already attempted.
 
-Error-driven replacement is limited to one trial per endpoint per recovery interval. If the replacement also fails across all operations, it drains without allowing another immediate replacement. An actual connection failure starts shared reconnect backoff for the endpoint, including when the destination has shut down. Neither last resort nor another operation bypasses that backoff, and requests during the interval do not renew it. Concurrent callers share connection setup.
+Error-driven replacement is limited to one trial per endpoint per recovery interval. If the replacement also fails across all operations, it drains without allowing another immediate replacement. When a previously productive transport drops unexpectedly, the endpoint opens its operation circuits so healthy alternatives take precedence, while permitting one immediate replacement reconnect attempt if no healthy alternative is available. If a cold connection attempt fails, or a replacement flaps before completing stable traffic, exponential reconnect backoff (`250ms`, `500ms`, `1s`, doubling up to `failover-recovery-interval-seconds`) blocks further cold dials for the endpoint. Neither last resort nor another operation bypasses active cold backoff, and requests during the interval do not renew it. Concurrent callers share connection setup.
 
 Once backoff expires, a real request can try the endpoint again. Clean idle peer closure, planned unused-connection eviction, and ordinary cold startup do not themselves impose failure backoff.
 

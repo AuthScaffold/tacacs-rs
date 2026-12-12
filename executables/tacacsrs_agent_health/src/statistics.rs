@@ -69,6 +69,16 @@ pub(crate) fn render(json: &str, format: OutputFormat) -> anyhow::Result<String>
         row(&mut output, "Port", &diagnostics["port"])?;
         row(&mut output, "Connection state", &diagnostics["state"])?;
         row(&mut output, "Configured single-connect", &diagnostics["configured-single-connect"])?;
+        for (key, title) in [
+            ("configured-max-connections", "Configured max connections"),
+            ("effective-max-connections", "Effective max connections"),
+            ("configured-max-in-flight-per-connection", "Configured max in-flight per connection"),
+            ("configured-congestion-control", "Configured congestion control"),
+        ] {
+            if !diagnostics[key].is_null() {
+                row(&mut output, title, &diagnostics[key])?;
+            }
+        }
         row(
             &mut output,
             "Connection timeout (seconds)",
@@ -99,6 +109,7 @@ pub(crate) fn render(json: &str, format: OutputFormat) -> anyhow::Result<String>
             "connecting",
             "connected",
             "expected-replies",
+            "orphaned-in-flight",
             "last-attempt",
             "last-success",
             "last-disconnect",
@@ -270,6 +281,7 @@ fn policy_text(output: &mut String, policy: &Value) -> std::fmt::Result {
         ("cold-reconnect-allowed", "Cold reconnect allowed"),
         ("cold-reconnect-blocked-by", "Cold reconnect blocked by"),
         ("reconnect-eligible-in-milliseconds", "Reconnect eligible in (ms)"),
+        ("consecutive-connect-failures", "Consecutive connect failures"),
         ("refresh-required", "Aggregate refresh required"),
         ("replacement-eligible-in-milliseconds", "Replacement eligible in (ms)"),
         ("idle-evict-in-milliseconds", "Idle eviction in (ms)"),
@@ -294,11 +306,19 @@ fn connection_text(output: &mut String, label: &str, connection: &Value) -> std:
         "address-family",
         "established-at",
         "single-connect",
+        "wire-in-flight",
+        "orphaned-in-flight",
+        "effective-window",
         "tls-enabled",
         "tls-version",
         "tls-cipher",
         "fips-enabled",
     ] {
+        if matches!(key, "wire-in-flight" | "orphaned-in-flight" | "effective-window")
+            && connection[key].is_null()
+        {
+            continue;
+        }
         if key.starts_with("tls-") && key != "tls-enabled" && connection["tls-enabled"] == false {
             row(output, &format!("  {key}"), &Value::String("not-applicable".to_owned()))?;
         } else {

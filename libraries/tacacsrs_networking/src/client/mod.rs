@@ -33,10 +33,13 @@
 //! requests immediate cleanup; retained conversations do not extend its transport
 //! lifetime.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use crate::congestion::SharedOperationWeights;
 use crate::connection::failure::combine_results;
+use crate::connection::task::DriverTask;
 use crate::endpoint::PreparedEndpoint;
+use crate::scheduler::TurnScheduler;
 use crate::single_connect::{NegotiationState, SharedConnectionCache, SingleConnectionState};
 
 mod exchange;
@@ -50,14 +53,21 @@ mod tests;
 use lifecycle::ClientLifecycle;
 use crate::transport_observation::PendingConnect;
 
-/// A configured TACACS+ client that selects a dedicated or shared connection.
+struct ScaleOutState {
+    backoff_until: Option<tokio::time::Instant>,
+    dialling: bool,
+    tasks: Vec<Arc<DriverTask>>,
+}
+
+/// A configured TACACS+ client that manages a bounded connection pool and fair scheduler.
 ///
 /// When the server configuration enables single-connection mode, the first
 /// operation opens a negotiating multiplexed connection and waits for the first
-/// reply to confirm single-connection support. If the server echoes the
-/// single-connect flag, waiting and future sessions multiplex onto that
-/// connection. If single-connection mode is disabled in configuration or
-/// unsupported by the server, operations use dedicated connections.
+/// reply to confirm single-connection support. Once confirmed, sessions pack
+/// onto warm connection `0` under normal load and scale out up to
+/// `max_connections` during load or latency spikes. If single-connection mode
+/// is disabled or unsupported, dedicated connections are bounded by the same
+/// `max_connections` limit and scheduled in Smooth WRR order.
 ///
 /// [`Self::close`] permanently rejects new work. [`Self::close_and_join`]
 /// drains existing sessions until its deadline, then forces transport closure
@@ -68,8 +78,10 @@ pub struct TacacsClient {
     lifecycle: Arc<ClientLifecycle>,
     shared_connection: Arc<SharedConnectionCache>,
     single_connection_state: Arc<NegotiationState>,
-    /// Coalesces concurrent transport establishment attempts before negotiation begins.
+    /// Coalesces concurrent initial transport establishment attempts before negotiation begins.
     pending_connect: Arc<PendingConnect>,
+    turn_scheduler: Arc<TurnScheduler>,
+    scale_out: Arc<Mutex<ScaleOutState>>,
     report_transport_failure: bool,
 }
 
@@ -84,6 +96,12 @@ impl TacacsClient {
     /// Creates a client without opening a network connection.
     fn from_prepared(endpoint: PreparedEndpoint) -> Self {
         let single_connection_enabled = endpoint.single_connection();
+        let max_conns = usize::from(endpoint.pool_options().max_connections().get());
+        endpoint
+            .counters()
+            .set_effective_max_connections(endpoint.pool_options().max_connections().get());
+        let weights = endpoint.operation_weights().cloned().unwrap_or_default();
+        let turn_scheduler = TurnScheduler::new(max_conns, weights);
         Self {
             endpoint,
             lifecycle: Arc::default(),
@@ -96,8 +114,24 @@ impl TacacsClient {
                 },
             )),
             pending_connect: Arc::default(),
+            turn_scheduler,
+            scale_out: Arc::new(Mutex::new(ScaleOutState {
+                backoff_until: None,
+                dialling: false,
+                tasks: Vec::new(),
+            })),
             report_transport_failure: false,
         }
+    }
+
+    /// Attaches live-updatable operation weights for Smooth WRR scheduling under contention.
+    ///
+    /// Preserves the existing turn scheduler instance so any live physical connection
+    /// permits and queued waiters remain intact across weight-source updates.
+    #[must_use]
+    pub fn with_operation_weights(self, weights: Arc<SharedOperationWeights>) -> Self {
+        self.turn_scheduler.set_weights(weights);
+        self
     }
 
     /// Creates a client and optionally performs the configured preflight.
@@ -154,8 +188,18 @@ impl TacacsClient {
     /// Closing is idempotent. A closed client cannot be reopened.
     pub fn close(&self) {
         self.lifecycle.close();
+        self.turn_scheduler.close();
         self.shared_connection.mark_closed();
         self.single_connection_state.wake_waiters();
+        {
+            let state = self
+                .scale_out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for task in &state.tasks {
+                task.abort();
+            }
+        }
         if let Some(attempt) = self
             .pending_connect
             .lock()
@@ -178,6 +222,16 @@ impl TacacsClient {
     pub async fn close_and_join(&self, deadline: crate::RequestDeadline) -> anyhow::Result<()> {
         self.close();
         self.stop_accepting_new_sessions().await;
+        let scale_tasks = {
+            let mut state = self
+                .scale_out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut state.tasks)
+        };
+        for task in scale_tasks {
+            let _ = task.join_until(deadline).await;
+        }
         let setup_result = self.lifecycle.join_setups(deadline).await;
         let _drained = deadline.run(self.lifecycle.wait_for_transports()).await;
         let driver_result = self.retire_shared_until(deadline).await;

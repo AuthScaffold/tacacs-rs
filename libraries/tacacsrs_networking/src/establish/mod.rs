@@ -67,6 +67,8 @@ pub struct ConnectOptions {
     preflight: ConnectPreflight,
     /// Maximum encoded TACACS+ packet body length accepted when reading replies.
     packet_body_limit: crate::PacketBodyLimit,
+    /// Connection pool cap and per-connection wire window bounds.
+    pool: crate::PoolOptions,
 }
 
 impl ConnectOptions {
@@ -116,6 +118,19 @@ impl ConnectOptions {
 
     pub(crate) fn packet_body_limit(&self) -> crate::PacketBodyLimit {
         self.packet_body_limit.clone()
+    }
+
+    /// Overrides the per-server connection pool and per-connection wire window settings.
+    #[must_use]
+    pub const fn with_pool_options(mut self, pool: crate::PoolOptions) -> Self {
+        self.pool = pool;
+        self
+    }
+
+    /// Returns the configured connection pool and wire window options.
+    #[must_use]
+    pub const fn pool_options(&self) -> crate::PoolOptions {
+        self.pool
     }
 }
 

@@ -129,7 +129,7 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         &self,
         body_length: usize,
         deadline: RequestDeadline,
-    ) -> Result<tacacsrs_networking::admission::AdmissionReservation, AdmissionError> {
+    ) -> Result<tacacsrs_networking::admission::QueueTicket, AdmissionError> {
         self.validate_body_length(body_length)?;
         let runtime = &self.runtime;
         let operation = self.operation;
@@ -142,13 +142,13 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
     pub(crate) fn reserve(
         &self,
         body_length: usize,
-    ) -> Result<tacacsrs_networking::admission::AdmissionReservation, AdmissionError> {
+    ) -> Result<tacacsrs_networking::admission::QueueTicket, AdmissionError> {
         self.reserve_at(body_length, self.deadline())
     }
 
     pub(crate) async fn admit_reserved_at(
         &self,
-        reservation: tacacsrs_networking::admission::AdmissionReservation,
+        reservation: tacacsrs_networking::admission::QueueTicket,
         deadline: RequestDeadline,
     ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
         let runtime = &self.runtime;
@@ -166,14 +166,6 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
             .await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn admit_reserved(
-        &self,
-        reservation: tacacsrs_networking::admission::AdmissionReservation,
-    ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
-        self.admit_reserved_at(reservation, self.deadline()).await
-    }
-
     pub(crate) async fn admit(
         &self,
         body_length: usize,
@@ -188,6 +180,27 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
     ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
         let reservation = self.reserve_at(body_length, deadline)?;
         self.admit_reserved_at(reservation, deadline).await
+    }
+
+    pub(crate) async fn admit_continuation_at(
+        &self,
+        body_length: usize,
+        deadline: RequestDeadline,
+    ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
+        self.validate_body_length(body_length)?;
+        let runtime = &self.runtime;
+        let operation = self.operation;
+        let wait_timeout = runtime
+            .server_set
+            .client
+            .active_endpoint(operation)
+            .await
+            .and_then(|endpoint| endpoint.prepared().connection_timeout())
+            .unwrap_or(Duration::ZERO);
+        runtime
+            .admission
+            .admit_continuation(operation, deadline, wait_timeout)
+            .await
     }
 
     pub(crate) fn validate_body_length(&self, body_length: usize) -> Result<(), AdmissionError> {
@@ -236,6 +249,9 @@ impl EndpointConnector for ServiceConnector {
     }
 
     fn start_attempt(&self, connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+        if !connection.tracks_wire_slots() {
+            tacacsrs_networking::admission::notify_wire_slot_acquired();
+        }
         self.0.start_attempt(connection)
     }
 
@@ -288,6 +304,11 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
 
     pub(crate) fn report_outcome(&self, outcome: AttemptOutcome) {
         self.binding.report_outcome(outcome);
+    }
+
+    #[must_use]
+    pub(crate) fn allow_rebind_after_setup_cancel(&self) -> bool {
+        self.binding.allow_rebind_after_setup_cancel()
     }
 
     #[inline]

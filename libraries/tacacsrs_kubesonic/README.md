@@ -36,6 +36,9 @@ Names use uppercase words and underscores. Booleans accept only `true` and `fals
 | `TACACSD_CONFIGDB_EMPTY_SERVER_POLICY` | `retain` | `retain` or `clear`. |
 | `TACACSD_UPSTREAM_CONNECT_TIMEOUT_SECONDS` | `5` | Per-server timeout, `1..=65535`. |
 | `TACACSD_UPSTREAM_SINGLE_CONNECTION` | `true` | Persistent single-connection mode. |
+| `TACACSD_UPSTREAM_MAX_CONNECTIONS` | `4` | Maximum concurrent pooled connections per server, `1..=256`. |
+| `TACACSD_UPSTREAM_MAX_IN_FLIGHT_PER_CONNECTION` | `56` | Hard unanswered wire packet limit per connection, `1..=255`. |
+| `TACACSD_UPSTREAM_CONGESTION_CONTROL` | `adaptive` | Per-connection congestion window mode (`adaptive` or `fixed`). |
 | `TACACSD_TLS_SERVER_NAME` | Absent | Shared DNS name for server certificate verification and Server Name Indication (SNI). |
 | `TACACSD_CONFIGDB_WATCH_DEBOUNCE_MILLISECONDS` | `500` | Notification quiet period. |
 | `TACACSD_CONFIGDB_WATCH_MAX_DELAY_MILLISECONDS` | `2000` | Maximum burst delay. |
@@ -166,11 +169,11 @@ The `TACACSD_POLICY_AUTHENTICATION_`, `TACACSD_POLICY_AUTHORIZATION_`, and `TACA
 | `REQUEST_TIMEOUT_SECONDS` | `30` | `30` | `30` |
 | `PROMPT_IDLE_TIMEOUT_SECONDS` | `120` | — | — |
 | `MAX_BODY_LENGTH` | `4096` | `16384` | `16384` |
-| `MAX_IN_FLIGHT_REQUESTS` | `64` | `64` | `64` |
-| `MAX_QUEUED_REQUESTS` | `64` | `64` | `64` |
+| `WEIGHT` | `4` | `2` | `1` |
+| `MAX_QUEUED_REQUESTS` | `256` | `256` | `256` |
 | `MAX_PACKETS_PER_SECOND` | `128` | `256` | `512` |
 
-Request limits must be positive except `MAX_QUEUED_REQUESTS`, which accepts unsigned 32-bit values including zero for immediate active admission only. Queue capacity defaults to 64 independently of `MAX_IN_FLIGHT_REQUESTS`. Previously, the in-flight limit also set queue capacity; set `MAX_QUEUED_REQUESTS` explicitly to the previous in-flight value to retain that capacity. A full queue returns local overload without upstream I/O or failover, and does not change listener connection limits or packet rate protections.
+`WEIGHT` (`1..=1024`) sets each operation's work-conserving smooth weighted round-robin share on upstream server wire pools, while `MAX_QUEUED_REQUESTS` accepts unsigned 32-bit values including zero for immediate dispatch only. Queue capacity defaults to 256 per operation. A full queue returns local overload without upstream I/O or failover, and does not change listener connection limits or packet rate protections.
 
 Body length cannot exceed the protocol maximum. Both services default to `ordered-safe-retry`; `deferred-failover` permits one attempt. A validated `ERROR` permits safe retry without closing the reusable upstream connection. Completed execution on an alternative changes that operation's preference; an all-error request leaves preference unchanged. A denial remains final, and unknown outcomes and challenged authentication sessions are not replayed.
 

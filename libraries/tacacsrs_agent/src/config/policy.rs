@@ -7,9 +7,11 @@ use anyhow::Context;
 
 use crate::upstream::OperationKind;
 
-/// Default admission ceiling for in-flight upstream requests of one operation.
-pub(crate) fn default_in_flight_request_limit() -> usize {
-    tacacsrs_config::tacacsrs::Authentication::default().max_in_flight_requests as usize
+/// Default downstream reply buffer capacity for one raw proxy connection.
+pub(crate) fn default_proxy_reply_buffer() -> usize {
+    usize::from(
+        tacacsrs_config::tacacsrs::RuntimePolicy::default().max_proxy_sessions_per_connection,
+    )
 }
 
 /// Failover behavior for one local service.
@@ -32,24 +34,24 @@ pub enum PolicyService {
     TacacsProxy,
 }
 
-/// Admission limits shared by all clients of one operation.
+/// Admission, queue, and work-conserving scheduling controls shared by all clients of one operation.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct RequestLimits {
     max_body_length: usize,
-    max_in_flight_requests: usize,
+    weight: u16,
     max_queued_requests: usize,
     max_packets_per_second: NonZeroU32,
     request_timeout: Duration,
 }
 
 impl RequestLimits {
-    /// Creates validated request limits.
+    /// Creates validated request limits with the supplied body ceiling and scheduler weight (`1..=1024`).
     ///
     /// # Errors
     ///
-    /// Returns an error if either limit is zero or the body limit exceeds the
-    /// 32-bit TACACS+ packet header field or platform allocation range.
-    pub fn new(max_body_length: usize, max_in_flight_requests: usize) -> anyhow::Result<Self> {
+    /// Returns an error if `max_body_length` is zero or exceeds the 32-bit TACACS+
+    /// packet header field or platform allocation range, or if `weight` is outside `1..=1024`.
+    pub fn new(max_body_length: usize, weight: u16) -> anyhow::Result<Self> {
         if max_body_length == 0 {
             anyhow::bail!("The maximum request body length must be greater than zero");
         }
@@ -57,12 +59,12 @@ impl RequestLimits {
             .context("The maximum request body length exceeds the 32-bit TACACS+ header field")?;
         isize::try_from(max_body_length)
             .context("The maximum request body length exceeds the platform allocation limit")?;
-        if max_in_flight_requests == 0 {
-            anyhow::bail!("The maximum in-flight request count must be greater than zero");
+        if !(1..=1024).contains(&weight) {
+            anyhow::bail!("The operation scheduler weight must be in 1..=1024 (got {weight})");
         }
         Ok(Self {
             max_body_length,
-            max_in_flight_requests,
+            weight,
             max_queued_requests: tacacsrs_config::tacacsrs::Authentication::default()
                 .max_queued_requests as usize,
             max_packets_per_second: NonZeroU32::new(
@@ -121,10 +123,10 @@ impl RequestLimits {
         self.max_body_length
     }
 
-    /// Returns the maximum number of concurrent in-flight requests awaiting an upstream reply.
+    /// Returns the work-conserving Smooth WRR scheduler weight (`1..=1024`).
     #[must_use]
-    pub const fn max_in_flight_requests(self) -> usize {
-        self.max_in_flight_requests
+    pub const fn weight(self) -> u16 {
+        self.weight
     }
 
     /// Returns the maximum pending admission reservations, excluding active requests.
@@ -260,7 +262,7 @@ impl RuntimePolicy {
             operations: OperationPolicies::new(
                 RequestLimits {
                     max_body_length: authentication.max_body_length as usize,
-                    max_in_flight_requests: authentication.max_in_flight_requests as usize,
+                    weight: authentication.weight,
                     max_queued_requests: authentication.max_queued_requests as usize,
                     max_packets_per_second: NonZeroU32::new(authentication.max_packets_per_second)
                         .unwrap_or(NonZeroU32::MIN),
@@ -270,7 +272,7 @@ impl RuntimePolicy {
                 },
                 RequestLimits {
                     max_body_length: authorization.max_body_length as usize,
-                    max_in_flight_requests: authorization.max_in_flight_requests as usize,
+                    weight: authorization.weight,
                     max_queued_requests: authorization.max_queued_requests as usize,
                     max_packets_per_second: NonZeroU32::new(authorization.max_packets_per_second)
                         .unwrap_or(NonZeroU32::MIN),
@@ -280,7 +282,7 @@ impl RuntimePolicy {
                 },
                 RequestLimits {
                     max_body_length: accounting.max_body_length as usize,
-                    max_in_flight_requests: accounting.max_in_flight_requests as usize,
+                    weight: accounting.weight,
                     max_queued_requests: accounting.max_queued_requests as usize,
                     max_packets_per_second: NonZeroU32::new(accounting.max_packets_per_second)
                         .unwrap_or(NonZeroU32::MIN),
@@ -419,6 +421,17 @@ impl RuntimePolicy {
     #[must_use]
     pub const fn limits(&self, operation: OperationKind) -> RequestLimits {
         self.operations.get(operation)
+    }
+
+    /// Projects the three per-operation scheduler weights into a validated [`tacacsrs_networking::OperationWeights`].
+    #[must_use]
+    pub fn operation_weights(&self) -> tacacsrs_networking::OperationWeights {
+        tacacsrs_networking::OperationWeights::new(
+            self.limits(OperationKind::Authentication).weight(),
+            self.limits(OperationKind::Authorization).weight(),
+            self.limits(OperationKind::Accounting).weight(),
+        )
+        .unwrap_or_default()
     }
 
     /// Overrides the aggregate upstream packet rate and one-second burst ceiling.
@@ -666,12 +679,9 @@ mod tests {
                 .max_body_length(),
             16 * 1024
         );
-        assert_eq!(
-            policy
-                .limits(OperationKind::Accounting)
-                .max_in_flight_requests(),
-            64
-        );
+        assert_eq!(policy.limits(OperationKind::Accounting).weight(), 1);
+        assert_eq!(policy.limits(OperationKind::Authentication).weight(), 4);
+        assert_eq!(policy.limits(OperationKind::Authorization).weight(), 2);
         assert_eq!(
             policy
                 .limits(OperationKind::Authentication)
@@ -754,7 +764,7 @@ mod tests {
                 "client-api-failover-strategy": "ordered-safe-retry",
                 "connect-preflight": "accounting-watchdog",
                 "authentication": {"max-queued-requests":0},
-                "authorization": {"max-body-length":8192,"max-in-flight-requests":16,"request-timeout-seconds":12},
+                "authorization": {"max-body-length":8192,"weight":16,"request-timeout-seconds":12},
                 "accounting": {"max-queued-requests":128}
             }
         }"#,
@@ -763,12 +773,12 @@ mod tests {
         let original = source.clone();
         let prepared = RuntimePolicy::try_from(&source).unwrap();
         assert_eq!(source, original);
-        for (operation, active, queued) in [
-            (OperationKind::Authentication, 64, 0),
-            (OperationKind::Authorization, 16, 64),
-            (OperationKind::Accounting, 64, 128),
+        for (operation, weight, queued) in [
+            (OperationKind::Authentication, 4, 0),
+            (OperationKind::Authorization, 16, 256),
+            (OperationKind::Accounting, 1, 128),
         ] {
-            assert_eq!(prepared.limits(operation).max_in_flight_requests(), active);
+            assert_eq!(prepared.limits(operation).weight(), weight);
             assert_eq!(prepared.limits(operation).max_queued_requests(), queued);
         }
         assert_eq!(

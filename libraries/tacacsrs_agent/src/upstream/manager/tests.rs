@@ -78,6 +78,9 @@ fn test_server(address: &str) -> TacacsPlusServer {
         shared_secret: None,
         timeout: 5,
         single_connection: false,
+        max_connections: 4,
+        max_in_flight_per_connection: 56,
+        congestion_control: tacacsrs_config::tacacsrs::CongestionControlMode::Adaptive,
         domain_name: None,
         sni_enabled: None,
         client_identity: None,
@@ -161,7 +164,7 @@ async fn diagnostics_project_backoff_without_resetting_it_or_starting_a_trial() 
         .bind_server_for_operation(OperationKind::Authorization)
         .await
         .is_err());
-    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_millis(100)).await;
     for _ in 0..10 {
         let value: serde_json::Value =
             serde_json::from_str(&state.diagnostics_json(None, 120 * 1024).unwrap()).unwrap();
@@ -171,7 +174,8 @@ async fn diagnostics_project_backoff_without_resetting_it_or_starting_a_trial() 
             diagnostics["connection-policy"]["cold-reconnect-blocked-by"],
             "connection-backoff"
         );
-        assert_eq!(diagnostics["connection-policy"]["reconnect-eligible-in-milliseconds"], "4000");
+        assert_eq!(diagnostics["connection-policy"]["reconnect-eligible-in-milliseconds"], "150");
+        assert_eq!(diagnostics["connection-policy"]["consecutive-connect-failures"], "1");
         assert_eq!(diagnostics["connection-policy"]["generation"], "1");
         assert!(diagnostics["routing"]
             .as_array()
@@ -179,7 +183,7 @@ async fn diagnostics_project_backoff_without_resetting_it_or_starting_a_trial() 
             .iter()
             .all(|route| route["recovery-trial-in-progress"] == false));
     }
-    tokio::time::advance(Duration::from_secs(4)).await;
+    tokio::time::advance(Duration::from_millis(150)).await;
     let value: serde_json::Value =
         serde_json::from_str(&state.diagnostics_json(None, 120 * 1024).unwrap()).unwrap();
     assert_eq!(
@@ -843,7 +847,10 @@ async fn shutdown_wakes_admission_and_rejects_reload_and_captured_routes() {
         Duration::from_secs(30),
         test_health(),
     );
-    let limits = RequestLimits::new(1024, 1).unwrap();
+    let limits = RequestLimits::new(1024, 1)
+        .unwrap()
+        .with_max_packets_per_second(1)
+        .unwrap();
     state.reload_runtime_policy(
         RuntimePolicy::new(
             FailoverStrategy::default(),
@@ -1001,8 +1008,10 @@ async fn captured_request_keeps_policy_while_admission_waits() {
             Duration::from_secs(30),
             test_health(),
         );
-        let policy = |body, capacity, queued| {
-            let limits = RequestLimits::new(body, capacity)
+        let policy = |body, pps, queued| {
+            let limits = RequestLimits::new(body, 4)
+                .unwrap()
+                .with_max_packets_per_second(pps)
                 .unwrap()
                 .with_max_queued_requests(queued);
             RuntimePolicy::new(
@@ -1040,13 +1049,8 @@ async fn captured_request_keeps_policy_while_admission_waits() {
         ));
         captured.validate_body_length(768).unwrap();
 
-        drop(first);
-        std::future::poll_fn(|context| {
-            assert!(std::future::Future::poll(waiting.as_mut(), context).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        drop(second);
+        drop((first, second));
+        tokio::time::advance(Duration::from_secs(1)).await;
         let retained_permit = waiting.await.unwrap();
         let retained = state.bind_request(&captured).await.unwrap();
         assert_eq!(retained.attempt().server_address(), "server-a:49");
@@ -1054,6 +1058,7 @@ async fn captured_request_keeps_policy_while_admission_waits() {
         assert_eq!(replacement.attempt().server_address(), "server-b:49");
         assert!(matches!(current.admit(1).await, Err(AdmissionError::Full)));
         drop(retained_permit);
+        tokio::time::advance(Duration::from_secs(1)).await;
         current.admit(1).await.unwrap();
     }
 }
@@ -1072,6 +1077,8 @@ async fn captured_lease_admission_outlives_manager() {
             test_health(),
         ));
         let limits = RequestLimits::new(1024, 1)
+            .unwrap()
+            .with_max_packets_per_second(1)
             .unwrap()
             .with_max_queued_requests(1);
         assert!(manager.reload_runtime_policy(
@@ -1097,12 +1104,17 @@ async fn captured_lease_admission_outlives_manager() {
             })
         ));
         let active = captured.admit(1024).await.unwrap();
-        let queued = captured.reserve(0).unwrap();
-        assert!(matches!(captured.reserve(1), Err(AdmissionError::Full)));
-        drop(queued);
-        let queued = captured.reserve(1).unwrap();
+        let waiting = captured.admit(1);
+        tokio::pin!(waiting);
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(waiting.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(matches!(captured.admit(1).await, Err(AdmissionError::Full)));
         drop(active);
-        let admitted = captured.admit_reserved(queued).await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let admitted = waiting.await.unwrap();
         drop(admitted);
         assert_eq!(captured.deadline().expires_at(), deadline);
         tokio::time::advance(deadline - tokio::time::Instant::now()).await;

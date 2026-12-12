@@ -14,7 +14,7 @@ Topology
   - Client API Unix domain socket for ``tacon`` and ``tacacsrs-agent-health``.
   - Raw TACACS+ proxy TCP listener on loopback with MD5 shared-secret
     obfuscation (``--proxy-shared-secret``).
-  - ``authentication.max-in-flight-requests = 4`` in ``--runtime-policy``.
+  - ``authentication.weight = 4`` in ``--runtime-policy`` and ``max-in-flight-per-connection = 4``.
 - ``ScriptedTlsUpstream`` runs a single-connect TLS 1.3 TACACS+ server on
   loopback.
 
@@ -22,10 +22,10 @@ Expected sequence and outcomes
 ------------------------------
 1. Eight non-single-connect login clients connect to the TCP proxy, send
    ``START`` (``seq_no = 1``), receive ``GETPASS`` (``seq_no = 2``), and hold
-   their sockets open without sending ``CONTINUE``. Because ``max-in-flight-requests``
-   bounds only active upstream round trips awaiting a server reply and releases
-   its slot while waiting on downstream client input, all eight prompts succeed
-   even though ``max-in-flight-requests`` is ``4``.
+   their sockets open without sending ``CONTINUE``. Because upstream wire slots
+   bound only active round trips awaiting a server reply and release while
+   waiting on downstream client input, all eight prompts succeed even when
+   ``max-in-flight-per-connection`` is ``4``.
 2. While all eight login sockets remain stalled at ``GETPASS``:
    - A ninth non-single-connect ASCII login completes ``START -> GETPASS ->
      CONTINUE -> PASS``, and ``tacacsrs-agentd`` closes that TCP socket
@@ -45,9 +45,11 @@ Expected sequence and outcomes
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 import socket
+import ssl
 import subprocess
 
 from conftest import ProcessManager, reserve_loopback_port, wait_until
@@ -96,9 +98,43 @@ def test_stalled_ascii_logins_do_not_starve_new_logins_auditd_or_ipc(
                 {
                     "tacacsrs:runtime-policy": {
                         "authentication": {
-                            "max-in-flight-requests": 4,
+                            "weight": 4,
                             "request-timeout-seconds": 30,
                         }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        cert_b64 = base64.b64encode(
+            ssl.PEM_cert_to_DER_cert((tmp_path / "upstream-cert.pem").read_text(encoding="ascii"))
+        ).decode("ascii")
+        config_path = tmp_path / "config.json"
+        config_path.write_text(
+            json.dumps(
+                {
+                    "ietf-system-tacacs-plus:tacacs-plus": {
+                        "server": [
+                            {
+                                "name": "tls-upstream",
+                                "server-type": "authentication authorization accounting",
+                                "address": "127.0.0.1",
+                                "port": upstream.port,
+                                "single-connection": True,
+                                "tacacsrs:max-connections": 1,
+                                "tacacsrs:max-in-flight-per-connection": 4,
+                                "tacacsrs:congestion-control": "fixed",
+                                "server-authentication": {
+                                    "ee-certs": {
+                                        "inline-definition": {
+                                            "certificate": [
+                                                {"name": "upstream", "cert-data": cert_b64}
+                                            ]
+                                        }
+                                    }
+                                },
+                            }
+                        ]
                     }
                 }
             ),
@@ -109,10 +145,8 @@ def test_stalled_ascii_logins_do_not_starve_new_logins_auditd_or_ipc(
             "agent-stalled-ascii",
             [
                 str(binaries / "tacacsrs-agentd"),
-                "--server-addr",
-                f"127.0.0.1:{upstream.port}",
-                "--use-tls",
-                "--insecure-disable-certificate-verification",
+                "--config",
+                str(config_path),
                 "--service-mode",
                 "both",
                 "--listen-endpoint",
@@ -144,7 +178,7 @@ def test_stalled_ascii_logins_do_not_starve_new_logins_auditd_or_ipc(
 
         stalled_sockets: list[tuple[int, socket.socket]] = []
         try:
-            # Step 1: Open 8 non-single-connect ASCII logins (> max-in-flight-requests=4) and stall at GETPASS.
+            # Step 1: Open 8 non-single-connect ASCII logins (> max-in-flight-per-connection=4) and stall at GETPASS.
             for index in range(1, 9):
                 session_id = 0x1000 + index
                 sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10.0)

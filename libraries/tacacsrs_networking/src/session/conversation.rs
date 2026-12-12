@@ -76,7 +76,7 @@ impl ClientConversation {
         self.state
             .validate_request(request.header())
             .map_err(InvalidConversationRequest)?;
-        let result = self.round_trip_inner(request).await;
+        let result = self.round_trip_inner(request, None).await;
         if result.is_err() {
             self.complete().await;
         }
@@ -132,13 +132,51 @@ impl ClientConversation {
         }
     }
 
-    async fn round_trip_inner(&mut self, request: Packet) -> anyhow::Result<Packet> {
+    /// Sends one request and receives its matching reply within an [`crate::ExchangeDeadline`].
+    ///
+    /// If `deadline` expires before the packet is pulled by the connection writer,
+    /// returns [`crate::PacketNotSent`] so the caller can safely fail over.
+    ///
+    /// # Errors
+    /// Returns [`InvalidConversationRequest`], [`crate::PacketNotSent`], [`crate::DeadlineElapsed`],
+    /// or packet I/O and validation errors.
+    pub async fn round_trip_until(
+        &mut self,
+        request: Packet,
+        deadline: impl Into<crate::ExchangeDeadline>,
+    ) -> anyhow::Result<Packet> {
+        self.state
+            .validate_request(request.header())
+            .map_err(InvalidConversationRequest)?;
+        let deadline = deadline.into();
+        let result = self.round_trip_inner(request, Some(deadline)).await;
+        if result.is_err() {
+            if let Some(elapsed) = result.as_ref().err().and_then(|err| {
+                err.chain()
+                    .find_map(|c| c.downcast_ref::<crate::DeadlineElapsed>())
+            }) {
+                if elapsed.is_server_authoritative() {
+                    if let Some(session) = self.session.as_ref() {
+                        session.record_timeout();
+                    }
+                }
+            }
+            self.complete().await;
+        }
+        result
+    }
+
+    async fn round_trip_inner(
+        &mut self,
+        request: Packet,
+        deadline: Option<crate::ExchangeDeadline>,
+    ) -> anyhow::Result<Packet> {
         let session = self
             .session
             .as_ref()
             .context("TACACS+ conversation is complete")?;
-        let _reply_wait = session.awaiting_reply(&request);
-        let response = session.round_trip(request).await?;
+        session.record_request(&request);
+        let response = session.round_trip_until(request, deadline).await?;
         if let Err(error) = self.state.validate_response(response.header()) {
             session.reject_reply_header().await;
             return Err(protocol_reply_failure(error));

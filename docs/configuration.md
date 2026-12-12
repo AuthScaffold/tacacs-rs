@@ -465,7 +465,7 @@ The separate `tacacsrs:runtime-policy` container under `ietf-system:system` conf
 
 ### Request admission and rate limits
 
-`runtime-policy` bounds concurrent upstream work and steady upstream packet rates across the Client API and the raw TACACS+ proxy:
+`runtime-policy` bounds pending operation queues, work-conserving scheduling shares, and steady upstream packet rates across the Client API and the raw TACACS+ proxy:
 
 ```json
 {
@@ -476,8 +476,8 @@ The separate `tacacsrs:runtime-policy` container under `ietf-system:system` conf
     "proxy-frame-read-timeout-seconds": 15,
     "authentication": {
       "max-body-length": 4096,
-      "max-in-flight-requests": 64,
-      "max-queued-requests": 64,
+      "weight": 4,
+      "max-queued-requests": 256,
       "max-packets-per-second": 128,
       "request-timeout-seconds": 30,
       "prompt-idle-timeout-seconds": 120
@@ -486,18 +486,18 @@ The separate `tacacsrs:runtime-policy` container under `ietf-system:system` conf
 }
 ```
 
-Each operation container (`authentication`, `authorization`, and `accounting`) sets five shared limits, and `authentication` adds `prompt-idle-timeout-seconds`:
+Each operation container (`authentication`, `authorization`, and `accounting`) sets five shared controls, and `authentication` adds `prompt-idle-timeout-seconds`:
 
 | Leaf | Default | Meaning |
 | --- | --- | --- |
 | `request-timeout-seconds` | `30` | Active execution budget for the request, including admission, connection setup, retries, and active continuation round trips. |
 | `prompt-idle-timeout-seconds` | `120` (authentication only) | Maximum idle wait for one downstream `CONTINUE` packet after a server challenge reply, without consuming `request-timeout-seconds`. |
 | `max-body-length` | `4096` for authentication, `16384` for authorization and accounting | Largest request body. The value must not exceed `max-packet-body-length`. |
-| `max-in-flight-requests` | `64` | Requests that wait for an upstream server reply at one time. A multi-packet proxy session releases its slot while it waits for the client's `CONTINUE` input, and acquires a slot again for the next upstream round trip. |
-| `max-queued-requests` | `64` | Additional pending admission reservations for this operation, independent of the in-flight limit. Zero permits only immediate admission to an active slot. |
+| `weight` | `4` for authentication, `2` for authorization, `1` for accounting | Smooth weighted round-robin share (`1..=1024`) when multiple operations contend for new-session wire slots on an upstream server. Idle operations leave 100% of available wire capacity to active operations. |
+| `max-queued-requests` | `256` | Maximum pending requests waiting for rate pacing or upstream wire capacity for this operation. Zero permits only immediate dispatch when wire and burst capacity are free. Pinned `CONTINUE` and `ABORT` packets bypass this queue. |
 | `max-packets-per-second` | `128` for authentication, `256` for authorization, `512` for accounting | Steady upstream packet rate for the operation. |
 
-When immediate admission is unavailable and the operation's queue is full, the service returns a local overload error without upstream I/O or failover. Queue capacity does not change listener connection limits or packet rate protections. Live reductions retain active work and existing FIFO waiters; new reservations must fit the updated bounds. Before this independent setting, queue capacity equaled the in-flight limit. If an existing configuration uses a custom in-flight limit and omits `max-queued-requests`, its queue now defaults to 64. Set the queue limit explicitly to the previous in-flight limit to preserve that capacity.
+Active upstream wire concurrency is governed per server through `tacacsrs:max-connections` (default `4`, range `1..=256`), `tacacsrs:max-in-flight-per-connection` (default `56`, range `1..=255`, reserving up to `8` express continuation slots above `48` general slots), and `tacacsrs:congestion-control` (`adaptive` by default, or `fixed`). When immediate wire or burst capacity is unavailable and the operation's `max-queued-requests` budget is full, the service returns a local overload error without upstream I/O or failover. Live policy updates adjust `weight`, `max-queued-requests`, and packet rates in place while retaining active work and existing queued requests.
 
 Four top-level leaves apply to downstream proxy framing and aggregate operation limits. `max-packet-body-length` (default 65536) bounds the frame buffer for downstream proxy requests and upstream server replies. `max-proxy-sessions-per-connection` (default 64) bounds the concurrent active sessions on one single-connect proxy connection. `proxy-frame-read-timeout-seconds` (default 15) bounds the time to complete one downstream proxy packet frame or wait on an idle socket without active sessions, tolerating scheduler preemption between header and body writes. `max-upstream-packets-per-second` (default 512) bounds the combined upstream packet rate of all three operations. Every rate limiter allows a one-second burst, and paces excess arrivals in FIFO order up to the active server timeout and the request deadline. [Runtime policy](agent.md#runtime-policy) in the agent chapter describes how admission and the limiters interact.
 

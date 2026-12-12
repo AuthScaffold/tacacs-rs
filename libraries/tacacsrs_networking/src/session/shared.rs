@@ -3,38 +3,59 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tacacsrs_logging::{FaultCode, ResultFaultExt};
+use tacacsrs_logging::{FaultClassified as _, FaultCode, ResultFaultExt};
 use tacacsrs_protocol::packet::Packet;
-use tokio::sync::{mpsc, oneshot};
 
+use crate::ExchangeDeadline;
 use crate::exchange_error::PacketNotSent;
 
-use super::{ExpectedResponseHeader, OutboundPacket, SessionManager};
+use super::SessionManager;
+
+struct RoundTripGuard<'session> {
+    manager: &'session SessionManager,
+    session_id: u32,
+    ticket: u64,
+    completed: bool,
+}
+
+impl RoundTripGuard<'_> {
+    fn cancel_or_orphan(mut self) -> bool {
+        self.completed = true;
+        self.manager
+            .cancel_or_orphan_round_trip(self.session_id, self.ticket)
+    }
+}
+
+impl Drop for RoundTripGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let _ = self
+                .manager
+                .cancel_or_orphan_round_trip(self.session_id, self.ticket);
+        }
+    }
+}
 
 /// One TACACS+ session on a shared connection.
 ///
-/// The session sends requests through the connection writer queue. Each
-/// [`round_trip`](Self::round_trip) arms a one-shot reply slot in the
-/// [`SessionManager`] before it sends the request, so the connection read loop
-/// can hand the matching reply over without waiting for this session.
+/// The session submits requests to [`SessionManager`], which pulls packets onto
+/// the wire only when the connection's wire window permits. Cancelling or
+/// timing out before the writer pulls the packet leaves zero bytes on the wire
+/// and reports [`PacketNotSent`]. Cancelling after wire transmission transitions
+/// the route to an orphaned slot until the late server reply arrives or the
+/// connection closes.
 pub(crate) struct SharedSession {
     pub(crate) connection_owner: Option<Arc<crate::connection::MultiplexedConnection>>,
     id: u32,
-    outbound: mpsc::Sender<OutboundPacket>,
     complete: AtomicBool,
     manager: Arc<SessionManager>,
 }
 
 impl SharedSession {
-    pub(crate) fn new(
-        id: u32,
-        outbound: mpsc::Sender<OutboundPacket>,
-        manager: Arc<SessionManager>,
-    ) -> Self {
+    pub(crate) fn new(id: u32, manager: Arc<SessionManager>) -> Self {
         Self {
             connection_owner: None,
             id,
-            outbound,
             complete: AtomicBool::new(false),
             manager,
         }
@@ -44,56 +65,73 @@ impl SharedSession {
         self.id
     }
 
-    /// Sends one request and waits for its reply.
-    ///
-    /// The reply header must carry the request version and type and the next
-    /// sequence number. The driver publishes any terminal transport failure
-    /// before this call can observe closure of the writer queue or reply slot.
-    ///
-    /// # Errors
-    /// Returns an error if another request is outstanding, the connection
-    /// writer is closed, the connection closes first, or the reply is invalid.
+    /// Sends one request and waits for its reply without an explicit exchange deadline.
+    #[cfg(test)]
     pub(crate) async fn round_trip(&self, packet: Packet) -> anyhow::Result<Packet> {
-        let reply = self
-            .manager
-            .arm_reply(self.id, ExpectedResponseHeader::for_request(&packet))?;
-        self.enqueue(OutboundPacket {
-            packet,
-            abort_written: None,
-        })
-        .await?;
-        reply.await.unwrap_or_else(|_| {
-            Err(FaultCode::ConnClosedMidFlight
-                .error("multiplexed TACACS+ connection closed before the reply arrived"))
-        })
+        self.round_trip_until(packet, None).await
+    }
+
+    /// Sends one request and waits for its reply within an optional [`ExchangeDeadline`].
+    ///
+    /// If `deadline` expires before the connection writer pulls the packet for
+    /// transmission, the queued request is removed atomically and [`PacketNotSent`]
+    /// is returned so callers can safely fail over.
+    pub(crate) async fn round_trip_until(
+        &self,
+        packet: Packet,
+        deadline: Option<ExchangeDeadline>,
+    ) -> anyhow::Result<Packet> {
+        if let Some(deadline) = deadline {
+            if let Err(elapsed) = deadline.check() {
+                return Err(PacketNotSent::from_source(elapsed.fault_code(), elapsed).into());
+            }
+        }
+        let (ticket, mut reply) = self.manager.enqueue_round_trip(self.id, packet)?;
+        let mut guard = RoundTripGuard {
+            manager: &self.manager,
+            session_id: self.id,
+            ticket,
+            completed: false,
+        };
+        match deadline {
+            Some(deadline) => match deadline.run(&mut reply).await {
+                Ok(received) => {
+                    guard.completed = true;
+                    received.unwrap_or_else(|_| {
+                        Err(FaultCode::ConnClosedMidFlight.error(
+                            "multiplexed TACACS+ connection closed before the reply arrived",
+                        ))
+                    })
+                }
+                Err(elapsed) => {
+                    if guard.cancel_or_orphan() {
+                        Err(PacketNotSent::from_source(elapsed.fault_code(), elapsed).into())
+                    } else {
+                        match reply.try_recv() {
+                            Ok(received) => received,
+                            Err(_) => Err(elapsed.into()),
+                        }
+                    }
+                }
+            },
+            None => {
+                let received = reply.await;
+                guard.completed = true;
+                received.unwrap_or_else(|_| {
+                    Err(FaultCode::ConnClosedMidFlight
+                        .error("multiplexed TACACS+ connection closed before the reply arrived"))
+                })
+            }
+        }
     }
 
     /// Waits until the writer finishes writing an authentication abort.
-    ///
-    /// # Errors
-    /// Returns an error if the writer rejects the abort or cannot confirm the write.
     pub(crate) async fn send_abort(&self, packet: Packet) -> anyhow::Result<()> {
-        self.manager.begin_abort(self.id)?;
-        let (abort_written, written) = oneshot::channel();
-        self.enqueue(OutboundPacket {
-            packet,
-            abort_written: Some(abort_written),
-        })
-        .await?;
+        let written = self.manager.enqueue_abort(self.id, packet)?;
         written.await.fault_context(
             FaultCode::ConnClosedMidFlight,
             "multiplexed TACACS+ writer closed before confirming the abort write",
         )
-    }
-
-    async fn enqueue(&self, packet: OutboundPacket) -> anyhow::Result<()> {
-        self.outbound.send(packet).await.map_err(|_| {
-            PacketNotSent::new(
-                FaultCode::ConnClosedMidFlight,
-                "multiplexed TACACS+ writer is closed",
-            )
-            .into()
-        })
     }
 
     fn mark_complete(&self) -> bool {

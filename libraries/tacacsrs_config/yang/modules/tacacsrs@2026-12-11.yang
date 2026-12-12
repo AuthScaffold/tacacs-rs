@@ -25,6 +25,16 @@ module tacacsrs {
   description
     "Project-owned TACACS+ configuration extensions for tacacs-rs.";
 
+  revision 2026-12-11 {
+    description
+      "Replaces static per-operation max-in-flight-requests limits with
+       work-conserving operation scheduler weights (4:2:1 defaults) and
+       raises default max-queued-requests to 256. Adds per-server
+       max-connections, max-in-flight-per-connection, and congestion-control
+       settings, along with physical wire-in-flight, orphaned-in-flight,
+       connection-pool, and reconnect-failure operational diagnostics.";
+  }
+
   revision 2026-12-10 {
     description
       "Adds independent per-operation pending admission queue limits and
@@ -78,8 +88,27 @@ module tacacsrs {
        group and key share parameters are configurable.";
   }
 
+  typedef congestion-control-mode {
+    type enumeration {
+      enum adaptive {
+        description
+          "Dynamically clamp the per-connection new-session window inside
+           the configured ceiling when queueing delay increases with
+           in-flight load without increasing throughput, while preserving
+           capacity across network propagation latency shifts.";
+      }
+      enum fixed {
+        description
+          "Use the full configured per-connection new-session window without
+           dynamic queueing-delay clamping.";
+      }
+    }
+    description
+      "Per-connection upstream in-flight window control mode.";
+  }
+
   augment "/sys:system/sys-tcs-plus:tacacs-plus/sys-tcs-plus:server" {
-    description "Local TCP binding controls for all TACACS+ transports.";
+    description "Local TCP binding and connection-pool controls for all TACACS+ transports.";
     leaf egress-interface {
       type string { length "1..15"; }
       description
@@ -102,6 +131,33 @@ module tacacsrs {
       }
       default best-effort;
       description "Failure policy for source, egress, and VRF constraints.";
+    }
+    leaf max-connections {
+      type uint16 { range "1..256"; }
+      default 4;
+      description
+        "Maximum concurrent active, establishing, and draining connections
+         to this server across multiplexed spillover and dedicated sessions.
+         Under normal load, multiplexed single-connect sessions pack onto one
+         warm connection and open extra connections only during load spikes.";
+    }
+    leaf max-in-flight-per-connection {
+      type uint16 { range "1..255"; }
+      default 56;
+      description
+        "Hard upper limit on concurrent unanswered TACACS+ packets on any
+         single connection to this server, including orphaned requests whose
+         local caller timed out after wire transmission. When this limit
+         exceeds one, a bounded share (up to 8 slots) is reserved as express
+         headroom for pinned authentication CONTINUE and ABORT packets.";
+    }
+    leaf congestion-control {
+      type congestion-control-mode;
+      default adaptive;
+      description
+        "Controls whether each multiplexed connection dynamically adjusts
+         its new-session in-flight window below max-in-flight-per-connection
+         when the server exhibits queueing saturation.";
     }
   }
 
@@ -165,6 +221,9 @@ module tacacsrs {
     leaf address-family { type enumeration { enum IPv4; enum IPv6; } description "Observed peer address family."; }
     leaf established-at { type yang:date-and-time; description "Time transport establishment completed."; }
     leaf single-connect { type boolean; description "Observed first-reply single-connect agreement. Absent before observation."; }
+    leaf wire-in-flight { type uint64; description "Unanswered TACACS+ requests currently in flight on this connection, including orphaned requests."; }
+    leaf orphaned-in-flight { type uint64; description "Unanswered TACACS+ requests on this connection whose local caller timed out or cancelled after transmission."; }
+    leaf effective-window { type uint64; description "Current effective new-session concurrency window on this connection; absent for dedicated connections."; }
     leaf tls-enabled { type boolean; description "Whether this established transport uses TLS."; }
     leaf tls-version { type string; description "Negotiated TLS version. Absent for cleartext connections."; }
     leaf tls-cipher { type string; description "Negotiated cipher suite, never key material."; }
@@ -196,12 +255,17 @@ module tacacsrs {
       leaf source-address { type string; description "Configured source address when present."; }
       leaf routing-instance { type string; description "Configured routing instance when present."; }
       leaf configured-single-connect { type boolean; description "Configured negotiation policy, not observed server support."; }
+      leaf configured-max-connections { type uint16; description "Configured upper bound on concurrent connections to this server."; }
+      leaf effective-max-connections { type uint16; description "Current effective connection pool cap after any scale-out rejection clamp."; }
+      leaf configured-max-in-flight-per-connection { type uint16; description "Configured hard unanswered packet limit per connection."; }
+      leaf configured-congestion-control { type congestion-control-mode; description "Configured per-connection window control mode."; }
       leaf connection-timeout-seconds { type uint16; units "seconds"; description "Configured connection timeout."; }
       leaf client-certificate-sha256 { type string { pattern '[0-9a-f]{64}'; } description "Lowercase hex SHA-256 digest of the prepared DER client certificate. Absent for TCP, PSK, and TLS without a client certificate."; }
       leaf state { type enumeration { enum connected; enum connecting; enum disconnected; enum not-attempted; } description "Transport state, distinct from routing eligibility and agent readiness."; }
       leaf connecting { type uint64; description "Transport attempts in progress."; }
       leaf connected { type uint64; description "Established transports not yet closed."; }
-      leaf expected-replies { type uint64; description "Requests awaiting validated completion, including queued sends. Cancellation clears the gauge."; }
+      leaf expected-replies { type uint64; description "Unanswered TACACS+ requests currently in flight on established connections to this server, including orphaned requests awaiting late server replies."; }
+      leaf orphaned-in-flight { type uint64; description "Unanswered TACACS+ requests on established connections whose local caller timed out or cancelled after transmission."; }
       leaf last-attempt { type yang:date-and-time; description "Most recent transport attempt."; }
       leaf last-success { type yang:date-and-time; description "Most recent completed transport establishment."; }
       leaf last-disconnect { type yang:date-and-time; description "Most recent established-transport close."; }
@@ -237,6 +301,7 @@ module tacacsrs {
         leaf cold-reconnect-allowed { type boolean; description "Endpoint policy permits a new cold attempt; does not override request exclusions, operation trials, or deadlines."; }
         leaf cold-reconnect-blocked-by { type enumeration { enum connection-backoff; enum refresh-cooldown; enum endpoint-retired; } description "The effective cold connection blocker. Absent when eligible."; }
         leaf reconnect-eligible-in-milliseconds { type uint64; units "milliseconds"; description "Remaining effective cold reconnect delay. Zero means eligible now; absent for terminal retirement."; }
+        leaf consecutive-connect-failures { type uint64; description "Consecutive failed cold connection establishments or unproductive flaps since the last completed exchange."; }
         leaf refresh-required { type boolean; description "Aggregate operation failure retired a generation and requires replacement."; }
         leaf replacement-eligible-in-milliseconds { type uint64; units "milliseconds"; description "Remaining error-driven replacement cooldown, even when the cached client is still usable. Absent before a replacement allowance was used."; }
         leaf idle-evict-in-milliseconds { type uint64; units "milliseconds"; description "Remaining armed unused-connection retention. Absent when preferred, bound, uncached, or not yet armed."; }
@@ -286,7 +351,7 @@ module tacacsrs {
 
   grouping request-limits {
     description
-      "Admission and execution limits shared by all callers of one operation.";
+      "Admission, scheduling, and execution limits shared by all callers of one operation.";
     leaf request-timeout-seconds {
       type uint32 { range "1..max"; }
       units "seconds";
@@ -306,25 +371,26 @@ module tacacsrs {
         "Maximum encoded TACACS+ request body length for one operation.
          Must not exceed max-packet-body-length.";
     }
-    leaf max-in-flight-requests {
-      type uint32 { range "1..max"; }
-      default 64;
+    leaf weight {
+      type uint16 { range "1..1024"; }
+      default 2;
       description
-        "Maximum concurrent in-flight upstream requests awaiting a server
-         reply for one operation. Multi-packet proxy sessions hold a slot
-         only during each upstream round trip and release that slot while
-         waiting for downstream client input.";
+        "Work-conserving weighted fair scheduling share when multiple
+         operations contend for new-session wire slots on an upstream server.
+         When other operations are idle, an active operation can use all
+         available new-session wire slots.";
     }
     leaf max-queued-requests {
       type uint32;
-      default 64;
+      default 256;
       description
-        "Maximum pending admission reservations for one operation, shared
-         by client API and proxy callers and independent of max-in-flight-requests.
-         Zero rejects new requests that cannot acquire active capacity immediately.
+        "Maximum pending requests waiting for upstream wire dispatch for
+         one operation, shared by client API and proxy callers.
+         Zero rejects new requests when wire capacity is not immediately available.
          A full queue rejects the request locally without upstream failover.
-         Reducing either admission limit retains active work and existing waiters.
-         New waiters are rejected until the pending count is below this limit.";
+         Pinned authentication CONTINUE and ABORT packets bypass this queue.
+         Reducing this limit retains existing waiters and rejects new waiters
+         until the pending count drops below the new limit.";
     }
     leaf max-packets-per-second {
       type uint32 { range "1..max"; }
@@ -386,12 +452,12 @@ module tacacsrs {
       list admission {
         key operation;
         max-elements 3;
-        description "Shared operation pools retained across runtime policy updates.";
+        description "Shared operation ingress queues and active upstream execution gauges retained across runtime policy updates.";
         leaf operation { type enumeration { enum authentication; enum authorization; enum accounting; } }
-        leaf active { type uint64; description "Reserved concurrency slots, including rate waits while excluding authentication prompt idle time."; }
-        leaf queued { type uint64; description "Current FIFO concurrency waiters."; }
-        leaf queue-full-rejections { type yang:counter64; description "Requests rejected because the FIFO concurrency queue was full."; }
-        leaf wait-expiries { type yang:counter64; description "Admission concurrency or rate-limit waits that expired before admission."; }
+        leaf active { type uint64; description "Requests currently admitted into active upstream routing and wire execution, excluding authentication prompt idle time and downstream delivery."; }
+        leaf queued { type uint64; description "Current requests waiting in the bounded ingress queue before upstream dispatch."; }
+        leaf queue-full-rejections { type yang:counter64; description "Requests rejected because the operation ingress queue reached max-queued-requests."; }
+        leaf wait-expiries { type yang:counter64; description "Queued or rate-paced requests whose deadline expired before upstream dispatch."; }
       }
     }
   }
@@ -743,9 +809,10 @@ module tacacsrs {
       }
       container authentication {
         description
-          "Shared authentication admission limits.";
+          "Shared authentication admission and scheduling limits.";
         uses request-limits {
           refine max-body-length { default 4096; }
+          refine weight { default 4; }
           refine max-packets-per-second { default 128; }
         }
         leaf prompt-idle-timeout-seconds {
@@ -761,13 +828,14 @@ module tacacsrs {
       }
       container authorization {
         description
-          "Shared authorization admission limits.";
+          "Shared authorization admission and scheduling limits.";
         uses request-limits;
       }
       container accounting {
         description
-          "Shared accounting admission limits.";
+          "Shared accounting admission and scheduling limits.";
         uses request-limits {
+          refine weight { default 1; }
           refine max-packets-per-second { default 512; }
         }
       }

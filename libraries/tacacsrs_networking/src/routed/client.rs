@@ -1289,7 +1289,7 @@ mod tests {
         bound
             .observe_failure(crate::RequestDeadline::after(Duration::from_secs(60)).unwrap())
             .fail();
-        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::time::advance(Duration::from_millis(100)).await;
         for _ in 0..10 {
             let snapshot = client.endpoint_diagnostics(HOLD).next().unwrap();
             assert_eq!(snapshot.generation, Some(1));
@@ -1299,7 +1299,8 @@ mod tests {
                 snapshot.reconnect.blocked_by,
                 Some(ReconnectBlockReason::ConnectionBackoff)
             );
-            assert_eq!(snapshot.reconnect.eligible_in, Some(Duration::from_secs(25)));
+            assert_eq!(snapshot.reconnect.eligible_in, Some(Duration::from_millis(150)));
+            assert_eq!(snapshot.reconnect.consecutive_connect_failures, 1);
             assert_eq!(
                 snapshot.last_retirement.unwrap().reason,
                 ConnectionRetirementReason::TransportFailure
@@ -1308,7 +1309,7 @@ mod tests {
         }
         assert_eq!(client.connector.attempts.load(Ordering::Acquire), 1);
         drop(bound);
-        tokio::time::advance(Duration::from_secs(25)).await;
+        tokio::time::advance(Duration::from_millis(150)).await;
         let due = client.endpoint_diagnostics(HOLD).next().unwrap();
         assert!(due.reconnect.allowed);
         assert_eq!(due.reconnect.eligible_in, Some(Duration::ZERO));
@@ -2972,7 +2973,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn detected_cached_transport_failure_retires_owner_and_backs_off() {
+    async fn detected_cached_transport_failure_retires_owner_allows_immediate_recovery_then_backs_off_on_repeat_failure(
+    ) {
         let client = controlled_client(ControlledConnector::default());
         let binding = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
         binding.note_success().await;
@@ -2988,22 +2990,36 @@ mod tests {
             snapshot.last_retirement.unwrap().reason,
             super::super::ConnectionRetirementReason::TransportFailure
         );
-        assert_eq!(
-            snapshot.reconnect.blocked_by,
-            Some(super::super::ReconnectBlockReason::ConnectionBackoff)
-        );
+        // Productive connection drop permits one immediate reconnect attempt (no 30s all-cold outage),
+        // while still marking all operations on hold so backup servers take precedence.
+        assert!(snapshot.reconnect.allowed);
+        assert_eq!(snapshot.reconnect.consecutive_connect_failures, 1);
         assert!(snapshot
             .operations
             .iter()
             .all(|operation| operation.on_hold));
-        assert!(client.bind(OperationKind::Accounting, HOLD).await.is_err());
         assert_eq!(client.connector.attempts.load(Ordering::Acquire), 1);
 
+        // If the immediate replacement attempt also fails (upstream genuinely down),
+        // exponential ConnectionBackoff engages immediately.
+        *client.connector.refused_host.lock().unwrap() = Some("127.0.0.1".to_owned());
+        assert!(client.bind(OperationKind::Accounting, HOLD).await.is_err());
+        assert_eq!(client.connector.attempts.load(Ordering::Acquire), 2);
+        let backed_off = client.endpoint_diagnostics(HOLD).next().unwrap();
+        assert_eq!(
+            backed_off.reconnect.blocked_by,
+            Some(super::super::ReconnectBlockReason::ConnectionBackoff)
+        );
+        assert_eq!(backed_off.reconnect.eligible_in, Some(Duration::from_millis(500)));
+        assert!(client.bind(OperationKind::Accounting, HOLD).await.is_err());
+        assert_eq!(client.connector.attempts.load(Ordering::Acquire), 2);
+
+        *client.connector.refused_host.lock().unwrap() = None;
         client.connector.set_transport_failed(false);
-        tokio::time::advance(HOLD).await;
+        tokio::time::advance(Duration::from_millis(500)).await;
         let replacement = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
         assert!(!Arc::ptr_eq(binding.cached_connection(), replacement.cached_connection()));
-        assert_eq!(client.connector.attempts.load(Ordering::Acquire), 2);
+        assert_eq!(client.connector.attempts.load(Ordering::Acquire), 3);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3242,10 +3258,9 @@ mod tests {
             snapshot.last_retirement.unwrap().reason,
             super::super::ConnectionRetirementReason::TransportFailure
         );
-        assert_eq!(
-            snapshot.reconnect.blocked_by,
-            Some(super::super::ReconnectBlockReason::ConnectionBackoff)
-        );
+        // Productive session prior to drop grants one immediate recovery ticket while holding circuits.
+        assert!(snapshot.reconnect.allowed);
+        assert_eq!(snapshot.reconnect.consecutive_connect_failures, 1);
         assert!(snapshot
             .operations
             .iter()
@@ -3255,6 +3270,22 @@ mod tests {
             .open_conversation(test_setup_deadline())
             .await
             .is_err());
+        // Follow-up bind adopts lazy replacement generation 2; dialing the closed listener
+        // fails and enters exponential ConnectionBackoff.
+        let replacement = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
+        assert!(replacement
+            .attempt()
+            .execute_classified_until(&exchange, RequestDeadline::after(HOLD).unwrap())
+            .await
+            .is_err());
+        replacement
+            .observe_failure(RequestDeadline::after(HOLD).unwrap())
+            .fail();
+        let after_retry = client.endpoint_diagnostics(HOLD).next().unwrap();
+        assert_eq!(
+            after_retry.reconnect.blocked_by,
+            Some(super::super::ReconnectBlockReason::ConnectionBackoff)
+        );
     }
 
     #[tokio::test]

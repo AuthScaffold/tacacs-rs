@@ -48,6 +48,12 @@ pytest tests/e2e
 cargo test -p tacacsrs-protocol
 cargo test test_name
 cargo clippy -p tacacsrs-networking --all-targets --all-features -- -D warnings
+
+# Concurrency state-machine verification (Stateright + Proptest state machines)
+cargo test -p tacacsrs-networking --test state_machine_model_check --test proptest_state_machines --all-features
+
+# On-demand multi-scenario proving suite (excluded from fast PR CI via #[ignore])
+cargo test -p tacacsrs-agentd --test proxy_traffic proving:: --all-features -- --ignored --nocapture
 ```
 
 CI also exercises these jobs. When a job is relevant to your changes, run it

@@ -48,11 +48,35 @@ impl TacacsClient {
     where
         Exchange: FixedExchange,
     {
+        let operation = crate::routed::OperationKind::try_from(exchange.packet_type())
+            .unwrap_or(crate::routed::OperationKind::Authentication);
+        let first = self.execute_classified_once(operation, exchange).await;
+        match first {
+            Err(err)
+                if err.transmission_state() == crate::TransmissionState::NotSent
+                    && !err.is_timeout()
+                    && !err.is_queue_full()
+                    && self.shared_connection.live_pooled_count() > 0 =>
+            {
+                self.execute_classified_once(operation, exchange).await
+            }
+            other => other,
+        }
+    }
+
+    async fn execute_classified_once<Exchange>(
+        &self,
+        operation: crate::routed::OperationKind,
+        exchange: &Exchange,
+    ) -> Result<Exchange::Reply, FixedExchangeError>
+    where
+        Exchange: FixedExchange,
+    {
         let session = self
-            .create_session()
+            .create_session_for_kind(operation)
             .await
             .map_err(FixedExchangeError::not_sent)?;
-        let result = execute_on_session(&session, exchange).await;
+        let result = execute_on_session(&session, exchange, None).await;
         session.complete().await;
         result
     }
@@ -100,13 +124,45 @@ impl TacacsClient {
     where
         Exchange: FixedExchange,
     {
+        let operation = crate::routed::OperationKind::try_from(exchange.packet_type())
+            .unwrap_or(crate::routed::OperationKind::Authentication);
+        let first = self
+            .execute_classified_until_once(operation, exchange, deadline, observation)
+            .await;
+        match first {
+            Err(err)
+                if err.transmission_state() == crate::TransmissionState::NotSent
+                    && !err.is_timeout()
+                    && !err.is_queue_full()
+                    && self.shared_connection.live_pooled_count() > 0 =>
+            {
+                self.execute_classified_until_once(operation, exchange, deadline, observation)
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    async fn execute_classified_until_once<Exchange>(
+        &self,
+        operation: crate::routed::OperationKind,
+        exchange: &Exchange,
+        deadline: crate::ExchangeDeadline,
+        observation: Option<&crate::TransportObservation>,
+    ) -> Result<Exchange::Reply, FixedExchangeError>
+    where
+        Exchange: FixedExchange,
+    {
         let create = async {
             match observation {
                 Some(observation) => {
-                    self.create_session_observed_until(deadline, observation)
+                    self.create_session_observed_until(operation, deadline, observation)
                         .await
                 }
-                None => self.create_session_for(Some(deadline), None).await,
+                None => {
+                    self.create_session_for_operation(operation, Some(deadline), None)
+                        .await
+                }
             }
         };
         let session = deadline
@@ -115,16 +171,18 @@ impl TacacsClient {
             .map_err(FixedExchangeError::not_sent)?
             .map_err(FixedExchangeError::not_sent)?;
         deadline.check().map_err(FixedExchangeError::not_sent)?;
-        let execution = deadline.run(execute_on_session(&session, exchange)).await;
-        if let Err(elapsed) = execution {
-            if elapsed.is_server_authoritative() {
+        let result = execute_on_session(&session, exchange, Some(deadline)).await;
+        if let Err(ref err) = result {
+            if err.is_timeout() && deadline.server_deadline().is_some() {
                 session.record_timeout();
             }
         }
-        let result = execution
-            .map_err(FixedExchangeError::outcome_unknown)
-            .and_then(std::convert::identity);
-        let _completed = deadline.deadline().run(session.complete()).await;
+        // Always allow a bounded clean shutdown (TLS close_notify) even if `deadline` expired.
+        let shutdown_budget = deadline
+            .deadline()
+            .remaining()
+            .max(crate::connection::CLEAN_WRITER_SHUTDOWN_TIMEOUT);
+        let _ = tokio::time::timeout(shutdown_budget, session.complete()).await;
         result
     }
 }
@@ -132,6 +190,7 @@ impl TacacsClient {
 async fn execute_on_session<Exchange>(
     session: &ClientSession,
     exchange: &Exchange,
+    deadline: Option<crate::ExchangeDeadline>,
 ) -> Result<Exchange::Reply, FixedExchangeError>
 where
     Exchange: FixedExchange,
@@ -158,9 +217,9 @@ where
     )
     .map_err(FixedExchangeError::not_sent)?;
 
-    let _reply_wait = session.awaiting_reply(&request);
+    session.record_request(&request);
     let response = session
-        .round_trip(request)
+        .round_trip_until(request, deadline)
         .await
         .map_err(FixedExchangeError::from_round_trip)?;
     let header = response.header();

@@ -13,11 +13,42 @@ use tacacsrs_protocol::failure::FailureCategory;
 pub struct PacketNotSent {
     reason: &'static str,
     fault: FaultCode,
+    source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
 }
 
 impl PacketNotSent {
     pub(crate) const fn new(fault: FaultCode, reason: &'static str) -> Self {
-        Self { reason, fault }
+        Self {
+            reason,
+            fault,
+            source: None,
+        }
+    }
+
+    pub(crate) fn from_source<E>(fault: FaultCode, source: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self::with_reason_and_source(
+            fault,
+            "TACACS+ packet deadline expired before wire transmission",
+            source,
+        )
+    }
+
+    pub(crate) fn with_reason_and_source<E>(
+        fault: FaultCode,
+        reason: &'static str,
+        source: E,
+    ) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self {
+            reason,
+            fault,
+            source: Some(Box::new(source)),
+        }
     }
 }
 
@@ -33,7 +64,13 @@ impl std::fmt::Display for PacketNotSent {
     }
 }
 
-impl std::error::Error for PacketNotSent {}
+impl std::error::Error for PacketNotSent {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|err| err as &(dyn std::error::Error + 'static))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProtocolFailure {
@@ -155,12 +192,31 @@ impl FixedExchangeError {
         }
     }
 
+    /// Returns whether this error represents a local admission queue-full rejection.
+    #[must_use]
+    pub fn is_queue_full(&self) -> bool {
+        self.source
+            .chain()
+            .any(|cause| cause.is::<crate::admission::QueueFullError>())
+    }
+
+    /// Returns whether connection setup was cancelled before transmission (`SetupCancelled`).
+    #[must_use]
+    pub fn is_setup_cancelled(&self) -> bool {
+        self.state == TransmissionState::NotSent
+            && crate::routed::is_anyhow_setup_cancelled(&self.source)
+    }
+
     /// Returns a known failure category from the detailed error chain.
     #[must_use]
     pub fn known_category(&self) -> Option<FailureCategory> {
-        self.source
-            .is::<ProtocolFailure>()
-            .then_some(FailureCategory::Protocol)
+        if self.is_queue_full() {
+            Some(FailureCategory::Overloaded)
+        } else if self.source.is::<ProtocolFailure>() {
+            Some(FailureCategory::Protocol)
+        } else {
+            None
+        }
     }
 
     /// Returns whether this error was caused by an elapsed deadline or timer.
@@ -172,7 +228,9 @@ impl FixedExchangeError {
     /// Classifies this error for routed failure reporting.
     #[must_use]
     pub fn exchange_failure(&self) -> crate::routed::ExchangeFailure {
-        if self.state == TransmissionState::InvalidReply {
+        if self.is_queue_full() {
+            crate::routed::ExchangeFailure::LocalRejection
+        } else if self.state == TransmissionState::InvalidReply {
             crate::routed::ExchangeFailure::InvalidReply
         } else if self.is_timeout() {
             crate::routed::ExchangeFailure::TimedOut

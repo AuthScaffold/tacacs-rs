@@ -1,26 +1,26 @@
-//! Shared operation concurrency and admission failure types.
+//! Shared work-conserving operation queue budgets, packet rate limiters, and admission errors.
 
+use std::sync::Arc;
 use std::time::Duration;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use tacacsrs_networking::admission::{
-    AdmissionError as PoolError, AdmissionPool, AdmissionReservation, RateLimiter,
+    AdmissionError as PoolError, OperationQueueBudget, QueueTicket, RateLimiter,
 };
-use tacacsrs_networking::RequestDeadline;
+use tacacsrs_networking::{RequestDeadline, SharedOperationWeights};
 use tacacsrs_protocol::failure::{DeliveryState, FailureCategory, FailureFacts, FailurePhase};
 use tacacsrs_protocol::failure::ServiceError;
-pub(crate) use tacacsrs_networking::admission::AdmissionPermit;
+pub(crate) use tacacsrs_networking::admission::ActivePermit as AdmissionPermit;
 
 use crate::config::RuntimePolicy;
 
 use super::OperationKind;
 
-/// Shared operation concurrency and packet rate capacity retained across routing generations.
+/// Shared operation queue budgets, packet rate limiters, and live scheduler weights retained across routing generations.
 pub(crate) struct AdmissionRegistry {
-    operations: [AdmissionPool; 3],
+    operations: [OperationQueueBudget; 3],
     operation_rates: [RateLimiter; 3],
     upstream_rate: RateLimiter,
-    rate_wait_expiries: [AtomicU64; 3],
+    weights: Arc<SharedOperationWeights>,
 }
 
 fn map_wait_error(error: PoolError, wait_timeout: Duration) -> AdmissionError {
@@ -45,19 +45,24 @@ impl AdmissionRegistry {
     pub(crate) fn new(policy: &RuntimePolicy) -> Self {
         let operations = OperationKind::ALL.map(|operation| {
             let limits = policy.limits(operation);
-            AdmissionPool::new(limits.max_in_flight_requests(), limits.max_queued_requests())
+            OperationQueueBudget::new(limits.max_queued_requests())
         });
         let operation_rates = OperationKind::ALL.map(|operation| {
             let limits = policy.limits(operation);
             RateLimiter::new(limits.max_packets_per_second())
         });
         let upstream_rate = RateLimiter::new(policy.max_upstream_packets_per_second());
+        let weights = Arc::new(SharedOperationWeights::new(policy.operation_weights()));
         Self {
             operations,
             operation_rates,
             upstream_rate,
-            rate_wait_expiries: std::array::from_fn(|_| AtomicU64::new(0)),
+            weights,
         }
+    }
+
+    pub(crate) fn operation_weights(&self) -> Arc<SharedOperationWeights> {
+        Arc::clone(&self.weights)
     }
 
     pub(crate) fn statistics(&self) -> Vec<tacacsrs_config::AdmissionStatistics> {
@@ -70,9 +75,7 @@ impl AdmissionRegistry {
                     active: snapshot.active,
                     queued: snapshot.queued,
                     queue_full_rejections: snapshot.queue_full_rejections,
-                    wait_expiries: snapshot.wait_expiries.wrapping_add(
-                        self.rate_wait_expiries[operation.index()].load(Ordering::Relaxed),
-                    ),
+                    wait_expiries: snapshot.wait_expiries,
                 }
             })
             .collect()
@@ -81,12 +84,12 @@ impl AdmissionRegistry {
     pub(crate) fn update(&self, policy: &RuntimePolicy) {
         for operation in OperationKind::ALL {
             let limits = policy.limits(operation);
-            self.operations[operation.index()]
-                .update(limits.max_in_flight_requests(), limits.max_queued_requests());
+            self.operations[operation.index()].update(limits.max_queued_requests());
             self.operation_rates[operation.index()].update(limits.max_packets_per_second());
         }
         self.upstream_rate
             .update(policy.max_upstream_packets_per_second());
+        self.weights.update(policy.operation_weights());
     }
 
     #[cfg(test)]
@@ -108,35 +111,90 @@ impl AdmissionRegistry {
         wait_timeout: Duration,
     ) -> Result<AdmissionPermit, AdmissionError> {
         let reservation = self.reserve(operation, deadline)?;
-        self.admit_reserved(operation, reservation, deadline, wait_timeout)
-            .await
+        let permit = self
+            .admit_reserved(operation, reservation, deadline, wait_timeout)
+            .await?;
+        permit.mark_wire_active();
+        Ok(permit)
     }
 
     pub(crate) async fn admit_reserved(
         &self,
         operation: OperationKind,
-        reservation: AdmissionReservation,
+        mut ticket: QueueTicket,
         deadline: RequestDeadline,
         wait_timeout: Duration,
     ) -> Result<AdmissionPermit, AdmissionError> {
         let wait_deadline = deadline.capped(wait_timeout);
-        let permit = reservation
-            .wait_until(wait_deadline)
+        let index = operation.index();
+
+        let op_fast = self.operation_rates[index]
+            .try_acquire(wait_deadline)
+            .map_err(|error| {
+                if matches!(error, PoolError::Expired) {
+                    let _ = ticket.record_expiry();
+                }
+                map_wait_error(error, wait_timeout)
+            })?;
+        if !op_fast {
+            ticket
+                .enter_wait(wait_deadline)
+                .map_err(|error| map_wait_error(error, wait_timeout))?;
+            if let Err(error) = self.operation_rates[index].acquire(wait_deadline).await {
+                if matches!(error, PoolError::Expired) {
+                    let _ = ticket.record_expiry();
+                }
+                return Err(map_wait_error(error, wait_timeout));
+            }
+        }
+
+        let global_fast = self
+            .upstream_rate
+            .try_acquire(wait_deadline)
+            .map_err(|error| {
+                if matches!(error, PoolError::Expired) {
+                    let _ = ticket.record_expiry();
+                }
+                map_wait_error(error, wait_timeout)
+            })?;
+        if !global_fast {
+            ticket
+                .enter_wait(wait_deadline)
+                .map_err(|error| map_wait_error(error, wait_timeout))?;
+            if let Err(error) = self.upstream_rate.acquire(wait_deadline).await {
+                if matches!(error, PoolError::Expired) {
+                    let _ = ticket.record_expiry();
+                }
+                return Err(map_wait_error(error, wait_timeout));
+            }
+        }
+
+        ticket
+            .finish_rate_admission(wait_deadline)
+            .map_err(|error| map_wait_error(error, wait_timeout))
+    }
+
+    /// Admits a pinned authentication continuation (`seq_no >= 3`) bypassing `max_queued_requests`
+    /// while still enforcing packet rate limits.
+    pub(crate) async fn admit_continuation(
+        &self,
+        operation: OperationKind,
+        deadline: RequestDeadline,
+        wait_timeout: Duration,
+    ) -> Result<AdmissionPermit, AdmissionError> {
+        let wait_deadline = deadline.capped(wait_timeout);
+        let index = operation.index();
+        let permit = self.operations[index]
+            .acquire_continuation(wait_deadline)
+            .map_err(|error| map_wait_error(error, wait_timeout))?;
+        self.operation_rates[index]
+            .acquire(wait_deadline)
             .await
             .map_err(|error| map_wait_error(error, wait_timeout))?;
-        let index = operation.index();
-        if let Err(error) = self.operation_rates[index].acquire(wait_deadline).await {
-            if matches!(error, PoolError::Expired) {
-                self.rate_wait_expiries[index].fetch_add(1, Ordering::Relaxed);
-            }
-            return Err(map_wait_error(error, wait_timeout));
-        }
-        if let Err(error) = self.upstream_rate.acquire(wait_deadline).await {
-            if matches!(error, PoolError::Expired) {
-                self.rate_wait_expiries[index].fetch_add(1, Ordering::Relaxed);
-            }
-            return Err(map_wait_error(error, wait_timeout));
-        }
+        self.upstream_rate
+            .acquire(wait_deadline)
+            .await
+            .map_err(|error| map_wait_error(error, wait_timeout))?;
         Ok(permit)
     }
 
@@ -144,9 +202,20 @@ impl AdmissionRegistry {
         &self,
         operation: OperationKind,
         deadline: RequestDeadline,
-    ) -> Result<AdmissionReservation, AdmissionError> {
+    ) -> Result<QueueTicket, AdmissionError> {
         self.operations[operation.index()]
             .reserve(deadline)
+            .map_err(|error| map_wait_error(error, Duration::ZERO))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_queued(
+        &self,
+        operation: OperationKind,
+        deadline: RequestDeadline,
+    ) -> Result<QueueTicket, AdmissionError> {
+        self.operations[operation.index()]
+            .reserve_queued(deadline)
             .map_err(|error| map_wait_error(error, Duration::ZERO))
     }
 }
@@ -203,25 +272,27 @@ impl AdmissionError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use crate::config::{FailoverStrategy, OperationPolicies, RequestLimits};
 
     use super::*;
 
-    fn policy_with_authentication_limit(
+    fn policy_with_authentication_queue(
         max_body_length: usize,
-        max_in_flight_requests: usize,
+        max_queued_requests: usize,
+        max_pps: u32,
     ) -> RuntimePolicy {
-        let authentication = RequestLimits::new(max_body_length, max_in_flight_requests)
+        let authentication = RequestLimits::new(max_body_length, 4)
             .expect("test limits")
-            .with_max_queued_requests(1);
+            .with_max_queued_requests(max_queued_requests)
+            .with_max_packets_per_second(max_pps)
+            .expect("pps");
         RuntimePolicy::new(
             FailoverStrategy::default(),
             FailoverStrategy::default(),
             OperationPolicies::new(
                 authentication,
-                RequestLimits::new(1024, 8).expect("authorization limits"),
-                RequestLimits::new(1024, 8).expect("accounting limits"),
+                RequestLimits::new(1024, 2).expect("authorization limits"),
+                RequestLimits::new(1024, 1).expect("accounting limits"),
             ),
             Duration::from_secs(30),
         )
@@ -244,47 +315,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn capacity_wait_stops_at_the_selected_server_timeout() {
-        let one_request = RequestLimits::new(1024, 1).expect("test limits");
-        let operations = OperationPolicies::new(one_request, one_request, one_request);
-        let policy = RuntimePolicy::new(
-            FailoverStrategy::DeferredFailover,
-            FailoverStrategy::DeferredFailover,
-            operations,
-            Duration::from_secs(30),
-        )
-        .expect("test policy");
-        let registry = Arc::new(AdmissionRegistry::new(&policy));
-        let active = registry
-            .acquire(OperationKind::Authentication, Duration::from_secs(5))
-            .await
-            .expect("first request capacity");
-        let waiting = {
-            let registry = Arc::clone(&registry);
-            tokio::spawn(async move {
-                registry
-                    .acquire(OperationKind::Authentication, Duration::from_secs(5))
-                    .await
-            })
-        };
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(5)).await;
-
-        assert!(matches!(
-            waiting.await.expect("waiting request joins"),
-            Err(AdmissionError::CapacityTimeout { .. })
-        ));
-        let snapshot = &registry.statistics()[0];
-        assert_eq!(snapshot.active, 1);
-        assert_eq!(snapshot.queued, 0);
-        assert_eq!(snapshot.wait_expiries, 1);
-        drop(active);
-        assert_eq!(registry.statistics()[0].active, 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn rate_wait_expiry_is_counted_and_releases_the_admitted_slot() {
-        let limits = RequestLimits::new(1024, 1)
+    async fn rate_wait_expiry_is_counted_and_releases_the_queued_slot() {
+        let limits = RequestLimits::new(1024, 4)
             .unwrap()
             .with_max_packets_per_second(1)
             .unwrap();
@@ -315,44 +347,65 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn pending_admission_is_bounded_by_queue_capacity() {
-        let registry = AdmissionRegistry::new(&policy_with_authentication_limit(1024, 1));
+    async fn pending_admission_is_bounded_by_queue_capacity_while_continuations_bypass_queue() {
+        let registry =
+            Arc::new(AdmissionRegistry::new(&policy_with_authentication_queue(1024, 1, 1)));
         let _active = registry
             .acquire(OperationKind::Authentication, Duration::from_secs(5))
             .await
             .unwrap();
-        let waiting = registry.acquire(OperationKind::Authentication, Duration::from_secs(5));
-        tokio::pin!(waiting);
-        std::future::poll_fn(|context| {
-            assert!(std::future::Future::poll(waiting.as_mut(), context).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        let excess = registry.acquire(OperationKind::Authentication, Duration::from_secs(5));
-        tokio::pin!(excess);
-        std::future::poll_fn(|context| {
-            assert!(
-                matches!(
-                    std::future::Future::poll(excess.as_mut(), context),
-                    std::task::Poll::Ready(Err(_))
-                ),
-                "excess requests must fail instead of adding an unbounded waiter"
-            );
-            std::task::Poll::Ready(())
-        })
-        .await;
+        let waiting = {
+            let registry = Arc::clone(&registry);
+            tokio::spawn(async move {
+                registry
+                    .acquire(OperationKind::Authentication, Duration::from_secs(5))
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                registry
+                    .acquire(OperationKind::Authentication, Duration::from_secs(5))
+                    .await,
+                Err(AdmissionError::Full)
+            ),
+            "excess requests must fail instead of adding an unbounded waiter"
+        );
+
+        // Pinned authentication CONTINUE bypasses queue_limit even while `waiting` holds the 1 queue slot.
+        let cont_deadline = RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let cont = {
+            let registry = Arc::clone(&registry);
+            tokio::spawn(async move {
+                registry
+                    .admit_continuation(
+                        OperationKind::Authentication,
+                        cont_deadline,
+                        Duration::from_secs(5),
+                    )
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let _waiting_permit = waiting.await.unwrap().expect("queued waiter admitted");
+        let _cont_permit = cont
+            .await
+            .unwrap()
+            .expect("continuation bypasses queue_limit");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn canonical_queue_updates_are_operation_specific_and_retain_waiters() {
+    async fn canonical_queue_and_weight_updates_are_operation_specific_and_retain_waiters() {
         let deadline = || RequestDeadline::after(Duration::from_secs(10)).unwrap();
-        let prepare = |queued| {
+        let prepare = |queued, auth_weight| {
             let source = tacacsrs_config::policy::parse_runtime_policy(
                 &serde_json::to_vec(&serde_json::json!({
                     "tacacsrs:runtime-policy": {
-                        "authentication": {"max-in-flight-requests":1,"max-queued-requests":queued},
-                        "authorization": {"max-in-flight-requests":1,"max-queued-requests":0},
-                        "accounting": {"max-in-flight-requests":1,"max-queued-requests":1}
+                        "authentication": {"weight":auth_weight,"max-queued-requests":queued},
+                        "authorization": {"weight":2,"max-queued-requests":0},
+                        "accounting": {"weight":1,"max-queued-requests":1}
                     }
                 }))
                 .unwrap(),
@@ -360,97 +413,72 @@ mod tests {
             .unwrap();
             RuntimePolicy::try_from(&source).unwrap()
         };
-        let registry = AdmissionRegistry::new(&prepare(2));
-        let mut active = Vec::new();
-        for operation in OperationKind::ALL {
-            active.push(
-                registry
-                    .acquire(operation, Duration::from_secs(10))
-                    .await
-                    .unwrap(),
-            );
-        }
+        let registry = AdmissionRegistry::new(&prepare(2, 4));
+        assert_eq!(
+            registry
+                .operation_weights()
+                .load()
+                .get(OperationKind::Authentication)
+                .get(),
+            4
+        );
+
         let first = registry
-            .reserve(OperationKind::Authentication, deadline())
+            .reserve_queued(OperationKind::Authentication, deadline())
             .unwrap();
         let second = registry
-            .reserve(OperationKind::Authentication, deadline())
+            .reserve_queued(OperationKind::Authentication, deadline())
             .unwrap();
         assert!(matches!(
-            registry.reserve(OperationKind::Authentication, deadline()),
+            registry.reserve_queued(OperationKind::Authentication, deadline()),
             Err(AdmissionError::Full)
         ));
         assert!(matches!(
-            registry.reserve(OperationKind::Authorization, deadline()),
+            registry.reserve_queued(OperationKind::Authorization, deadline()),
             Err(AdmissionError::Full)
         ));
         let accounting = registry
-            .reserve(OperationKind::Accounting, deadline())
+            .reserve_queued(OperationKind::Accounting, deadline())
             .unwrap();
 
-        registry.update(&prepare(0));
+        registry.update(&prepare(0, 12));
+        assert_eq!(
+            registry
+                .operation_weights()
+                .load()
+                .get(OperationKind::Authentication)
+                .get(),
+            12
+        );
         drop(first);
         assert!(matches!(
-            registry.reserve(OperationKind::Authentication, deadline()),
+            registry.reserve_queued(OperationKind::Authentication, deadline()),
             Err(AdmissionError::Full)
         ));
-        drop(active);
-        drop(second.wait().await.unwrap());
-        drop(accounting.wait().await.unwrap());
-        let active = registry
-            .acquire(OperationKind::Authentication, Duration::from_secs(10))
+        let second_permit = registry
+            .admit_reserved(
+                OperationKind::Authentication,
+                second,
+                deadline(),
+                Duration::from_secs(10),
+            )
             .await
             .unwrap();
-        assert!(matches!(
-            registry
-                .acquire(OperationKind::Authentication, Duration::from_secs(10))
-                .await,
-            Err(AdmissionError::Full)
-        ));
-
-        registry.update(&prepare(1));
-        let waiting = registry
-            .reserve(OperationKind::Authentication, deadline())
-            .unwrap();
-        drop(active);
-        waiting.wait().await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn live_limit_decrease_preserves_global_in_flight_accounting() {
-        let registry = Arc::new(AdmissionRegistry::new(&policy_with_authentication_limit(1024, 2)));
-        let first = registry
-            .acquire(OperationKind::Authentication, Duration::from_secs(1))
-            .await
-            .expect("first permit");
-        let second = registry
-            .acquire(OperationKind::Authentication, Duration::from_secs(1))
-            .await
-            .expect("second permit");
-
-        registry.update(&policy_with_authentication_limit(512, 1));
-        drop(first);
-        assert!(matches!(
-            registry
-                .acquire(OperationKind::Authentication, Duration::from_millis(1),)
-                .await,
-            Err(AdmissionError::CapacityTimeout { .. })
-        ));
-
-        drop(second);
-        registry
-            .acquire(OperationKind::Authentication, Duration::from_secs(1))
-            .await
-            .expect("new limit permits one request");
+        assert_eq!(registry.statistics()[0].queued, 1);
+        second_permit.mark_wire_active();
+        assert_eq!(registry.statistics()[0].queued, 0);
+        assert_eq!(registry.statistics()[0].active, 1);
+        drop(second_permit);
+        drop(accounting);
     }
 
     #[tokio::test(start_paused = true)]
     async fn authentication_flood_is_paced_without_starving_accounting() {
-        let auth = RequestLimits::new(1024, 8)
+        let auth = RequestLimits::new(1024, 4)
             .unwrap()
             .with_max_packets_per_second(2)
             .unwrap();
-        let accounting = RequestLimits::new(1024, 8)
+        let accounting = RequestLimits::new(1024, 1)
             .unwrap()
             .with_max_packets_per_second(10)
             .unwrap();
@@ -527,7 +555,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn aggregate_upstream_rate_caps_combined_multi_operation_bursts() {
-        let per_op = RequestLimits::new(1024, 8)
+        let per_op = RequestLimits::new(1024, 4)
             .unwrap()
             .with_max_packets_per_second(10)
             .unwrap();

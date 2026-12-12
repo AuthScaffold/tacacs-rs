@@ -9,8 +9,7 @@ pub use diagnostics::{
     ConnectionDetails, DiagnosticsSnapshot, DisconnectReason, OperationStatistics, TlsDetails,
 };
 pub(crate) use diagnostics::{
-    CertificateVerificationCode, ReplyWait, RevocationEvent, classify_tls_fault,
-    classify_verify_result,
+    CertificateVerificationCode, RevocationEvent, classify_tls_fault, classify_verify_result,
 };
 
 /// A coherent snapshot of counters for one prepared endpoint.

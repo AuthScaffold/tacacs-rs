@@ -11,6 +11,8 @@ use tacacsrs_protocol::failure::ServiceError;
 enum AttemptFailureKind {
     /// Local request preparation failed before server selection could matter.
     InvalidRequest,
+    /// Local operation admission queue rejected the request before waiting on wire contention.
+    LocalOverload,
     /// The request did not reach a transport.
     NotSent,
     /// The request can have reached the server without a valid reply.
@@ -35,6 +37,17 @@ impl UpstreamRequestError {
             category: None,
             fault: tacacsrs_logging::FaultCode::InvalidClientRequest,
             source: source.into(),
+        }
+    }
+
+    pub(crate) fn not_sent(source: impl Into<anyhow::Error>) -> Self {
+        let source = source.into();
+        let fault = tacacsrs_networking::classify_exchange_fault(&source);
+        Self {
+            kind: AttemptFailureKind::NotSent,
+            category: None,
+            fault,
+            source,
         }
     }
 
@@ -69,26 +82,40 @@ impl UpstreamRequestError {
     }
 
     pub(crate) fn from_fixed(error: FixedExchangeError, context: String) -> Self {
-        let kind = match error.transmission_state() {
-            TransmissionState::NotSent => AttemptFailureKind::NotSent,
-            TransmissionState::OutcomeUnknown => AttemptFailureKind::OutcomeUnknown,
-            TransmissionState::InvalidReply => AttemptFailureKind::InvalidReply,
+        let kind = if error.is_queue_full() {
+            AttemptFailureKind::LocalOverload
+        } else {
+            match error.transmission_state() {
+                TransmissionState::NotSent => AttemptFailureKind::NotSent,
+                TransmissionState::OutcomeUnknown => AttemptFailureKind::OutcomeUnknown,
+                TransmissionState::InvalidReply => AttemptFailureKind::InvalidReply,
+            }
         };
         let category = error.known_category();
         let fault = error.fault_code();
+        let source = if kind == AttemptFailureKind::LocalOverload {
+            error.into_error()
+        } else {
+            error.into_error().context(context)
+        };
         Self {
             kind,
             category,
             fault,
-            source: error.into_error().context(context),
+            source,
         }
     }
 
-    /// Returns the retry disposition, or `None` when local validation rejected the request.
+    #[must_use]
+    pub(crate) const fn is_local_overload(&self) -> bool {
+        matches!(self.kind, AttemptFailureKind::LocalOverload)
+    }
+
+    /// Returns the retry disposition, or `None` when local validation/overload rejected the request.
     #[must_use]
     pub(crate) const fn disposition(&self) -> Option<AttemptDisposition> {
         match self.kind {
-            AttemptFailureKind::InvalidRequest => None,
+            AttemptFailureKind::InvalidRequest | AttemptFailureKind::LocalOverload => None,
             AttemptFailureKind::NotSent => Some(AttemptDisposition::NotSent),
             AttemptFailureKind::OutcomeUnknown | AttemptFailureKind::InvalidReply => {
                 Some(AttemptDisposition::OutcomeUnknown)
@@ -100,7 +127,9 @@ impl UpstreamRequestError {
     #[must_use]
     pub(crate) fn exchange_failure(&self) -> ExchangeFailure {
         match self.kind {
-            AttemptFailureKind::InvalidRequest => ExchangeFailure::LocalRejection,
+            AttemptFailureKind::InvalidRequest | AttemptFailureKind::LocalOverload => {
+                ExchangeFailure::LocalRejection
+            }
             AttemptFailureKind::InvalidReply => ExchangeFailure::InvalidReply,
             AttemptFailureKind::NotSent | AttemptFailureKind::OutcomeUnknown => {
                 tacacsrs_networking::routed::classify_anyhow_exchange_error(&self.source)
@@ -114,6 +143,12 @@ impl UpstreamRequestError {
     }
 
     #[must_use]
+    pub(crate) fn is_setup_cancelled(&self) -> bool {
+        matches!(self.kind, AttemptFailureKind::NotSent)
+            && tacacsrs_networking::routed::is_anyhow_setup_cancelled(&self.source)
+    }
+
+    #[must_use]
     pub(crate) const fn fault_code(&self) -> tacacsrs_logging::FaultCode {
         self.fault
     }
@@ -122,6 +157,9 @@ impl UpstreamRequestError {
         let (category, phase, delivery) = match self.kind {
             AttemptFailureKind::InvalidRequest => {
                 (FailureCategory::InvalidRequest, FailurePhase::Validation, DeliveryState::NotSent)
+            }
+            AttemptFailureKind::LocalOverload => {
+                (FailureCategory::Overloaded, FailurePhase::Admission, DeliveryState::NotSent)
             }
             AttemptFailureKind::NotSent => {
                 (FailureCategory::Transport, FailurePhase::Upstream, DeliveryState::NotSent)

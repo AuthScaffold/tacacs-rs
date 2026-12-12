@@ -23,6 +23,10 @@ pub(crate) trait UpstreamConnection: Send + Sync {
     fn start_attempt(self: Arc<Self>) -> Arc<dyn UpstreamAttempt>;
     fn shared_transport_epoch(&self) -> Option<u64>;
     fn transport_failure_origin(&self) -> Option<tacacsrs_networking::TransportOrigin>;
+    #[cfg(test)]
+    fn tracks_wire_slots(&self) -> bool {
+        false
+    }
 
     /// Stops this cached connection from accepting new TACACS+ sessions.
     ///
@@ -55,7 +59,20 @@ pub(crate) trait UpstreamAttempt: tacacsrs_networking::routed::EndpointAttempt {
     async fn open_conversation(
         &self,
         deadline: ExchangeDeadline,
-    ) -> anyhow::Result<ClientConversation>;
+    ) -> anyhow::Result<ClientConversation> {
+        self.open_conversation_for(super::OperationKind::Authentication, deadline)
+            .await
+    }
+
+    /// Creates a raw TACACS+ packet session scheduled under `operation`.
+    async fn open_conversation_for(
+        &self,
+        operation: super::OperationKind,
+        deadline: ExchangeDeadline,
+    ) -> anyhow::Result<ClientConversation> {
+        let _ = operation;
+        self.open_conversation(deadline).await
+    }
 
     /// Sends one accounting request and returns the server's reply.
     ///

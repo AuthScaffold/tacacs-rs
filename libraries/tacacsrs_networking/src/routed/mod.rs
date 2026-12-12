@@ -84,7 +84,7 @@ mod diagnostics;
 pub use catalog::Endpoint;
 pub use binding::{
     BoundEndpoint, ExchangeFailure, FailureObservation, classify_anyhow_exchange_error,
-    is_anyhow_timeout,
+    is_anyhow_setup_cancelled, is_anyhow_timeout,
 };
 pub use outcome::AttemptOutcome;
 pub use attempt::{EndpointAttempt, NativeAttempt};

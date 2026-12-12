@@ -29,6 +29,7 @@ pub struct PrepareOptions {
     certificate_verification: CertificateVerification,
     preflight: ConnectPreflight,
     payload_ledger: Option<std::sync::Arc<dyn tacacsrs_networking::PreparationPayloadLedger>>,
+    operation_weights: Option<std::sync::Arc<tacacsrs_networking::SharedOperationWeights>>,
 }
 
 impl PrepareOptions {
@@ -39,6 +40,16 @@ impl PrepareOptions {
         ledger: std::sync::Arc<dyn tacacsrs_networking::PreparationPayloadLedger>,
     ) -> Self {
         self.payload_ledger = Some(ledger);
+        self
+    }
+
+    /// Attaches shared work-conserving operation weights used by the endpoint's scheduler.
+    #[must_use]
+    pub fn with_operation_weights(
+        mut self,
+        weights: std::sync::Arc<tacacsrs_networking::SharedOperationWeights>,
+    ) -> Self {
+        self.operation_weights = Some(weights);
         self
     }
     /// Selects the certificate verification policy.
@@ -128,9 +139,11 @@ pub fn prepare_endpoint(
         payload.retain(value.len())?;
     }
     let binding = crate::validation::prepare_local_binding(server)?;
+    let pool_options = server.pool_options()?;
     let address = ServerAddress::new(&server.address, server.port)?;
+    let operation_weights = options.operation_weights.clone();
     let finalize = |transport| {
-        PreparedEndpoint::new(
+        let mut prepared = PreparedEndpoint::new(
             address,
             transport,
             server.single_connection,
@@ -138,13 +151,18 @@ pub fn prepare_endpoint(
             ConnectOptions::default()
                 .with_local_binding(binding)
                 .with_timeout(server.timeout_duration())
-                .with_preflight(options.preflight),
+                .with_preflight(options.preflight)
+                .with_pool_options(pool_options),
         )
         .with_server_name(server.name.as_str())
         .with_supports_accounting(
             server.supports_server_type(crate::TacacsPlusServerType::ACCOUNTING),
         )
-        .with_preparation_payload(payload.clone())
+        .with_preparation_payload(payload.clone());
+        if let Some(weights) = operation_weights.clone() {
+            prepared = prepared.with_operation_weights(weights);
+        }
+        prepared
     };
     if let Some(epsk) = server
         .client_identity

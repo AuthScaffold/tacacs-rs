@@ -199,6 +199,11 @@ impl UpstreamConnection for TacacsUpstreamConnection {
         self.connection.shared_transport_epoch()
     }
 
+    #[cfg(test)]
+    fn tracks_wire_slots(&self) -> bool {
+        true
+    }
+
     fn transport_failure_origin(&self) -> Option<tacacsrs_networking::TransportOrigin> {
         self.connection.transport_failure_origin()
     }
@@ -235,8 +240,17 @@ impl UpstreamAttempt for TacacsUpstreamAttempt {
         &self,
         deadline: ExchangeDeadline,
     ) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
+        self.open_conversation_for(OperationKind::Authentication, deadline)
+            .await
+    }
+
+    async fn open_conversation_for(
+        &self,
+        operation: OperationKind,
+        deadline: ExchangeDeadline,
+    ) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
         self.connection
-            .open_conversation(deadline)
+            .open_conversation_for(operation, deadline)
             .await
             .with_context(|| format!("Failed to open a session on {}", self.server_address))
     }
