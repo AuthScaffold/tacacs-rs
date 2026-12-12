@@ -1,8 +1,9 @@
 //! Bounded FIFO concurrency and token-bucket rate admission shared across routing generations.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -352,6 +353,7 @@ struct BucketState {
     rate: u128,
     used: u128,
     last_update: Instant,
+    waiters: usize,
     closed: bool,
 }
 
@@ -377,12 +379,43 @@ impl BucketState {
         let wait_nanos = u64::try_from(excess.div_ceil(self.rate)).unwrap_or(u64::MAX);
         Err(Duration::from_nanos(wait_nanos))
     }
+
+    fn estimated_wait_for_new_arrival(&mut self, now: Instant) -> Duration {
+        self.drain(now);
+        let max_used = self.max_used();
+        let needed = self.used.saturating_add(
+            TOKEN_COST.saturating_mul(
+                u128::try_from(self.waiters)
+                    .unwrap_or(u128::MAX)
+                    .saturating_add(1),
+            ),
+        );
+        if needed <= max_used {
+            return Duration::ZERO;
+        }
+        let excess = needed - max_used;
+        let wait_nanos = u64::try_from(excess.div_ceil(self.rate)).unwrap_or(u64::MAX);
+        Duration::from_nanos(wait_nanos)
+    }
 }
 
 struct Limiter {
     queue: AsyncMutex<()>,
     state: Mutex<BucketState>,
     changed: Notify,
+}
+
+struct LimiterWaiterGuard<'limiter>(&'limiter Limiter);
+
+impl Drop for LimiterWaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.waiters = state.waiters.saturating_sub(1);
+    }
 }
 
 /// Shared FIFO token-bucket rate limiter with a one-second burst window.
@@ -405,6 +438,7 @@ impl RateLimiter {
                 rate: u128::from(rate_per_second.get()),
                 used: 0,
                 last_update: Instant::now(),
+                waiters: 0,
                 closed: false,
             }),
             changed: Notify::new(),
@@ -437,6 +471,38 @@ impl RateLimiter {
         self.0.changed.notify_waiters();
     }
 
+    /// Attempts to consume one burst token synchronously without awaiting.
+    ///
+    /// Returns `Ok(true)` if a token was consumed immediately (no waiters ahead
+    /// and burst capacity available), `Ok(false)` if pacing wait is required
+    /// and feasible within `deadline`, or an [`AdmissionError`] when closed or
+    /// when existing backlog already exceeds `deadline`.
+    ///
+    /// # Errors
+    /// Returns [`AdmissionError::Closed`] when closed or [`AdmissionError::Expired`]
+    /// when `deadline` has elapsed or cannot cover the current waiter backlog.
+    pub fn try_acquire(&self, deadline: RequestDeadline) -> Result<bool, AdmissionError> {
+        deadline.check().map_err(|_| AdmissionError::Expired)?;
+        let now = Instant::now();
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return Err(AdmissionError::Closed);
+        }
+        if state.waiters == 0 && state.try_take(now).is_ok() {
+            return Ok(true);
+        }
+        let min_wait = state.estimated_wait_for_new_arrival(now);
+        let ready_at = now.checked_add(min_wait).ok_or(AdmissionError::Expired)?;
+        if ready_at >= deadline.expires_at() {
+            return Err(AdmissionError::Expired);
+        }
+        Ok(false)
+    }
+
     /// Acquires one token, pacing in FIFO order when the burst window is full.
     ///
     /// # Errors
@@ -444,7 +510,21 @@ impl RateLimiter {
     /// [`AdmissionError::Expired`] when the next token will not arrive before
     /// `deadline`.
     pub async fn acquire(&self, deadline: RequestDeadline) -> Result<(), AdmissionError> {
-        deadline.check().map_err(|_| AdmissionError::Expired)?;
+        if self.try_acquire(deadline)? {
+            return Ok(());
+        }
+        {
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.closed {
+                return Err(AdmissionError::Closed);
+            }
+            state.waiters += 1;
+        }
+        let _waiter_guard = LimiterWaiterGuard(&self.0);
         let _turn = deadline
             .run(self.0.queue.lock())
             .await
@@ -477,6 +557,384 @@ impl RateLimiter {
             tokio::select! {
                 () = tokio::time::sleep_until(ready_at) => {}
                 () = &mut changed => {}
+            }
+        }
+    }
+}
+
+struct QueueBudgetState {
+    queued_limit: usize,
+    closed: bool,
+    active: usize,
+    queued: usize,
+    queue_full_rejections: u64,
+}
+
+struct QueueBudgetInner {
+    state: Mutex<QueueBudgetState>,
+    wait_expiries: AtomicU64,
+}
+
+impl QueueBudgetInner {
+    fn record_expiry(&self) -> AdmissionError {
+        self.wait_expiries.fetch_add(1, Ordering::Relaxed);
+        AdmissionError::Expired
+    }
+}
+
+/// Work-conserving ingress queue bound and live active execution gauge for one operation.
+///
+/// Unlike [`AdmissionPool`], active upstream concurrency is governed by physical
+/// server connection pools and wire windows rather than a static per-operation
+/// active cap. [`OperationQueueBudget`] bounds pending wait-room occupancy
+/// (`queued <= queued_limit`) before upstream dispatch while tracking physical
+/// `active` executions and lifetime `queue_full_rejections` / `wait_expiries`.
+#[derive(Clone)]
+pub struct OperationQueueBudget(Arc<QueueBudgetInner>);
+
+impl OperationQueueBudget {
+    /// Creates an ingress queue budget with maximum pending wait capacity `queued_limit`.
+    #[must_use]
+    pub fn new(queued_limit: usize) -> Self {
+        Self(Arc::new(QueueBudgetInner {
+            state: Mutex::new(QueueBudgetState {
+                queued_limit,
+                closed: false,
+                active: 0,
+                queued: 0,
+                queue_full_rejections: 0,
+            }),
+            wait_expiries: AtomicU64::new(0),
+        }))
+    }
+
+    /// Reads current `active` and `queued` gauges and lifetime rejection/expiry counters.
+    #[must_use]
+    pub fn snapshot(&self) -> AdmissionSnapshot {
+        let state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        AdmissionSnapshot {
+            active: u64::try_from(state.active).unwrap_or(u64::MAX),
+            queued: u64::try_from(state.queued).unwrap_or(u64::MAX),
+            queue_full_rejections: state.queue_full_rejections,
+            wait_expiries: self.0.wait_expiries.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Updates `queued_limit` atomically without evicting existing waiters or active requests.
+    pub fn update(&self, queued_limit: usize) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .queued_limit = queued_limit;
+    }
+
+    /// Permanently closes the budget to new work.
+    pub fn close(&self) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed = true;
+    }
+
+    /// Reserves an admission ticket before spawning or dispatching a new request.
+    ///
+    /// When `immediate_available` is `true` and no requests are currently queued,
+    /// the ticket starts optimistically in `active` state (permitting zero-queue
+    /// configurations when upstream capacity is immediately free). If the caller
+    /// subsequently encounters rate pacing or wire contention, [`QueueTicket::enter_wait`]
+    /// transitions it into the bounded `queued` pool.
+    ///
+    /// # Errors
+    /// Returns [`AdmissionError::Closed`], [`AdmissionError::Full`], or [`AdmissionError::Expired`].
+    pub fn reserve(
+        &self,
+        deadline: RequestDeadline,
+        immediate_available: bool,
+    ) -> Result<QueueTicket, AdmissionError> {
+        deadline.check().map_err(|_| self.0.record_expiry())?;
+        let mode = {
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.closed {
+                return Err(AdmissionError::Closed);
+            }
+            if immediate_available && state.queued == 0 {
+                state.active += 1;
+                TicketMode::Active
+            } else {
+                if state.queued >= state.queued_limit {
+                    state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
+                    return Err(AdmissionError::Full);
+                }
+                state.queued += 1;
+                TicketMode::Queued
+            }
+        };
+        Ok(QueueTicket {
+            budget: Arc::clone(&self.0),
+            deadline,
+            mode,
+            expired_recorded: false,
+        })
+    }
+
+    /// Claims an `active` execution gauge directly for a pinned continuation (`seq_no >= 3`)
+    /// without entering or checking `queued_limit`.
+    ///
+    /// # Errors
+    /// Returns [`AdmissionError::Closed`] when closed or [`AdmissionError::Expired`] if `deadline` elapsed.
+    pub fn acquire_continuation(
+        &self,
+        deadline: RequestDeadline,
+    ) -> Result<ActivePermit, AdmissionError> {
+        deadline.check().map_err(|_| self.0.record_expiry())?;
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return Err(AdmissionError::Closed);
+        }
+        state.active += 1;
+        Ok(ActivePermit {
+            budget: Arc::clone(&self.0),
+            deferred: None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TicketMode {
+    Active,
+    Queued,
+    Consumed,
+}
+
+struct DeferredQueueSlot {
+    budget: Arc<QueueBudgetInner>,
+    deadline: RequestDeadline,
+    // 0 = Queued, 1 = Active
+    phase: AtomicU8,
+}
+
+impl DeferredQueueSlot {
+    fn mark_active(&self) {
+        if self
+            .phase
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let mut state = self
+                .budget
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.queued = state.queued.saturating_sub(1);
+            state.active += 1;
+        }
+    }
+}
+
+tokio::task_local! {
+    static CURRENT_DEFERRED_SLOT: Arc<DeferredQueueSlot>;
+}
+
+/// Promotes any deferred [`ActivePermit`] in the current task from `queued` to `active`
+/// once a physical wire or dedicated connection slot is acquired.
+pub fn notify_wire_slot_acquired() {
+    let _ = CURRENT_DEFERRED_SLOT.try_with(|slot| slot.mark_active());
+}
+
+/// Bounded pre-dispatch ticket that tracks whether a request is waiting (`queued`) or `active`.
+pub struct QueueTicket {
+    budget: Arc<QueueBudgetInner>,
+    deadline: RequestDeadline,
+    mode: TicketMode,
+    expired_recorded: bool,
+}
+
+impl QueueTicket {
+    /// Transitions an optimistic ticket into `queued` state before awaiting rate or wire capacity.
+    ///
+    /// # Errors
+    /// Returns [`AdmissionError::Full`] if `queued >= queued_limit`, [`AdmissionError::Closed`]
+    /// if closed, or [`AdmissionError::Expired`] if `deadline` elapsed.
+    pub fn enter_wait(&mut self, deadline: RequestDeadline) -> Result<(), AdmissionError> {
+        self.deadline = RequestDeadline::at(self.deadline.expires_at().min(deadline.expires_at()));
+        if self.deadline.check().is_err() {
+            return Err(self.record_expiry());
+        }
+        let mut state = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return Err(AdmissionError::Closed);
+        }
+        if self.mode == TicketMode::Active {
+            if state.queued >= state.queued_limit {
+                state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
+                return Err(AdmissionError::Full);
+            }
+            state.active -= 1;
+            state.queued += 1;
+            self.mode = TicketMode::Queued;
+        }
+        Ok(())
+    }
+
+    /// Records a wait expiry once on this ticket and returns [`AdmissionError::Expired`].
+    pub fn record_expiry(&mut self) -> AdmissionError {
+        if !self.expired_recorded {
+            self.expired_recorded = true;
+            self.budget.wait_expiries.fetch_add(1, Ordering::Relaxed);
+        }
+        AdmissionError::Expired
+    }
+
+    /// Promotes the ticket into an [`ActivePermit`] immediately once rate pacing finishes.
+    ///
+    /// # Errors
+    /// Returns [`AdmissionError::Closed`] or [`AdmissionError::Expired`].
+    pub fn activate(self, deadline: RequestDeadline) -> Result<ActivePermit, AdmissionError> {
+        self.finish_admission(deadline, true)
+    }
+
+    /// Completes pre-dispatch admission.
+    ///
+    /// When `immediate_wire_available` is `true`, transitions `queued -> active`
+    /// immediately with zero extra allocation. When `false`, retains `queued`
+    /// occupancy until [`notify_wire_slot_acquired`] or [`ActivePermit::mark_wire_active`]
+    /// fires when a physical wire slot is acquired.
+    ///
+    /// # Errors
+    /// Returns [`AdmissionError::Closed`], [`AdmissionError::Full`], or [`AdmissionError::Expired`].
+    pub fn finish_admission(
+        mut self,
+        deadline: RequestDeadline,
+        immediate_wire_available: bool,
+    ) -> Result<ActivePermit, AdmissionError> {
+        self.deadline = RequestDeadline::at(self.deadline.expires_at().min(deadline.expires_at()));
+        if self.deadline.check().is_err() {
+            return Err(self.record_expiry());
+        }
+        if !immediate_wire_available {
+            self.enter_wait(self.deadline)?;
+            self.mode = TicketMode::Consumed;
+            return Ok(ActivePermit {
+                budget: Arc::clone(&self.budget),
+                deferred: Some(Arc::new(DeferredQueueSlot {
+                    budget: Arc::clone(&self.budget),
+                    deadline: self.deadline,
+                    phase: AtomicU8::new(0),
+                })),
+            });
+        }
+        let mut state = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return Err(AdmissionError::Closed);
+        }
+        match self.mode {
+            TicketMode::Active => {}
+            TicketMode::Queued => {
+                state.queued -= 1;
+                state.active += 1;
+            }
+            TicketMode::Consumed => unreachable!("finish_admission consumes self once"),
+        }
+        self.mode = TicketMode::Consumed;
+        Ok(ActivePermit {
+            budget: Arc::clone(&self.budget),
+            deferred: None,
+        })
+    }
+}
+
+impl Drop for QueueTicket {
+    fn drop(&mut self) {
+        match self.mode {
+            TicketMode::Consumed => {}
+            TicketMode::Active => {
+                self.budget
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .active -= 1;
+            }
+            TicketMode::Queued => {
+                if !self.expired_recorded && self.deadline.check().is_err() {
+                    self.budget.wait_expiries.fetch_add(1, Ordering::Relaxed);
+                }
+                self.budget
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .queued -= 1;
+            }
+        }
+    }
+}
+
+/// RAII guard for one admitted request; tracks deferred `queued -> active` wire slot transition and releases synchronously on drop.
+pub struct ActivePermit {
+    budget: Arc<QueueBudgetInner>,
+    deferred: Option<Arc<DeferredQueueSlot>>,
+}
+
+impl ActivePermit {
+    /// Transitions a deferred permit from `queued` to `active` if not already active.
+    pub fn mark_wire_active(&self) {
+        if let Some(slot) = &self.deferred {
+            slot.mark_active();
+        }
+    }
+
+    /// Runs `future` so [`notify_wire_slot_acquired`] promotes any deferred `queued` slot
+    /// the instant a physical upstream session is acquired.
+    pub async fn scope_wire_activation<F: Future>(&self, future: F) -> F::Output {
+        match &self.deferred {
+            Some(slot) if slot.phase.load(Ordering::Relaxed) == 0 => {
+                CURRENT_DEFERRED_SLOT.scope(Arc::clone(slot), future).await
+            }
+            _ => future.await,
+        }
+    }
+}
+
+impl Drop for ActivePermit {
+    fn drop(&mut self) {
+        match &self.deferred {
+            Some(slot) if slot.phase.load(Ordering::Acquire) == 0 => {
+                if slot.deadline.check().is_err() {
+                    slot.budget.wait_expiries.fetch_add(1, Ordering::Relaxed);
+                }
+                slot.budget
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .queued -= 1;
+            }
+            _ => {
+                self.budget
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .active -= 1;
             }
         }
     }

@@ -1,0 +1,1130 @@
+//! Stress and fault-injection tests for pathological upstream server archetypes.
+//!
+//! Validates first-principles behavior across:
+//! - Archetype A: Hard 64-packet per-connection cliff (`tac_plus-ng`) and timeout orphan storms.
+//! - Archetype B: Worker-limited stop-reading servers, express `CONTINUE` priority, and pre-send `NotSent` failover.
+//! - Archetype C: Hard active-connection limits isolating scale-out rejections without poisoning siblings.
+//! - Archetype D: Spurious mid-flight `RST` recovery with zero 30-second cold outage + exponential dead-peer backoff.
+//! - Archetype E: Work-conserving full window utilization when idle + `4:2:1` Smooth WRR under contention.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tacacsrs_networking::routed::{Endpoint, OperationKind, ReconnectBlockReason, RoutedClient};
+use tacacsrs_networking::{
+    CongestionControl, ConnectOptions, ExchangeDeadline, PacketReadResult, PacketReader,
+    PacketWriteResult, PacketWriter, PoolOptions, PreparedEndpoint, PreparedTransport,
+    RequestDeadline, ServerAddress, SharedOperationWeights, TacacsClient, TransmissionState,
+};
+use tacacsrs_protocol::accounting::reply::AccountingReply;
+use tacacsrs_protocol::accounting::request::AccountingRequest;
+use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
+use tacacsrs_protocol::authentication::reply::AuthenticationReply;
+use tacacsrs_protocol::authentication::start::AuthenticationStart;
+use tacacsrs_protocol::authorization::reply::AuthorizationReply;
+use tacacsrs_protocol::authorization::request::AuthorizationRequest;
+use tacacsrs_protocol::body::TacacsBodyTrait;
+use tacacsrs_protocol::enumerations::{
+    TacacsAccountingFlags, TacacsAccountingStatus, TacacsAuthenticationAction,
+    TacacsAuthenticationContinueFlags, TacacsAuthenticationMethod, TacacsAuthenticationReplyFlags,
+    TacacsAuthenticationService, TacacsAuthenticationStatus, TacacsAuthenticationType,
+    TacacsAuthorizationStatus, TacacsFlags, TacacsMajorVersion, TacacsMinorVersion, TacacsType,
+};
+use tacacsrs_protocol::exchange::accounting::AccountingExchange;
+use tacacsrs_protocol::exchange::authentication::PapAuthenticationExchange;
+use tacacsrs_protocol::exchange::authorization::AuthorizationExchange;
+use tacacsrs_protocol::header::Header;
+use tacacsrs_protocol::packet::{Packet, PacketTrait};
+use tacacsrs_protocol::privilege::PrivilegeLevel;
+use tacacsrs_secrets::SecretBytes;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Barrier, Notify, Semaphore, mpsc};
+use tokio::task::JoinSet;
+
+fn accounting_exchange(tag: &str) -> AccountingExchange {
+    AccountingExchange::new(AccountingRequest {
+        flags: TacacsAccountingFlags::START,
+        authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
+        priv_lvl: PrivilegeLevel::USER,
+        authen_type: TacacsAuthenticationType::TacPlusAuthenTypePap,
+        authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+        user: "stress-user".to_owned(),
+        port: "tty0".to_owned(),
+        rem_address: "192.0.2.1".to_owned(),
+        args: vec![format!("task_id={tag}")],
+    })
+    .expect("valid accounting exchange")
+}
+
+fn authorization_exchange(tag: &str) -> AuthorizationExchange {
+    AuthorizationExchange::new(AuthorizationRequest {
+        authen_method: TacacsAuthenticationMethod::TacPlusAuthenMethodTacacsplus,
+        priv_lvl: PrivilegeLevel::USER,
+        authen_type: TacacsAuthenticationType::TacPlusAuthenTypePap,
+        authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+        user: "stress-user".to_owned(),
+        port: "tty0".to_owned(),
+        rem_address: "192.0.2.1".to_owned(),
+        args: vec![
+            "service=shell".to_owned(),
+            "cmd=show".to_owned(),
+            format!("cmd-arg={tag}"),
+        ],
+    })
+    .expect("valid authorization exchange")
+}
+
+fn pap_exchange(user: &str) -> PapAuthenticationExchange {
+    PapAuthenticationExchange::new(
+        user.to_owned(),
+        SecretBytes::new(b"secret".to_vec()),
+        "tty0".to_owned(),
+        "192.0.2.1".to_owned(),
+        PrivilegeLevel::USER.into(),
+    )
+    .expect("valid PAP exchange")
+}
+
+fn build_reply(request: &Packet, single_connect: bool) -> Packet {
+    let req_header = request.header();
+    let body = match req_header.tacacs_type {
+        TacacsType::TacPlusAccounting => AccountingReply {
+            status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
+            server_msg: String::new(),
+            data: String::new(),
+        }
+        .to_bytes()
+        .expect("encode accounting reply"),
+        TacacsType::TacPlusAuthorisation => AuthorizationReply {
+            status: TacacsAuthorizationStatus::TacPlusPassAdd,
+            args: Vec::new(),
+            server_msg: String::new(),
+            data: String::new(),
+        }
+        .to_bytes()
+        .expect("encode authorization reply"),
+        TacacsType::TacPlusAuthentication => {
+            let status = if req_header.seq_no == 1
+                && AuthenticationStart::from_bytes(request.body()).is_ok_and(|s| {
+                    s.authen_type == TacacsAuthenticationType::TacPlusAuthenTypeAscii
+                }) {
+                TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass
+            } else {
+                TacacsAuthenticationStatus::TacPlusAuthenStatusPass
+            };
+            AuthenticationReply {
+                status,
+                flags: TacacsAuthenticationReplyFlags::empty(),
+                server_msg: String::new(),
+                data: Vec::new(),
+            }
+            .to_bytes()
+            .expect("encode authentication reply")
+        }
+    };
+
+    let mut flags = TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG;
+    if single_connect {
+        flags |= TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG;
+    }
+    let header = Header {
+        major_version: TacacsMajorVersion::TacacsPlusMajor1,
+        minor_version: req_header.minor_version,
+        tacacs_type: req_header.tacacs_type,
+        seq_no: req_header.seq_no.wrapping_add(1),
+        flags,
+        session_id: req_header.session_id,
+        length: u32::try_from(body.len()).expect("reply length fits u32"),
+    };
+    Packet::new(header, body).expect("build reply packet")
+}
+
+fn send_rst_and_drop(stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_zero_linger();
+    drop(stream);
+}
+
+/// Archetype A: Enforces a hard `64`-packet per-connection cliff (modeling `tac_plus-ng`
+/// `MAXIMUM_QUEUED_PACKETS = 64`), killing any socket whose unanswered packet count exceeds 64.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archetype_a_per_connection_64_packet_cliff_and_orphan_timeout_storm() {
+    const CLIFF: usize = 64;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let cliff_resets = Arc::new(AtomicUsize::new(0));
+    let peak_per_conn = Arc::new(AtomicUsize::new(0));
+    let accepted_conns = Arc::new(AtomicUsize::new(0));
+    let delay_ms = Arc::new(AtomicUsize::new(20));
+
+    let server_resets = Arc::clone(&cliff_resets);
+    let server_peak = Arc::clone(&peak_per_conn);
+    let server_conns = Arc::clone(&accepted_conns);
+    let server_delay = Arc::clone(&delay_ms);
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            server_conns.fetch_add(1, Ordering::SeqCst);
+            let resets = Arc::clone(&server_resets);
+            let peak = Arc::clone(&server_peak);
+            let delay = Arc::clone(&server_delay);
+            tokio::spawn(async move {
+                let (mut reader_half, mut writer_half) = stream.into_split();
+                let (tx, mut rx) = mpsc::unbounded_channel::<Packet>();
+                let conn_in_flight = Arc::new(AtomicUsize::new(0));
+                let killed = Arc::new(AtomicBool::new(false));
+
+                let in_flight_writer = Arc::clone(&conn_in_flight);
+                let killed_writer = Arc::clone(&killed);
+                let writer_job = tokio::spawn(async move {
+                    let writer = PacketWriter::new(None);
+                    while let Some(reply) = rx.recv().await {
+                        if killed_writer.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if !matches!(
+                            writer.write_packet(&mut writer_half, reply).await,
+                            PacketWriteResult::Success
+                        ) {
+                            break;
+                        }
+                        in_flight_writer.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    writer_half
+                });
+
+                let reader = PacketReader::new(None);
+                let mut first = true;
+                while let PacketReadResult::Success(pkt) =
+                    reader.read_packet(&mut reader_half).await
+                {
+                    let advertise_sc = first;
+                    first = false;
+                    let cur = conn_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    if cur > CLIFF {
+                        resets.fetch_add(1, Ordering::SeqCst);
+                        killed.store(true, Ordering::Release);
+                        drop(tx);
+                        if let Ok(writer_half) = writer_job.await {
+                            if let Ok(reunited) = reader_half.reunite(writer_half) {
+                                send_rst_and_drop(reunited);
+                            }
+                        }
+                        return;
+                    }
+                    let tx = tx.clone();
+                    let d_ms = delay.load(Ordering::Relaxed) as u64;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(d_ms)).await;
+                        let _ = tx.send(build_reply(&pkt, advertise_sc));
+                    });
+                }
+            });
+        }
+    });
+
+    let endpoint = PreparedEndpoint::new(
+        ServerAddress::new(&addr.ip().to_string(), addr.port()).unwrap(),
+        PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default()
+            .with_timeout(Duration::from_secs(5))
+            .with_pool_options(PoolOptions::default()),
+    );
+    let client = Arc::new(TacacsClient::connect_prepared(endpoint).await.unwrap());
+
+    // Phase 1: 240 concurrent requests against a 64-cliff server.
+    let mut wave1 = JoinSet::new();
+    for i in 0..240 {
+        let client = Arc::clone(&client);
+        wave1.spawn(async move {
+            let ex = accounting_exchange(&format!("wave1-{i}"));
+            client.execute(&ex).await
+        });
+    }
+    while let Some(res) = wave1.join_next().await {
+        res.expect("task join")
+            .expect("wave 1 exchange must succeed");
+    }
+
+    assert_eq!(cliff_resets.load(Ordering::SeqCst), 0, "must never exceed 64-packet cliff");
+    assert!(
+        peak_per_conn.load(Ordering::SeqCst) <= 56,
+        "per-connection in-flight exceeded configured 56 limit: {}",
+        peak_per_conn.load(Ordering::SeqCst)
+    );
+    assert!(
+        (2..=4).contains(&accepted_conns.load(Ordering::SeqCst)),
+        "pool must scale out under 240-request spike (got {})",
+        accepted_conns.load(Ordering::SeqCst)
+    );
+
+    // Phase 2: Timeout orphan storm!
+    // Backend latency jumps to 160ms; 120 callers time out at 30ms, leaving orphaned packets
+    // in the server's queue, while 80 normal callers (2s budget) execute right behind them.
+    delay_ms.store(160, Ordering::Relaxed);
+    let mut short_wave = JoinSet::new();
+    for i in 0..120 {
+        let client = Arc::clone(&client);
+        short_wave.spawn(async move {
+            let ex = accounting_exchange(&format!("orphan-{i}"));
+            let deadline = RequestDeadline::after(Duration::from_millis(30)).unwrap();
+            let _ = client.execute_classified_until(&ex, deadline).await;
+        });
+    }
+    while let Some(res) = short_wave.join_next().await {
+        res.expect("short task join");
+    }
+
+    // Immediately launch 80 normal-budget requests while the orphaned packets are still in flight!
+    let mut follow_up = JoinSet::new();
+    for i in 0..80 {
+        let client = Arc::clone(&client);
+        follow_up.spawn(async move {
+            let ex = authorization_exchange(&format!("followup-{i}"));
+            let deadline = RequestDeadline::after(Duration::from_secs(3)).unwrap();
+            client.execute_classified_until(&ex, deadline).await
+        });
+    }
+    while let Some(res) = follow_up.join_next().await {
+        res.expect("followup join")
+            .expect("followup exchange must succeed without 64-cliff reset");
+    }
+
+    assert_eq!(
+        cliff_resets.load(Ordering::SeqCst),
+        0,
+        "orphan timeout storm must never push any socket past 64 packets"
+    );
+    assert!(
+        peak_per_conn.load(Ordering::SeqCst) <= 56,
+        "orphan retention must enforce hard <= 56 wire invariant (got {})",
+        peak_per_conn.load(Ordering::SeqCst)
+    );
+
+    server_task.abort();
+}
+
+/// Archetype B: Worker-limited server that stops `read()`ing when `N = 8` workers are active.
+/// Verifies:
+/// 1. Adaptive congestion clamps `cwnd` and multi-round `ASCII` `CONTINUE` (`seq_no = 3`)
+///    uses reserved express slots so interactive logins never deadlock behind `seq_no = 1` floods.
+/// 2. Pre-send deadline expiry on a saturated primary returns `TransmissionState::NotSent`
+///    so `RoutedClient` fails over cleanly to a fast backup instead of locking in `OutcomeUnknown`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archetype_b_stop_reading_worker_limit_express_continue_and_presend_failover() {
+    const WORKERS: usize = 8;
+
+    let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let fast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fast_addr = fast_listener.local_addr().unwrap();
+
+    // Stop-reading server: acquires one of `WORKERS` permits BEFORE reading each packet!
+    let slow_server = tokio::spawn(async move {
+        let worker_pool = Arc::new(Semaphore::new(WORKERS));
+        while let Ok((stream, _)) = slow_listener.accept().await {
+            let pool = Arc::clone(&worker_pool);
+            tokio::spawn(async move {
+                let (mut reader_half, mut writer_half) = stream.into_split();
+                let (tx, mut rx) = mpsc::unbounded_channel::<Packet>();
+                tokio::spawn(async move {
+                    let writer = PacketWriter::new(None);
+                    while let Some(reply) = rx.recv().await {
+                        if !matches!(
+                            writer.write_packet(&mut writer_half, reply).await,
+                            PacketWriteResult::Success
+                        ) {
+                            break;
+                        }
+                    }
+                });
+                let reader = PacketReader::new(None);
+                let mut first = true;
+                loop {
+                    // Stop reading from the TCP socket while all 8 workers are busy!
+                    let Ok(permit) = Arc::clone(&pool).acquire_owned().await else {
+                        break;
+                    };
+                    let PacketReadResult::Success(pkt) = reader.read_packet(&mut reader_half).await
+                    else {
+                        break;
+                    };
+                    let advertise_sc = first;
+                    first = false;
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                        let _ = tx.send(build_reply(&pkt, advertise_sc));
+                        drop(permit);
+                    });
+                }
+            });
+        }
+    });
+
+    // Fast backup server (1ms reply).
+    let fast_server = tokio::spawn(async move {
+        while let Ok((stream, _)) = fast_listener.accept().await {
+            tokio::spawn(async move {
+                let (mut reader_half, mut writer_half) = stream.into_split();
+                let reader = PacketReader::new(None);
+                let writer = PacketWriter::new(None);
+                let mut first = true;
+                while let PacketReadResult::Success(pkt) =
+                    reader.read_packet(&mut reader_half).await
+                {
+                    let advertise_sc = first;
+                    first = false;
+                    let _ = writer
+                        .write_packet(&mut writer_half, build_reply(&pkt, advertise_sc))
+                        .await;
+                }
+            });
+        }
+    });
+
+    let pool_opts = PoolOptions::new(1, 16, CongestionControl::Adaptive).unwrap();
+    let primary_ep = PreparedEndpoint::new(
+        ServerAddress::new(&slow_addr.ip().to_string(), slow_addr.port()).unwrap(),
+        PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default()
+            .with_timeout(Duration::from_secs(5))
+            .with_pool_options(pool_opts),
+    );
+    let backup_ep = PreparedEndpoint::new(
+        ServerAddress::new(&fast_addr.ip().to_string(), fast_addr.port()).unwrap(),
+        PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default().with_timeout(Duration::from_secs(5)),
+    );
+
+    let routed = RoutedClient::new(vec![
+        Endpoint::new("primary", primary_ep, OperationKind::ALL),
+        Endpoint::new("backup", backup_ep, OperationKind::ALL),
+    ]);
+    let recovery = Duration::from_secs(30);
+
+    // Negotiate single-connect on primary first.
+    let warm = routed
+        .bind(OperationKind::Accounting, recovery)
+        .await
+        .unwrap();
+    warm.attempt()
+        .execute_classified_until(
+            &accounting_exchange("warm"),
+            RequestDeadline::after(Duration::from_secs(2)).unwrap(),
+        )
+        .await
+        .unwrap();
+    warm.note_success().await;
+
+    // Open 6 interactive ASCII conversations and complete Round 1 (GETPASS) on primary,
+    // then flood primary with 60 new-session requests while sending Round 2 CONTINUE (seq_no=3)!
+    let mut conversations = Vec::new();
+    for i in 0..6 {
+        let bound = routed
+            .bind(OperationKind::Authentication, recovery)
+            .await
+            .unwrap();
+        let deadline: ExchangeDeadline = RequestDeadline::after(Duration::from_secs(5))
+            .unwrap()
+            .into();
+        let mut conv = bound.attempt().open_conversation(deadline).await.unwrap();
+        let sid = conv.session_id().unwrap();
+        let start_body = AuthenticationStart {
+            action: TacacsAuthenticationAction::TacPlusAuthenLogin,
+            priv_lvl: PrivilegeLevel::USER,
+            authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+            authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+            user: format!("ascii-{i}"),
+            port: "tty0".to_owned(),
+            rem_address: "192.0.2.1".to_owned(),
+            data: Vec::new(),
+        }
+        .to_bytes()
+        .unwrap();
+        let start_pkt = Packet::new(
+            Header {
+                major_version: TacacsMajorVersion::TacacsPlusMajor1,
+                minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                tacacs_type: TacacsType::TacPlusAuthentication,
+                seq_no: 1,
+                flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                session_id: sid,
+                length: u32::try_from(start_body.len()).unwrap(),
+            },
+            start_body,
+        )
+        .unwrap();
+        let r1 = conv.round_trip_until(start_pkt, deadline).await.unwrap();
+        assert_eq!(r1.header().seq_no, 2);
+        conversations.push((bound, conv, sid));
+    }
+
+    // Flood 50 background accounting requests on primary simultaneously with:
+    // (a) the 6 pinned ASCII CONTINUEs (seq_no=3), and
+    // (b) 10 urgent authorization requests with a 20ms per-server deadline that must
+    //     expire pre-send (`NotSent`) on saturated primary and succeed on fast backup!
+    let mut flood = JoinSet::new();
+    for i in 0..50 {
+        let routed = routed.clone();
+        flood.spawn(async move {
+            let bound = routed
+                .bind(OperationKind::Accounting, recovery)
+                .await
+                .unwrap();
+            let _ = bound
+                .attempt()
+                .execute_classified_until(
+                    &accounting_exchange(&format!("flood-{i}")),
+                    RequestDeadline::after(Duration::from_secs(5)).unwrap(),
+                )
+                .await;
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let mut continues = JoinSet::new();
+    for (_bound, mut conv, sid) in conversations {
+        continues.spawn(async move {
+            let cont_body = AuthenticationContinue {
+                flags: TacacsAuthenticationContinueFlags::empty(),
+                user_msg: "hunter2".to_owned(),
+                data: Vec::new(),
+            }
+            .to_bytes()
+            .unwrap();
+            let cont_pkt = Packet::new(
+                Header {
+                    major_version: TacacsMajorVersion::TacacsPlusMajor1,
+                    minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    tacacs_type: TacacsType::TacPlusAuthentication,
+                    seq_no: 3,
+                    flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                    session_id: sid,
+                    length: u32::try_from(cont_body.len()).unwrap(),
+                },
+                cont_body,
+            )
+            .unwrap();
+            let deadline: ExchangeDeadline = RequestDeadline::after(Duration::from_secs(3))
+                .unwrap()
+                .into();
+            let r2 = conv.round_trip_until(cont_pkt, deadline).await?;
+            conv.complete().await;
+            Ok::<u8, anyhow::Error>(r2.header().seq_no)
+        });
+    }
+
+    // Urgent authorization requests: run concurrently with a 12ms server deadline while all
+    // 14 primary slots are occupied by the 35ms flood -> must all return NotSent and fail over to backup!
+    let mut urgent_tasks = JoinSet::new();
+    for i in 0..8 {
+        let routed = routed.clone();
+        urgent_tasks.spawn(async move {
+            let urgent_ex = authorization_exchange(&format!("u-{i}"));
+            let req = routed.request(OperationKind::Authorization);
+            let caller = RequestDeadline::after(Duration::from_secs(2)).unwrap();
+            let primary_bound = req.bind(recovery).await.unwrap();
+            if primary_bound.endpoint().name() == "primary" {
+                let short_server = RequestDeadline::after(Duration::from_millis(12)).unwrap();
+                let first_try = primary_bound
+                    .run_exchange_deadlines(
+                        caller,
+                        short_server,
+                        |_| tacacsrs_networking::routed::ExchangeFailure::TimedOut,
+                        |d| {
+                            primary_bound
+                                .attempt()
+                                .execute_classified_until(&urgent_ex, d)
+                        },
+                    )
+                    .await;
+                match first_try {
+                    Ok(Ok(_)) => {
+                        primary_bound.note_success().await;
+                        false
+                    }
+                    Ok(Err(err)) => {
+                        assert_eq!(
+                            err.transmission_state(),
+                            TransmissionState::NotSent,
+                            "queued pre-send timeout must be NotSent, never OutcomeUnknown: {err}"
+                        );
+                        let backup_bound = req.bind(recovery).await.unwrap();
+                        assert_eq!(backup_bound.endpoint().name(), "backup");
+                        backup_bound
+                            .attempt()
+                            .execute_classified_until(&urgent_ex, caller)
+                            .await
+                            .expect("backup must rescue NotSent request");
+                        backup_bound.note_success().await;
+                        true
+                    }
+                    Err(_) => {
+                        let backup_bound = req.bind(recovery).await.unwrap();
+                        backup_bound
+                            .attempt()
+                            .execute_classified_until(&urgent_ex, caller)
+                            .await
+                            .expect("backup must rescue request");
+                        backup_bound.note_success().await;
+                        true
+                    }
+                }
+            } else {
+                primary_bound
+                    .attempt()
+                    .execute_classified_until(&urgent_ex, caller)
+                    .await
+                    .unwrap();
+                primary_bound.note_success().await;
+                true
+            }
+        });
+    }
+    let mut failover_rescued = 0_usize;
+    while let Some(res) = urgent_tasks.join_next().await {
+        if res.expect("urgent join") {
+            failover_rescued += 1;
+        }
+    }
+    assert!(failover_rescued > 0, "backup server must rescue saturated primary requests");
+
+    while let Some(res) = continues.join_next().await {
+        let seq = res
+            .expect("continue join")
+            .expect("ASCII CONTINUE must complete via express lane without deadlocking");
+        assert_eq!(seq, 4);
+    }
+    while let Some(res) = flood.join_next().await {
+        res.expect("flood join");
+    }
+
+    slow_server.abort();
+    fast_server.abort();
+}
+
+/// Archetype C: Server enforces a hard active-connection limit of `2`, immediately resetting
+/// any 3rd connection. Verifies `TacacsClient` isolates the scale-out failure without
+/// poisoning the 2 healthy pooled connections and clamps `effective_max_connections` to `2`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archetype_c_connection_cap_isolates_scale_out_rejection_and_clamps_pool() {
+    const SERVER_MAX_CONNS: usize = 2;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let open_conns = Arc::new(AtomicUsize::new(0));
+    let rejected_conns = Arc::new(AtomicUsize::new(0));
+
+    let server_open = Arc::clone(&open_conns);
+    let server_rejected = Arc::clone(&rejected_conns);
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let cur = server_open.fetch_add(1, Ordering::SeqCst) + 1;
+            if cur > SERVER_MAX_CONNS {
+                server_open.fetch_sub(1, Ordering::SeqCst);
+                server_rejected.fetch_add(1, Ordering::SeqCst);
+                send_rst_and_drop(stream);
+                continue;
+            }
+            let open_ref = Arc::clone(&server_open);
+            tokio::spawn(async move {
+                let (mut reader_half, mut writer_half) = stream.into_split();
+                let (tx, mut rx) = mpsc::unbounded_channel::<Packet>();
+                tokio::spawn(async move {
+                    let writer = PacketWriter::new(None);
+                    while let Some(reply) = rx.recv().await {
+                        if !matches!(
+                            writer.write_packet(&mut writer_half, reply).await,
+                            PacketWriteResult::Success
+                        ) {
+                            break;
+                        }
+                    }
+                });
+                let reader = PacketReader::new(None);
+                let mut first = true;
+                while let PacketReadResult::Success(pkt) =
+                    reader.read_packet(&mut reader_half).await
+                {
+                    let advertise_sc = first;
+                    first = false;
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        let _ = tx.send(build_reply(&pkt, advertise_sc));
+                    });
+                }
+                open_ref.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+
+    let endpoint = PreparedEndpoint::new(
+        ServerAddress::new(&addr.ip().to_string(), addr.port()).unwrap(),
+        PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default()
+            .with_timeout(Duration::from_secs(5))
+            .with_pool_options(PoolOptions::new(4, 14, CongestionControl::Fixed).unwrap()),
+    );
+    let counters = endpoint.counters();
+    let client = Arc::new(
+        TacacsClient::connect_prepared(endpoint)
+            .await
+            .unwrap()
+            .with_routed_failover(),
+    );
+
+    // Wave 1: Burst of 120 triggers scale-out discovery; plain-TCP accept()+RST can expose at most
+    // the 1 single-connect probe packet on Connection 3 while Connections 1 & 2 stay 100% healthy!
+    let mut tasks = JoinSet::new();
+    for i in 0..120 {
+        let client = Arc::clone(&client);
+        tasks.spawn(async move {
+            let ex = accounting_exchange(&format!("cap-{i}"));
+            client.execute(&ex).await
+        });
+    }
+    let mut wave1_ok = 0_usize;
+    let mut wave1_err = 0_usize;
+    while let Some(res) = tasks.join_next().await {
+        match res.expect("join") {
+            Ok(_) => wave1_ok += 1,
+            Err(_) => wave1_err += 1,
+        }
+    }
+    assert!(
+        wave1_err <= 2,
+        "first-reply gating on scale-out must bound post-accept RST blast radius to <= 2 probe packets (got {wave1_err} errors, {wave1_ok} ok)"
+    );
+    assert!(
+        rejected_conns.load(Ordering::SeqCst) >= 1,
+        "burst must trigger scale-out past 2 connections so rejection isolation is exercised"
+    );
+    assert!(
+        client.transport_failure_origin().is_none(),
+        "scale-out rejection must NOT mark the endpoint transport failed while 2 healthy connections survive"
+    );
+    assert!(
+        counters
+            .snapshot()
+            .diagnostics
+            .effective_max_connections
+            .is_some_and(|cap| cap <= 2),
+        "effective_max_connections must clamp to <= 2 after scale-out rejection: {:?}",
+        counters.snapshot().diagnostics.effective_max_connections
+    );
+
+    // Wave 2: With effective_max_connections clamped to 2, all 120 requests succeed 100% with 0 new rejections!
+    let rejections_before_wave2 = rejected_conns.load(Ordering::SeqCst);
+    let mut wave2 = JoinSet::new();
+    for i in 0..120 {
+        let client = Arc::clone(&client);
+        wave2.spawn(async move {
+            let ex = accounting_exchange(&format!("cap-w2-{i}"));
+            client.execute(&ex).await
+        });
+    }
+    while let Some(res) = wave2.join_next().await {
+        res.expect("join")
+            .expect("clamped 2-connection pool must serve 120/120 requests with zero errors");
+    }
+    assert_eq!(
+        rejected_conns.load(Ordering::SeqCst),
+        rejections_before_wave2,
+        "clamped pool must not attempt any further excess connections during cooldown"
+    );
+
+    server_task.abort();
+}
+
+/// Archetype D: Spurious mid-flight `RST` on a single-server setup recovers immediately
+/// (`< 200ms`, zero 30-second `reconnect_after` outage), then engages exponential
+/// `ConnectionBackoff` once the upstream listener actually shuts down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archetype_d_mid_flight_rst_recovers_without_cold_outage_then_backs_off_when_dead() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rst_first_conn = Arc::new(Notify::new());
+    let rst_done = Arc::new(Notify::new());
+    let kill_all_server = Arc::new(Notify::new());
+
+    let rst_trigger = Arc::clone(&rst_first_conn);
+    let rst_ack = Arc::clone(&rst_done);
+    let kill_all = Arc::clone(&kill_all_server);
+    let server_task = tokio::spawn(async move {
+        let mut conn_num = 0_usize;
+        loop {
+            let accepted = tokio::select! {
+                () = kill_all.notified() => return,
+                res = listener.accept() => res,
+            };
+            let Ok((stream, _)) = accepted else {
+                return;
+            };
+            conn_num += 1;
+            let trigger = (conn_num == 1).then(|| (Arc::clone(&rst_trigger), Arc::clone(&rst_ack)));
+            let kill_conn = Arc::clone(&kill_all);
+            tokio::spawn(async move {
+                let (mut reader_half, mut writer_half) = stream.into_split();
+                let reader = PacketReader::new(None);
+                let writer = PacketWriter::new(None);
+                let mut first = true;
+                loop {
+                    if let Some((ref trig, ref ack)) = trigger {
+                        tokio::select! {
+                            () = kill_conn.notified() => {
+                                if let Ok(reunited) = reader_half.reunite(writer_half) {
+                                    send_rst_and_drop(reunited);
+                                }
+                                return;
+                            }
+                            () = trig.notified() => {
+                                if let Ok(reunited) = reader_half.reunite(writer_half) {
+                                    send_rst_and_drop(reunited);
+                                }
+                                ack.notify_one();
+                                return;
+                            }
+                            read = reader.read_packet(&mut reader_half) => {
+                                let PacketReadResult::Success(pkt) = read else { return };
+                                let sc = first;
+                                first = false;
+                                let _ = writer.write_packet(&mut writer_half, build_reply(&pkt, sc)).await;
+                            }
+                        }
+                    } else {
+                        tokio::select! {
+                            () = kill_conn.notified() => {
+                                if let Ok(reunited) = reader_half.reunite(writer_half) {
+                                    send_rst_and_drop(reunited);
+                                }
+                                return;
+                            }
+                            read = reader.read_packet(&mut reader_half) => {
+                                let PacketReadResult::Success(pkt) = read else { return };
+                                let sc = first;
+                                first = false;
+                                let _ = writer.write_packet(&mut writer_half, build_reply(&pkt, sc)).await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let endpoint = Endpoint::new(
+        "primary",
+        PreparedEndpoint::new(
+            ServerAddress::new(&addr.ip().to_string(), addr.port()).unwrap(),
+            PreparedTransport::Tcp,
+            true,
+            None,
+            ConnectOptions::default().with_timeout(Duration::from_millis(500)),
+        ),
+        OperationKind::ALL,
+    );
+    let routed = RoutedClient::new(vec![endpoint]);
+    let hold = Duration::from_secs(30);
+
+    // 1. Productive traffic on generation 1.
+    let b1 = routed
+        .bind(OperationKind::Authentication, hold)
+        .await
+        .unwrap();
+    b1.attempt()
+        .execute_classified_until(
+            &pap_exchange("alice"),
+            RequestDeadline::after(Duration::from_secs(2)).unwrap(),
+        )
+        .await
+        .unwrap();
+    b1.note_success().await;
+
+    // 2. Inject mid-flight TCP RST on Connection 1!
+    rst_first_conn.notify_one();
+    rst_done.notified().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 3. Immediate burst of 24 requests must recover with ZERO 30s outage!
+    let recovery_started = std::time::Instant::now();
+    for i in 0..24 {
+        let req = routed.request(OperationKind::Authorization);
+        // Attempt 1 may observe the stale cached failure and retire gen 1; next request binds gen 2!
+        let mut succeeded = false;
+        if let Ok(bound) = req.bind(hold).await {
+            if bound
+                .attempt()
+                .execute_classified_until(
+                    &authorization_exchange(&format!("after-rst-{i}")),
+                    RequestDeadline::after(Duration::from_secs(2)).unwrap(),
+                )
+                .await
+                .is_ok()
+            {
+                bound.note_success().await;
+                succeeded = true;
+            } else {
+                bound
+                    .observe_failure(RequestDeadline::after(Duration::from_secs(2)).unwrap())
+                    .fail();
+            }
+        }
+        if !succeeded {
+            let fresh = routed
+                .bind(OperationKind::Authorization, hold)
+                .await
+                .unwrap();
+            fresh
+                .attempt()
+                .execute_classified_until(
+                    &authorization_exchange(&format!("after-rst-{i}")),
+                    RequestDeadline::after(Duration::from_secs(2)).unwrap(),
+                )
+                .await
+                .unwrap();
+            fresh.note_success().await;
+        }
+    }
+    assert!(
+        recovery_started.elapsed() < Duration::from_secs(1),
+        "spurious mid-flight RST must recover immediately without a 30s outage"
+    );
+
+    // 4. Shut down listener AND all active connections completely: after 1 immediate replacement
+    // failure, exponential ConnectionBackoff engages.
+    kill_all_server.notify_waiters();
+    let _ = server_task.await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    for _ in 0..3 {
+        if let Ok(bound) = routed.bind(OperationKind::Accounting, hold).await {
+            let res = bound
+                .attempt()
+                .execute_classified_until(
+                    &accounting_exchange("dead"),
+                    RequestDeadline::after(Duration::from_millis(500)).unwrap(),
+                )
+                .await;
+            if res.is_err() {
+                bound
+                    .observe_failure(RequestDeadline::after(Duration::from_millis(500)).unwrap())
+                    .fail();
+            }
+        }
+    }
+    let diag = routed.endpoint_diagnostics(hold).next().unwrap();
+    assert_eq!(diag.reconnect.blocked_by, Some(ReconnectBlockReason::ConnectionBackoff));
+    assert!(diag.reconnect.consecutive_connect_failures >= 1);
+}
+
+/// Archetype E: Work-conserving full capacity when idle + `4:2:1` Smooth WRR under contention.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archetype_e_work_conserving_idle_and_weighted_fair_under_contention() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let active_acct = Arc::new(AtomicUsize::new(0));
+    let peak_acct = Arc::new(AtomicUsize::new(0));
+    let arrival_order = Arc::new(std::sync::Mutex::new(Vec::<TacacsType>::new()));
+    let record_arrivals = Arc::new(AtomicBool::new(false));
+
+    let srv_active = Arc::clone(&active_acct);
+    let srv_peak = Arc::clone(&peak_acct);
+    let srv_order = Arc::clone(&arrival_order);
+    let srv_record = Arc::clone(&record_arrivals);
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let active = Arc::clone(&srv_active);
+            let peak = Arc::clone(&srv_peak);
+            let order = Arc::clone(&srv_order);
+            let record = Arc::clone(&srv_record);
+            tokio::spawn(async move {
+                let (mut reader_half, mut writer_half) = stream.into_split();
+                let (tx, mut rx) = mpsc::unbounded_channel::<Packet>();
+                tokio::spawn(async move {
+                    let writer = PacketWriter::new(None);
+                    while let Some(reply) = rx.recv().await {
+                        if !matches!(
+                            writer.write_packet(&mut writer_half, reply).await,
+                            PacketWriteResult::Success
+                        ) {
+                            break;
+                        }
+                    }
+                });
+                let reader = PacketReader::new(None);
+                let mut first = true;
+                while let PacketReadResult::Success(pkt) =
+                    reader.read_packet(&mut reader_half).await
+                {
+                    let sc = first;
+                    first = false;
+                    let kind = pkt.header().tacacs_type;
+                    if record.load(Ordering::Acquire) {
+                        order.lock().unwrap().push(kind);
+                    }
+                    let is_acct = kind == TacacsType::TacPlusAccounting;
+                    if is_acct {
+                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(cur, Ordering::SeqCst);
+                    }
+                    let tx = tx.clone();
+                    let active_clone = Arc::clone(&active);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        if is_acct {
+                            active_clone.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        let _ = tx.send(build_reply(&pkt, sc));
+                    });
+                }
+            });
+        }
+    });
+
+    // 1 connection, hard limit 8 -> 7 new-session wire slots.
+    let weights = Arc::new(SharedOperationWeights::default());
+    let endpoint = PreparedEndpoint::new(
+        ServerAddress::new(&addr.ip().to_string(), addr.port()).unwrap(),
+        PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default()
+            .with_timeout(Duration::from_secs(5))
+            .with_pool_options(PoolOptions::new(1, 8, CongestionControl::Fixed).unwrap()),
+    )
+    .with_operation_weights(weights);
+    let routed = RoutedClient::new(vec![Endpoint::new("primary", endpoint, OperationKind::ALL)]);
+    let hold = Duration::from_secs(30);
+
+    // Warm single-connect negotiation.
+    let warm = routed.bind(OperationKind::Accounting, hold).await.unwrap();
+    warm.attempt()
+        .execute_classified_until(
+            &accounting_exchange("warm"),
+            RequestDeadline::after(Duration::from_secs(2)).unwrap(),
+        )
+        .await
+        .unwrap();
+    warm.note_success().await;
+
+    // Phase 1: Work conservation — Accounting alone (`weight = 1`) must use ALL 7 general wire slots!
+    let mut acct_only = JoinSet::new();
+    for i in 0..28 {
+        let routed = routed.clone();
+        acct_only.spawn(async move {
+            let b = routed.bind(OperationKind::Accounting, hold).await.unwrap();
+            b.attempt()
+                .execute_classified_until(
+                    &accounting_exchange(&format!("wc-{i}")),
+                    RequestDeadline::after(Duration::from_secs(3)).unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+    }
+    while let Some(res) = acct_only.join_next().await {
+        res.unwrap();
+    }
+    assert_eq!(
+        peak_acct.load(Ordering::SeqCst),
+        7,
+        "work-conserving scheduler must allow Accounting to use all 7 idle wire slots"
+    );
+
+    // Phase 2: Contention — saturate all 7 wire slots first, then release 21 Authn + 21 Authz + 21 Acct
+    // simultaneously at a barrier and verify Authn (weight 4) drains ahead of Acct (weight 1)!
+    let mut occupiers = JoinSet::new();
+    for i in 0..7 {
+        let routed = routed.clone();
+        occupiers.spawn(async move {
+            let b = routed.bind(OperationKind::Accounting, hold).await.unwrap();
+            b.attempt()
+                .execute_classified_until(
+                    &accounting_exchange(&format!("occ-{i}")),
+                    RequestDeadline::after(Duration::from_secs(3)).unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+    }
+    while active_acct.load(Ordering::SeqCst) < 7 {
+        tokio::task::yield_now().await;
+    }
+    record_arrivals.store(true, Ordering::Release);
+
+    let barrier = Arc::new(Barrier::new(63));
+    let mut contended = JoinSet::new();
+    for i in 0..21 {
+        for op in OperationKind::ALL {
+            let routed = routed.clone();
+            let barrier = Arc::clone(&barrier);
+            contended.spawn(async move {
+                let bound = routed.bind(op, hold).await.unwrap();
+                let d = RequestDeadline::after(Duration::from_secs(5)).unwrap();
+                barrier.wait().await;
+                match op {
+                    OperationKind::Authentication => {
+                        bound
+                            .attempt()
+                            .execute_classified_until(&pap_exchange(&format!("u-{i}")), d)
+                            .await
+                            .unwrap();
+                    }
+                    OperationKind::Authorization => {
+                        bound
+                            .attempt()
+                            .execute_classified_until(&authorization_exchange(&format!("z-{i}")), d)
+                            .await
+                            .unwrap();
+                    }
+                    OperationKind::Accounting => {
+                        bound
+                            .attempt()
+                            .execute_classified_until(&accounting_exchange(&format!("c-{i}")), d)
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+        }
+    }
+    while let Some(res) = occupiers.join_next().await {
+        res.unwrap();
+    }
+    while let Some(res) = contended.join_next().await {
+        res.unwrap();
+    }
+
+    let arrivals = arrival_order.lock().unwrap().clone();
+    assert_eq!(arrivals.len(), 63);
+    let pos_sum = |target: TacacsType| -> usize {
+        arrivals
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &k)| (k == target).then_some(idx))
+            .sum()
+    };
+    let authn_sum = pos_sum(TacacsType::TacPlusAuthentication);
+    let acct_sum = pos_sum(TacacsType::TacPlusAccounting);
+    assert!(
+        authn_sum < acct_sum,
+        "Authentication (weight 4, sum={authn_sum}) must be scheduled ahead of Accounting (weight 1, sum={acct_sum})"
+    );
+
+    server_task.abort();
+}

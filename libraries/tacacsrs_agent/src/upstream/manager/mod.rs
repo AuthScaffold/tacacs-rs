@@ -158,6 +158,8 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         health: RuntimeHealthPublisher,
         connect_options: PrepareOptions,
     ) -> anyhow::Result<Self> {
+        let admission = Arc::new(AdmissionRegistry::new(&runtime_policy));
+        let connect_options = connect_options.with_operation_weights(admission.operation_weights());
         let servers = servers
             .into_iter()
             .map(|server| PreparedServer::new(server, connect_options.clone()).map(Arc::new))
@@ -176,7 +178,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 availability_generation: 0,
                 server_set,
                 proxy_downstream_obfuscation,
-                admission: Arc::new(AdmissionRegistry::new(&runtime_policy)),
+                admission,
                 runtime_policy: Arc::new(runtime_policy),
                 credential_lifetime,
             })),

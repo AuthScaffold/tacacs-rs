@@ -134,6 +134,7 @@ pub struct ReconnectSnapshot {
     pub blocked_by: Option<ReconnectBlockReason>,
     /// Zero means eligible now; absent means the endpoint is terminally retired.
     pub eligible_in: Option<Duration>,
+    pub consecutive_connect_failures: u64,
     pub refresh_required: bool,
     pub replacement_eligible_in: Option<Duration>,
 }

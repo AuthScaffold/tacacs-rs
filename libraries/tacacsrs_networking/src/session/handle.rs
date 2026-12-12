@@ -14,7 +14,10 @@ pub(crate) struct ClientSession {
 
 enum ClientSessionInner {
     Shared(SharedSession),
-    Dedicated(Box<DedicatedSession>),
+    Dedicated {
+        session: Box<DedicatedSession>,
+        slot_permit: std::sync::Mutex<Option<crate::scheduler::DedicatedSlotPermit>>,
+    },
 }
 
 impl ClientSession {
@@ -24,7 +27,7 @@ impl ClientSession {
                 .connection_owner
                 .as_ref()
                 .map(|owner| owner.transport_origin()),
-            ClientSessionInner::Dedicated(_) => None,
+            ClientSessionInner::Dedicated { .. } => None,
         }
         .unwrap_or_else(|| crate::TransportOrigin::fixed(None))
     }
@@ -38,8 +41,18 @@ impl ClientSession {
     }
 
     pub(crate) fn dedicated(session: DedicatedSession) -> Self {
+        Self::dedicated_with_permit(session, None)
+    }
+
+    pub(crate) fn dedicated_with_permit(
+        session: DedicatedSession,
+        permit: Option<crate::scheduler::DedicatedSlotPermit>,
+    ) -> Self {
         Self {
-            inner: ClientSessionInner::Dedicated(Box::new(session)),
+            inner: ClientSessionInner::Dedicated {
+                session: Box::new(session),
+                slot_permit: std::sync::Mutex::new(permit),
+            },
             counters: None,
             counted: std::sync::atomic::AtomicBool::new(false),
         }
@@ -65,14 +78,14 @@ impl ClientSession {
     pub(crate) fn session_id(&self) -> u32 {
         match &self.inner {
             ClientSessionInner::Shared(session) => session.session_id(),
-            ClientSessionInner::Dedicated(session) => session.session_id(),
+            ClientSessionInner::Dedicated { session, .. } => session.session_id(),
         }
     }
 
-    pub(crate) fn awaiting_reply(&self, packet: &Packet) -> Option<crate::statistics::ReplyWait> {
-        self.counters
-            .as_ref()
-            .map(|counters| counters.awaiting_reply(packet))
+    pub(crate) fn record_request(&self, packet: &Packet) {
+        if let Some(counters) = &self.counters {
+            counters.record_operation_request(packet);
+        }
     }
 
     pub(crate) fn record_timeout(&self) {
@@ -85,61 +98,111 @@ impl ClientSession {
                     connection.record_negotiation_timeout();
                 }
             }
-            ClientSessionInner::Dedicated(session) => session.record_timeout(),
+            ClientSessionInner::Dedicated { session, .. } => session.record_timeout(),
+        }
+    }
+
+    /// Sends one request and waits for its reply within an optional [`crate::ExchangeDeadline`].
+    pub(crate) async fn round_trip_until(
+        &self,
+        packet: Packet,
+        deadline: Option<crate::ExchangeDeadline>,
+    ) -> anyhow::Result<Packet> {
+        match &self.inner {
+            ClientSessionInner::Shared(session) => session.round_trip_until(packet, deadline).await,
+            ClientSessionInner::Dedicated { session, .. } => match deadline {
+                Some(deadline) => {
+                    deadline.check().map_err(|elapsed| {
+                        crate::PacketNotSent::from_source(
+                            tacacsrs_logging::FaultClassified::fault_code(&elapsed),
+                            elapsed,
+                        )
+                    })?;
+                    let io = async {
+                        session.send_packet(packet).await?;
+                        session.receive_packet().await
+                    };
+                    match deadline.run(io).await {
+                        Ok(result) => result,
+                        Err(elapsed) => Err(elapsed.into()),
+                    }
+                }
+                None => {
+                    session.send_packet(packet).await?;
+                    session.receive_packet().await
+                }
+            },
         }
     }
 
     /// Sends one request and waits for its reply.
+    #[cfg(test)]
     pub(crate) async fn round_trip(&self, packet: Packet) -> anyhow::Result<Packet> {
-        match &self.inner {
-            ClientSessionInner::Shared(session) => session.round_trip(packet).await,
-            ClientSessionInner::Dedicated(session) => {
-                session.send_packet(packet).await?;
-                session.receive_packet().await
-            }
-        }
+        self.round_trip_until(packet, None).await
     }
 
     /// Sends a request that has no reply, such as an authentication abort.
     pub(crate) async fn send_abort(&self, packet: Packet) -> anyhow::Result<()> {
         match &self.inner {
             ClientSessionInner::Shared(session) => session.send_abort(packet).await,
-            ClientSessionInner::Dedicated(session) => session.send_abort_packet(packet).await,
+            ClientSessionInner::Dedicated { session, .. } => {
+                session.send_abort_packet(packet).await
+            }
         }
     }
 
     /// Records and handles a reply that the caller could not accept.
-    ///
-    /// The server statistics count one invalid reply for `operation`. A shared
-    /// connection keeps running: the read loop already rejected any reply
-    /// header that did not match the armed request, so a body that does not
-    /// decode affects only this request. A dedicated connection closes because
-    /// no other component validates its stream.
     pub(crate) async fn reject_reply(&self, operation: TacacsType) {
         if let Some(counters) = &self.counters {
             counters.invalid_reply(operation);
         }
-        if let ClientSessionInner::Dedicated(session) = &self.inner {
+        if let ClientSessionInner::Dedicated {
+            session,
+            slot_permit,
+        } = &self.inner
+        {
             session.reject_malformed_response().await;
+            drop(
+                slot_permit
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take(),
+            );
         }
     }
 
     /// Closes a dedicated connection after a reply header that does not match the request.
-    ///
-    /// A header mismatch is a framing fault, not an invalid reply. The
-    /// statistics count it in `malformed-disconnects` and leave
-    /// `invalid-replies` unchanged. A shared connection's read loop already
-    /// checks every reply header, so it has nothing more to do here.
     pub(crate) async fn reject_reply_header(&self) {
-        if let ClientSessionInner::Dedicated(session) = &self.inner {
+        if let ClientSessionInner::Dedicated {
+            session,
+            slot_permit,
+        } = &self.inner
+        {
             session.reject_malformed_response().await;
+            drop(
+                slot_permit
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take(),
+            );
         }
     }
 
     pub(crate) async fn complete(&self) {
         match &self.inner {
             ClientSessionInner::Shared(session) => session.complete(),
-            ClientSessionInner::Dedicated(session) => session.complete().await,
+            ClientSessionInner::Dedicated {
+                session,
+                slot_permit,
+            } => {
+                session.complete().await;
+                drop(
+                    slot_permit
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take(),
+                );
+            }
         }
     }
 }

@@ -523,12 +523,14 @@ async fn tls_traffic_case(upstream: &Upstream, mut server: TacacsPlusServer, mod
     assert_eq!(upstream.received_total(), traffic.total());
     assert_eq!(upstream.handshake_failures(), 0);
     match mode {
-        SingleConnect::Accept => assert_eq!(
-            upstream.connections_accepted(),
-            1,
-            "TLS single-connect was not reused across {} requests",
-            traffic.total()
-        ),
+        SingleConnect::Accept => {
+            let accepted = upstream.connections_accepted();
+            assert!(
+                (1..=4).contains(&accepted),
+                "TLS single-connect pool must reuse 1..=4 connections across {} requests (got {accepted})",
+                traffic.total()
+            );
+        }
         SingleConnect::Decline => {
             assert!(upstream.connections_accepted() >= traffic.total());
             wait_until("TLS connections to close", || upstream.open_connections() == 0).await;
@@ -953,10 +955,10 @@ async fn ipc_and_proxy_traffic_share_upstream_connections() {
     assert!(failures.is_empty(), "IPC requests failed: {failures:#?}");
     let total = traffic.total() + (IPC_CLIENTS * IPC_OPERATIONS) as u64;
     assert_eq!(upstream.received_total(), total);
-    assert_eq!(
-        upstream.connections_accepted(),
-        1,
-        "IPC and proxy traffic did not share one connection across {total} requests",
+    let accepted = upstream.connections_accepted();
+    assert!(
+        (1..=4).contains(&accepted),
+        "IPC and proxy traffic did not share the 1..=4 connection pool across {total} requests (got {accepted})",
     );
     daemon.stop().await;
 }
@@ -981,10 +983,10 @@ async fn runtime_policy_accounting_watchdog_preflight_promotes_even_on_error_rep
     tally.assert_all_succeeded(traffic.total());
     assert_eq!(upstream.injected(Fault::Error), 1);
     assert_eq!(upstream.received_total(), 1 + traffic.total());
-    assert_eq!(
-        upstream.connections_accepted(),
-        1,
-        "preflight and user traffic must share the single promoted connection",
+    let accepted = upstream.connections_accepted();
+    assert!(
+        (1..=4).contains(&accepted),
+        "preflight and user traffic must share the 1..=4 connection pool (got {accepted})",
     );
     daemon.stop().await;
 }

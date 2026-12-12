@@ -200,6 +200,21 @@ fn validate_server(
         anyhow::bail!("server '{}': sni-enabled requires domain-name to be set", server.name);
     }
 
+    if !(1..=256).contains(&server.max_connections) {
+        anyhow::bail!(
+            "server '{}': max-connections must be in 1..=256 (got {})",
+            server.name,
+            server.max_connections
+        );
+    }
+    if !(1..=255).contains(&server.max_in_flight_per_connection) {
+        anyhow::bail!(
+            "server '{}': max-in-flight-per-connection must be in 1..=255 (got {})",
+            server.name,
+            server.max_in_flight_per_connection
+        );
+    }
+
     validate_security_choice(server, options)?;
     validate_client_identity(server)?;
     validate_server_authentication(server)?;

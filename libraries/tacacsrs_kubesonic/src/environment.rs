@@ -30,6 +30,9 @@ pub struct SourceSettings {
     pub empty_servers: EmptyServerPolicy,
     pub upstream_timeout_seconds: u16,
     pub single_connection: bool,
+    pub max_connections: u16,
+    pub max_in_flight_per_connection: u16,
+    pub congestion_control: tacacsrs_config::tacacsrs::CongestionControlMode,
     /// Shared DNS identity for server certificate verification and SNI.
     /// `None` keeps verification against each server's address without SNI.
     pub tls_server_name: Option<DnsName<'static>>,
@@ -207,14 +210,14 @@ const POLICY_ENUMS: &[&str] = &[
 const OPERATION_LIMITS: &[&str] = &[
     "request-timeout-seconds",
     "max-body-length",
-    "max-in-flight-requests",
+    "weight",
     "max-queued-requests",
     "max-packets-per-second",
 ];
 const AUTHENTICATION_LIMITS: &[&str] = &[
     "request-timeout-seconds",
     "max-body-length",
-    "max-in-flight-requests",
+    "weight",
     "max-queued-requests",
     "max-packets-per-second",
     "prompt-idle-timeout-seconds",
@@ -300,6 +303,20 @@ impl Environment {
             inputs.positive("UPSTREAM_CONNECT_TIMEOUT_SECONDS", 5)?,
         )
         .context("TACACSD_UPSTREAM_CONNECT_TIMEOUT_SECONDS exceeds the server timeout range")?;
+        let max_connections = u16::try_from(inputs.positive("UPSTREAM_MAX_CONNECTIONS", 4)?)
+            .ok()
+            .filter(|&v| (1..=256).contains(&v))
+            .context("TACACSD_UPSTREAM_MAX_CONNECTIONS must be in 1..=256")?;
+        let max_in_flight_per_connection =
+            u16::try_from(inputs.positive("UPSTREAM_MAX_IN_FLIGHT_PER_CONNECTION", 56)?)
+                .ok()
+                .filter(|&v| (1..=255).contains(&v))
+                .context("TACACSD_UPSTREAM_MAX_IN_FLIGHT_PER_CONNECTION must be in 1..=255")?;
+        let congestion_control =
+            tacacsrs_config::tacacsrs::CongestionControlMode::from_rfc7951_str(
+                &inputs.text("UPSTREAM_CONGESTION_CONTROL", "adaptive")?,
+            )
+            .context("TACACSD_UPSTREAM_CONGESTION_CONTROL must be adaptive or fixed")?;
         let source = SourceSettings {
             socket,
             database,
@@ -308,6 +325,9 @@ impl Environment {
             empty_servers,
             upstream_timeout_seconds,
             single_connection: inputs.boolean("UPSTREAM_SINGLE_CONNECTION", true)?,
+            max_connections,
+            max_in_flight_per_connection,
+            congestion_control,
             tls_server_name: inputs
                 .take("TLS_SERVER_NAME")
                 .map(DnsName::try_from)
@@ -555,20 +575,29 @@ mod tests {
             ("POLICY_MAX_PACKET_BODY_LENGTH", "131072"),
             ("POLICY_MAX_PROXY_SESSIONS_PER_CONNECTION", "96"),
             ("POLICY_PROXY_FRAME_READ_TIMEOUT_SECONDS", "20"),
-            ("POLICY_AUTHENTICATION_MAX_IN_FLIGHT_REQUESTS", "7"),
+            ("POLICY_AUTHENTICATION_WEIGHT", "7"),
             ("POLICY_AUTHENTICATION_MAX_QUEUED_REQUESTS", "2"),
             ("POLICY_AUTHENTICATION_MAX_PACKETS_PER_SECOND", "16"),
             ("POLICY_AUTHENTICATION_PROMPT_IDLE_TIMEOUT_SECONDS", "180"),
             ("POLICY_AUTHORIZATION_MAX_BODY_LENGTH", "131072"),
             ("POLICY_TACACS_PROXY_FAILOVER_STRATEGY", "ordered-safe-retry"),
             ("POLICY_CONNECT_PREFLIGHT", "accounting-watchdog"),
+            ("UPSTREAM_MAX_CONNECTIONS", "6"),
+            ("UPSTREAM_MAX_IN_FLIGHT_PER_CONNECTION", "48"),
+            ("UPSTREAM_CONGESTION_CONTROL", "fixed"),
             ("SERVICES_UNIX_SOCKET_MODE", "0600"),
             ("CONFIG_RETRY_INITIAL_MILLISECONDS", "125"),
             ("PROCESS_UPSTREAM_WATCHDOG_INTERVAL_SECONDS", "30"),
         ])
         .unwrap();
         assert_eq!(input.process.upstream_watchdog_interval, Some(Duration::from_secs(30)));
-        let expected = parse_runtime_policy(br#"{"tacacsrs:runtime-policy":{"shutdown-timeout-seconds":20,"max-upstream-packets-per-second":240,"max-packet-body-length":131072,"max-proxy-sessions-per-connection":96,"proxy-frame-read-timeout-seconds":20,"authentication":{"max-in-flight-requests":7,"max-queued-requests":2,"max-packets-per-second":16,"prompt-idle-timeout-seconds":180},"authorization":{"max-body-length":131072},"tacacs-proxy-failover-strategy":"ordered-safe-retry","connect-preflight":"accounting-watchdog"}}"#).unwrap();
+        assert_eq!(input.source.max_connections, 6);
+        assert_eq!(input.source.max_in_flight_per_connection, 48);
+        assert_eq!(
+            input.source.congestion_control,
+            tacacsrs_config::tacacsrs::CongestionControlMode::Fixed
+        );
+        let expected = parse_runtime_policy(br#"{"tacacsrs:runtime-policy":{"shutdown-timeout-seconds":20,"max-upstream-packets-per-second":240,"max-packet-body-length":131072,"max-proxy-sessions-per-connection":96,"proxy-frame-read-timeout-seconds":20,"authentication":{"weight":7,"max-queued-requests":2,"max-packets-per-second":16,"prompt-idle-timeout-seconds":180},"authorization":{"max-body-length":131072},"tacacs-proxy-failover-strategy":"ordered-safe-retry","connect-preflight":"accounting-watchdog"}}"#).unwrap();
         assert_eq!(input.runtime_policy, expected);
         assert_eq!(input.local_services.unix_socket_mode, 0o600);
         assert_eq!(input.source.retry_initial, Duration::from_millis(125));
@@ -577,7 +606,7 @@ mod tests {
     #[test]
     fn queue_environment_uses_canonical_defaults_zero_and_range_rules() {
         let input = parse(&[
-            ("POLICY_AUTHENTICATION_MAX_IN_FLIGHT_REQUESTS", "7"),
+            ("POLICY_AUTHENTICATION_WEIGHT", "7"),
             ("POLICY_AUTHORIZATION_MAX_QUEUED_REQUESTS", "0"),
             ("POLICY_ACCOUNTING_MAX_QUEUED_REQUESTS", "4294967295"),
         ])
@@ -588,7 +617,7 @@ mod tests {
                 .authentication
                 .unwrap()
                 .max_queued_requests,
-            64
+            256
         );
         assert_eq!(
             input

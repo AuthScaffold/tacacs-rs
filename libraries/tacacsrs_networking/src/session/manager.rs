@@ -1,24 +1,32 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tacacsrs_logging::FaultCode;
 use tacacsrs_protocol::enumerations::{TacacsMajorVersion, TacacsMinorVersion, TacacsType};
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, oneshot};
+use tokio::time::Instant;
 
+use crate::congestion::{CongestionController, PoolOptions};
 use crate::exchange_error::{PacketNotSent, copy_protocol_failure, protocol_reply_failure};
 use crate::single_connect::SingleConnectionState;
 
 use super::{ReservedSessionId, SessionIdAllocator, SharedSession};
 
-/// Outbound packet queue depth for one multiplexed connection.
-///
-/// This matches the local agent's default concurrent request limit, so a full
-/// queue reflects real admission pressure instead of an unrelated bound.
-const CONNECTION_QUEUE_CAPACITY: usize = 64;
+/// Default quarantine retention for orphaned session IDs.
+#[cfg(test)]
+const DEFAULT_ORPHAN_WEDGE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Duration an unanswered timed-out request retains a physical `wire_in_flight` slot
+/// before releasing concurrency while keeping its `u32` session ID quarantined.
+const ORPHAN_WIRE_SLOT_HOLD: Duration = Duration::from_secs(1);
+
+/// Maximum quarantined orphaned session IDs retained on one connection.
+const MAX_QUARANTINED_ORPHANS: usize = 128;
 
 /// The reply side of one outstanding request.
 type ReplySender = oneshot::Sender<anyhow::Result<Packet>>;
@@ -26,37 +34,99 @@ type ReplySender = oneshot::Sender<anyhow::Result<Packet>>;
 /// The receiving side of one armed reply slot.
 pub(crate) type ReplyReceiver = oneshot::Receiver<anyhow::Result<Packet>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboundLane {
+    /// Pinned authentication continuations (`seq_no >= 3`) and aborts.
+    Express,
+    /// Initial session requests (`seq_no == 1`).
+    Initial,
+}
+
+/// One packet pulled by the connection write loop right before socket transmission.
 #[derive(Debug)]
-pub(crate) struct OutboundPacket {
+pub(crate) struct PulledOutbound {
     pub(crate) packet: Packet,
     pub(crate) abort_written: Option<oneshot::Sender<()>>,
 }
 
+/// Result of polling [`SessionManager::poll_next_outbound`].
 #[derive(Debug)]
-struct SessionRoute {
-    /// The slot for the reply to the one outstanding request, if any.
-    pending: Option<PendingReply>,
-    /// Whether the session has received at least one reply.
-    answered: bool,
-    abort_in_progress: bool,
-    _reservation: ReservedSessionId,
+pub(crate) enum OutboundPoll<'mgr> {
+    Ready(PulledOutbound, ActiveWriteGuard<'mgr>),
+    Pending,
+    Close,
 }
 
-impl SessionRoute {
-    const fn is_idle(&self) -> bool {
-        self.pending.is_none() && self.answered && !self.abort_in_progress
+/// RAII guard tracking an in-progress frame write so draining waits for completion.
+#[derive(Debug)]
+pub(crate) struct ActiveWriteGuard<'mgr>(&'mgr SessionManager, Option<u32>);
+
+impl Drop for ActiveWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_active_write(self.1);
     }
 }
 
 #[derive(Debug)]
-struct PendingReply {
-    expected: ExpectedResponseHeader,
-    reply: ReplySender,
+enum RoutePhase {
+    Idle,
+    Queued {
+        ticket: u64,
+        lane: OutboundLane,
+        expected: ExpectedResponseHeader,
+        packet: Packet,
+        reply: ReplySender,
+    },
+    InFlight {
+        ticket: u64,
+        sent_at: Instant,
+        in_flight_at_send: usize,
+        delivered_at_send: u64,
+        expected: ExpectedResponseHeader,
+        reply: ReplySender,
+    },
+    Orphaned {
+        orphaned_at: Instant,
+        holds_wire_slot: bool,
+        expected: ExpectedResponseHeader,
+    },
+    AbortQueued {
+        ticket: u64,
+        packet: Packet,
+        abort_written: oneshot::Sender<()>,
+    },
+    AbortWriting,
+}
+
+#[derive(Debug)]
+struct SessionRoute {
+    phase: RoutePhase,
+    /// Whether the session has received at least one reply.
+    answered: bool,
+    /// Whether the owning [`SharedSession`] handle has already completed or dropped.
+    session_closed: bool,
+    _reservation: ReservedSessionId,
+}
+
+impl SessionRoute {
+    const fn is_retireable_when_idle(&self) -> bool {
+        (matches!(self.phase, RoutePhase::Idle) && (self.answered || self.session_closed))
+            || matches!(self.phase, RoutePhase::Orphaned { .. })
+    }
+
+    const fn is_live_session(&self) -> bool {
+        !matches!(self.phase, RoutePhase::Orphaned { .. })
+            && !(self.session_closed && matches!(self.phase, RoutePhase::Idle))
+    }
+
+    const fn counts_as_unstarted_load(&self) -> bool {
+        matches!(self.phase, RoutePhase::Idle) && !self.answered && !self.session_closed
+    }
 }
 
 /// A validated reply that the read loop hands to its waiting request.
 pub(crate) struct PreparedDispatch {
-    reply: ReplySender,
+    reply: Option<ReplySender>,
     packet: Packet,
 }
 
@@ -64,11 +134,14 @@ impl PreparedDispatch {
     /// Hands the packet to its waiting request without blocking.
     ///
     /// # Errors
-    /// Returns [`PacketDispatchError::SessionClosed`] when the request stopped
-    /// waiting, for example after its caller cancelled it.
+    /// Returns [`PacketDispatchError::SessionClosed`] when the request was already
+    /// orphaned or its caller stopped waiting before delivery.
     pub(crate) fn deliver(self) -> Result<(), PacketDispatchError> {
         let session_id = self.packet.header().session_id;
-        self.reply
+        let Some(reply) = self.reply else {
+            return Err(PacketDispatchError::SessionClosed(session_id));
+        };
+        reply
             .send(Ok(self.packet))
             .map_err(|_| PacketDispatchError::SessionClosed(session_id))
     }
@@ -162,24 +235,35 @@ impl Error for PacketDispatchError {
 }
 
 #[derive(Debug)]
+struct ManagerState {
+    routes: HashMap<u32, SessionRoute>,
+    express_queue: VecDeque<(u32, u64)>,
+    initial_queue: VecDeque<(u32, u64)>,
+    next_ticket: u64,
+    wire_in_flight: usize,
+    orphaned_in_flight: usize,
+    queued_initial_live: usize,
+    unstarted_sessions: usize,
+    active_writes: usize,
+    driver_started: bool,
+    writer_closed: bool,
+    delivered_total: u64,
+    last_reply_at: Option<Instant>,
+    congestion: CongestionController,
+    pool_options: PoolOptions,
+}
+
+#[derive(Debug)]
 pub(crate) struct SessionManager {
-    routes: Mutex<HashMap<u32, SessionRoute>>,
-    outbound: mpsc::Sender<OutboundPacket>,
-    receiver: Mutex<Option<mpsc::Receiver<OutboundPacket>>>,
+    state: Mutex<ManagerState>,
     session_id_allocator: Arc<SessionIdAllocator>,
-
     can_accept_new_sessions: AtomicBool,
-
-    /// Tracks whether the server supports single-connection mode.
-    /// This state is `Initial` until the first session starts.
     single_connection_state: Mutex<SingleConnectionState>,
-
-    /// One-shot capability publication settled on the first validated reply.
     publication: Mutex<Option<crate::single_connect::FirstReplyPublication>>,
-
-    /// Notifies waiters when they must close the connection.
-    /// Closure follows retirement or unsupported single-connect mode once all sessions finish.
+    write_notify: Notify,
     close_notify: Notify,
+    capacity_notify: Option<Arc<Notify>>,
+    orphan_wedge_timeout: Duration,
     sessions_served: AtomicU64,
     late_replies_ignored: AtomicU64,
     negotiation_aborted: AtomicBool,
@@ -195,15 +279,53 @@ impl SessionManager {
 
     #[cfg(test)]
     pub(crate) fn with_state(initial_state: SingleConnectionState) -> Self {
-        Self::build(initial_state, None, None, None)
+        Self::build(
+            initial_state,
+            None,
+            None,
+            None,
+            PoolOptions::default(),
+            DEFAULT_ORPHAN_WEDGE_TIMEOUT,
+            None,
+        )
     }
 
     pub(crate) fn with_publication(
         publication: crate::single_connect::FirstReplyPublication,
         endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
         counters: Option<crate::ServerCounters>,
+        pool_options: PoolOptions,
+        orphan_wedge_timeout: Duration,
+        capacity_notify: Option<Arc<Notify>>,
     ) -> Self {
-        Self::build(SingleConnectionState::Initial, Some(publication), endpoint_identity, counters)
+        Self::build(
+            SingleConnectionState::Initial,
+            Some(publication),
+            endpoint_identity,
+            counters,
+            pool_options,
+            orphan_wedge_timeout,
+            capacity_notify,
+        )
+    }
+
+    pub(crate) fn new_pooled(
+        initial_state: SingleConnectionState,
+        endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+        counters: Option<crate::ServerCounters>,
+        pool_options: PoolOptions,
+        orphan_wedge_timeout: Duration,
+        capacity_notify: Option<Arc<Notify>>,
+    ) -> Self {
+        Self::build(
+            initial_state,
+            None,
+            endpoint_identity,
+            counters,
+            pool_options,
+            orphan_wedge_timeout,
+            capacity_notify,
+        )
     }
 
     fn build(
@@ -211,18 +333,44 @@ impl SessionManager {
         publication: Option<crate::single_connect::FirstReplyPublication>,
         endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
         counters: Option<crate::ServerCounters>,
+        pool_options: PoolOptions,
+        orphan_wedge_timeout: Duration,
+        capacity_notify: Option<Arc<Notify>>,
     ) -> Self {
-        let (outbound, receiver) = mpsc::channel(CONNECTION_QUEUE_CAPACITY);
-
+        let congestion = CongestionController::new(pool_options);
+        if let Some(ref counters) = counters {
+            counters.update_connection_wire_state(
+                0,
+                0,
+                u64::try_from(congestion.effective_window()).ok(),
+            );
+        }
         Self {
-            routes: HashMap::new().into(),
-            outbound,
-            receiver: Some(receiver).into(),
+            state: Mutex::new(ManagerState {
+                routes: HashMap::new(),
+                express_queue: VecDeque::new(),
+                initial_queue: VecDeque::new(),
+                next_ticket: 1,
+                wire_in_flight: 0,
+                orphaned_in_flight: 0,
+                queued_initial_live: 0,
+                unstarted_sessions: 0,
+                active_writes: 0,
+                driver_started: false,
+                writer_closed: false,
+                delivered_total: 0,
+                last_reply_at: None,
+                congestion,
+                pool_options,
+            }),
             session_id_allocator: SessionIdAllocator::new(),
             can_accept_new_sessions: AtomicBool::new(true),
             single_connection_state: initial_state.into(),
             publication: Mutex::new(publication),
+            write_notify: Notify::new(),
             close_notify: Notify::new(),
+            capacity_notify,
+            orphan_wedge_timeout,
             sessions_served: AtomicU64::new(0),
             late_replies_ignored: AtomicU64::new(0),
             negotiation_aborted: AtomicBool::new(false),
@@ -231,15 +379,85 @@ impl SessionManager {
         }
     }
 
-    /// Samples `(active_sessions, pending_replies)` under a single route lock.
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ManagerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sync_counters(&self, wire: usize, orphaned: usize, window: usize) {
+        if let Some(ref counters) = self.counters {
+            counters.update_connection_wire_state(
+                u64::try_from(wire).unwrap_or(u64::MAX),
+                u64::try_from(orphaned).unwrap_or(u64::MAX),
+                u64::try_from(window).ok(),
+            );
+        }
+    }
+
+    fn notify_capacity(&self) {
+        if let Some(ref notify) = self.capacity_notify {
+            notify.notify_waiters();
+        }
+    }
+
+    /// Claims exclusive ownership of the outbound driver loop once per connection.
+    pub(crate) fn claim_driver(&self) -> anyhow::Result<()> {
+        let mut state = self.lock_state();
+        anyhow::ensure!(
+            !state.driver_started,
+            "multiplexed TACACS+ connection runtime has already been started"
+        );
+        state.driver_started = true;
+        Ok(())
+    }
+
+    pub(crate) fn is_writer_closed(&self) -> bool {
+        self.lock_state().writer_closed
+    }
+
+    pub(crate) fn mark_writer_closed(&self) {
+        self.lock_state().writer_closed = true;
+        self.write_notify.notify_waiters();
+        self.close_notify.notify_waiters();
+        self.notify_capacity();
+    }
+
+    /// Samples `(active_sessions, pending_wire_replies)` under a single lock.
     pub(crate) fn close_session_counts(&self) -> (usize, usize) {
-        let routes = self.routes();
-        let active = routes.len();
-        let pending = routes
-            .values()
-            .filter(|route| route.pending.is_some())
-            .count();
-        (active, pending)
+        let state = self.lock_state();
+        (state.routes.len(), state.wire_in_flight)
+    }
+
+    /// Current committed new-session load and effective new-session window `(load, window)`.
+    pub(crate) fn load_and_window(&self) -> (usize, usize) {
+        let (load, window, _) = self.load_window_and_soft_pack();
+        (load, window)
+    }
+
+    /// Current `(load, effective_window, soft_pack_limit)` for pooled bin-packing.
+    pub(crate) fn load_window_and_soft_pack(&self) -> (usize, usize, usize) {
+        let state = self.lock_state();
+        let load = state
+            .wire_in_flight
+            .saturating_add(state.queued_initial_live)
+            .saturating_add(state.unstarted_sessions);
+        let soft_pack = PoolOptions::soft_pack_limit(state.congestion.max_new_session_window());
+        (load, state.congestion.effective_window(), soft_pack)
+    }
+
+    /// Last instant a valid reply arrived on this connection, if any.
+    pub(crate) fn last_reply_at(&self) -> Option<Instant> {
+        self.lock_state().last_reply_at
+    }
+
+    /// Total unanswered packets currently on the wire (`active + orphaned`).
+    pub(crate) fn wire_in_flight(&self) -> usize {
+        self.lock_state().wire_in_flight
+    }
+
+    /// Unanswered packets on the wire whose callers already timed out or cancelled.
+    #[cfg(test)]
+    pub(crate) fn orphaned_in_flight(&self) -> usize {
+        self.lock_state().orphaned_in_flight
     }
 
     pub(crate) fn sessions_served(&self) -> u64 {
@@ -265,10 +483,6 @@ impl SessionManager {
             .take()
     }
 
-    fn routes(&self) -> std::sync::MutexGuard<'_, HashMap<u32, SessionRoute>> {
-        self.routes.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn connection_state(&self) -> std::sync::MutexGuard<'_, SingleConnectionState> {
         self.single_connection_state
             .lock()
@@ -276,98 +490,505 @@ impl SessionManager {
     }
 
     pub(crate) fn disable_new_sessions(&self) {
-        let routes = self.routes();
+        let state = self.lock_state();
         self.can_accept_new_sessions.store(false, Ordering::Release);
-        if routes.is_empty() {
+        let ready_to_close =
+            !state.routes.values().any(SessionRoute::is_live_session) && state.active_writes == 0;
+        drop(state);
+        if ready_to_close {
+            self.write_notify.notify_waiters();
             self.close_notify.notify_waiters();
         }
+        self.notify_capacity();
     }
 
     /// Retires an idle connection without racing new session creation.
     pub(crate) fn retire_if_idle(&self) -> bool {
-        let mut routes = self.routes();
-        let all_idle = routes.values().all(SessionRoute::is_idle);
-        if !all_idle {
+        let mut state = self.lock_state();
+        if state.active_writes != 0
+            || !state
+                .routes
+                .values()
+                .all(SessionRoute::is_retireable_when_idle)
+        {
             return false;
         }
-        routes.clear();
+        state.routes.clear();
+        state.wire_in_flight = 0;
+        state.orphaned_in_flight = 0;
+        state.queued_initial_live = 0;
+        state.unstarted_sessions = 0;
+        let window = state.congestion.effective_window();
         self.can_accept_new_sessions.store(false, Ordering::Release);
+        drop(state);
+        self.sync_counters(0, 0, window);
+        self.write_notify.notify_waiters();
         self.close_notify.notify_waiters();
+        self.notify_capacity();
         true
     }
 
-    fn insert_route(&self, routes: &mut HashMap<u32, SessionRoute>) -> u32 {
+    fn insert_route(&self, state: &mut ManagerState) -> u32 {
         let reservation = self.session_id_allocator.reserve_generated();
         let session_id = reservation.get();
-        routes.insert(
+        state.unstarted_sessions += 1;
+        state.routes.insert(
             session_id,
             SessionRoute {
-                pending: None,
+                phase: RoutePhase::Idle,
                 answered: false,
-                abort_in_progress: false,
+                session_closed: false,
                 _reservation: reservation,
             },
         );
         session_id
     }
 
-    /// Arms the reply slot for the next request of one session.
-    ///
-    /// A session has at most one outstanding request, so a session holds at
-    /// most one slot. A slot whose waiter was cancelled can be replaced.
-    ///
-    /// # Errors
-    /// Returns an error if the session has no route or already waits for a reply.
+    /// Enqueues one request packet for pull-based transmission on this connection.
+    pub(crate) fn enqueue_round_trip(
+        &self,
+        session_id: u32,
+        packet: Packet,
+    ) -> anyhow::Result<(u64, ReplyReceiver)> {
+        let expected = ExpectedResponseHeader::for_request(&packet);
+        let lane = if packet.header().seq_no >= 3 {
+            OutboundLane::Express
+        } else {
+            OutboundLane::Initial
+        };
+        let (reply, receiver) = oneshot::channel();
+        let ticket = {
+            let mut state = self.lock_state();
+            if state.writer_closed {
+                return Err(PacketNotSent::new(
+                    FaultCode::ConnClosedMidFlight,
+                    "multiplexed TACACS+ writer is closed",
+                )
+                .into());
+            }
+            let next_ticket = state.next_ticket;
+            state.next_ticket = state.next_ticket.wrapping_add(1);
+            let route = state.routes.get_mut(&session_id).ok_or_else(|| {
+                PacketNotSent::new(
+                    FaultCode::ConnClosedMidFlight,
+                    "multiplexed TACACS+ session route is closed",
+                )
+            })?;
+            Self::ensure_route_ready_for_send(route)?;
+            let was_unstarted = route.counts_as_unstarted_load();
+            route.phase = RoutePhase::Queued {
+                ticket: next_ticket,
+                lane,
+                expected,
+                packet,
+                reply,
+            };
+            if was_unstarted {
+                state.unstarted_sessions = state.unstarted_sessions.saturating_sub(1);
+            }
+            match lane {
+                OutboundLane::Express => state.express_queue.push_back((session_id, next_ticket)),
+                OutboundLane::Initial => {
+                    state.queued_initial_live += 1;
+                    state.initial_queue.push_back((session_id, next_ticket));
+                }
+            }
+            next_ticket
+        };
+        self.write_notify.notify_one();
+        Ok((ticket, receiver))
+    }
+
+    /// Enqueues an authentication `ABORT` packet on the express lane.
+    pub(crate) fn enqueue_abort(
+        &self,
+        session_id: u32,
+        packet: Packet,
+    ) -> anyhow::Result<oneshot::Receiver<()>> {
+        let (abort_written, receiver) = oneshot::channel();
+        {
+            let mut guard = self.lock_state();
+            let state = &mut *guard;
+            if state.writer_closed {
+                return Err(PacketNotSent::new(
+                    FaultCode::ConnClosedMidFlight,
+                    "multiplexed TACACS+ writer is closed",
+                )
+                .into());
+            }
+            let ticket = state.next_ticket;
+            state.next_ticket = state.next_ticket.wrapping_add(1);
+            let route = state.routes.get_mut(&session_id).ok_or_else(|| {
+                PacketNotSent::new(
+                    FaultCode::ConnClosedMidFlight,
+                    "multiplexed TACACS+ session route is closed",
+                )
+            })?;
+            Self::ensure_route_ready_for_send(route)?;
+            if route.counts_as_unstarted_load() {
+                state.unstarted_sessions = state.unstarted_sessions.saturating_sub(1);
+            }
+            route.phase = RoutePhase::AbortQueued {
+                ticket,
+                packet,
+                abort_written,
+            };
+            state.express_queue.push_back((session_id, ticket));
+        }
+        self.write_notify.notify_one();
+        Ok(receiver)
+    }
+
+    /// Cancels an unsent request (`returns true` -> `PacketNotSent`) or transitions an
+    /// already-transmitted request to `Orphaned` (`returns false` -> `OutcomeUnknown`),
+    /// retaining its wire in-flight slot during [`ORPHAN_WIRE_SLOT_HOLD`] and quarantining its session ID.
+    pub(crate) fn cancel_or_orphan_round_trip(&self, session_id: u32, ticket: u64) -> bool {
+        let mut notify_cap = false;
+        let mut sync: Option<(usize, usize, usize)> = None;
+        let mut wake_orphan_timer = false;
+
+        let was_unsent = {
+            let mut guard = self.lock_state();
+            let state = &mut *guard;
+            let window = state.congestion.effective_window();
+            let Some(route) = state.routes.get_mut(&session_id) else {
+                return false;
+            };
+            match &route.phase {
+                RoutePhase::Queued {
+                    ticket: current_ticket,
+                    lane,
+                    ..
+                } if *current_ticket == ticket => {
+                    if *lane == OutboundLane::Initial {
+                        state.queued_initial_live = state.queued_initial_live.saturating_sub(1);
+                    }
+                    let closed = route.session_closed;
+                    let answered = route.answered;
+                    route.phase = RoutePhase::Idle;
+                    if !closed && !answered {
+                        state.unstarted_sessions += 1;
+                    }
+                    notify_cap = true;
+                    true
+                }
+                RoutePhase::InFlight {
+                    ticket: current_ticket,
+                    expected,
+                    ..
+                } if *current_ticket == ticket => {
+                    let expected = *expected;
+                    route.phase = RoutePhase::Orphaned {
+                        orphaned_at: Instant::now(),
+                        holds_wire_slot: true,
+                        expected,
+                    };
+                    state.orphaned_in_flight += 1;
+                    if state.orphaned_in_flight == 1 {
+                        wake_orphan_timer = true;
+                    }
+                    sync = Some((state.wire_in_flight, state.orphaned_in_flight, window));
+                    false
+                }
+                _ => false,
+            }
+        };
+
+        if let Some((wire, orphaned, window)) = sync {
+            self.sync_counters(wire, orphaned, window);
+        }
+        if notify_cap {
+            self.notify_capacity();
+        }
+        if wake_orphan_timer {
+            self.close_notify.notify_waiters();
+        }
+        was_unsent
+    }
+
+    #[cfg(test)]
     pub(crate) fn arm_reply(
         &self,
         session_id: u32,
         expected: ExpectedResponseHeader,
     ) -> anyhow::Result<ReplyReceiver> {
-        let mut routes = self.routes();
-        let route = Self::route_for_send(&mut routes, session_id)?;
         let (reply, receiver) = oneshot::channel();
-        route.pending = Some(PendingReply { expected, reply });
-        Ok(receiver)
-    }
-
-    pub(crate) fn begin_abort(&self, session_id: u32) -> anyhow::Result<()> {
-        let mut routes = self.routes();
-        let route = Self::route_for_send(&mut routes, session_id)?;
-        route.abort_in_progress = true;
-        Ok(())
-    }
-
-    fn route_for_send(
-        routes: &mut HashMap<u32, SessionRoute>,
-        session_id: u32,
-    ) -> anyhow::Result<&mut SessionRoute> {
-        let route = routes.get_mut(&session_id).ok_or_else(|| {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        let delivered_at_send = state.delivered_total;
+        let route = state.routes.get_mut(&session_id).ok_or_else(|| {
             PacketNotSent::new(
                 FaultCode::ConnClosedMidFlight,
                 "multiplexed TACACS+ session route is closed",
             )
         })?;
-        if route.abort_in_progress
-            || route
-                .pending
-                .as_ref()
-                .is_some_and(|pending| !pending.reply.is_closed())
-        {
+        Self::ensure_route_ready_for_send(route)?;
+        if route.counts_as_unstarted_load() {
+            state.unstarted_sessions = state.unstarted_sessions.saturating_sub(1);
+        }
+        state.wire_in_flight += 1;
+        let in_flight_at_send = state.wire_in_flight;
+        let wire = state.wire_in_flight;
+        let orphaned = state.orphaned_in_flight;
+        let window = state.congestion.effective_window();
+        route.phase = RoutePhase::InFlight {
+            ticket,
+            sent_at: Instant::now(),
+            in_flight_at_send,
+            delivered_at_send,
+            expected,
+            reply,
+        };
+        drop(guard);
+        self.sync_counters(wire, orphaned, window);
+        Ok(receiver)
+    }
+
+    fn ensure_route_ready_for_send(route: &mut SessionRoute) -> anyhow::Result<()> {
+        if route.session_closed {
             return Err(PacketNotSent::new(
-                FaultCode::InvalidClientRequest,
-                "multiplexed TACACS+ session already has an outstanding request",
+                FaultCode::ConnClosedMidFlight,
+                "multiplexed TACACS+ session route is closed",
             )
             .into());
         }
-        Ok(route)
+        // In direct unit tests using arm_reply, a dropped receiver can be replaced.
+        if let RoutePhase::InFlight { reply, .. } = &route.phase {
+            if reply.is_closed() {
+                route.phase = RoutePhase::Idle;
+            }
+        }
+        match route.phase {
+            RoutePhase::Idle => Ok(()),
+            RoutePhase::Queued { .. }
+            | RoutePhase::InFlight { .. }
+            | RoutePhase::Orphaned { .. }
+            | RoutePhase::AbortQueued { .. }
+            | RoutePhase::AbortWriting => Err(PacketNotSent::new(
+                FaultCode::InvalidClientRequest,
+                "multiplexed TACACS+ session already has an outstanding request",
+            )
+            .into()),
+        }
+    }
+
+    /// Polls for the next outbound packet permitted by the connection's wire window.
+    ///
+    /// Express packets (`CONTINUE` and `ABORT`) always take priority and may use
+    /// up to `hard_in_flight_limit` (`ABORT` expects no reply and is never blocked
+    /// by `wire_in_flight`). Initial packets (`START`) are pulled only while
+    /// `wire_in_flight < effective_window`.
+    pub(crate) fn poll_next_outbound(&self) -> OutboundPoll<'_> {
+        let mut sync: Option<(usize, usize, usize)> = None;
+        let outcome = {
+            let mut guard = self.lock_state();
+            let state = &mut *guard;
+            if state.writer_closed {
+                return OutboundPoll::Close;
+            }
+            let hard_limit = state.pool_options.hard_in_flight_limit();
+            let effective_new_limit = state.congestion.effective_window().min(hard_limit);
+
+            // 1. Express lane: ABORTs always send; CONTINUEs send when wire_in_flight < hard_limit.
+            let mut express_found = None;
+            let mut express_abort_sid = None;
+            let express_len = state.express_queue.len();
+            for _ in 0..express_len {
+                let Some((session_id, ticket)) = state.express_queue.pop_front() else {
+                    break;
+                };
+                let can_pull = match state.routes.get(&session_id).map(|r| &r.phase) {
+                    Some(RoutePhase::AbortQueued { ticket: t, .. }) if *t == ticket => true,
+                    Some(RoutePhase::Queued { ticket: t, .. }) if *t == ticket => {
+                        if state.wire_in_flight < hard_limit {
+                            true
+                        } else {
+                            state.express_queue.push_front((session_id, ticket));
+                            break;
+                        }
+                    }
+                    _ => false,
+                };
+                if !can_pull {
+                    continue;
+                }
+                let route = state.routes.get_mut(&session_id).expect("checked above");
+                let closed_session = route.session_closed;
+                match std::mem::replace(&mut route.phase, RoutePhase::Idle) {
+                    RoutePhase::AbortQueued {
+                        packet,
+                        abort_written,
+                        ..
+                    } => {
+                        route.phase = RoutePhase::AbortWriting;
+                        state.active_writes += 1;
+                        express_abort_sid = Some(session_id);
+                        express_found = Some(PulledOutbound {
+                            packet,
+                            abort_written: Some(abort_written),
+                        });
+                        break;
+                    }
+                    RoutePhase::Queued {
+                        ticket,
+                        expected,
+                        packet,
+                        reply,
+                        ..
+                    } => {
+                        if reply.is_closed() {
+                            if closed_session {
+                                state.routes.remove(&session_id);
+                            }
+                            continue;
+                        }
+                        let in_flight_at_send = state.wire_in_flight + 1;
+                        let delivered_at_send = state.delivered_total;
+                        route.phase = RoutePhase::InFlight {
+                            ticket,
+                            sent_at: Instant::now(),
+                            in_flight_at_send,
+                            delivered_at_send,
+                            expected,
+                            reply,
+                        };
+                        state.wire_in_flight = in_flight_at_send;
+                        state.active_writes += 1;
+                        sync = Some((
+                            state.wire_in_flight,
+                            state.orphaned_in_flight,
+                            effective_new_limit,
+                        ));
+                        express_found = Some(PulledOutbound {
+                            packet,
+                            abort_written: None,
+                        });
+                        break;
+                    }
+                    other => {
+                        route.phase = other;
+                    }
+                }
+            }
+
+            if let Some(pulled) = express_found {
+                OutboundPoll::Ready(pulled, ActiveWriteGuard(self, express_abort_sid))
+            } else {
+                // 2. Initial lane: pull when wire_in_flight < effective_new_limit.
+                let mut initial_found = None;
+                if state.wire_in_flight < effective_new_limit {
+                    while let Some((session_id, ticket)) = state.initial_queue.pop_front() {
+                        let matches_ticket = matches!(
+                            state.routes.get(&session_id).map(|r| &r.phase),
+                            Some(RoutePhase::Queued { ticket: t, .. }) if *t == ticket
+                        );
+                        if !matches_ticket {
+                            continue;
+                        }
+                        state.queued_initial_live = state.queued_initial_live.saturating_sub(1);
+                        let in_flight_next = state.wire_in_flight + 1;
+                        let delivered_at_send = state.delivered_total;
+                        let route = state.routes.get_mut(&session_id).expect("checked above");
+                        let closed_session = route.session_closed;
+                        let RoutePhase::Queued {
+                            ticket,
+                            expected,
+                            packet,
+                            reply,
+                            ..
+                        } = std::mem::replace(&mut route.phase, RoutePhase::Idle)
+                        else {
+                            unreachable!()
+                        };
+                        if reply.is_closed() {
+                            if closed_session {
+                                state.routes.remove(&session_id);
+                            }
+                            continue;
+                        }
+                        route.phase = RoutePhase::InFlight {
+                            ticket,
+                            sent_at: Instant::now(),
+                            in_flight_at_send: in_flight_next,
+                            delivered_at_send,
+                            expected,
+                            reply,
+                        };
+                        state.wire_in_flight = in_flight_next;
+                        state.active_writes += 1;
+                        sync = Some((
+                            state.wire_in_flight,
+                            state.orphaned_in_flight,
+                            effective_new_limit,
+                        ));
+                        initial_found = Some(PulledOutbound {
+                            packet,
+                            abort_written: None,
+                        });
+                        break;
+                    }
+                }
+
+                if let Some(pulled) = initial_found {
+                    OutboundPoll::Ready(pulled, ActiveWriteGuard(self, None))
+                } else if !state.routes.values().any(SessionRoute::is_live_session)
+                    && state.active_writes == 0
+                    && (!self.can_accept_new_sessions.load(Ordering::Acquire)
+                        || *self.connection_state() == SingleConnectionState::NotSupported)
+                {
+                    OutboundPoll::Close
+                } else {
+                    OutboundPoll::Pending
+                }
+            }
+        };
+
+        if let Some((wire, orphaned, window)) = sync {
+            self.sync_counters(wire, orphaned, window);
+        }
+        outcome
+    }
+
+    pub(crate) fn write_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.write_notify.notified()
+    }
+
+    fn finish_active_write(&self, abort_session_id: Option<u32>) {
+        let should_wake_close = {
+            let mut state = self.lock_state();
+            state.active_writes = state.active_writes.saturating_sub(1);
+            if let Some(sid) = abort_session_id {
+                if let Some(route) = state.routes.get_mut(&sid) {
+                    if matches!(route.phase, RoutePhase::AbortWriting) {
+                        if route.session_closed {
+                            state.routes.remove(&sid);
+                        } else {
+                            route.phase = RoutePhase::Idle;
+                            route.answered = true;
+                        }
+                    }
+                }
+            }
+            state.routes.retain(|_, route| {
+                !(route.session_closed && matches!(route.phase, RoutePhase::Idle))
+            });
+            !state.routes.values().any(SessionRoute::is_live_session)
+                && state.active_writes == 0
+                && (!self.can_accept_new_sessions.load(Ordering::Acquire)
+                    || *self.connection_state() == SingleConnectionState::NotSupported)
+        };
+        if should_wake_close {
+            self.write_notify.notify_waiters();
+            self.close_notify.notify_waiters();
+        }
     }
 
     pub(crate) fn can_create_sessions(&self) -> bool {
         if !self.can_accept_new_sessions.load(Ordering::Acquire) {
             return false;
         }
-
-        // Check the single-connection state.
         let state = *self.connection_state();
         match state {
             SingleConnectionState::NotSupported | SingleConnectionState::Negotiating => false,
@@ -380,30 +1001,6 @@ impl SessionManager {
         *self.connection_state()
     }
 
-    /// Sets the single-connection state from the server response.
-    ///
-    /// Call this function when a packet arrives from the server.
-    ///
-    /// ## State transition rules
-    ///
-    /// - `Negotiating` → `Supported` or `NotSupported` (based on flag)
-    /// - `Supported` → (terminal for this connection)
-    /// - `NotSupported` → (terminal, no transitions allowed)
-    /// - `Initial` → (ignored, must go through `Negotiating` first)
-    ///
-    /// ```text
-    /// [Initial]
-    ///     |
-    ///     | try_begin_session
-    ///     v
-    /// [Negotiating]
-    ///     |
-    ///     +-- server flag set ----> [Supported]
-    ///     |
-    ///     +-- server flag absent -> [NotSupported]
-    ///
-    /// [Supported] and [NotSupported] are terminal for this connection.
-    /// ```
     pub(crate) fn set_single_connection_state(&self, server_supports_single_connection: bool) {
         let mut state = self.connection_state();
 
@@ -422,24 +1019,17 @@ impl SessionManager {
                 self.counters.as_ref(),
                 server_supports_single_connection,
             );
+            self.notify_capacity();
         }
     }
 
-    /// Checks session creation and starts negotiation in one atomic operation.
-    ///
-    /// This prevents concurrent tasks from passing the session check before the
-    /// state changes to `Negotiating`.
-    ///
-    /// Returns `Ok(())` if a session can be created.
     fn try_begin_session(&self) -> anyhow::Result<()> {
-        // First, check whether the connection accepts new sessions.
         if !self.can_accept_new_sessions.load(Ordering::Acquire) {
             return Err(
                 FaultCode::ConnClosedMidFlight.error("Connection is not accepting new sessions")
             );
         }
 
-        // Check and change the state while holding one lock.
         let mut state = self.connection_state();
         match *state {
             SingleConnectionState::NotSupported | SingleConnectionState::Negotiating => {
@@ -454,23 +1044,66 @@ impl SessionManager {
         }
     }
 
-    /// Returns `true` if the server does not support single-connection mode.
-    ///
-    /// Close the connection after the current session completes when this
-    /// function returns `true`.
     #[cfg(test)]
     pub(crate) fn should_close_after_session(&self) -> bool {
         *self.connection_state() == SingleConnectionState::NotSupported
     }
 
+    /// Creates a session if this connection is accepting sessions AND has free window capacity.
+    ///
+    /// Returns `Ok(None)` when the connection is healthy (`Supported`) but its
+    /// committed new-session load has reached `effective_window`.
+    pub(crate) fn try_create_session_within_window(
+        self: &Arc<Self>,
+    ) -> anyhow::Result<Option<SharedSession>> {
+        let mut state = self.lock_state();
+        if !self.can_accept_new_sessions.load(Ordering::Acquire) || state.writer_closed {
+            return Err(
+                FaultCode::ConnClosedMidFlight.error("Connection is not accepting new sessions")
+            );
+        }
+        {
+            let mut conn_state = self.connection_state();
+            match *conn_state {
+                SingleConnectionState::NotSupported => {
+                    return Err(FaultCode::ConnClosedMidFlight
+                        .error("Connection is not accepting new sessions"));
+                }
+                SingleConnectionState::Negotiating => return Ok(None),
+                SingleConnectionState::Initial => {
+                    if !state.routes.is_empty() {
+                        return Ok(None);
+                    }
+                    *conn_state = SingleConnectionState::Negotiating;
+                }
+                SingleConnectionState::Supported => {
+                    let committed = state
+                        .wire_in_flight
+                        .saturating_add(state.queued_initial_live)
+                        .saturating_add(state.unstarted_sessions);
+                    let limit = state
+                        .congestion
+                        .effective_window()
+                        .min(state.pool_options.hard_in_flight_limit());
+                    if committed >= limit {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let session_id = self.insert_route(&mut state);
+        drop(state);
+        self.sessions_served.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(SharedSession::new(session_id, Arc::clone(self))))
+    }
+
     /// # Errors
     /// Returns an error if the connection is not accepting new sessions.
     pub(crate) fn create_session(self: &Arc<Self>) -> anyhow::Result<SharedSession> {
-        // Check session creation and start negotiation in one atomic operation.
-        let mut routes = self.routes();
+        let mut state = self.lock_state();
         self.try_begin_session()?;
-        let session_id = self.insert_route(&mut routes);
-        drop(routes);
+        let session_id = self.insert_route(&mut state);
+        drop(state);
         self.sessions_served.fetch_add(1, Ordering::Relaxed);
 
         if tracing::enabled!(tracing::Level::TRACE) {
@@ -478,55 +1111,205 @@ impl SessionManager {
             tracing::trace!(session_id = %correlation, "Created multiplexed TACACS+ session");
         }
 
-        Ok(SharedSession::new(session_id, self.outbound.clone(), Arc::clone(self)))
+        Ok(SharedSession::new(session_id, Arc::clone(self)))
     }
 
     pub(crate) fn remove_session(&self, session_id: u32) {
-        let mut routes = self.routes();
-        if routes.remove(&session_id).is_some() {
-            if tracing::enabled!(tracing::Level::TRACE) {
-                let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
-                tracing::trace!(session_id = %correlation, "Removed multiplexed TACACS+ session");
+        let mut notify_cap = false;
+        let mut sync: Option<(usize, usize, usize)> = None;
+        let mut wake_wedge = false;
+
+        let became_empty = {
+            let mut guard = self.lock_state();
+            let state = &mut *guard;
+            let window = state.congestion.effective_window();
+            let Some(route) = state.routes.get_mut(&session_id) else {
+                return;
+            };
+            route.session_closed = true;
+            match &route.phase {
+                RoutePhase::Idle => {
+                    if !route.answered {
+                        state.unstarted_sessions = state.unstarted_sessions.saturating_sub(1);
+                    }
+                    state.routes.remove(&session_id);
+                    notify_cap = true;
+                    !state.routes.values().any(SessionRoute::is_live_session)
+                        && state.active_writes == 0
+                }
+                RoutePhase::Queued { lane, .. } => {
+                    if *lane == OutboundLane::Initial {
+                        state.queued_initial_live = state.queued_initial_live.saturating_sub(1);
+                    }
+                    state.routes.remove(&session_id);
+                    notify_cap = true;
+                    !state.routes.values().any(SessionRoute::is_live_session)
+                        && state.active_writes == 0
+                }
+                RoutePhase::AbortQueued { .. } | RoutePhase::AbortWriting => {
+                    // Retain route until poll_next_outbound / finish_active_write flushes the abort.
+                    false
+                }
+                RoutePhase::InFlight { expected, .. } => {
+                    // Retain the route and ReservedSessionId while the packet is on the wire!
+                    let expected = *expected;
+                    route.phase = RoutePhase::Orphaned {
+                        orphaned_at: Instant::now(),
+                        holds_wire_slot: true,
+                        expected,
+                    };
+                    state.orphaned_in_flight += 1;
+                    if state.orphaned_in_flight == 1 {
+                        wake_wedge = true;
+                    }
+                    sync = Some((state.wire_in_flight, state.orphaned_in_flight, window));
+                    !state.routes.values().any(SessionRoute::is_live_session)
+                        && state.active_writes == 0
+                }
+                RoutePhase::Orphaned { .. } => {
+                    !state.routes.values().any(SessionRoute::is_live_session)
+                        && state.active_writes == 0
+                }
+            }
+        };
+
+        if let Some((wire, orphaned, window)) = sync {
+            self.sync_counters(wire, orphaned, window);
+        }
+        if notify_cap {
+            self.notify_capacity();
+        }
+        if wake_wedge {
+            self.close_notify.notify_waiters();
+        }
+
+        if tracing::enabled!(tracing::Level::TRACE) {
+            let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
+            tracing::trace!(session_id = %correlation, "Removed multiplexed TACACS+ session");
+        }
+
+        if became_empty {
+            let conn_state = *self.connection_state();
+            if conn_state == SingleConnectionState::Negotiating {
+                self.negotiation_aborted.store(true, Ordering::Release);
+                self.can_accept_new_sessions.store(false, Ordering::Release);
+                drop(self.take_publication());
+                self.write_notify.notify_waiters();
+                self.close_notify.notify_waiters();
+                self.notify_capacity();
+                return;
+            }
+            let should_close = !self.can_accept_new_sessions.load(Ordering::Acquire)
+                || conn_state == SingleConnectionState::NotSupported;
+
+            if should_close {
+                tracing::debug!(
+                    "Last session completed on draining TACACS+ connection; signaling closure"
+                );
+                self.write_notify.notify_waiters();
+                self.close_notify.notify_waiters();
+            }
+        }
+    }
+
+    /// Releases `wire_in_flight` slots held by aged orphans and prunes expired quarantine entries.
+    fn expire_aged_orphans(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let mut released = false;
+        let mut sync: Option<(usize, usize, usize)> = None;
+        let mut next_deadline: Option<Instant> = None;
+
+        {
+            let mut guard = self.lock_state();
+            let state = &mut *guard;
+            let retention = self.orphan_wedge_timeout;
+            let mut quarantined = Vec::new();
+
+            state.routes.retain(|&sid, route| match &mut route.phase {
+                RoutePhase::Orphaned {
+                    orphaned_at,
+                    holds_wire_slot,
+                    ..
+                } => {
+                    let age = now.saturating_duration_since(*orphaned_at);
+                    if *holds_wire_slot {
+                        if age >= ORPHAN_WIRE_SLOT_HOLD {
+                            *holds_wire_slot = false;
+                            state.wire_in_flight = state.wire_in_flight.saturating_sub(1);
+                            state.orphaned_in_flight = state.orphaned_in_flight.saturating_sub(1);
+                            released = true;
+                        } else if let Some(due) = orphaned_at.checked_add(ORPHAN_WIRE_SLOT_HOLD) {
+                            next_deadline = Some(next_deadline.map_or(due, |prev| prev.min(due)));
+                        }
+                    }
+                    if age >= retention {
+                        false
+                    } else {
+                        if !*holds_wire_slot {
+                            quarantined.push((sid, *orphaned_at));
+                        }
+                        true
+                    }
+                }
+                _ => true,
+            });
+
+            if quarantined.len() > MAX_QUARANTINED_ORPHANS {
+                quarantined.sort_by_key(|&(_, at)| at);
+                let excess = quarantined.len() - MAX_QUARANTINED_ORPHANS;
+                for (sid, _) in quarantined.into_iter().take(excess) {
+                    state.routes.remove(&sid);
+                }
             }
 
-            // Check whether to signal connection closure. Hold the registry lock
-            // during this check. This prevents creation of a session between the
-            // empty-registry check and the close signal.
-            if routes.is_empty() {
-                let state = *self.connection_state();
-                if state == SingleConnectionState::Negotiating {
-                    self.negotiation_aborted.store(true, Ordering::Release);
-                    self.can_accept_new_sessions.store(false, Ordering::Release);
-                    drop(routes);
-                    drop(self.take_publication());
-                    self.close_notify.notify_waiters();
-                    return;
-                }
-                let should_close = !self.can_accept_new_sessions.load(Ordering::Acquire)
-                    || state == SingleConnectionState::NotSupported;
-                drop(routes);
+            if released {
+                sync = Some((
+                    state.wire_in_flight,
+                    state.orphaned_in_flight,
+                    state.congestion.effective_window(),
+                ));
+            }
+        }
 
-                if should_close {
-                    tracing::debug!(
-                        "Last session completed on draining TACACS+ connection; signaling closure"
-                    );
-                    self.close_notify.notify_waiters();
+        if let Some((wire, orphaned, window)) = sync {
+            self.sync_counters(wire, orphaned, window);
+            self.write_notify.notify_one();
+            self.notify_capacity();
+        }
+        next_deadline
+    }
+
+    /// Waits until the next active orphan's `ORPHAN_WIRE_SLOT_HOLD` expires and releases its wire slot.
+    pub(crate) async fn wait_for_orphan_slot_expiry(&self) {
+        loop {
+            let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.expire_aged_orphans() {
+                Some(deadline) => {
+                    tokio::select! {
+                        () = tokio::time::sleep_until(deadline) => {
+                            self.expire_aged_orphans();
+                            return;
+                        }
+                        () = &mut notified => {}
+                    }
                 }
+                None => notified.await,
             }
         }
     }
 
     /// Waits until the connection must close.
-    ///
-    /// Returns after all sessions finish on a retired or unsupported connection.
     pub(crate) async fn wait_for_close(&self) {
         loop {
             let notified = self.close_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let routes = self.routes();
-                if routes.is_empty()
+                let state = self.lock_state();
+                if !state.routes.values().any(SessionRoute::is_live_session)
+                    && state.active_writes == 0
                     && (!self.can_accept_new_sessions.load(Ordering::Acquire)
                         || *self.connection_state() == SingleConnectionState::NotSupported)
                 {
@@ -537,18 +1320,11 @@ impl SessionManager {
         }
     }
 
-    pub(crate) fn take_receiver(&self) -> Option<mpsc::Receiver<OutboundPacket>> {
-        self.receiver
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-    }
-
     /// Closes all sessions after the driver publishes any terminal failure.
     ///
-    /// A routable protocol failure reaches only the affected session. An
-    /// unrouteable protocol failure reaches all sessions. Other failures close
-    /// their reply slots without a protocol error.
+    /// Unsent (`Queued`) requests receive [`PacketNotSent`] so callers can fail
+    /// over safely. Already-transmitted (`InFlight`) requests receive a protocol
+    /// failure (when applicable) or connection-closed error (`OutcomeUnknown`).
     pub(crate) fn close_all_sessions_with_error(&self, error: Option<&anyhow::Error>) {
         let protocol = error.map(|error| match error.downcast_ref::<PacketDispatchError>() {
             Some(PacketDispatchError::ProtocolViolation { session_id, source }) => {
@@ -560,16 +1336,45 @@ impl SessionManager {
     }
 
     fn close_all_sessions(&self, protocol: Option<(Option<u32>, &anyhow::Error)>) {
-        let routes = std::mem::take(&mut *self.routes());
+        let (routes, window) = {
+            let mut state = self.lock_state();
+            state.writer_closed = true;
+            state.express_queue.clear();
+            state.initial_queue.clear();
+            state.wire_in_flight = 0;
+            state.orphaned_in_flight = 0;
+            state.queued_initial_live = 0;
+            state.unstarted_sessions = 0;
+            (std::mem::take(&mut state.routes), state.congestion.effective_window())
+        };
+        self.sync_counters(0, 0, window);
         let session_count = routes.len();
         for (id, route) in routes {
-            let error = protocol
-                .filter(|(target, _)| target.is_none_or(|target| id == target))
-                .and_then(|(_, source)| copy_protocol_failure(source));
-            if let (Some(pending), Some(error)) = (route.pending, error) {
-                let _ = pending.reply.send(Err(error));
+            match route.phase {
+                RoutePhase::Queued { reply, .. } => {
+                    let _ = reply.send(Err(PacketNotSent::new(
+                        FaultCode::ConnClosedMidFlight,
+                        "multiplexed TACACS+ writer closed before packet transmission",
+                    )
+                    .into()));
+                }
+                RoutePhase::InFlight { reply, .. } => {
+                    let error = protocol
+                        .filter(|(target, _)| target.is_none_or(|target| id == target))
+                        .and_then(|(_, source)| copy_protocol_failure(source));
+                    if let Some(error) = error {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+                RoutePhase::Idle
+                | RoutePhase::Orphaned { .. }
+                | RoutePhase::AbortQueued { .. }
+                | RoutePhase::AbortWriting => {}
             }
         }
+        self.write_notify.notify_waiters();
+        self.close_notify.notify_waiters();
+        self.notify_capacity();
 
         tracing::debug!(
             closed_sessions = session_count,
@@ -577,41 +1382,122 @@ impl SessionManager {
         );
     }
 
-    /// Matches a reply to its waiting request and validates its header.
-    ///
-    /// The routes lock is released before the caller delivers the reply.
-    ///
-    /// # Errors
-    /// Returns an error when the session is unknown, has no outstanding
-    /// request, or the reply header does not match the request.
+    /// Matches a reply to its waiting or orphaned request, validates its header,
+    /// updates wire in-flight and congestion state, and wakes writers/waiters.
     pub(crate) fn prepare_dispatch(
         &self,
         packet: Packet,
     ) -> Result<PreparedDispatch, PacketDispatchError> {
         let session_id = packet.header().session_id;
-        let mut routes = self.routes();
-        let route = routes
-            .get_mut(&session_id)
-            .ok_or(PacketDispatchError::UnknownSession(session_id))?;
-        let pending = route
-            .pending
-            .take()
-            .ok_or(PacketDispatchError::Unsolicited(session_id))?;
-        if let Err(source) = pending.expected.validate(&packet) {
-            route.pending = Some(pending);
-            return Err(PacketDispatchError::ProtocolViolation { session_id, source });
+        let now = Instant::now();
+        let mut should_signal_close = false;
+        let (reply_tx, wire, orphaned, window) = {
+            let mut guard = self.lock_state();
+            let state = &mut *guard;
+            let route = state
+                .routes
+                .get_mut(&session_id)
+                .ok_or(PacketDispatchError::UnknownSession(session_id))?;
+            match std::mem::replace(&mut route.phase, RoutePhase::Idle) {
+                RoutePhase::InFlight {
+                    ticket,
+                    sent_at,
+                    in_flight_at_send,
+                    delivered_at_send,
+                    expected,
+                    reply,
+                } => {
+                    if let Err(source) = expected.validate(&packet) {
+                        route.phase = RoutePhase::InFlight {
+                            ticket,
+                            sent_at,
+                            in_flight_at_send,
+                            delivered_at_send,
+                            expected,
+                            reply,
+                        };
+                        return Err(PacketDispatchError::ProtocolViolation { session_id, source });
+                    }
+                    route.answered = true;
+                    let closed_session = route.session_closed;
+                    if closed_session {
+                        state.routes.remove(&session_id);
+                    }
+                    state.wire_in_flight = state.wire_in_flight.saturating_sub(1);
+                    state.delivered_total = state.delivered_total.wrapping_add(1);
+                    state.last_reply_at = Some(now);
+                    let completed_in_rtt = state.delivered_total.saturating_sub(delivered_at_send);
+                    state.congestion.on_reply(
+                        now,
+                        now.saturating_duration_since(sent_at),
+                        in_flight_at_send,
+                        completed_in_rtt,
+                    );
+                    if closed_session {
+                        should_signal_close = state.routes.is_empty() && state.active_writes == 0;
+                    }
+                    (
+                        Some(reply),
+                        state.wire_in_flight,
+                        state.orphaned_in_flight,
+                        state.congestion.effective_window(),
+                    )
+                }
+                RoutePhase::Orphaned {
+                    orphaned_at,
+                    holds_wire_slot,
+                    expected,
+                } => {
+                    if let Err(source) = expected.validate(&packet) {
+                        route.phase = RoutePhase::Orphaned {
+                            orphaned_at,
+                            holds_wire_slot,
+                            expected,
+                        };
+                        return Err(PacketDispatchError::ProtocolViolation { session_id, source });
+                    }
+                    state.routes.remove(&session_id);
+                    if holds_wire_slot {
+                        state.wire_in_flight = state.wire_in_flight.saturating_sub(1);
+                        state.orphaned_in_flight = state.orphaned_in_flight.saturating_sub(1);
+                    }
+                    state.delivered_total = state.delivered_total.wrapping_add(1);
+                    state.last_reply_at = Some(now);
+                    should_signal_close = !state.routes.values().any(SessionRoute::is_live_session)
+                        && state.active_writes == 0;
+                    (
+                        None,
+                        state.wire_in_flight,
+                        state.orphaned_in_flight,
+                        state.congestion.effective_window(),
+                    )
+                }
+                other => {
+                    route.phase = other;
+                    return Err(PacketDispatchError::Unsolicited(session_id));
+                }
+            }
+        };
+
+        self.sync_counters(wire, orphaned, window);
+        self.write_notify.notify_one();
+        self.notify_capacity();
+        if should_signal_close {
+            let conn_state = *self.connection_state();
+            if !self.can_accept_new_sessions.load(Ordering::Acquire)
+                || conn_state == SingleConnectionState::NotSupported
+            {
+                self.write_notify.notify_waiters();
+                self.close_notify.notify_waiters();
+            }
         }
-        route.answered = true;
+
         Ok(PreparedDispatch {
-            reply: pending.reply,
+            reply: reply_tx,
             packet,
         })
     }
 
-    /// Dispatches one reply as the read loop does.
-    ///
-    /// # Errors
-    /// Returns the dispatch or delivery error for the reply.
     #[cfg(test)]
     pub(crate) fn send_message_to_session(
         &self,
@@ -641,7 +1527,7 @@ mod tests {
     async fn test_insert_route() {
         let session_manager = SessionManager::new();
 
-        let session_id = session_manager.insert_route(&mut session_manager.routes());
+        let session_id = session_manager.insert_route(&mut session_manager.lock_state());
 
         assert_ne!(session_id, 0);
     }
@@ -650,8 +1536,8 @@ mod tests {
     async fn test_insert_route_generates_unique_session_ids() {
         let session_manager = SessionManager::new();
 
-        let session_id = session_manager.insert_route(&mut session_manager.routes());
-        let session_id2 = session_manager.insert_route(&mut session_manager.routes());
+        let session_id = session_manager.insert_route(&mut session_manager.lock_state());
+        let session_id2 = session_manager.insert_route(&mut session_manager.lock_state());
 
         assert_ne!(session_id, session_id2);
     }
@@ -701,8 +1587,8 @@ mod tests {
 
         // Make sure that the registry contains the session.
         let contains_session = {
-            let channels = session_manager.routes();
-            channels.contains_key(&session_id)
+            let state = session_manager.lock_state();
+            state.routes.contains_key(&session_id)
         };
         assert!(contains_session);
 
@@ -711,8 +1597,8 @@ mod tests {
 
         // Make sure that the registry no longer contains the session.
         let contains_session = {
-            let channels = session_manager.routes();
-            channels.contains_key(&session_id)
+            let state = session_manager.lock_state();
+            state.routes.contains_key(&session_id)
         };
         assert!(!contains_session);
     }
@@ -727,7 +1613,10 @@ mod tests {
 
         drop(session);
 
-        assert!(!session_manager.routes().contains_key(&session_id));
+        assert!(!session_manager
+            .lock_state()
+            .routes
+            .contains_key(&session_id));
     }
 
     fn accounting_packet(session_id: u32, seq_no: u8) -> Packet {
@@ -761,7 +1650,10 @@ mod tests {
             session_manager.send_message_to_session(accounting_packet(session_id, 2)),
             Err(PacketDispatchError::SessionClosed(id)) if id == session_id
         ));
-        assert!(session_manager.routes().contains_key(&session_id));
+        assert!(session_manager
+            .lock_state()
+            .routes
+            .contains_key(&session_id));
 
         let reply = session_manager
             .arm_reply(session_id, ExpectedResponseHeader::for_request(&request))
@@ -1115,7 +2007,7 @@ mod tests {
             let notifications = close_notifications.load(Ordering::SeqCst);
 
             // Read the current session count.
-            let session_count = session_manager.routes().len();
+            let session_count = session_manager.lock_state().routes.len();
 
             // If no sessions remain, make sure that one close notification occurred.
             if session_count == 0 {
@@ -1168,7 +2060,84 @@ mod tests {
         assert!(result.is_err(), "the connection must not close while a session is active");
 
         // Make sure that the registry still contains session2.
-        let session_count = session_manager.routes().len();
+        let session_count = session_manager.lock_state().routes.len();
         assert_eq!(session_count, 1, "session2 must remain in the registry");
+    }
+
+    #[tokio::test]
+    async fn timed_out_in_flight_session_retains_orphan_slot_and_session_id_until_late_reply() {
+        let options = PoolOptions::new(1, 2, crate::CongestionControl::Fixed).unwrap();
+        // hard_limit = 2, express = 1, new_session_limit = 1.
+        let manager = Arc::new(SessionManager::new_pooled(
+            SingleConnectionState::Supported,
+            None,
+            None,
+            options,
+            Duration::from_secs(10),
+            None,
+        ));
+
+        let session1 = manager.create_session().unwrap();
+        let id1 = session1.session_id();
+        let (_t1, _rx1) = manager
+            .enqueue_round_trip(id1, accounting_packet(id1, 1))
+            .unwrap();
+        let OutboundPoll::Ready(pulled1, guard1) = manager.poll_next_outbound() else {
+            panic!("first START must pull onto wire");
+        };
+        assert_eq!(pulled1.packet.header().session_id, id1);
+        drop(guard1);
+        assert_eq!(manager.wire_in_flight(), 1);
+
+        // Simulate caller timeout & session drop AFTER wire write!
+        drop(session1);
+        assert_eq!(manager.wire_in_flight(), 1, "orphaned packet is still on the wire");
+        assert_eq!(manager.orphaned_in_flight(), 1);
+        assert!(
+            manager.session_id_allocator.reserve_generated().get() != id1,
+            "session ID stays reserved while orphaned"
+        );
+
+        // Second START must NOT be pulled onto the wire while new_session_limit (1) is full!
+        let session2 = manager.create_session().unwrap();
+        let id2 = session2.session_id();
+        let (_t2, _rx2) = manager
+            .enqueue_round_trip(id2, accounting_packet(id2, 1))
+            .unwrap();
+        assert!(matches!(manager.poll_next_outbound(), OutboundPoll::Pending));
+
+        // Meanwhile, a pinned CONTINUE (seq_no = 3) CAN use the reserved express slot (2nd slot)!
+        let cont_session = manager.create_session().unwrap();
+        let cont_id = cont_session.session_id();
+        let (_tc, _rxc) = manager
+            .enqueue_round_trip(cont_id, accounting_packet(cont_id, 3))
+            .unwrap();
+        let OutboundPoll::Ready(pulled_cont, guard_cont) = manager.poll_next_outbound() else {
+            panic!("pinned CONTINUE must bypass START queue using express slot");
+        };
+        assert_eq!(pulled_cont.packet.header().session_id, cont_id);
+        drop(guard_cont);
+        assert_eq!(manager.wire_in_flight(), 2);
+
+        // Now late reply for orphaned session1 arrives -> frees orphan slot & unblocks session2!
+        assert!(matches!(
+            manager.send_message_to_session(accounting_packet(id1, 2)),
+            Err(PacketDispatchError::SessionClosed(id)) if id == id1
+        ));
+        assert_eq!(manager.orphaned_in_flight(), 0);
+        assert_eq!(manager.wire_in_flight(), 1);
+        assert!(!manager.lock_state().routes.contains_key(&id1));
+
+        // Complete CONTINUE reply so wire_in_flight drops to 0 < new_session_limit (1).
+        manager
+            .send_message_to_session(accounting_packet(cont_id, 4))
+            .unwrap();
+        assert_eq!(manager.wire_in_flight(), 0);
+
+        let OutboundPoll::Ready(pulled2, guard2) = manager.poll_next_outbound() else {
+            panic!("second START must pull once wire_in_flight drops below new_session_limit");
+        };
+        assert_eq!(pulled2.packet.header().session_id, id2);
+        drop(guard2);
     }
 }

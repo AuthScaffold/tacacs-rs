@@ -71,6 +71,9 @@ impl tacacsrs_networking::routed::EndpointConnector for NetworkUpstreamConnector
     fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
         connection.shared_transport_epoch()
     }
+    fn has_immediate_capacity(&self, connection: &Self::Connection) -> bool {
+        connection.has_immediate_capacity()
+    }
     fn close(&self, connection: &Self::Connection) {
         connection.close();
     }
@@ -160,6 +163,9 @@ impl tacacsrs_networking::routed::EndpointConnector for ErasedNetworkConnector {
     fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
         connection.shared_transport_epoch()
     }
+    fn has_immediate_capacity(&self, connection: &Self::Connection) -> bool {
+        connection.has_immediate_capacity()
+    }
     fn transport_failure_origin(
         &self,
         connection: &Self::Connection,
@@ -199,6 +205,10 @@ impl UpstreamConnection for TacacsUpstreamConnection {
         self.connection.shared_transport_epoch()
     }
 
+    fn has_immediate_capacity(&self) -> bool {
+        self.connection.has_immediate_capacity()
+    }
+
     fn transport_failure_origin(&self) -> Option<tacacsrs_networking::TransportOrigin> {
         self.connection.transport_failure_origin()
     }
@@ -235,8 +245,17 @@ impl UpstreamAttempt for TacacsUpstreamAttempt {
         &self,
         deadline: ExchangeDeadline,
     ) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
+        self.open_conversation_for(OperationKind::Authentication, deadline)
+            .await
+    }
+
+    async fn open_conversation_for(
+        &self,
+        operation: OperationKind,
+        deadline: ExchangeDeadline,
+    ) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
         self.connection
-            .open_conversation(deadline)
+            .open_conversation_for(operation, deadline)
             .await
             .with_context(|| format!("Failed to open a session on {}", self.server_address))
     }

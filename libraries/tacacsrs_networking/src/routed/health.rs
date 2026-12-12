@@ -13,12 +13,20 @@ use super::diagnostics::{
 /// Independent operation evidence prevents one request type from retiring a transport.
 const MIN_AGGREGATE_OPERATIONS: usize = 2;
 
+/// Initial backoff after an unproductive connection failure or rapid flap.
+const BASE_CONNECT_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Minimum connection age with completed exchanges required to clear flap history.
+const MIN_STABLE_CONNECTION_AGE: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 pub(super) struct EndpointHealth {
     generation: u64,
+    connected_at: Option<Instant>,
     transport_epoch: Option<u64>,
     failures: [Option<FailureEvidence>; 3],
     completed: Option<(Instant, OperationKind)>,
+    consecutive_connect_failures: u64,
     refresh_required: bool,
     next_refresh: Option<Instant>,
     reconnect_after: Option<Instant>,
@@ -76,6 +84,7 @@ impl EndpointHealth {
                     Some(ReconnectBlockReason::RefreshCooldown)
                 },
                 eligible_in: Some(remaining),
+                consecutive_connect_failures: state.consecutive_connect_failures,
                 refresh_required: state.refresh_required,
                 replacement_eligible_in: refresh,
             },
@@ -118,6 +127,7 @@ impl EndpointHealth {
             state.refresh_required = false;
         }
         state.generation = generation;
+        state.connected_at = Some(now);
         state.transport_epoch = None;
         state.failures.fill(None);
         state.completed = None;
@@ -125,10 +135,46 @@ impl EndpointHealth {
         true
     }
 
-    pub(super) fn transport_failure(&mut self, generation: u64, interval: Duration) {
+    /// Records a transport or establishment failure and returns the applied backoff cooldown.
+    ///
+    /// When a previously productive connection drops (`completed.is_some()` with
+    /// no active flap streak, or after surviving `MIN_STABLE_CONNECTION_AGE`), one
+    /// immediate replacement attempt is permitted (`Duration::ZERO`) while operation
+    /// circuits still prefer any healthy backup server. If the cold connection or
+    /// replacement fails without completing an exchange (or flaps again within
+    /// `MIN_STABLE_CONNECTION_AGE`), exponential backoff (`250ms..=interval`) applies.
+    pub(super) fn transport_failure(&mut self, generation: u64, interval: Duration) -> Duration {
         let state = self;
-        if state.generation == generation {
-            state.reconnect_after = Some(Instant::now() + interval);
+        if state.generation != generation {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        if interval.is_zero() {
+            state.reconnect_after = None;
+            return Duration::ZERO;
+        }
+        let lived_stably = state
+            .connected_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= MIN_STABLE_CONNECTION_AGE);
+        let was_productive =
+            state.completed.is_some() && (state.consecutive_connect_failures == 0 || lived_stably);
+
+        if was_productive {
+            state.consecutive_connect_failures = 1;
+            state.reconnect_after = None;
+            Duration::ZERO
+        } else {
+            state.consecutive_connect_failures =
+                state.consecutive_connect_failures.saturating_add(1);
+            #[allow(clippy::cast_possible_truncation)]
+            let shift = state.consecutive_connect_failures.saturating_sub(1).min(16) as u32;
+            let multiplier = 1_u64 << shift;
+            let raw_ms = u64::try_from(BASE_CONNECT_BACKOFF.as_millis())
+                .unwrap_or(250)
+                .saturating_mul(multiplier);
+            let cooldown = Duration::from_millis(raw_ms).min(interval);
+            state.reconnect_after = Some(now + cooldown);
+            cooldown
         }
     }
 
@@ -192,9 +238,16 @@ impl EndpointHealth {
     ) {
         let state = self;
         if state.generation == generation {
+            let now = Instant::now();
             state.transport_epoch = epoch;
             state.failures.fill(None);
-            state.completed = Some((Instant::now(), operation));
+            state.completed = Some((now, operation));
+            if state
+                .connected_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= MIN_STABLE_CONNECTION_AGE)
+            {
+                state.consecutive_connect_failures = 0;
+            }
         }
     }
 }

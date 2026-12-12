@@ -276,8 +276,21 @@ async fn complete_conversation<Conversation: ProxyConversation>(
     caller_deadline: RequestDeadline,
     server_deadline: RequestDeadline,
 ) {
-    conversation.set_deadlines(caller_deadline, server_deadline);
-    let _completed = caller_deadline.run(conversation.complete()).await;
+    // Always preserve at least 250ms for clean TLS close_notify / TCP FIN teardown
+    // even when caller_deadline or server_deadline just expired.
+    let min_grace = Duration::from_millis(250);
+    let cleanup_deadline = if caller_deadline.remaining() < min_grace {
+        RequestDeadline::after(min_grace).unwrap_or(caller_deadline)
+    } else {
+        caller_deadline
+    };
+    let cleanup_server = if server_deadline.remaining() < min_grace {
+        RequestDeadline::after(min_grace).unwrap_or(server_deadline)
+    } else {
+        server_deadline
+    };
+    conversation.set_deadlines(cleanup_deadline, cleanup_server);
+    let _completed = cleanup_deadline.run(conversation.complete()).await;
 }
 
 struct FirstReply<Conversation> {
@@ -635,7 +648,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
     };
 
     let (reply, initial) = deadline
-        .run(async {
+        .run(provider.scope_wire_activation(&admission_permit, async {
             let plan = provider.failover_plan(&routing);
             let mut attempt = ProxyAttempt {
                 provider,
@@ -673,11 +686,12 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                     .report_outcome(AttemptOutcome::Challenge);
             }
             (PreparedReply::Forwarded(packet, kind.classification()), Some((kind, state)))
-        })
+        }))
         .await
         .map_err(session_expired)?;
-    let delivered = channel.deliver(reply, deadline).await;
+    // Release the upstream active slot before awaiting downstream socket delivery.
     drop(admission_permit);
+    let delivered = channel.deliver(reply, deadline).await;
     if !delivered? {
         return Ok(());
     }
@@ -901,6 +915,8 @@ where
                 return Err(session_expired(elapsed));
             }
         };
+        // Release the upstream active slot before awaiting downstream socket delivery.
+        drop(continuation_permit);
         let (opens_turn, delivery) = if let Some(reply) = reply {
             (reply.opens_turn(), channel.deliver(reply, deadline).await)
         } else {
@@ -909,7 +925,6 @@ where
         let paused_at = Instant::now();
         budget.finish_turn_at(turn, paused_at);
         server_budget.finish_turn_at(server_turn, paused_at);
-        drop(continuation_permit);
         if !delivery? || !opens_turn {
             return Ok(());
         }

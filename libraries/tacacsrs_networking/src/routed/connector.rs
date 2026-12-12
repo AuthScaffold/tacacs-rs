@@ -60,6 +60,11 @@ pub trait EndpointConnector: Send + Sync + 'static {
     /// Return `None` when sessions do not share one transport.
     fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64>;
 
+    /// Synchronously reports whether an already-cached connection has immediate wire/pool capacity.
+    fn has_immediate_capacity(&self, _connection: &Self::Connection) -> bool {
+        true
+    }
+
     /// Permanently rejects new work on this connection owner.
     fn close(&self, connection: &Self::Connection);
 
@@ -83,6 +88,7 @@ pub trait EndpointConnector: Send + Sync + 'static {
 #[derive(Clone, Default)]
 pub struct NativeConnector {
     revocation_verifier: Option<Arc<dyn crate::RevocationVerifier>>,
+    operation_weights: Option<Arc<crate::SharedOperationWeights>>,
 }
 
 impl NativeConnector {
@@ -99,6 +105,13 @@ impl NativeConnector {
         verifier: Arc<dyn crate::RevocationVerifier>,
     ) -> Self {
         self.revocation_verifier = Some(verifier);
+        self
+    }
+
+    /// Shares live-updatable Smooth WRR operation weights across all clients opened by this connector.
+    #[must_use]
+    pub fn with_operation_weights(mut self, weights: Arc<crate::SharedOperationWeights>) -> Self {
+        self.operation_weights = Some(weights);
         self
     }
 }
@@ -126,9 +139,13 @@ impl EndpointConnector for NativeConnector {
             Some(verifier) => endpoint.with_revocation_verifier(Arc::clone(verifier)),
             None => endpoint,
         };
-        TacacsClient::connect_prepared(endpoint)
-            .await
-            .map(|client| Arc::new(client.with_routed_failover()))
+        let mut client = TacacsClient::connect_prepared(endpoint)
+            .await?
+            .with_routed_failover();
+        if let Some(ref weights) = self.operation_weights {
+            client = client.with_operation_weights(Arc::clone(weights));
+        }
+        Ok(Arc::new(client))
     }
 
     async fn retire(&self, connection: &Self::Connection) {
@@ -149,6 +166,10 @@ impl EndpointConnector for NativeConnector {
 
     fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
         connection.shared_transport_epoch()
+    }
+
+    fn has_immediate_capacity(&self, connection: &Self::Connection) -> bool {
+        connection.has_immediate_capacity()
     }
 
     fn close(&self, connection: &Self::Connection) {

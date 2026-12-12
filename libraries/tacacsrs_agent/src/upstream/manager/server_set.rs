@@ -129,26 +129,27 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         &self,
         body_length: usize,
         deadline: RequestDeadline,
-    ) -> Result<tacacsrs_networking::admission::AdmissionReservation, AdmissionError> {
+    ) -> Result<tacacsrs_networking::admission::QueueTicket, AdmissionError> {
         self.validate_body_length(body_length)?;
         let runtime = &self.runtime;
         let operation = self.operation;
         if runtime.server_set.client.eligible_count(operation) == 0 {
             return Err(AdmissionError::NoEligibleServer { operation });
         }
-        runtime.admission.reserve(operation, deadline)
+        let immediate = runtime.server_set.client.has_immediate_capacity(operation);
+        runtime.admission.reserve(operation, deadline, immediate)
     }
 
     pub(crate) fn reserve(
         &self,
         body_length: usize,
-    ) -> Result<tacacsrs_networking::admission::AdmissionReservation, AdmissionError> {
+    ) -> Result<tacacsrs_networking::admission::QueueTicket, AdmissionError> {
         self.reserve_at(body_length, self.deadline())
     }
 
     pub(crate) async fn admit_reserved_at(
         &self,
-        reservation: tacacsrs_networking::admission::AdmissionReservation,
+        reservation: tacacsrs_networking::admission::QueueTicket,
         deadline: RequestDeadline,
     ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
         let runtime = &self.runtime;
@@ -160,18 +161,11 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
             .await
             .and_then(|endpoint| endpoint.prepared().connection_timeout())
             .unwrap_or(Duration::ZERO);
+        let immediate = runtime.server_set.client.has_immediate_capacity(operation);
         runtime
             .admission
-            .admit_reserved(operation, reservation, deadline, wait_timeout)
+            .admit_reserved(operation, reservation, deadline, wait_timeout, immediate)
             .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn admit_reserved(
-        &self,
-        reservation: tacacsrs_networking::admission::AdmissionReservation,
-    ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
-        self.admit_reserved_at(reservation, self.deadline()).await
     }
 
     pub(crate) async fn admit(
@@ -188,6 +182,27 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
     ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
         let reservation = self.reserve_at(body_length, deadline)?;
         self.admit_reserved_at(reservation, deadline).await
+    }
+
+    pub(crate) async fn admit_continuation_at(
+        &self,
+        body_length: usize,
+        deadline: RequestDeadline,
+    ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
+        self.validate_body_length(body_length)?;
+        let runtime = &self.runtime;
+        let operation = self.operation;
+        let wait_timeout = runtime
+            .server_set
+            .client
+            .active_endpoint(operation)
+            .await
+            .and_then(|endpoint| endpoint.prepared().connection_timeout())
+            .unwrap_or(Duration::ZERO);
+        runtime
+            .admission
+            .admit_continuation(operation, deadline, wait_timeout)
+            .await
     }
 
     pub(crate) fn validate_body_length(&self, body_length: usize) -> Result<(), AdmissionError> {
@@ -241,6 +256,10 @@ impl EndpointConnector for ServiceConnector {
 
     fn shared_transport_epoch(&self, connection: &Self::Connection) -> Option<u64> {
         self.0.shared_transport_epoch(connection)
+    }
+
+    fn has_immediate_capacity(&self, connection: &Self::Connection) -> bool {
+        self.0.has_immediate_capacity(connection)
     }
 
     fn transport_failure_origin(

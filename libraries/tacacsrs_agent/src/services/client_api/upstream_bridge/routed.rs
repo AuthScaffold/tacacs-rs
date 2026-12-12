@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use async_trait::async_trait;
 use tacacsrs_protocol::exchange::FixedExchange;
-use tacacsrs_networking::routed::{AttemptOutcome, EndpointConnector};
+use tacacsrs_networking::routed::{AttemptOutcome, EndpointAttempt as _, EndpointConnector};
 use tacacsrs_protocol::failure::{DeliveryState, FailureCategory, FailureFacts, FailurePhase};
 use tacacsrs_protocol::failure::ServiceError;
 use tacacsrs_networking::retry::{
@@ -166,7 +166,17 @@ where
                 },
             )
             .await
-            .map_err(UpstreamRequestError::outcome_unknown)
+            .map_err(|elapsed| {
+                let sent = bound_server
+                    .attempt()
+                    .observed_transport()
+                    .is_some_and(|obs| obs.phase == tacacsrs_networking::TransportPhase::Session);
+                if sent {
+                    UpstreamRequestError::outcome_unknown(elapsed)
+                } else {
+                    UpstreamRequestError::not_sent(elapsed)
+                }
+            })
             .and_then(std::convert::identity);
         match response {
             Ok(response) if self.purpose == RequestPurpose::ReachabilityProbe => {
@@ -280,7 +290,7 @@ where
                 routing.exclude_operation_health();
             }
             let body_length = exchange.request_body().as_bytes().len();
-            let _admission_permit = routing.admit(body_length).await.map_err(|error| {
+            let admission_permit = routing.admit(body_length).await.map_err(|error| {
                 if purpose == RequestPurpose::Operation {
                     let fault = crate::upstream::telemetry::classify_admission_fault(&error);
                     routing.record_local_rejection(fault, &error);
@@ -299,7 +309,10 @@ where
                 purpose,
             };
 
-            match run_with_failover(plan, &mut attempt).await {
+            match admission_permit
+                .scope_wire_activation(run_with_failover(plan, &mut attempt))
+                .await
+            {
                 FailoverOutcome::Accepted(response) | FailoverOutcome::Rejected(response) => {
                     Ok(response)
                 }

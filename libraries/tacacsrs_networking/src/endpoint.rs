@@ -56,6 +56,7 @@ pub struct PreparedEndpoint {
     pub(crate) options: ConnectOptions,
     pub(crate) connection_guard: Option<Arc<dyn ConnectionGuard>>,
     pub(crate) revocation_verifier: Option<Arc<dyn crate::RevocationVerifier>>,
+    pub(crate) operation_weights: Option<Arc<crate::SharedOperationWeights>>,
     pub(crate) counters: crate::ServerCounters,
     pub(crate) preparation_payload: crate::PreparationPayload,
     pub(crate) log_identity: Arc<tacacsrs_logging::EndpointLogIdentity>,
@@ -132,6 +133,7 @@ impl PreparedEndpoint {
             options,
             connection_guard: None,
             revocation_verifier: None,
+            operation_weights: None,
             counters: crate::ServerCounters::default(),
             preparation_payload: crate::PreparationPayload::default(),
             log_identity: Arc::new(log_identity),
@@ -196,6 +198,32 @@ impl PreparedEndpoint {
 
     pub(crate) fn packet_body_limit(&self) -> crate::PacketBodyLimit {
         self.options.packet_body_limit()
+    }
+
+    /// Overrides the per-server connection pool and per-connection wire window options.
+    #[must_use]
+    pub fn with_pool_options(mut self, pool: crate::PoolOptions) -> Self {
+        self.options = self.options.with_pool_options(pool);
+        self
+    }
+
+    /// Returns the configured per-server connection pool and wire window options.
+    #[must_use]
+    pub const fn pool_options(&self) -> crate::PoolOptions {
+        self.options.pool_options()
+    }
+
+    /// Attaches shared work-conserving operation weights used by the endpoint's scheduler.
+    #[must_use]
+    pub fn with_operation_weights(mut self, weights: Arc<crate::SharedOperationWeights>) -> Self {
+        self.operation_weights = Some(weights);
+        self
+    }
+
+    /// Returns the attached shared operation weights, if any.
+    #[must_use]
+    pub const fn operation_weights(&self) -> Option<&Arc<crate::SharedOperationWeights>> {
+        self.operation_weights.as_ref()
     }
 
     /// Retains accounting for endpoint strings, keys, and native callback payload.

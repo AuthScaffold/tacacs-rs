@@ -47,6 +47,7 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
     type Conversation: ProxyConversation;
     type Request: Send + Sync;
     type Reservation: Send + Sync;
+    type Permit: Send;
 
     fn capture_request(&self, operation: OperationKind) -> Self::Request;
     fn generation(&self, _request: &Self::Request) -> u64 {
@@ -98,13 +99,24 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
         request: &Self::Request,
         reservation: Self::Reservation,
         deadline: RequestDeadline,
-    ) -> Result<Option<AdmissionPermit>, AdmissionError>;
+    ) -> Result<Option<Self::Permit>, AdmissionError>;
+    async fn scope_wire_activation<Output, Fut>(
+        &self,
+        permit: &Option<Self::Permit>,
+        future: Fut,
+    ) -> Output
+    where
+        Fut: std::future::Future<Output = Output> + Send,
+    {
+        let _ = permit;
+        future.await
+    }
     async fn admit_continuation(
         &self,
         request: &Self::Request,
         body_length: usize,
         deadline: RequestDeadline,
-    ) -> Result<Option<AdmissionPermit>, AdmissionError>;
+    ) -> Result<Option<Self::Permit>, AdmissionError>;
     fn failover_plan(&self, request: &Self::Request) -> FailoverPlan;
     fn can_retry(&self, _request: &Self::Request) -> bool {
         true
@@ -143,7 +155,8 @@ where
 {
     type Conversation = ManagedProxyConversation<Connector>;
     type Request = RequestRouting<Connector>;
-    type Reservation = tacacsrs_networking::admission::AdmissionReservation;
+    type Reservation = tacacsrs_networking::admission::QueueTicket;
+    type Permit = AdmissionPermit;
 
     fn can_retry(&self, request: &Self::Request) -> bool {
         request.has_untried()
@@ -244,12 +257,17 @@ where
         } else {
             tacacsrs_logging::FailureOutcome::TerminalFailure
         };
+        let operation = request.operation();
         let conversation = match bound_server
             .run_exchange_deadlines(
                 caller_deadline,
                 attempt_server_deadline,
                 classify_anyhow_exchange_error,
-                |deadline| bound_server.attempt().open_conversation(deadline),
+                |deadline| {
+                    bound_server
+                        .attempt()
+                        .open_conversation_for(operation, deadline)
+                },
             )
             .await
         {
@@ -292,11 +310,25 @@ where
         request: &Self::Request,
         reservation: Self::Reservation,
         deadline: RequestDeadline,
-    ) -> Result<Option<AdmissionPermit>, AdmissionError> {
+    ) -> Result<Option<Self::Permit>, AdmissionError> {
         request
             .admit_reserved_at(reservation, deadline)
             .await
             .map(Some)
+    }
+
+    async fn scope_wire_activation<Output, Fut>(
+        &self,
+        permit: &Option<Self::Permit>,
+        future: Fut,
+    ) -> Output
+    where
+        Fut: std::future::Future<Output = Output> + Send,
+    {
+        match permit {
+            Some(permit) => permit.scope_wire_activation(future).await,
+            None => future.await,
+        }
     }
 
     async fn admit_continuation(
@@ -304,8 +336,11 @@ where
         request: &Self::Request,
         body_length: usize,
         deadline: RequestDeadline,
-    ) -> Result<Option<AdmissionPermit>, AdmissionError> {
-        request.admit_at(body_length, deadline).await.map(Some)
+    ) -> Result<Option<Self::Permit>, AdmissionError> {
+        request
+            .admit_continuation_at(body_length, deadline)
+            .await
+            .map(Some)
     }
 
     fn failover_plan(&self, request: &Self::Request) -> FailoverPlan {
@@ -337,7 +372,7 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
                 self.caller_deadline,
                 round_trip_server_deadline,
                 classify_anyhow_exchange_error,
-                |_| conversation.round_trip(packet),
+                |deadline| conversation.round_trip_until(packet, deadline),
             )
             .await?
     }

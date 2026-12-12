@@ -61,12 +61,12 @@ module: ietf-system-tacacs-plus
        |  |        +--rw central-truststore-reference?   ts:central-certificate-bag-ref
        |  +--rw tls13-epsks?   empty {tlsc:server-auth-tls13-epsk}?
        +--rw server* [name]
-       |  +--rw name                           string
-       |  +--rw server-type                    tacacs-plus-server-type
-       |  +--rw domain-name?                   inet:domain-name
-       |  +--rw sni-enabled?                   boolean
-       |  +--rw address                        inet:host
-       |  +--rw port                           inet:port-number
+       |  +--rw name                                string
+       |  +--rw server-type                         tacacs-plus-server-type
+       |  +--rw domain-name?                        inet:domain-name
+       |  +--rw sni-enabled?                        boolean
+       |  +--rw address                             inet:host
+       |  +--rw port                                inet:port-number
        |  +--rw (security)
        |  |  +--:(tls)
        |  |  |  +--rw client-identity!
@@ -134,15 +134,15 @@ module: ietf-system-tacacs-plus
        |  |  |           |        +--rw central-truststore-reference?   ts:central-certificate-bag-ref
        |  |  |           +--rw tls13-epsks?             empty {tlsc:server-auth-tls13-epsk}?
        |  |  +--:(obfuscation)
-       |  |     +--rw shared-secret?           string
+       |  |     +--rw shared-secret?                string
        |  +--rw (source-type)?
        |  |  +--:(source-ip)
-       |  |  |  +--rw source-ip?               inet:ip-address
+       |  |  |  +--rw source-ip?                    inet:ip-address
        |  |  +--:(source-interface)
-       |  |     +--rw source-interface?        if:interface-ref
-       |  +--rw vrf-instance?                  -> /ni:network-instances/network-instance/name
-       |  +--rw single-connection?             boolean
-       |  +--rw timeout?                       uint16
+       |  |     +--rw source-interface?             if:interface-ref
+       |  +--rw vrf-instance?                       -> /ni:network-instances/network-instance/name
+       |  +--rw single-connection?                  boolean
+       |  +--rw timeout?                            uint16
        |  +--ro statistics
        |  |  +--ro discontinuity-time?         yang:date-and-time
        |  |  +--ro connection-opens?           yang:counter64
@@ -156,45 +156,59 @@ module: ietf-system-tacacs-plus
        |  |  +--ro sessions?                   yang:counter64
        |  |  +--ro cert-errors?                yang:counter64
        |  |  +--ro trs:connection-successes?   yang:counter64
-       |  +--rw trs:egress-interface?          string
-       |  +--rw trs:binding-policy?            enumeration
+       |  +--rw trs:egress-interface?               string
+       |  +--rw trs:binding-policy?                 enumeration
+       |  +--rw trs:max-connections?                uint16
+       |  +--rw trs:max-in-flight-per-connection?   uint16
+       |  +--rw trs:congestion-control?             congestion-control-mode
        |  +--ro trs:diagnostics
-       |  |  +--ro trs:address?                           string
-       |  |  +--ro trs:port?                              uint16
-       |  |  +--ro trs:source-address?                    string
-       |  |  +--ro trs:routing-instance?                  string
-       |  |  +--ro trs:configured-single-connect?         boolean
-       |  |  +--ro trs:connection-timeout-seconds?        uint16
-       |  |  +--ro trs:client-certificate-sha256?         string
-       |  |  +--ro trs:state?                             enumeration
-       |  |  +--ro trs:connecting?                        uint64
-       |  |  +--ro trs:connected?                         uint64
-       |  |  +--ro trs:expected-replies?                  uint64
-       |  |  +--ro trs:last-attempt?                      yang:date-and-time
-       |  |  +--ro trs:last-success?                      yang:date-and-time
-       |  |  +--ro trs:last-disconnect?                   yang:date-and-time
-       |  |  +--ro trs:last-disconnect-reason?            enumeration
+       |  |  +--ro trs:address?                                   string
+       |  |  +--ro trs:port?                                      uint16
+       |  |  +--ro trs:source-address?                            string
+       |  |  +--ro trs:routing-instance?                          string
+       |  |  +--ro trs:configured-single-connect?                 boolean
+       |  |  +--ro trs:configured-max-connections?                uint16
+       |  |  +--ro trs:effective-max-connections?                 uint16
+       |  |  +--ro trs:configured-max-in-flight-per-connection?   uint16
+       |  |  +--ro trs:configured-congestion-control?             congestion-control-mode
+       |  |  +--ro trs:connection-timeout-seconds?                uint16
+       |  |  +--ro trs:client-certificate-sha256?                 string
+       |  |  +--ro trs:state?                                     enumeration
+       |  |  +--ro trs:connecting?                                uint64
+       |  |  +--ro trs:connected?                                 uint64
+       |  |  +--ro trs:expected-replies?                          uint64
+       |  |  +--ro trs:orphaned-in-flight?                        uint64
+       |  |  +--ro trs:last-attempt?                              yang:date-and-time
+       |  |  +--ro trs:last-success?                              yang:date-and-time
+       |  |  +--ro trs:last-disconnect?                           yang:date-and-time
+       |  |  +--ro trs:last-disconnect-reason?                    enumeration
        |  |  +--ro trs:connection* [connection-id]
-       |  |  |  +--ro trs:connection-id     uint64
-       |  |  |  +--ro trs:peer-address?     string
-       |  |  |  +--ro trs:address-family?   enumeration
-       |  |  |  +--ro trs:established-at?   yang:date-and-time
-       |  |  |  +--ro trs:single-connect?   boolean
-       |  |  |  +--ro trs:tls-enabled?      boolean
-       |  |  |  +--ro trs:tls-version?      string
-       |  |  |  +--ro trs:tls-cipher?       string
-       |  |  |  +--ro trs:fips-enabled?     boolean
-       |  |  +--ro trs:connections-omitted?               uint64
+       |  |  |  +--ro trs:connection-id         uint64
+       |  |  |  +--ro trs:peer-address?         string
+       |  |  |  +--ro trs:address-family?       enumeration
+       |  |  |  +--ro trs:established-at?       yang:date-and-time
+       |  |  |  +--ro trs:single-connect?       boolean
+       |  |  |  +--ro trs:wire-in-flight?       uint64
+       |  |  |  +--ro trs:orphaned-in-flight?   uint64
+       |  |  |  +--ro trs:effective-window?     uint64
+       |  |  |  +--ro trs:tls-enabled?          boolean
+       |  |  |  +--ro trs:tls-version?          string
+       |  |  |  +--ro trs:tls-cipher?           string
+       |  |  |  +--ro trs:fips-enabled?         boolean
+       |  |  +--ro trs:connections-omitted?                       uint64
        |  |  +--ro trs:last-connection!
-       |  |  |  +--ro trs:connection-id?    uint64
-       |  |  |  +--ro trs:peer-address?     string
-       |  |  |  +--ro trs:address-family?   enumeration
-       |  |  |  +--ro trs:established-at?   yang:date-and-time
-       |  |  |  +--ro trs:single-connect?   boolean
-       |  |  |  +--ro trs:tls-enabled?      boolean
-       |  |  |  +--ro trs:tls-version?      string
-       |  |  |  +--ro trs:tls-cipher?       string
-       |  |  |  +--ro trs:fips-enabled?     boolean
+       |  |  |  +--ro trs:connection-id?        uint64
+       |  |  |  +--ro trs:peer-address?         string
+       |  |  |  +--ro trs:address-family?       enumeration
+       |  |  |  +--ro trs:established-at?       yang:date-and-time
+       |  |  |  +--ro trs:single-connect?       boolean
+       |  |  |  +--ro trs:wire-in-flight?       uint64
+       |  |  |  +--ro trs:orphaned-in-flight?   uint64
+       |  |  |  +--ro trs:effective-window?     uint64
+       |  |  |  +--ro trs:tls-enabled?          boolean
+       |  |  |  +--ro trs:tls-version?          string
+       |  |  |  +--ro trs:tls-cipher?           string
+       |  |  |  +--ro trs:fips-enabled?         boolean
        |  |  +--ro trs:routing* [operation]
        |  |  |  +--ro trs:operation                                   enumeration
        |  |  |  +--ro trs:eligible?                                   boolean
@@ -215,6 +229,7 @@ module: ietf-system-tacacs-plus
        |  |  |  +--ro trs:cold-reconnect-allowed?                   boolean
        |  |  |  +--ro trs:cold-reconnect-blocked-by?                enumeration
        |  |  |  +--ro trs:reconnect-eligible-in-milliseconds?       uint64
+       |  |  |  +--ro trs:consecutive-connect-failures?             uint64
        |  |  |  +--ro trs:refresh-required?                         boolean
        |  |  |  +--ro trs:replacement-eligible-in-milliseconds?     uint64
        |  |  |  +--ro trs:idle-evict-in-milliseconds?               uint64
@@ -224,36 +239,36 @@ module: ietf-system-tacacs-plus
        |  |  |  +--ro trs:last-retirement-age-milliseconds?         uint64
        |  |  |  +--ro trs:last-completed-operation?                 enumeration
        |  |  |  +--ro trs:last-completed-result-age-milliseconds?   uint64
-       |  |  +--ro trs:handshake-attempts?                yang:counter64
-       |  |  +--ro trs:handshake-successes?               yang:counter64
-       |  |  +--ro trs:handshake-failures?                yang:counter64
-       |  |  +--ro trs:read-errors?                       yang:counter64
-       |  |  +--ro trs:write-errors?                      yang:counter64
-       |  |  +--ro trs:receive-timeouts?                  yang:counter64
-       |  |  +--ro trs:send-timeouts?                     yang:counter64
-       |  |  +--ro trs:resets?                            yang:counter64
-       |  |  +--ro trs:peer-disconnects?                  yang:counter64
-       |  |  +--ro trs:malformed-disconnects?             yang:counter64
-       |  |  +--ro trs:no-response-disconnects?           yang:counter64
-       |  |  +--ro trs:other-disconnects?                 yang:counter64
-       |  |  +--ro trs:packets-since-reset-sent?          yang:counter64
-       |  |  +--ro trs:packets-since-reset-received?      yang:counter64
-       |  |  +--ro trs:watchdog-preflights?               yang:counter64
-       |  |  +--ro trs:watchdog-successes?                yang:counter64
-       |  |  +--ro trs:watchdog-failures?                 yang:counter64
-       |  |  +--ro trs:watchdog-preflights-since-reset?   yang:counter64
-       |  |  +--ro trs:tls-read-errors?                   yang:counter64
-       |  |  +--ro trs:tls-write-errors?                  yang:counter64
-       |  |  +--ro trs:tls-certificate-errors?            yang:counter64
-       |  |  +--ro trs:tls-revoked-certificates?          yang:counter64
-       |  |  +--ro trs:revocation-evidence-waits?         yang:counter64
-       |  |  +--ro trs:revocation-unverified-accepts?     yang:counter64
-       |  |  +--ro trs:revocation-pinned-skips?           yang:counter64
-       |  |  +--ro trs:tls-untrusted-ca?                  yang:counter64
-       |  |  +--ro trs:tls-expired-certificates?          yang:counter64
-       |  |  +--ro trs:tls-protocol-mismatches?           yang:counter64
-       |  |  +--ro trs:tls-cipher-mismatches?             yang:counter64
-       |  |  +--ro trs:tls-other-errors?                  yang:counter64
+       |  |  +--ro trs:handshake-attempts?                        yang:counter64
+       |  |  +--ro trs:handshake-successes?                       yang:counter64
+       |  |  +--ro trs:handshake-failures?                        yang:counter64
+       |  |  +--ro trs:read-errors?                               yang:counter64
+       |  |  +--ro trs:write-errors?                              yang:counter64
+       |  |  +--ro trs:receive-timeouts?                          yang:counter64
+       |  |  +--ro trs:send-timeouts?                             yang:counter64
+       |  |  +--ro trs:resets?                                    yang:counter64
+       |  |  +--ro trs:peer-disconnects?                          yang:counter64
+       |  |  +--ro trs:malformed-disconnects?                     yang:counter64
+       |  |  +--ro trs:no-response-disconnects?                   yang:counter64
+       |  |  +--ro trs:other-disconnects?                         yang:counter64
+       |  |  +--ro trs:packets-since-reset-sent?                  yang:counter64
+       |  |  +--ro trs:packets-since-reset-received?              yang:counter64
+       |  |  +--ro trs:watchdog-preflights?                       yang:counter64
+       |  |  +--ro trs:watchdog-successes?                        yang:counter64
+       |  |  +--ro trs:watchdog-failures?                         yang:counter64
+       |  |  +--ro trs:watchdog-preflights-since-reset?           yang:counter64
+       |  |  +--ro trs:tls-read-errors?                           yang:counter64
+       |  |  +--ro trs:tls-write-errors?                          yang:counter64
+       |  |  +--ro trs:tls-certificate-errors?                    yang:counter64
+       |  |  +--ro trs:tls-revoked-certificates?                  yang:counter64
+       |  |  +--ro trs:revocation-evidence-waits?                 yang:counter64
+       |  |  +--ro trs:revocation-unverified-accepts?             yang:counter64
+       |  |  +--ro trs:revocation-pinned-skips?                   yang:counter64
+       |  |  +--ro trs:tls-untrusted-ca?                          yang:counter64
+       |  |  +--ro trs:tls-expired-certificates?                  yang:counter64
+       |  |  +--ro trs:tls-protocol-mismatches?                   yang:counter64
+       |  |  +--ro trs:tls-cipher-mismatches?                     yang:counter64
+       |  |  +--ro trs:tls-other-errors?                          yang:counter64
        |  |  +--ro trs:authentication
        |  |  |  +--ro trs:requests?               yang:counter64
        |  |  |  +--ro trs:passed?                 yang:counter64
@@ -275,8 +290,8 @@ module: ietf-system-tacacs-plus
        |  |  |  +--ro trs:errors?                 yang:counter64
        |  |  |  +--ro trs:invalid-replies?        yang:counter64
        |  |  |  +--ro trs:consecutive-failures?   uint64
-       |  |  +--ro trs:unsupported*                       string
-       |  +--ro trs:counter-epoch?             uint64
+       |  |  +--ro trs:unsupported*                               string
+       |  +--ro trs:counter-epoch?                  uint64
        +--ro trs:runtime-generation?       uint64
        +--ro trs:local-ingress!
        |  +--ro trs:discontinuity-time?   yang:date-and-time
@@ -344,19 +359,19 @@ module: tacacsrs
        +--rw authentication
        |  +--rw request-timeout-seconds?       uint32
        |  +--rw max-body-length?               uint32
-       |  +--rw max-in-flight-requests?        uint32
+       |  +--rw weight?                        uint16
        |  +--rw max-queued-requests?           uint32
        |  +--rw max-packets-per-second?        uint32
        |  +--rw prompt-idle-timeout-seconds?   uint32
        +--rw authorization
        |  +--rw request-timeout-seconds?   uint32
        |  +--rw max-body-length?           uint32
-       |  +--rw max-in-flight-requests?    uint32
+       |  +--rw weight?                    uint16
        |  +--rw max-queued-requests?       uint32
        |  +--rw max-packets-per-second?    uint32
        +--rw accounting
           +--rw request-timeout-seconds?   uint32
           +--rw max-body-length?           uint32
-          +--rw max-in-flight-requests?    uint32
+          +--rw weight?                    uint16
           +--rw max-queued-requests?       uint32
           +--rw max-packets-per-second?    uint32

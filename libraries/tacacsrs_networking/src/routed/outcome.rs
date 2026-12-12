@@ -638,7 +638,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                     let transport_epoch = origin
                         .and_then(crate::TransportOrigin::shared_epoch)
                         .or_else(|| state.health.transport_epoch());
-                    state
+                    let reconnect_cooldown = state
                         .health
                         .transport_failure(failed_generation, policy.recovery_interval);
                     let (detached, newly_opened) = self.detach_failed_generation(
@@ -651,7 +651,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                     let retired_generation = detached.is_some().then_some(RetiredGeneration {
                         generation: failed_generation,
                         reason: super::ConnectionRetirementReason::TransportFailure,
-                        cooldown: policy.recovery_interval,
+                        cooldown: reconnect_cooldown,
                         transport_epoch,
                         aggregate_evidence: None,
                     });

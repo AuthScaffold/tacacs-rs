@@ -341,6 +341,9 @@ fn server(address: &str) -> Arc<TacacsPlusServer> {
         shared_secret: None,
         timeout: 5,
         single_connection: false,
+        max_connections: 4,
+        max_in_flight_per_connection: 56,
+        congestion_control: tacacsrs_config::tacacsrs::CongestionControlMode::Adaptive,
         domain_name: None,
         sni_enabled: None,
         client_identity: None,
@@ -731,7 +734,9 @@ async fn overload_is_retriable_without_upstream_io_and_cancellation_releases_cap
         )])));
         let limits = RequestLimits::new(1024, 1)
             .unwrap()
-            .with_max_queued_requests(1);
+            .with_max_queued_requests(1)
+            .with_max_packets_per_second(1)
+            .unwrap();
         let manager = Arc::new(
             UpstreamManager::new_shared_with_proxy_downstream_obfuscation(
                 vec![server("primary")],
@@ -1576,6 +1581,8 @@ async fn stalled_first_attempt_after_admission_delay_opens_circuit_while_retry_i
     let limits = RequestLimits::new(1024, 1)
         .unwrap()
         .with_request_timeout(Duration::from_secs(3))
+        .unwrap()
+        .with_max_packets_per_second(1)
         .unwrap();
     let policy = RuntimePolicy::new(
         FailoverStrategy::OrderedSafeRetry,

@@ -7,15 +7,28 @@
 //! closed flag, and the publication fence.
 
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
+
+use tacacsrs_logging::FaultClassified as _;
 
 use crate::ExchangeDeadline;
 use crate::connection::MultiplexedConnection;
+use crate::connection::task::DriverTask;
+use crate::exchange_error::PacketNotSent;
+use crate::routed::OperationKind;
+use crate::scheduler::DedicatedSlotPermit;
 use crate::session::{ClientConversation, ClientSession, DedicatedSession};
-use crate::single_connect::{FirstReplyPublication, SingleConnectionState};
+use crate::single_connect::{FirstReplyPublication, PooledAcquire, SingleConnectionState};
 use crate::transport::{BoxedTransport, Transport};
 use crate::transport_observation::SetupProgress;
 
 use super::TacacsClient;
+
+/// Cooldown before retrying pool scale-out after a secondary connection dial is rejected.
+const SCALE_OUT_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Idle duration after which non-primary (`index > 0`) spillover connections retire cleanly.
+const EXTRA_CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct ConnectAttemptGuard<'client> {
     client: &'client TacacsClient,
@@ -30,25 +43,26 @@ impl Drop for ConnectAttemptGuard<'_> {
 }
 
 impl TacacsClient {
-    /// Creates a client session suitable for running TACACS+ flows.
-    ///
-    /// When `single_connection` is enabled, the first session opens a
-    /// negotiating [`MultiplexedConnection`] and sends `TAC_PLUS_SINGLE_CONNECT_FLAG`
-    /// on its first packet. Concurrent callers wait for the first reply on that
-    /// connection:
-    ///
-    /// - If the first reply echoes `TAC_PLUS_SINGLE_CONNECT_FLAG`, the
-    ///   connection is published into [`SharedConnectionCache`](crate::single_connect::SharedConnectionCache)
-    ///   immediately on that first reply and waiting callers multiplex onto the
-    ///   same connection without opening extra transports.
-    /// - If the first reply omits `TAC_PLUS_SINGLE_CONNECT_FLAG`, the client
-    ///   records terminal `NotSupported` and wakes waiting callers to open
-    ///   dedicated connections while the initial session finishes and closes its
-    ///   connection on completion.
-    /// - If the initial probe fails or is cancelled before a valid first reply
-    ///   arrives, negotiation resets to `Initial` and the next caller probes.
+    fn orphan_wedge_timeout(&self) -> Duration {
+        self.endpoint
+            .connection_timeout()
+            .map_or(Duration::from_secs(15), |t| {
+                t.saturating_mul(2)
+                    .clamp(Duration::from_secs(2), Duration::from_secs(30))
+            })
+    }
+
     pub(super) async fn create_session(&self) -> anyhow::Result<ClientSession> {
-        self.create_session_for(None, None).await
+        self.create_session_for_operation(OperationKind::Authentication, None, None)
+            .await
+    }
+
+    pub(super) async fn create_session_for_kind(
+        &self,
+        operation: OperationKind,
+    ) -> anyhow::Result<ClientSession> {
+        self.create_session_for_operation(operation, None, None)
+            .await
     }
 
     #[cfg(test)]
@@ -56,29 +70,39 @@ impl TacacsClient {
         &self,
         deadline: crate::RequestDeadline,
     ) -> anyhow::Result<ClientSession> {
-        self.create_session_for(Some(deadline.into()), None).await
+        self.create_session_for_operation(
+            OperationKind::Authentication,
+            Some(deadline.into()),
+            None,
+        )
+        .await
     }
 
     pub(super) async fn create_session_observed_until(
         &self,
+        operation: OperationKind,
         deadline: ExchangeDeadline,
         observation: &crate::TransportObservation,
     ) -> anyhow::Result<ClientSession> {
-        self.create_session_for(Some(deadline), Some(observation))
+        self.create_session_for_operation(operation, Some(deadline), Some(observation))
             .await
     }
 
-    pub(super) async fn create_session_for(
+    pub(super) async fn create_session_for_operation(
         &self,
+        operation: OperationKind,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
     ) -> anyhow::Result<ClientSession> {
         self.lifecycle.ensure_open()?;
-        let session = self.create_open_session(deadline, observation).await?;
+        let session = self
+            .create_open_session(operation, deadline, observation)
+            .await?;
         if let Some(observation) = observation {
             observation.session(session.transport_origin())?;
         }
         self.lifecycle.ensure_open()?;
+        crate::admission::notify_wire_slot_acquired();
         Ok(session.with_counters(self.endpoint.counters()))
     }
 
@@ -99,17 +123,215 @@ impl TacacsClient {
         Ok(())
     }
 
+    async fn acquire_dedicated_slot(
+        &self,
+        operation: OperationKind,
+        deadline: Option<ExchangeDeadline>,
+        observation: Option<&crate::TransportObservation>,
+    ) -> anyhow::Result<DedicatedSlotPermit> {
+        if let Some(permit) = self.turn_scheduler.try_acquire_dedicated_fast() {
+            return Ok(permit);
+        }
+        let _ticket = self.turn_scheduler.enqueue(operation)?;
+        loop {
+            let notified = self.turn_scheduler.notify_handle().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            self.lifecycle.ensure_open()?;
+            self.check_recorded_transport_failure(observation)?;
+            if let Some(deadline) = deadline {
+                if let Err(elapsed) = deadline.check() {
+                    return Err(PacketNotSent::from_source(elapsed.fault_code(), elapsed).into());
+                }
+            }
+            if let Some(permit) = self
+                .turn_scheduler
+                .try_claim_dedicated_for_turn(operation, _ticket.id())?
+            {
+                return Ok(permit);
+            }
+            match deadline {
+                Some(deadline) => {
+                    if let Err(elapsed) = deadline.run(&mut notified).await {
+                        return Err(
+                            PacketNotSent::from_source(elapsed.fault_code(), elapsed).into()
+                        );
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+
+    fn maybe_spawn_scale_out(&self) {
+        let now = tokio::time::Instant::now();
+        let expected_generation = self.shared_connection.generation();
+        let live_count = self.shared_connection.live_pooled_count();
+        let mut scale = self
+            .scale_out
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        scale.tasks.retain(|task| !task.is_finished());
+        if scale.backoff_until.is_some_and(|until| now >= until) {
+            scale.backoff_until = None;
+            scale.dynamic_max = scale.configured_max;
+            if let Ok(cap) = u16::try_from(scale.dynamic_max) {
+                self.endpoint.counters().set_effective_max_connections(cap);
+            }
+        }
+        if scale.dialling
+            || live_count == 0
+            || live_count >= scale.dynamic_max
+            || self.lifecycle.ensure_open().is_err()
+        {
+            return;
+        }
+        scale.dialling = true;
+        let max_connections = scale.dynamic_max;
+
+        let endpoint = self.endpoint.clone();
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let shared_connection = Arc::clone(&self.shared_connection);
+        let single_state = Arc::clone(&self.single_connection_state);
+        let capacity_notify = Arc::clone(&self.capacity_notify);
+        let scale_out_arc = Arc::clone(&self.scale_out);
+        let wedge_timeout = self.orphan_wedge_timeout();
+
+        let task = Arc::new(DriverTask::spawn(async move {
+            let setup_deadline = endpoint
+                .connection_timeout()
+                .and_then(|t| crate::RequestDeadline::after(t).ok())
+                .map(ExchangeDeadline::from);
+            let setup = Arc::new(SetupProgress::dedicated(setup_deadline, None));
+            let result = lifecycle.establish(endpoint.clone(), setup).await;
+
+            match result {
+                Ok(transport) => {
+                    let counters = transport.counters();
+                    let origin = shared_connection.begin_transport();
+                    let conn = Arc::new(MultiplexedConnection::new_scale_out(
+                        Some(Arc::clone(endpoint.log_identity())),
+                        endpoint.obfuscation_key.clone(),
+                        endpoint.packet_body_limit(),
+                        counters,
+                        Arc::downgrade(&shared_connection),
+                        Arc::downgrade(&single_state),
+                        origin,
+                        endpoint.pool_options(),
+                        wedge_timeout,
+                        Some(Arc::clone(&capacity_notify)),
+                    ));
+                    let (reader, writer) = transport.split();
+                    conn.run_with_halves(reader, writer);
+                    let published = shared_connection
+                        .publish_scale_out_if_current(
+                            expected_generation,
+                            Arc::clone(&conn),
+                            max_connections,
+                        )
+                        .await;
+                    {
+                        let mut guard =
+                            scale_out_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.dialling = false;
+                    }
+                    capacity_notify.notify_waiters();
+
+                    if published {
+                        // Monitor non-primary spillover connection: scale back in when idle,
+                        // and clamp dynamic_max if the peer immediately closes/resets it before
+                        // serving any reply (connection-cap enforcement after TCP accept).
+                        let weak_conn = Arc::downgrade(&conn);
+                        let weak_cache = Arc::downgrade(&shared_connection);
+                        drop(conn);
+                        loop {
+                            let notified = capacity_notify.notified();
+                            tokio::select! {
+                                () = tokio::time::sleep(EXTRA_CONNECTION_IDLE_TIMEOUT / 3) => {}
+                                () = notified => {}
+                            }
+                            let (Some(conn), Some(cache)) =
+                                (weak_conn.upgrade(), weak_cache.upgrade())
+                            else {
+                                break;
+                            };
+                            if conn.driver_finished() {
+                                if conn.last_reply_at().is_none() {
+                                    let _ = cache.evict_if_same(&conn, || {}).await;
+                                    let surviving = cache.live_pooled_count();
+                                    if surviving > 0 {
+                                        let clamped = surviving.max(1);
+                                        let mut guard = scale_out_arc
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner);
+                                        guard.dynamic_max = guard.dynamic_max.min(clamped);
+                                        guard.backoff_until = Some(
+                                            tokio::time::Instant::now()
+                                                + SCALE_OUT_FAILURE_COOLDOWN,
+                                        );
+                                        if let Ok(cap) = u16::try_from(guard.dynamic_max) {
+                                            endpoint.counters().set_effective_max_connections(cap);
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            let idle_long_enough = conn.wire_in_flight() == 0
+                                && conn.last_reply_at().is_some_and(|at| {
+                                    at.elapsed() >= EXTRA_CONNECTION_IDLE_TIMEOUT
+                                });
+                            if idle_long_enough && cache.retire_extra_if_idle(&conn).await {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    let surviving = shared_connection.live_pooled_count();
+                    {
+                        let mut guard =
+                            scale_out_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.dialling = false;
+                        if surviving > 0 {
+                            let clamped = surviving.max(1);
+                            guard.dynamic_max = clamped;
+                            guard.backoff_until =
+                                Some(tokio::time::Instant::now() + SCALE_OUT_FAILURE_COOLDOWN);
+                            if let Ok(cap) = u16::try_from(clamped) {
+                                endpoint.counters().set_effective_max_connections(cap);
+                            }
+                            tracing::debug!(
+                                server.name = endpoint.server_name(),
+                                server.addr = %endpoint.address(),
+                                clamped_max_connections = clamped,
+                                error = %format_args!("{error:#}"),
+                                "Isolated scale-out connection failure; keeping active pooled connections"
+                            );
+                        }
+                    }
+                    capacity_notify.notify_waiters();
+                }
+            }
+            Ok(())
+        }));
+        scale.tasks.push(task);
+    }
+
     async fn create_open_session(
         &self,
+        operation: OperationKind,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
     ) -> anyhow::Result<ClientSession> {
         if !self.endpoint.single_connection() {
             self.check_recorded_transport_failure(observation)?;
-            return Ok(ClientSession::dedicated(
-                self.create_fresh_dedicated_session(deadline, observation)
-                    .await?,
-            ));
+            let permit = self
+                .acquire_dedicated_slot(operation, deadline, observation)
+                .await?;
+            let session = self
+                .create_fresh_dedicated_session(deadline, observation)
+                .await?;
+            return Ok(ClientSession::dedicated_with_permit(session, Some(permit)));
         }
 
         loop {
@@ -121,14 +343,108 @@ impl TacacsClient {
 
             match self.single_connection_state() {
                 SingleConnectionState::NotSupported => {
-                    return Ok(ClientSession::dedicated(
-                        self.create_fresh_dedicated_session(deadline, observation)
-                            .await?,
-                    ));
+                    let permit = self
+                        .acquire_dedicated_slot(operation, deadline, observation)
+                        .await?;
+                    let session = self
+                        .create_fresh_dedicated_session(deadline, observation)
+                        .await?;
+                    return Ok(ClientSession::dedicated_with_permit(session, Some(permit)));
                 }
                 SingleConnectionState::Supported => {
-                    if let Some(session) = self.try_create_shared_session().await {
-                        return Ok(session);
+                    if !self.turn_scheduler.has_waiters() {
+                        match self
+                            .shared_connection
+                            .acquire_pooled_session(|last| {
+                                self.update_state_after_shared_connection_rejection(last);
+                            })
+                            .await
+                        {
+                            PooledAcquire::Acquired {
+                                session,
+                                should_scale_out,
+                            } => {
+                                if should_scale_out {
+                                    self.maybe_spawn_scale_out();
+                                }
+                                return Ok(ClientSession::shared(session));
+                            }
+                            PooledAcquire::Busy { should_scale_out } => {
+                                if should_scale_out {
+                                    self.maybe_spawn_scale_out();
+                                }
+                            }
+                            PooledAcquire::Empty => {}
+                        }
+                    }
+
+                    if self.single_connection_state() == SingleConnectionState::Supported
+                        && self.shared_connection.live_pooled_count() > 0
+                    {
+                        let mut ticket = self.turn_scheduler.enqueue(operation)?;
+                        let waited = loop {
+                            let notified = self.capacity_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            self.lifecycle.ensure_open()?;
+                            self.check_recorded_transport_failure(observation)?;
+                            if self.single_connection_state() != SingleConnectionState::Supported {
+                                self.turn_scheduler.finish_turn(&mut ticket);
+                                break None;
+                            }
+                            if self
+                                .turn_scheduler
+                                .is_turn(ticket.operation(), ticket.id())?
+                            {
+                                match self
+                                    .shared_connection
+                                    .acquire_pooled_session(|last| {
+                                        self.update_state_after_shared_connection_rejection(last);
+                                    })
+                                    .await
+                                {
+                                    PooledAcquire::Acquired {
+                                        session,
+                                        should_scale_out,
+                                    } => {
+                                        self.turn_scheduler.finish_turn(&mut ticket);
+                                        if should_scale_out {
+                                            self.maybe_spawn_scale_out();
+                                        }
+                                        break Some(ClientSession::shared(session));
+                                    }
+                                    PooledAcquire::Busy { should_scale_out } => {
+                                        if should_scale_out {
+                                            self.maybe_spawn_scale_out();
+                                        }
+                                    }
+                                    PooledAcquire::Empty => {
+                                        self.turn_scheduler.finish_turn(&mut ticket);
+                                        break None;
+                                    }
+                                }
+                            }
+                            match deadline {
+                                Some(deadline) => {
+                                    if let Err(elapsed) = deadline.run(&mut notified).await {
+                                        return Err(PacketNotSent::from_source(
+                                            elapsed.fault_code(),
+                                            elapsed,
+                                        )
+                                        .into());
+                                    }
+                                }
+                                None => notified.await,
+                            }
+                        };
+                        if let Some(session) = waited {
+                            return Ok(session);
+                        }
+                        if self.single_connection_state() != SingleConnectionState::Initial
+                            && self.shared_connection.live_pooled_count() > 0
+                        {
+                            continue;
+                        }
                     }
                 }
                 SingleConnectionState::Negotiating => {
@@ -199,8 +515,14 @@ impl TacacsClient {
             }
 
             if self.single_connection_state() == SingleConnectionState::Supported {
-                if let Some(session) = self.try_create_shared_session().await {
-                    return Ok(session);
+                if let PooledAcquire::Acquired { session, .. } = self
+                    .shared_connection
+                    .acquire_pooled_session(|last| {
+                        self.update_state_after_shared_connection_rejection(last);
+                    })
+                    .await
+                {
+                    return Ok(ClientSession::shared(session));
                 }
             }
 
@@ -240,24 +562,34 @@ impl TacacsClient {
     /// interactive TACACS+ authentication.
     ///
     /// # Errors
-    ///
     /// Returns an error when a dedicated or shared session cannot be created.
     pub async fn open_conversation(&self) -> anyhow::Result<ClientConversation> {
         self.create_session().await.map(ClientConversation::new)
     }
 
-    /// Opens a conversation and captures its actual session or setup-attempt origin.
+    /// Opens a conversation scheduled under `operation` and captures its transport origin.
     ///
     /// # Errors
     /// Returns session creation failures or an observation already bound to another transport.
+    pub(crate) async fn open_conversation_observed_for(
+        &self,
+        operation: OperationKind,
+        observation: &crate::TransportObservation,
+        deadline: ExchangeDeadline,
+    ) -> anyhow::Result<ClientConversation> {
+        self.create_session_for_operation(operation, Some(deadline), Some(observation))
+            .await
+            .map(ClientConversation::new)
+    }
+
+    #[allow(dead_code)]
     pub(crate) async fn open_conversation_observed(
         &self,
         observation: &crate::TransportObservation,
         deadline: ExchangeDeadline,
     ) -> anyhow::Result<ClientConversation> {
-        self.create_session_for(Some(deadline), Some(observation))
+        self.open_conversation_observed_for(OperationKind::Authentication, observation, deadline)
             .await
-            .map(ClientConversation::new)
     }
 
     #[cfg(test)]
@@ -303,6 +635,9 @@ impl TacacsClient {
             Arc::downgrade(&self.shared_connection),
             Arc::downgrade(&self.single_connection_state),
             origin,
+            self.endpoint.pool_options(),
+            self.orphan_wedge_timeout(),
+            Some(Arc::clone(&self.capacity_notify)),
         ));
         let session = connection.create_session().map(ClientSession::shared)?;
         let (reader, writer) = transport.split();
@@ -316,6 +651,7 @@ impl TacacsClient {
 
     pub(super) fn update_single_connection_state(&self, new_state: SingleConnectionState) {
         self.single_connection_state.update(new_state);
+        self.capacity_notify.notify_waiters();
     }
 
     fn update_state_after_shared_connection_rejection(
@@ -334,31 +670,7 @@ impl TacacsClient {
         }
     }
 
-    async fn try_create_shared_session(&self) -> Option<ClientSession> {
-        let connection = self.shared_connection.current().await?;
-
-        if !connection.can_create_sessions() {
-            self.clear_shared_connection(&connection).await;
-            return None;
-        }
-
-        let session = connection.create_session().map(ClientSession::shared);
-
-        match session {
-            Ok(session) => Some(session),
-            Err(error) => {
-                tracing::debug!(
-                    server.name = self.endpoint.server_name(),
-                    server.addr = %self.endpoint.address(),
-                    error = %format_args!("{error:#}"),
-                    "Cached connection failed to create a session"
-                );
-                self.clear_shared_connection(&connection).await;
-                None
-            }
-        }
-    }
-
+    #[cfg(test)]
     async fn clear_shared_connection(&self, connection: &Arc<MultiplexedConnection>) {
         self.shared_connection
             .clear_if_same(connection, || {

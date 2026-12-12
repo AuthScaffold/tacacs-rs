@@ -142,8 +142,7 @@ where
 {
     let (reader, writer) = tokio::io::split(stream);
     let mut downstream = DownstreamReader::new(reader, timeout, obfuscation_key.clone());
-    let (reply_sender, reply_receiver) =
-        mpsc::channel(crate::config::default_in_flight_request_limit());
+    let (reply_sender, reply_receiver) = mpsc::channel(crate::config::default_proxy_reply_buffer());
     let writer_task = run_downstream_writer(writer, obfuscation_key, reply_receiver);
     tokio::pin!(writer_task);
     let mut writer_finished = false;
@@ -755,6 +754,7 @@ mod tests {
         type Request =
             (FailoverPlan, tacacsrs_networking::ExecutionBudget, tacacsrs_networking::ActiveTurn);
         type Reservation = tacacsrs_networking::admission::AdmissionReservation;
+        type Permit = tacacsrs_networking::admission::AdmissionPermit;
 
         fn start_ingress(
             &self,
@@ -821,7 +821,7 @@ mod tests {
             _request: &Self::Request,
             reservation: Self::Reservation,
             deadline: tacacsrs_networking::RequestDeadline,
-        ) -> Result<Option<AdmissionPermit>, AdmissionError> {
+        ) -> Result<Option<Self::Permit>, AdmissionError> {
             if let Some(wait_timeout) = self.forced_admission_timeout {
                 return Err(AdmissionError::CapacityTimeout { wait_timeout });
             }
@@ -839,7 +839,7 @@ mod tests {
             request: &Self::Request,
             _body_length: usize,
             deadline: tacacsrs_networking::RequestDeadline,
-        ) -> Result<Option<AdmissionPermit>, AdmissionError> {
+        ) -> Result<Option<Self::Permit>, AdmissionError> {
             let reservation = self
                 .admission
                 .reserve(deadline)
@@ -1058,6 +1058,9 @@ mod tests {
             port: address.port(),
             timeout: 5,
             single_connection: false,
+            max_connections: 4,
+            max_in_flight_per_connection: 56,
+            congestion_control: tacacsrs_config::tacacsrs::CongestionControlMode::Adaptive,
             shared_secret: None,
             domain_name: None,
             sni_enabled: None,
@@ -1298,19 +1301,14 @@ mod tests {
         assert_eq!(provider.ingress.snapshot().service_operations[5].successes, 0);
         assert_eq!(provider.ingress.snapshot().service_operations[5].in_flight, 1);
         let deadline = tacacsrs_networking::RequestDeadline::after(Duration::from_secs(1)).unwrap();
-        let next = provider.admission.acquire(deadline);
-        tokio::pin!(next);
-        std::future::poll_fn(|context| {
-            assert!(std::future::Future::poll(next.as_mut(), context).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
+        // Upstream admission releases as soon as the server round-trip completes, so slow
+        // downstream readers cannot hoard upstream capacity while local ingress stays in-flight.
+        let _next = provider.admission.acquire(deadline).await.unwrap();
         let (writer, _peer) = tokio::io::duplex(256);
         let (session_result, writer_result) =
             tokio::join!(session, run_downstream_writer(writer, None, delivered));
         session_result.unwrap();
         writer_result.unwrap();
-        next.await.unwrap();
         assert_eq!(provider.ingress.snapshot().service_operations[5].successes, 1);
         assert_eq!(provider.ingress.snapshot().service_operations[5].in_flight, 0);
     }
@@ -3706,7 +3704,8 @@ mod tests {
             type Conversation = FakeProxySession;
             type Request =
                 crate::upstream::RequestRouting<crate::upstream::manager::ServiceConnector>;
-            type Reservation = tacacsrs_networking::admission::AdmissionReservation;
+            type Reservation = tacacsrs_networking::admission::QueueTicket;
+            type Permit = crate::upstream::AdmissionPermit;
 
             fn capture_request(&self, operation: OperationKind) -> Self::Request {
                 self.router.capture_request(operation)
@@ -3767,7 +3766,10 @@ mod tests {
                 body_length: usize,
                 deadline: tacacsrs_networking::RequestDeadline,
             ) -> Result<Option<AdmissionPermit>, AdmissionError> {
-                request.admit_at(body_length, deadline).await.map(Some)
+                request
+                    .admit_continuation_at(body_length, deadline)
+                    .await
+                    .map(Some)
             }
 
             fn failover_plan(&self, request: &Self::Request) -> FailoverPlan {
@@ -5288,7 +5290,8 @@ mod tests {
             type Conversation = FakeProxySession;
             type Request =
                 crate::upstream::RequestRouting<crate::upstream::manager::ServiceConnector>;
-            type Reservation = tacacsrs_networking::admission::AdmissionReservation;
+            type Reservation = tacacsrs_networking::admission::QueueTicket;
+            type Permit = crate::upstream::AdmissionPermit;
 
             fn capture_request(&self, operation: OperationKind) -> Self::Request {
                 self.router.capture_request(operation)
@@ -5349,7 +5352,10 @@ mod tests {
                 body_length: usize,
                 deadline: tacacsrs_networking::RequestDeadline,
             ) -> Result<Option<AdmissionPermit>, AdmissionError> {
-                request.admit_at(body_length, deadline).await.map(Some)
+                request
+                    .admit_continuation_at(body_length, deadline)
+                    .await
+                    .map(Some)
             }
 
             fn failover_plan(&self, request: &Self::Request) -> FailoverPlan {

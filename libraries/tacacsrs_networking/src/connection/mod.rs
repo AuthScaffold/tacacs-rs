@@ -22,7 +22,7 @@ mod multiplexed;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub(crate) use dedicated::DedicatedConnection;
-pub(crate) use multiplexed::MultiplexedConnection;
+pub(crate) use multiplexed::{CLEAN_WRITER_SHUTDOWN_TIMEOUT, MultiplexedConnection};
 
 /// A dedicated connection with type-erased, boxed transport halves.
 ///

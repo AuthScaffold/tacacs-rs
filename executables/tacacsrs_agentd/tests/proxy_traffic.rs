@@ -721,10 +721,10 @@ async fn healthy_case(mode: SingleConnect, dedicated_upstream: bool, single_conn
     tally.assert_all_succeeded(traffic.total());
     assert_eq!(upstream.received_total(), traffic.total());
     if reuse_upstream {
-        assert_eq!(
-            upstream.connections_accepted(),
-            1,
-            "upstream single-connect was not reused across {} requests",
+        let accepted = upstream.connections_accepted();
+        assert!(
+            (1..=4).contains(&accepted),
+            "upstream single-connect pool must reuse 1..=4 connections across {} requests (got {accepted})",
             traffic.total()
         );
     } else {
@@ -1084,8 +1084,8 @@ async fn broken_upstream_run(upstream: &Upstream, fault: Fault, config: Option<s
     // A single-connect upstream connection may stay open, so allow slack.
     daemon.wait_fds_at_most(baseline_fds + 2).await;
     if fault == Fault::Hang && upstream.mode() == SingleConnect::Accept {
-        // The server still holds the hung sessions. The shared connection stays usable.
-        assert_eq!(upstream.open_connections(), 1);
+        // The server still holds the hung sessions. The shared connection pool stays usable.
+        assert!((1..=4).contains(&upstream.open_connections()));
     } else {
         wait_until("upstream fixture handlers to finish", || upstream.in_flight() == 0).await;
     }
@@ -1114,15 +1114,32 @@ async fn truncated_upstream_reply_is_bounded_and_recovers_without_single_connect
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admission_limit_bounds_upstream_concurrency_and_sheds_excess_load() {
-    const LIMIT: usize = 4;
+    const WIRE_LIMIT: usize = 5;
+    const QUEUE_LIMIT: usize = 2;
     let upstream = Upstream::start(SingleConnect::Accept).await;
+    let upstream_addr = upstream.address();
     let limits = serde_json::json!({
-        "max-in-flight-requests": LIMIT,
-        "max-queued-requests": LIMIT
+        "max-queued-requests": QUEUE_LIMIT
     });
     let daemon = Daemon::start(
-        upstream.address(),
+        upstream_addr,
         Options {
+            config: Some(serde_json::json!({
+                "ietf-system-tacacs-plus:tacacs-plus": {
+                    "server": [{
+                        "name": "primary",
+                        "server-type": "authentication authorization accounting",
+                        "address": upstream_addr.ip().to_string(),
+                        "port": upstream_addr.port(),
+                        "shared-secret": upstream::upstream_key(),
+                        "single-connection": true,
+                        "tacacsrs:max-connections": 1,
+                        "tacacsrs:max-in-flight-per-connection": WIRE_LIMIT,
+                        "tacacsrs:congestion-control": "fixed",
+                        "timeout": 5
+                    }]
+                }
+            })),
             policy: serde_json::json!({
                 "authentication": limits,
                 "authorization": limits,
@@ -1134,12 +1151,11 @@ async fn admission_limit_bounds_upstream_concurrency_and_sheds_excess_load() {
     .await;
     upstream.set_plan(Arc::new(|_| Fault::Delay(Duration::from_millis(50))));
 
-    // This policy gives the pending queue the same size as the active limit. Up to
-    // twice the limit of concurrent requests per operation must all succeed.
+    // Low concurrency within wire + queue headroom must all succeed.
     let within = Traffic {
         clients: 2,
         operations_per_client: 30,
-        concurrency: 3,
+        concurrency: 2,
         single_connect: true,
         kinds: mixed,
         ascii_authentication: false,
@@ -1148,7 +1164,7 @@ async fn admission_limit_bounds_upstream_concurrency_and_sheds_excess_load() {
         .await
         .assert_all_succeeded(within.total());
 
-    // Above that load, the daemon sheds the excess with local ERROR replies.
+    // Above wire + queue capacity, the daemon bounds wire concurrency and sheds excess with local ERROR replies.
     let over = Traffic {
         clients: 8,
         operations_per_client: 12,
@@ -1161,7 +1177,7 @@ async fn admission_limit_bounds_upstream_concurrency_and_sheds_excess_load() {
     tally.assert_sound(over.total());
     for kind in Kind::ALL {
         let peak = upstream.max_in_flight(kind);
-        assert!(peak <= LIMIT, "{kind:?} reached {peak} concurrent upstream requests");
+        assert!(peak <= WIRE_LIMIT, "{kind:?} reached {peak} concurrent upstream requests");
     }
     assert_eq!(tally.transport_errors(), 0, "overload must not break connections: {tally:#?}");
     assert!(tally.local_errors() > 0, "the overload did not reach the limit: {tally:#?}");

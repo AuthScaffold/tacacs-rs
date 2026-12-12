@@ -13,11 +13,27 @@ use tacacsrs_protocol::failure::FailureCategory;
 pub struct PacketNotSent {
     reason: &'static str,
     fault: FaultCode,
+    source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
 }
 
 impl PacketNotSent {
     pub(crate) const fn new(fault: FaultCode, reason: &'static str) -> Self {
-        Self { reason, fault }
+        Self {
+            reason,
+            fault,
+            source: None,
+        }
+    }
+
+    pub(crate) fn from_source<E>(fault: FaultCode, source: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self {
+            reason: "TACACS+ packet deadline expired before wire transmission",
+            fault,
+            source: Some(Box::new(source)),
+        }
     }
 }
 
@@ -33,7 +49,13 @@ impl std::fmt::Display for PacketNotSent {
     }
 }
 
-impl std::error::Error for PacketNotSent {}
+impl std::error::Error for PacketNotSent {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|err| err as &(dyn std::error::Error + 'static))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProtocolFailure {

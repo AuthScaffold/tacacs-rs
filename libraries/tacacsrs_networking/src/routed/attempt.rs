@@ -77,8 +77,21 @@ impl NativeAttempt {
         &self,
         deadline: ExchangeDeadline,
     ) -> anyhow::Result<ClientConversation> {
+        self.open_conversation_for(crate::routed::OperationKind::Authentication, deadline)
+            .await
+    }
+
+    /// Opens a raw conversation scheduled under `operation` within `deadline`.
+    ///
+    /// # Errors
+    /// Returns an error if session creation fails or the deadline expires.
+    pub async fn open_conversation_for(
+        &self,
+        operation: crate::routed::OperationKind,
+        deadline: ExchangeDeadline,
+    ) -> anyhow::Result<ClientConversation> {
         self.client
-            .open_conversation_observed(&self.observation, deadline)
+            .open_conversation_observed_for(operation, &self.observation, deadline)
             .await
     }
 }

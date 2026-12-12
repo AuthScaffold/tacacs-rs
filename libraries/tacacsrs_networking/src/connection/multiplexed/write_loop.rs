@@ -1,47 +1,49 @@
+use std::time::Duration;
+
 use anyhow::Context;
 use tacacsrs_logging::{FaultCode, ResultFaultExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
 use crate::codec::{PacketWriteResult, PacketWriter};
+use crate::session::{OutboundPoll, PulledOutbound, SessionManager};
 
-use crate::session::{OutboundPacket, SessionManager};
+/// Bounded grace window to emit TLS `close_notify` or TCP FIN without stalling teardown.
+pub(crate) const CLEAN_WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+
+async fn shutdown_writer_bounded(writer: &mut (dyn AsyncWrite + Unpin + Send)) {
+    let _ = tokio::time::timeout(CLEAN_WRITER_SHUTDOWN_TIMEOUT, writer.shutdown()).await;
+}
 
 pub(super) async fn run_write_loop(
     packet_writer: &PacketWriter,
-    receiver: &mut mpsc::Receiver<OutboundPacket>,
     abort_written: &mut Option<oneshot::Sender<()>>,
     writer: &mut (dyn AsyncWrite + Unpin + Send),
     connection: &SessionManager,
     mut send_single_connect_on_first_packet: bool,
 ) -> anyhow::Result<()> {
     loop {
-        let outbound = tokio::select! {
-            biased;
-            () = connection.wait_for_close() => {
-                tracing::debug!("Write loop received close signal; shutting down writer");
-                let _ = writer.shutdown().await;
-                return Ok(());
-            }
-
-            packet = receiver.recv() => {
-                if let Some(packet) = packet { packet } else {
-                    tracing::debug!("Outbound channel closed; shutting down writer");
-                    let _ = writer.shutdown().await;
+        let (outbound, _active_write) = loop {
+            let notified = connection.write_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match connection.poll_next_outbound() {
+                OutboundPoll::Ready(pulled, guard) => break (pulled, guard),
+                OutboundPoll::Close => {
+                    tracing::debug!("Write loop received close signal; shutting down writer");
+                    shutdown_writer_bounded(writer).await;
                     return Ok(());
                 }
+                OutboundPoll::Pending => notified.await,
             }
         };
 
-        let OutboundPacket {
+        let PulledOutbound {
             packet,
             abort_written: completion,
         } = outbound;
-        if completion.as_ref().is_some_and(oneshot::Sender::is_closed) {
-            continue;
-        }
         *abort_written = completion;
         let packet = if std::mem::take(&mut send_single_connect_on_first_packet) {
             let mut header = packet.header().clone();
@@ -61,6 +63,16 @@ pub(super) async fn run_write_loop(
 
         match packet_writer.write_packet(writer, packet).await {
             PacketWriteResult::Success => {
+                if let Err(error) = writer.flush().await {
+                    if let Some(counters) = packet_writer.counters() {
+                        counters.io_error(&error, true);
+                    }
+                    return Err(error).fault_context(
+                        FaultCode::ConnWriteFailed,
+                        "failed to flush TACACS+ packet",
+                    );
+                }
+                drop(_active_write);
                 if let Some(completion) = abort_written.take() {
                     let _ = completion.send(());
                 }

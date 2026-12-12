@@ -72,13 +72,13 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
     pub(crate) fn reserve(
         &self,
         body_length: usize,
-    ) -> Result<tacacsrs_networking::admission::AdmissionReservation, AdmissionError> {
+    ) -> Result<tacacsrs_networking::admission::QueueTicket, AdmissionError> {
         self.lease.reserve(body_length)
     }
 
     pub(crate) async fn admit_reserved_at(
         &self,
-        reservation: tacacsrs_networking::admission::AdmissionReservation,
+        reservation: tacacsrs_networking::admission::QueueTicket,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AdmissionPermit, AdmissionError> {
         self.lease.admit_reserved_at(reservation, deadline).await
@@ -131,12 +131,14 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
         self.lease.admit(body_length).await
     }
 
-    pub(crate) async fn admit_at(
+    pub(crate) async fn admit_continuation_at(
         &self,
         body_length: usize,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AdmissionPermit, AdmissionError> {
-        self.lease.admit_at(body_length, deadline).await
+        self.lease
+            .admit_continuation_at(body_length, deadline)
+            .await
     }
 }
 

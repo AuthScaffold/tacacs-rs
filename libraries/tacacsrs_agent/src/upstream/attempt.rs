@@ -38,6 +38,17 @@ impl UpstreamRequestError {
         }
     }
 
+    pub(crate) fn not_sent(source: impl Into<anyhow::Error>) -> Self {
+        let source = source.into();
+        let fault = tacacsrs_networking::classify_exchange_fault(&source);
+        Self {
+            kind: AttemptFailureKind::NotSent,
+            category: None,
+            fault,
+            source,
+        }
+    }
+
     pub(crate) fn outcome_unknown(source: impl Into<anyhow::Error>) -> Self {
         let source = source.into();
         let fault = tacacsrs_networking::classify_exchange_fault(&source);

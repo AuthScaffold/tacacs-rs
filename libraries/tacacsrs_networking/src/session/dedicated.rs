@@ -88,6 +88,9 @@ impl DedicatedSession {
             *self.expected_response_sequence.lock().await = None;
             return Err(error);
         }
+        if let Some(ref counters) = self.counters {
+            counters.update_connection_wire_state(1, 0, None);
+        }
 
         Ok(())
     }
@@ -136,6 +139,9 @@ impl DedicatedSession {
             connection.take();
             return Err(error);
         }
+        if let Some(ref counters) = self.counters {
+            counters.update_connection_wire_state(0, 0, None);
+        }
         if packet.header().seq_no == 2 {
             if let Some(counters) = &self.counters {
                 counters.single_connect(false);
@@ -146,6 +152,9 @@ impl DedicatedSession {
 
     pub(crate) async fn reject_malformed_response(&self) {
         self.record_malformed_response();
+        if let Some(ref counters) = self.counters {
+            counters.update_connection_wire_state(0, 0, None);
+        }
         self.connection.lock().await.take();
     }
 
@@ -180,6 +189,9 @@ impl DedicatedSession {
     pub(crate) async fn complete(&self) {
         if self.complete.swap(true, Ordering::AcqRel) {
             return;
+        }
+        if let Some(ref counters) = self.counters {
+            counters.update_connection_wire_state(0, 0, None);
         }
 
         if let Some(mut connection) = self.connection.lock().await.take() {

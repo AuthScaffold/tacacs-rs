@@ -42,6 +42,9 @@ pub struct ConnectionDetails {
     pub peer: Option<SocketAddr>,
     pub established_at: SystemTime,
     pub single_connect: Option<bool>,
+    pub wire_in_flight: u64,
+    pub orphaned_in_flight: u64,
+    pub effective_window: Option<u64>,
     pub tls: Option<TlsDetails>,
 }
 
@@ -130,6 +133,8 @@ pub struct DiagnosticsSnapshot {
     pub connecting: u64,
     pub connected: u64,
     pub expected_replies: u64,
+    pub orphaned_in_flight: u64,
+    pub effective_max_connections: Option<u16>,
     pub last_attempt: Option<SystemTime>,
     pub last_success: Option<SystemTime>,
     pub last_disconnect: Option<SystemTime>,
@@ -176,6 +181,8 @@ pub struct DiagnosticsSnapshot {
 pub(super) struct ConnectionScope {
     details: ConnectionDetails,
     reason: AtomicU8,
+    wire_in_flight: std::sync::atomic::AtomicU64,
+    orphaned_in_flight: std::sync::atomic::AtomicU64,
 }
 
 impl ServerCounters {
@@ -212,6 +219,9 @@ impl ServerCounters {
             tls,
             established_at: SystemTime::now(),
             single_connect: None,
+            wire_in_flight: 0,
+            orphaned_in_flight: 0,
+            effective_window: None,
         };
         diagnostics.connected += 1;
         diagnostics.last_connection = Some(details.clone());
@@ -225,6 +235,8 @@ impl ServerCounters {
             Some(Arc::new(ConnectionScope {
                 details,
                 reason: AtomicU8::new(0),
+                wire_in_flight: std::sync::atomic::AtomicU64::new(0),
+                orphaned_in_flight: std::sync::atomic::AtomicU64::new(0),
             })),
         )
     }
@@ -253,6 +265,12 @@ impl ServerCounters {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let diagnostics = &mut snapshot.diagnostics;
+        let lingering_wire = scope.wire_in_flight.swap(0, Ordering::AcqRel);
+        let lingering_orphan = scope.orphaned_in_flight.swap(0, Ordering::AcqRel);
+        diagnostics.expected_replies = diagnostics.expected_replies.saturating_sub(lingering_wire);
+        diagnostics.orphaned_in_flight = diagnostics
+            .orphaned_in_flight
+            .saturating_sub(lingering_orphan);
         diagnostics.connected = diagnostics.connected.saturating_sub(1);
         let length = diagnostics.connections.len();
         diagnostics
@@ -276,6 +294,72 @@ impl ServerCounters {
             };
             *counter = counter.wrapping_add(1);
         }
+    }
+
+    pub(crate) fn set_effective_max_connections(&self, effective_max: u16) {
+        let mut snapshot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot.diagnostics.effective_max_connections = Some(effective_max);
+    }
+
+    pub(crate) fn update_connection_wire_state(
+        &self,
+        wire_in_flight: u64,
+        orphaned_in_flight: u64,
+        effective_window: Option<u64>,
+    ) {
+        let mut snapshot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let diagnostics = &mut snapshot.diagnostics;
+        if let Some(scope) = &self.1 {
+            let prev_wire = scope.wire_in_flight.swap(wire_in_flight, Ordering::AcqRel);
+            let prev_orphan = scope
+                .orphaned_in_flight
+                .swap(orphaned_in_flight, Ordering::AcqRel);
+            diagnostics.expected_replies = diagnostics
+                .expected_replies
+                .saturating_sub(prev_wire)
+                .saturating_add(wire_in_flight);
+            diagnostics.orphaned_in_flight = diagnostics
+                .orphaned_in_flight
+                .saturating_sub(prev_orphan)
+                .saturating_add(orphaned_in_flight);
+            for connection in &mut diagnostics.connections {
+                if connection.id == scope.details.id {
+                    connection.wire_in_flight = wire_in_flight;
+                    connection.orphaned_in_flight = orphaned_in_flight;
+                    connection.effective_window = effective_window;
+                }
+            }
+            if let Some(connection) = &mut diagnostics.last_connection {
+                if connection.id == scope.details.id {
+                    connection.wire_in_flight = wire_in_flight;
+                    connection.orphaned_in_flight = orphaned_in_flight;
+                    connection.effective_window = effective_window;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_operation_request(&self, packet: &Packet) {
+        if packet.header().seq_no != 1 {
+            return;
+        }
+        let mut snapshot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let diagnostics = &mut snapshot.diagnostics;
+        let operation = match packet.header().tacacs_type {
+            TacacsType::TacPlusAuthentication => &mut diagnostics.authentication,
+            TacacsType::TacPlusAuthorisation => &mut diagnostics.authorization,
+            TacacsType::TacPlusAccounting => &mut diagnostics.accounting,
+        };
+        operation.requests = operation.requests.wrapping_add(1);
     }
 
     pub(crate) fn single_connect(&self, supported: bool) {
@@ -348,24 +432,6 @@ impl ServerCounters {
             };
             *count = count.wrapping_add(1);
         }
-    }
-
-    pub(crate) fn awaiting_reply(&self, packet: &Packet) -> ReplyWait {
-        let mut snapshot = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let diagnostics = &mut snapshot.diagnostics;
-        diagnostics.expected_replies += 1;
-        if packet.header().seq_no == 1 {
-            let operation = match packet.header().tacacs_type {
-                TacacsType::TacPlusAuthentication => &mut diagnostics.authentication,
-                TacacsType::TacPlusAuthorisation => &mut diagnostics.authorization,
-                TacacsType::TacPlusAccounting => &mut diagnostics.accounting,
-            };
-            operation.requests = operation.requests.wrapping_add(1);
-        }
-        ReplyWait(self.clone())
     }
 
     pub(crate) fn terminal_reply(&self, packet: &Packet) {
@@ -609,8 +675,6 @@ fn snapshot_id() -> u64 {
     NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(crate) struct ReplyWait(ServerCounters);
-
 pub(crate) struct WatchdogPreflight {
     counters: ServerCounters,
     pub(crate) succeeded: bool,
@@ -629,18 +693,6 @@ impl Drop for WatchdogPreflight {
             &mut snapshot.diagnostics.watchdog_failures
         };
         *counter = counter.wrapping_add(1);
-    }
-}
-
-impl Drop for ReplyWait {
-    fn drop(&mut self) {
-        let mut snapshot = self
-            .0
-             .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        snapshot.diagnostics.expected_replies =
-            snapshot.diagnostics.expected_replies.saturating_sub(1);
     }
 }
 
@@ -677,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn reply_wait_drop_clears_gauge_without_a_reply() {
+    fn wire_state_tracks_orphans_and_reconciles_on_disconnect() {
         let counters = ServerCounters::default();
         let packet = Packet::new(
             tacacsrs_protocol::header::Header {
@@ -694,11 +746,25 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        let waiting = counters.awaiting_reply(&packet);
-        assert_eq!(counters.snapshot().diagnostics.expected_replies, 1);
-        drop(waiting);
+        counters.record_operation_request(&packet);
+        let conn1 = counters.for_connection(None, None);
+        let rec1 = ConnectionRecord::new(conn1.clone());
+        conn1.update_connection_wire_state(3, 1, Some(48));
+        let snap = counters.snapshot().diagnostics;
+        assert_eq!(snap.expected_replies, 3);
+        assert_eq!(snap.orphaned_in_flight, 1);
+        assert_eq!(snap.connections[0].wire_in_flight, 3);
+        assert_eq!(snap.connections[0].orphaned_in_flight, 1);
+        assert_eq!(snap.connections[0].effective_window, Some(48));
+        assert_eq!(snap.authentication.requests, 1);
+
+        // Late reply frees the orphan while 2 active remain, then abrupt disconnect clears all.
+        conn1.update_connection_wire_state(2, 0, Some(48));
+        assert_eq!(counters.snapshot().diagnostics.expected_replies, 2);
+        assert_eq!(counters.snapshot().diagnostics.orphaned_in_flight, 0);
+        rec1.close(false);
         assert_eq!(counters.snapshot().diagnostics.expected_replies, 0);
-        assert_eq!(counters.snapshot().diagnostics.authentication.requests, 1);
+        assert_eq!(counters.snapshot().diagnostics.orphaned_in_flight, 0);
     }
 
     #[test]

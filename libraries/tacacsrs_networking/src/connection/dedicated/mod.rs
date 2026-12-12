@@ -126,7 +126,11 @@ where
     }
 
     pub(crate) async fn shutdown(&mut self) {
-        let _ = self.writer_half.shutdown().await;
+        let _ = tokio::time::timeout(
+            crate::connection::multiplexed::CLEAN_WRITER_SHUTDOWN_TIMEOUT,
+            self.writer_half.shutdown(),
+        )
+        .await;
     }
 }
 
