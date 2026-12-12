@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -239,6 +239,7 @@ struct ManagerState {
     live_sessions: usize,
     wire_in_flight: usize,
     orphaned_in_flight: usize,
+    orphan_order: BTreeSet<(Instant, u32)>,
     queued_initial_live: usize,
     unstarted_sessions: usize,
     active_writes: usize,
@@ -250,7 +251,38 @@ struct ManagerState {
     pool_options: PoolOptions,
 }
 
+pub(crate) struct PoolSelectionMetrics {
+    pub(crate) load: usize,
+    pub(crate) window: usize,
+    pub(crate) soft_pack: usize,
+    pub(crate) srtt_ns: Option<u64>,
+    pub(crate) clamped: bool,
+    pub(crate) orphan_saturated: bool,
+}
+
 impl ManagerState {
+    fn orphan_saturated(&self) -> bool {
+        self.orphaned_in_flight.saturating_mul(4)
+            >= self
+                .congestion
+                .max_new_session_window()
+                .saturating_mul(3)
+                .max(4)
+    }
+
+    fn orphan_rotation_deadline(&self, has_other_pooled_socket: bool) -> Option<Instant> {
+        let max_new = self.congestion.max_new_session_window();
+        if !self.orphan_saturated()
+            || (self.live_sessions > 0
+                && !has_other_pooled_socket
+                && self.orphaned_in_flight < max_new)
+        {
+            return None;
+        }
+        let (earliest, _) = self.orphan_order.first()?;
+        earliest.checked_add(ORPHAN_ROTATION_DELAY)
+    }
+
     fn live_load_and_window(&self) -> (usize, usize, usize) {
         let max_new = self
             .congestion
@@ -389,6 +421,7 @@ impl SessionManager {
                 live_sessions: 0,
                 wire_in_flight: 0,
                 orphaned_in_flight: 0,
+                orphan_order: BTreeSet::new(),
                 queued_initial_live: 0,
                 unstarted_sessions: 0,
                 active_writes: 0,
@@ -482,18 +515,18 @@ impl SessionManager {
         self.lock_state().live_load_and_window()
     }
 
-    /// Coherent snapshot of `(load, scheduling_window, soft_pack, smoothed_rtt_ns, is_congestion_clamped)`
-    /// for VIP-aware latency-ranked pooled socket selection.
-    pub(crate) fn pool_selection_metrics(&self) -> (usize, usize, usize, Option<u64>, bool) {
+    /// Samples load, latency, and orphan pressure under one lock for pool selection.
+    pub(crate) fn pool_selection_metrics(&self) -> PoolSelectionMetrics {
         let state = self.lock_state();
         let (load, window, soft_pack) = state.live_load_and_window();
-        (
+        PoolSelectionMetrics {
             load,
             window,
             soft_pack,
-            state.congestion.smoothed_rtt_ns(),
-            state.congestion.is_congestion_clamped(),
-        )
+            srtt_ns: state.congestion.smoothed_rtt_ns(),
+            clamped: state.congestion.is_congestion_clamped(),
+            orphan_saturated: state.orphan_saturated(),
+        }
     }
 
     /// Per-reply EWMA round-trip time (`ns`), if at least one reply has been observed.
@@ -573,6 +606,7 @@ impl SessionManager {
         state.live_sessions = 0;
         state.wire_in_flight = 0;
         state.orphaned_in_flight = 0;
+        state.orphan_order.clear();
         state.queued_initial_live = 0;
         state.unstarted_sessions = 0;
         self.can_accept_new_sessions.store(false, Ordering::Release);
@@ -767,15 +801,17 @@ impl SessionManager {
                     let sent_at = *sent_at;
                     let expected = *expected;
                     let was_live = route.is_live_session();
+                    let orphaned_at = Instant::now();
                     route.phase = RoutePhase::Orphaned {
                         sent_at,
-                        orphaned_at: Instant::now(),
+                        orphaned_at,
                         expected,
                     };
                     if was_live {
                         state.live_sessions = state.live_sessions.saturating_sub(1);
                     }
                     state.orphaned_in_flight += 1;
+                    state.orphan_order.insert((orphaned_at, session_id));
                     let (load, live_win, _) = state.live_load_and_window();
                     if load < live_win {
                         notify_cap = true;
@@ -1093,10 +1129,7 @@ impl SessionManager {
             {
                 let _ = state.remove_route(session_id);
             }
-            state.live_sessions == 0
-                && state.active_writes == 0
-                && (!self.can_accept_new_sessions.load(Ordering::Acquire)
-                    || *self.connection_state() == SingleConnectionState::NotSupported)
+            state.live_sessions == 0 && state.active_writes == 0
         };
         if should_wake_close {
             self.write_notify.notify_waiters();
@@ -1275,15 +1308,17 @@ impl SessionManager {
                     // Strictly retain both wire_in_flight credit and ReservedSessionId until reply or close.
                     let sent_at = *sent_at;
                     let expected = *expected;
+                    let orphaned_at = Instant::now();
                     route.phase = RoutePhase::Orphaned {
                         sent_at,
-                        orphaned_at: Instant::now(),
+                        orphaned_at,
                         expected,
                     };
                     if was_live {
                         state.live_sessions = state.live_sessions.saturating_sub(1);
                     }
                     state.orphaned_in_flight += 1;
+                    state.orphan_order.insert((orphaned_at, session_id));
                     let (load, live_win, _) = state.live_load_and_window();
                     if load < live_win {
                         notify_cap = true;
@@ -1305,7 +1340,7 @@ impl SessionManager {
         if notify_cap {
             self.notify_capacity_one();
         }
-        if wake_wedge {
+        if wake_wedge || became_empty {
             self.close_notify.notify_waiters();
         }
 
@@ -1353,57 +1388,48 @@ impl SessionManager {
     /// Computes when this connection should gracefully rotate out of the pool because
     /// unanswered orphans consume at least 75% of its new-session window.
     ///
-    /// When this is the last usable socket (`!has_other_pooled_socket`), no physical
-    /// connection slot is available for a replacement, AND active conversations (`live_sessions > 0`,
-    /// e.g. an ASCII login at `GETPASS`) hold the socket open while wire headroom remains
-    /// (`orphaned_in_flight < max_new`), rotation defers until `live_sessions` finishes so
-    /// new requests can continue using the remaining wire headroom instead of timing out.
+    /// The last usable socket retains live conversations and remaining wire
+    /// headroom until a sibling is published or those conversations finish.
     fn orphan_rotation_deadline(&self, has_other_pooled_socket: bool) -> Option<Instant> {
         if !self.can_accept_new_sessions.load(Ordering::Acquire) {
             return None;
         }
-        let can_open_another = self
-            .turn_scheduler
-            .as_ref()
-            .is_some_and(|s| s.can_open_another_connection());
+        self.lock_state()
+            .orphan_rotation_deadline(has_other_pooled_socket)
+    }
+
+    pub(crate) fn retire_for_orphan_rotation(&self, has_other_pooled_socket: bool) -> bool {
         let state = self.lock_state();
-        let max_new = state.congestion.max_new_session_window();
-        if state.orphaned_in_flight.saturating_mul(4) < max_new.saturating_mul(3).max(4) {
-            return None;
+        if !self.can_accept_new_sessions.load(Ordering::Acquire)
+            || !state
+                .orphan_rotation_deadline(has_other_pooled_socket)
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return false;
         }
-        if state.live_sessions > 0
-            && !has_other_pooled_socket
-            && !can_open_another
-            && state.orphaned_in_flight < max_new
+        self.can_accept_new_sessions.store(false, Ordering::Release);
+        drop(state);
+        self.write_notify.notify_waiters();
+        self.close_notify.notify_waiters();
+        self.notify_capacity_all();
+        true
+    }
+
+    pub(crate) fn notify_pool_changed(&self) {
+        self.close_notify.notify_waiters();
+    }
+
+    /// Bounds orphan retention when no live conversations remain or orphans exhaust
+    /// the new-session window. Silence alone must not terminate an idle login prompt.
+    fn orphan_wedge_deadline(&self) -> Option<Instant> {
+        let state = self.lock_state();
+        if state.orphaned_in_flight == 0
+            || (state.live_sessions > 0
+                && state.orphaned_in_flight < state.congestion.max_new_session_window())
         {
             return None;
         }
-        let earliest = state
-            .routes
-            .values()
-            .filter_map(|route| match route.phase {
-                RoutePhase::Orphaned { orphaned_at, .. } => Some(orphaned_at),
-                _ => None,
-            })
-            .min()?;
-        earliest.checked_add(ORPHAN_ROTATION_DELAY)
-    }
-
-    /// Computes when a completely wedged connection (unanswered orphans with zero replies
-    /// for `orphan_wedge_timeout`) must be torn down to release its physical socket permit.
-    fn orphan_wedge_deadline(&self) -> Option<Instant> {
-        let state = self.lock_state();
-        if state.orphaned_in_flight == 0 {
-            return None;
-        }
-        let earliest_orphan = state
-            .routes
-            .values()
-            .filter_map(|route| match route.phase {
-                RoutePhase::Orphaned { orphaned_at, .. } => Some(orphaned_at),
-                _ => None,
-            })
-            .min()?;
+        let &(earliest_orphan, _) = state.orphan_order.first()?;
         let silence_since = state
             .last_reply_at
             .map_or(earliest_orphan, |last| last.max(earliest_orphan));
@@ -1508,6 +1534,7 @@ impl SessionManager {
             state.live_sessions = 0;
             state.wire_in_flight = 0;
             state.orphaned_in_flight = 0;
+            state.orphan_order.clear();
             state.queued_initial_live = 0;
             state.unstarted_sessions = 0;
             self.publish_wire_state(&state);
@@ -1621,6 +1648,7 @@ impl SessionManager {
                     state.routes.remove(&session_id);
                     state.wire_in_flight = state.wire_in_flight.saturating_sub(1);
                     state.orphaned_in_flight = state.orphaned_in_flight.saturating_sub(1);
+                    state.orphan_order.remove(&(orphaned_at, session_id));
                     state.delivered_total = state.delivered_total.wrapping_add(1);
                     state.last_reply_at = Some(now);
                     state
@@ -2446,7 +2474,7 @@ mod tests {
         drop(g);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn last_socket_with_live_getpass_defers_orphan_rotation_until_conversation_completes() {
         let scheduler = crate::scheduler::TurnScheduler::new(
             1,
@@ -2501,12 +2529,62 @@ mod tests {
         );
         // If another pooled socket DOES exist, rotation proceeds normally!
         assert!(manager.orphan_rotation_deadline(true).is_some());
-        // Wedge deadline remains armed regardless so a completely silent peer is still torn down!
-        assert!(manager.orphan_wedge_deadline().is_some());
+        let mut rotation = Box::pin(manager.wait_for_orphan_rotation(|| false));
+        let mut wedge = Box::pin(manager.wait_for_orphan_wedge());
+        assert!(futures::poll!(&mut rotation).is_pending());
+        assert!(futures::poll!(&mut wedge).is_pending());
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert!(futures::poll!(&mut wedge).is_pending());
+        assert!(futures::poll!(&mut rotation).is_pending());
 
-        // Once the GETPASS conversation completes, rotation arms immediately!
+        // Removing the last prompt wakes the already-sleeping rotation task.
         getpass.complete();
-        assert!(manager.orphan_rotation_deadline(false).is_some());
+        tokio::time::timeout(Duration::ZERO, rotation)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::ZERO, wedge).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn orphan_deadline_index_tracks_out_of_order_replies_and_capacity_exhaustion() {
+        let manager = Arc::new(SessionManager::new_pooled(
+            SingleConnectionState::Supported,
+            None,
+            None,
+            PoolOptions::new(1, 4, crate::CongestionControl::Fixed).unwrap(),
+            Duration::from_secs(5),
+            None,
+        ));
+        let prompt = manager.create_session().unwrap();
+        let mut orphans = Vec::new();
+        for _ in 0..3 {
+            let session = manager.create_session().unwrap();
+            let id = session.session_id();
+            let (_, _reply) = manager
+                .enqueue_round_trip(id, accounting_packet(id, 1))
+                .unwrap();
+            let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
+                panic!("orphan candidate must be written");
+            };
+            drop(write);
+            drop(session);
+            orphans.push((Instant::now(), id));
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        assert_eq!(manager.lock_state().orphan_order.first(), Some(&orphans[0]));
+        let mut wedged = Box::pin(manager.wait_for_orphan_wedge());
+        assert!(futures::poll!(&mut wedged).is_pending());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(futures::poll!(&mut wedged).is_ready(), "orphans exhaust the new-session window");
+        for index in [1, 0, 2] {
+            assert!(manager
+                .send_message_to_session(accounting_packet(orphans[index].1, 2))
+                .is_err());
+            assert!(!manager.lock_state().orphan_order.contains(&orphans[index]));
+            assert!(manager.orphan_wedge_deadline().is_none(), "headroom protects the prompt");
+        }
+        assert!(manager.lock_state().orphan_order.is_empty());
+        drop(prompt);
     }
 
     #[tokio::test]
@@ -2809,6 +2887,16 @@ mod tests {
                 _: &<Self::Reference as ReferenceStateMachine>::State,
             ) {
                 let st = sut.mgr.lock_state();
+                let expected_orphans = st
+                    .routes
+                    .iter()
+                    .filter_map(|(&id, route)| match route.phase {
+                        RoutePhase::Orphaned { orphaned_at, .. } => Some((orphaned_at, id)),
+                        _ => None,
+                    })
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(st.orphan_order, expected_orphans);
+                assert_eq!(st.orphaned_in_flight, expected_orphans.len());
                 let ground_truth_live = st.routes.values().filter(|r| r.is_live_session()).count();
                 assert_eq!(
                     st.live_sessions, ground_truth_live,

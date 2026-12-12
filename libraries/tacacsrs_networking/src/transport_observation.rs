@@ -169,13 +169,13 @@ impl TransportEpoch {
     /// on a rotated socket, or advances to a new epoch otherwise.
     pub(crate) fn join_or_advance(
         &self,
-        preserve_draining_epoch: bool,
-        has_recorded_failure: bool,
+        pool_state: impl FnOnce() -> (bool, bool),
     ) -> TransportOrigin {
         let mut current = self
             .current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (preserve_draining_epoch, has_recorded_failure) = pool_state();
         if !preserve_draining_epoch || !current.generation_open || has_recorded_failure {
             current.epoch = current.epoch.wrapping_add(1);
             current.generation_open = true;
@@ -198,7 +198,7 @@ impl TransportEpoch {
     /// fresh epoch unless `recorded` names a failure of the current pool generation.
     pub(crate) fn join_or_advance_unless_failed(
         &self,
-        preserve_draining_epoch: bool,
+        preserve_draining_epoch: impl FnOnce() -> bool,
         recorded: impl FnOnce() -> Option<TransportOrigin>,
     ) -> Result<TransportOrigin, TransportOrigin> {
         let mut current = self
@@ -214,7 +214,7 @@ impl TransportEpoch {
         }) {
             return Err(failed);
         }
-        if !preserve_draining_epoch || !current.generation_open {
+        if !preserve_draining_epoch() || !current.generation_open {
             current.epoch = current.epoch.wrapping_add(1);
             current.generation_open = true;
             current.progress = Arc::default();
@@ -1001,6 +1001,19 @@ pub(crate) struct TransportObservation {
 }
 
 impl TransportObservation {
+    /// Unseals an attempt only when its result proves no request was transmitted.
+    pub(crate) fn retry_not_sent(&self, failure: &crate::FixedExchangeError) {
+        if failure.transmission_state() == crate::TransmissionState::NotSent {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Observation::Session(origin) = &*state {
+                *state = Observation::Transport(origin.clone());
+            }
+        }
+    }
+
     /// Returns the captured transport origin and phase, when observed.
     #[must_use]
     pub(crate) fn observed(&self) -> Option<ObservedTransport> {
@@ -1106,6 +1119,43 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn only_proven_unsent_attempts_can_rebind_to_a_sibling() {
+        let epoch = TransportEpoch::default();
+        let first = epoch.advance();
+        let sibling = epoch.sibling_origin().unwrap();
+        for failure in [
+            crate::FixedExchangeError::outcome_unknown(anyhow::anyhow!("write started")),
+            crate::FixedExchangeError::invalid_reply(anyhow::anyhow!("invalid reply")),
+        ] {
+            let observation = TransportObservation::default();
+            observation.session(first.clone()).unwrap();
+            observation.retry_not_sent(&failure);
+            assert!(observation.session(sibling.clone()).is_err());
+            assert!(observation.observed().unwrap().origin.same_source(&first));
+        }
+
+        let observation = TransportObservation::default();
+        observation.session(first.clone()).unwrap();
+        let failure = crate::FixedExchangeError::from_round_trip(
+            crate::PacketNotSent::new(
+                tacacsrs_logging::FaultCode::ConnClosedMidFlight,
+                "writer closed before transmission",
+            )
+            .into(),
+        );
+        observation.retry_not_sent(&failure);
+        let unsent = observation.observed().unwrap();
+        assert_eq!(unsent.phase, TransportPhase::Connected);
+        assert!(unsent.origin.same_source(&first));
+        observation.transport(sibling.clone()).unwrap();
+        observation.session(sibling.clone()).unwrap();
+        let observed = observation.observed().unwrap();
+        assert_eq!(observed.phase, TransportPhase::Session);
+        assert!(observed.origin.same_source(&sibling));
+        assert!(!observed.origin.same_source(&first));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn active_setup_expiry_uses_completion_time_not_publication_time() {

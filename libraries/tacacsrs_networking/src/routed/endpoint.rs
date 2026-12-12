@@ -359,6 +359,9 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             };
             generation
         };
+        // The connector runs in an owned task without this task's admission scope.
+        // Claim setup in the parent so followers rank only behind other waiters.
+        crate::admission::notify_wire_slot_acquired();
         let result = self
             .lifecycle
             .connect(self.endpoint.prepared().clone(), operation)

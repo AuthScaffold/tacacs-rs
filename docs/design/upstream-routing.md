@@ -249,6 +249,16 @@ A probe-based alternative is deferred until the cost proves to be a problem in p
 
 Before it opens a new connection, the slot asks `EndpointHealth::begin_connect` for permission. The health state refuses the attempt during reconnect backoff after an actual connection failure, and during refresh cooldown after an aggregate-failure replacement. A refused attempt is a skip, not a failure, so it does not extend the backoff. An allowed attempt increments the generation and clears the previous generation's failure evidence.
 
+The setup owner leaves the admission waiting rank before the connector task starts, including when that task performs accounting-watchdog preflight. Followers acquire queue capacity before waiting for the connect lock. A full queue rejects without scanning earlier reservations; otherwise, arrival-rank inspection stops after `max-queued-requests + 1` entries.
+
+Pool membership and transport-origin validity have separate lifetimes. A replacement dial preserves the epoch of viable pooled sockets, live draining conversations, and a claimed incoming sibling. The epoch check and socket publication share the epoch lock, so publication cannot insert an obsolete origin after a competing dial advances the epoch. A fixed exchange can unseal its observation for a same-endpoint retry only after a proven `NotSent` result; the replacement session then supplies the origin used for outcome reporting. Unknown outcomes and invalid replies do not permit this rebinding.
+
+Unanswered orphan requests retain their wire credits until their replies arrive or the socket closes. Silence does not terminate a live login prompt while orphaned requests leave new-session capacity available. Orphan teardown becomes eligible when no live conversations remain or the orphans exhaust that capacity; stalled writes have a separate bounded timeout. Removing the last live session or publishing a sibling wakes pending graceful rotation. Rotation rechecks membership under the pool write lock before disabling admission, so concurrent rotations retain one usable socket while live conversations and wire headroom remain. An ordered orphan index tracks the oldest orphan without scanning unrelated session routes on each reply.
+
+The networking regression suite exercises these production transitions, including the orphan index through state-machine property tests. The explicit-state models check their stated bounded abstractions and include negative mutations. Those results do not establish correctness for every possible runtime interleaving.
+
+When a lone pooled socket reaches the orphan-rotation threshold, new arrivals request a sibling even below the normal load threshold. The current socket retains prompt conversations and remaining wire headroom until that sibling is published. This avoids withdrawing the last usable member based only on a snapshot of unused connection permits. If the configured cap prevents a sibling, the remaining headroom stays usable; a completed conversation or exhausted orphan capacity can still make retirement eligible.
+
 ## Outcome classification
 
 Each attempt outcome has a defined effect on the request, the operation's route, and the endpoint's connection. The following table is the core of the routing policy. Reading the table row by row explains most routing behavior that operators observe.

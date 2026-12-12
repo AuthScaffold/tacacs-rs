@@ -1,29 +1,12 @@
-//! Shared-connection cache ownership for single-connection promotion.
+//! Shared-connection pool publication and retirement.
 //!
-//! [`SharedConnectionCache`] is the single owner of the promoted shared
-//! [`MultiplexedConnection`]. It keeps the cache slot, the epoch counter, the
-//! closed flag, and the retiring list private so that no other scope can publish
-//! a connection without passing through the guarded [`publish_if_current`] fence.
+//! Publication locks the pool slots, then the transport epoch, then pool metadata.
+//! Negotiation settles only inside those fences. A rejected candidate stays in
+//! the retiring set so its live sessions and driver remain owned through teardown.
 //!
-//! # Publication fence
-//!
-//! A deferred promotion races against client shutdown and against a newer
-//! negotiation epoch. The cache resolves both races under one write lock:
-//!
-//! ```text
-//! acquire slot write lock
-//!     |
-//!     v
-//! closed, or caller epoch != current epoch?
-//!     |
-//!     +-- yes --> drop the candidate connection, publish nothing
-//!     |
-//!     +-- no ---> upgrade the dedicated connection and store it
-//! ```
-//!
-//! The closed flag and epoch are read while the write lock is held and *before*
-//! the dedicated connection is upgraded, so a concurrent close or retirement can
-//! never be overwritten by a late promotion.
+//! Orphan rotation rechecks sibling availability under the slots write lock and
+//! disables admission under the candidate's session-manager lock. Concurrent
+//! rotations cannot each remove what they observed as a non-final usable socket.
 //!
 //! [`publish_if_current`]: SharedConnectionCache::publish_if_current
 
@@ -121,6 +104,11 @@ impl PoolMeta {
     fn preserve_epoch_on_dial(&mut self) -> bool {
         self.retiring.retain(|conn| !conn.driver_finished());
         (self.in_flight_sibling_dials > 0 && self.lru_repopulate_tokens > 0)
+            || self
+                .live_mirrors
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|conn| Self::is_viable_member(&conn))
             || self.retiring.iter().any(|conn| conn.has_live_sessions())
     }
 }
@@ -186,10 +174,9 @@ impl SharedConnectionCache {
     /// Joins the active un-failed pool generation when draining sessions or an incoming sibling
     /// dial remain live, or opens a fresh epoch otherwise.
     pub(crate) fn join_or_begin_transport(&self) -> crate::TransportOrigin {
-        let preserve_epoch = self.lock_meta().preserve_epoch_on_dial();
-        let has_failure = self.transport_failure_origin().is_some();
-        self.transport_epoch
-            .join_or_advance(preserve_epoch, has_failure)
+        self.transport_epoch.join_or_advance(|| {
+            (self.lock_meta().preserve_epoch_on_dial(), self.transport_failure_origin().is_some())
+        })
     }
 
     /// Allocates a sibling transport origin sharing the active pool generation's epoch.
@@ -243,7 +230,7 @@ impl SharedConnectionCache {
         failed_conn: &MultiplexedConnection,
         origin: &crate::TransportOrigin,
     ) {
-        let isolate = {
+        let _ = origin.with_current(|| {
             let mut meta = self.lock_meta();
             meta.live_mirrors.retain(|weak| {
                 weak.upgrade().is_some_and(|conn| {
@@ -267,13 +254,12 @@ impl SharedConnectionCache {
                 }
             }
             let replacement_dialling = meta.in_flight_replacement_dials > 0;
-            has_viable_sibling || (is_retiring && replacement_dialling) || sibling_dialling
-        };
-        if isolate {
-            origin.mark_isolated_member_failure();
-        } else {
-            self.record_transport_failure(origin);
-        }
+            if has_viable_sibling || (is_retiring && replacement_dialling) || sibling_dialling {
+                origin.mark_isolated_member_failure();
+            } else {
+                self.store_transport_failure(origin);
+            }
+        });
     }
 
     /// Records that the transport identified by `origin` failed.
@@ -296,9 +282,10 @@ impl SharedConnectionCache {
     pub(crate) fn join_or_begin_transport_unless_failed(
         &self,
     ) -> Result<crate::TransportOrigin, crate::TransportOrigin> {
-        let preserve_epoch = self.lock_meta().preserve_epoch_on_dial();
-        self.transport_epoch
-            .join_or_advance_unless_failed(preserve_epoch, || self.transport_failure_origin())
+        self.transport_epoch.join_or_advance_unless_failed(
+            || self.lock_meta().preserve_epoch_on_dial(),
+            || self.transport_failure_origin(),
+        )
     }
 
     #[cfg(test)]
@@ -366,6 +353,7 @@ impl SharedConnectionCache {
             let mut any_negotiating = false;
             let mut viable_count = 0_usize;
             let mut min_srtt_ns: Option<u64> = None;
+            let mut orphan_pressure = false;
 
             struct Candidate<'a> {
                 conn: &'a Arc<MultiplexedConnection>,
@@ -397,7 +385,15 @@ impl SharedConnectionCache {
                 }
                 any_alive_or_negotiating = true;
                 viable_count += 1;
-                let (load, window, soft_pack, srtt_ns, clamped) = conn.pool_selection_metrics();
+                let crate::session::PoolSelectionMetrics {
+                    load,
+                    window,
+                    soft_pack,
+                    srtt_ns,
+                    clamped,
+                    orphan_saturated,
+                } = conn.pool_selection_metrics();
+                orphan_pressure |= orphan_saturated;
                 if let Some(rtt) = srtt_ns {
                     min_srtt_ns = Some(min_srtt_ns.map_or(rtt, |cur| cur.min(rtt)));
                 }
@@ -434,7 +430,10 @@ impl SharedConnectionCache {
                 let all_fast_at_soft_pack = !candidates.iter().any(|c| {
                     in_fast_band(c.srtt_ns) && (c.load < c.soft_pack || c.window < c.soft_pack)
                 });
-                should_scale_out = single_clamped_under_load
+                // Establish a replacement before withdrawing the last prompt-bearing
+                // socket; unused permit snapshots alone do not guarantee a replacement.
+                should_scale_out = (viable_count == 1 && orphan_pressure)
+                    || single_clamped_under_load
                     || (all_fast_at_soft_pack && !any_unclamped_fast_headroom);
             }
 
@@ -544,6 +543,12 @@ impl SharedConnectionCache {
     ) {
         let mut slots = self.slots.write().await;
         if let Some(pos) = slots.iter().position(|c| Arc::ptr_eq(c, connection)) {
+            let has_other = slots
+                .iter()
+                .any(|conn| !Arc::ptr_eq(conn, connection) && PoolMeta::is_viable_member(conn));
+            if !connection.retire_for_orphan_rotation(has_other) {
+                return;
+            }
             let removed = slots.remove(pos);
             let became_empty = slots.is_empty();
             {
@@ -557,6 +562,8 @@ impl SharedConnectionCache {
             if became_empty {
                 on_pool_empty();
             }
+        } else {
+            connection.disable_new_sessions();
         }
     }
 
@@ -567,7 +574,22 @@ impl SharedConnectionCache {
         connection: &Arc<MultiplexedConnection>,
         rejected: impl FnOnce() + Send,
     ) {
-        self.retire_draining_if_same(connection, rejected).await;
+        let mut slots = self.slots.write().await;
+        if let Some(pos) = slots.iter().position(|c| Arc::ptr_eq(c, connection)) {
+            let removed = slots.remove(pos);
+            let empty = slots.is_empty();
+            {
+                let mut meta = self.lock_meta();
+                if empty {
+                    meta.confirmed_epoch = 0;
+                }
+                meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+                meta.retain_retiring(removed);
+            }
+            if empty {
+                rejected();
+            }
+        }
     }
 
     /// Evicts a poisoned connection; invokes `rejected` only if the pool becomes empty.
@@ -657,40 +679,51 @@ impl SharedConnectionCache {
         slots.len()
     }
 
-    /// Publishes the initial negotiated connection atomically under `slots` + `PoolMeta`.
-    pub(crate) async fn publish_if_current<Upgrade>(
+    /// Settles negotiation under the same epoch and membership fence as publication.
+    /// `settle` returns the negotiated capability, or `None` for an obsolete probe.
+    pub(crate) async fn publish_if_current(
         &self,
         expected_generation: u64,
-        upgrade: Upgrade,
-    ) where
-        Upgrade: FnOnce() -> Option<Arc<MultiplexedConnection>> + Send,
-    {
+        connection: &Arc<MultiplexedConnection>,
+        settle: impl FnOnce() -> Option<bool> + Send,
+    ) -> bool {
         let mut slots = self.slots.write().await;
-        {
-            let meta = self.lock_meta();
-            if meta.closed || expected_generation != meta.generation {
-                return;
-            }
+        let origin = connection.transport_origin();
+        let accepted = origin
+            .with_current(|| {
+                let mut meta = self.lock_meta();
+                if meta.closed || expected_generation != meta.generation {
+                    return false;
+                }
+                match settle() {
+                    Some(true) => {
+                        origin.confirm_shared();
+                        *self
+                            .transport_failure
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = None;
+                        meta.confirmed_epoch = origin.shared_epoch().unwrap_or_default();
+                        if !slots.iter().any(|conn| Arc::ptr_eq(conn, connection)) {
+                            slots.push(Arc::clone(connection));
+                        }
+                        meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+                        true
+                    }
+                    Some(false) => {
+                        meta.retain_retiring(Arc::clone(connection));
+                        true
+                    }
+                    None => false,
+                }
+            })
+            .unwrap_or(false);
+        if !accepted {
+            self.lock_meta().retain_retiring(Arc::clone(connection));
         }
-        if let Some(connection) = upgrade() {
-            connection.transport_origin().confirm_shared();
-            *self
-                .transport_failure
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = None;
-            let mut meta = self.lock_meta();
-            if meta.closed || expected_generation != meta.generation {
-                meta.retain_retiring(connection);
-                return;
-            }
-            slots.clear();
-            meta.confirmed_epoch = connection
-                .transport_origin()
-                .shared_epoch()
-                .unwrap_or_default();
-            slots.push(connection);
-            meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+        for member in slots.iter() {
+            member.notify_pool_changed();
         }
+        accepted
     }
 
     /// Appends an additional scale-out connection into the pool atomically under `slots` + `PoolMeta`.
@@ -706,42 +739,48 @@ impl SharedConnectionCache {
         on_repopulated: impl FnOnce() + Send,
     ) -> bool {
         let mut slots = self.slots.write().await;
-        let origin_current = connection
-            .transport_origin()
-            .with_current(|| true)
-            .unwrap_or(false);
-        let has_failure = self.current_transport_failure_origin().is_some();
-        if !origin_current || has_failure || slots.len() >= max_connections {
-            connection.disable_new_sessions();
-            return false;
-        }
-        let was_empty = slots.is_empty();
-        {
-            let mut meta = self.lock_meta();
-            if meta.closed || expected_generation != meta.generation {
-                meta.retain_retiring(connection);
-                return false;
-            }
-            if was_empty {
-                if meta.lru_repopulate_tokens == 0 {
-                    connection.disable_new_sessions();
+        let origin = connection.transport_origin();
+        let published = origin
+            .with_current(|| {
+                if self
+                    .transport_failure_origin()
+                    .is_some_and(|failed| failed.raw_epoch() == origin.raw_epoch())
+                    || slots.len() >= max_connections
+                {
                     return false;
                 }
-                meta.lru_repopulate_tokens -= 1;
-                dial_guard.mark_repopulate_claimed();
-                meta.confirmed_epoch = connection
-                    .transport_origin()
-                    .raw_epoch()
-                    .unwrap_or_default();
-            }
-            meta.last_scale_out_published_at = Some(Instant::now());
-            slots.push(connection);
-            meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+                let was_empty = slots.is_empty();
+                let mut meta = self.lock_meta();
+                if meta.closed || expected_generation != meta.generation {
+                    return false;
+                }
+                if was_empty {
+                    if meta.lru_repopulate_tokens == 0 {
+                        return false;
+                    }
+                    meta.lru_repopulate_tokens -= 1;
+                    dial_guard.mark_repopulate_claimed();
+                    meta.confirmed_epoch = connection
+                        .transport_origin()
+                        .raw_epoch()
+                        .unwrap_or_default();
+                }
+                meta.last_scale_out_published_at = Some(Instant::now());
+                slots.push(Arc::clone(&connection));
+                meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+                for member in slots.iter() {
+                    member.notify_pool_changed();
+                }
+                if was_empty {
+                    on_repopulated();
+                }
+                true
+            })
+            .unwrap_or(false);
+        if !published {
+            connection.disable_new_sessions();
         }
-        if was_empty {
-            on_repopulated();
-        }
-        true
+        published
     }
 
     /// Joins every retiring connection until `deadline`, keeping only the live ones.
@@ -791,15 +830,61 @@ impl Drop for SharedConnectionCache {
 mod tests {
     use super::SharedConnectionCache;
 
-    // The upgrade closure returns `Option<Arc<MultiplexedConnection>>`; a `panic!` body
-    // coerces to that type and fails the test if the fence ever calls it.
+    #[tokio::test]
+    async fn rejected_negotiation_is_fenced_and_retained_until_its_session_drains() {
+        use std::sync::Arc;
+        use crate::connection::MultiplexedConnection;
+
+        for invalidate_origin in [false, true] {
+            let cache = Arc::new(SharedConnectionCache::default());
+            let origin = cache.begin_transport();
+            let generation = cache.generation();
+            let candidate = Arc::new(MultiplexedConnection::new_scale_out(
+                None,
+                None,
+                crate::PacketBodyLimit::default(),
+                None,
+                Arc::downgrade(&cache),
+                std::sync::Weak::new(),
+                origin,
+                crate::PoolOptions::default(),
+                std::time::Duration::from_secs(5),
+                None,
+            ));
+            let (client, _peer) = tokio::io::duplex(64);
+            let (reader, writer) = tokio::io::split(client);
+            candidate.run_with_halves(reader, writer);
+            let session = candidate.create_session().unwrap();
+            if invalidate_origin {
+                let _ = cache.begin_transport();
+            } else {
+                cache.stop_accepting_new_sessions().await;
+            }
+            assert!(
+                !cache
+                    .publish_if_current(generation, &candidate, || {
+                        panic!("obsolete negotiation must not change capability, even for a denial")
+                    })
+                    .await
+            );
+            assert!(!cache.retiring_is_empty_for_test());
+            let deadline =
+                crate::RequestDeadline::after(std::time::Duration::from_secs(1)).unwrap();
+            let mut retirement = Box::pin(cache.retire_all_until(deadline));
+            assert!(futures::poll!(&mut retirement).is_pending());
+            session.complete();
+            retirement.await.unwrap();
+            assert!(candidate.driver_finished());
+        }
+    }
 
     #[tokio::test]
     async fn closed_cache_rejects_publication_without_invoking_upgrade() {
         let cache = SharedConnectionCache::default();
+        let candidate = std::sync::Arc::new(crate::connection::MultiplexedConnection::new(None));
         cache.mark_closed();
         cache
-            .publish_if_current(cache.generation(), || {
+            .publish_if_current(cache.generation(), &candidate, || {
                 panic!("the upgrade closure must not run when the cache is closed")
             })
             .await;
@@ -809,11 +894,12 @@ mod tests {
     #[tokio::test]
     async fn stale_generation_rejects_publication_without_invoking_upgrade() {
         let cache = SharedConnectionCache::default();
+        let candidate = std::sync::Arc::new(crate::connection::MultiplexedConnection::new(None));
         let captured = cache.generation();
         cache.stop_accepting_new_sessions().await;
         assert_ne!(captured, cache.generation());
         cache
-            .publish_if_current(captured, || {
+            .publish_if_current(captured, &candidate, || {
                 panic!("the upgrade closure must not run for a stale generation")
             })
             .await;
@@ -868,7 +954,7 @@ mod tests {
         ));
         let gen0 = cache.generation();
         cache
-            .publish_if_current(gen0, || Some(Arc::clone(&primary)))
+            .publish_if_current(gen0, &primary, || Some(true))
             .await;
 
         let sibling_origin = cache.begin_sibling_transport().unwrap();
@@ -914,7 +1000,7 @@ mod tests {
         let (ra, wa) = tokio::io::split(client_a);
         newer_primary.run_with_halves(ra, wa);
         cache
-            .publish_if_current(gen0, || Some(Arc::clone(&newer_primary)))
+            .publish_if_current(gen0, &newer_primary, || Some(true))
             .await;
 
         let stale_sibling = Arc::new(MultiplexedConnection::new_scale_out(
@@ -965,12 +1051,12 @@ mod tests {
         let (rb, wb) = tokio::io::split(client_b);
         first_conn.run_with_halves(rb, wb);
         cache
-            .publish_if_current(cache.generation(), || Some(Arc::clone(&first_conn)))
+            .publish_if_current(cache.generation(), &first_conn, || Some(true))
             .await;
 
         // Pin a live session on `first_conn`, then gracefully rotate `first_conn` to `retiring`.
         let draining_session = first_conn.create_session().unwrap();
-        cache.retire_draining_if_same(&first_conn, || {}).await;
+        cache.clear_if_same(&first_conn, || {}).await;
 
         // Replacement socket joins the same epoch (so `first_origin.with_current` stays valid!),
         // while having a distinct per-socket `same_source` identity!
@@ -1010,11 +1096,11 @@ mod tests {
         let (r, w) = tokio::io::split(client_io);
         first_conn.run_with_halves(r, w);
         cache
-            .publish_if_current(cache.generation(), || Some(Arc::clone(&first_conn)))
+            .publish_if_current(cache.generation(), &first_conn, || Some(true))
             .await;
 
         let _draining_getpass = first_conn.create_session().unwrap();
-        cache.retire_draining_if_same(&first_conn, || {}).await;
+        cache.clear_if_same(&first_conn, || {}).await;
 
         // Replacement B begins dialing and joins epoch E while holding `ReplacementDialGuard`.
         let dial_guard = cache.begin_replacement_dial();
@@ -1061,7 +1147,7 @@ mod tests {
         incumbent.run_with_halves(r1, w1);
         let gen0 = cache.generation();
         cache
-            .publish_if_current(gen0, || Some(Arc::clone(&incumbent)))
+            .publish_if_current(gen0, &incumbent, || Some(true))
             .await;
 
         // Begin sibling scale-out B; peer accepts B and immediately LRU-evicts incumbent A before B publishes!
@@ -1107,6 +1193,14 @@ mod tests {
         assert!(repopulated);
         assert!(cache.take_lru_eviction_detected());
         assert_eq!(cache.live_pooled_count(), 1);
+        // A replacement owner may have observed the empty pool before the sibling
+        // published. Both direct and routed origin allocation must join that pool.
+        let restored_origin = sibling.transport_origin();
+        let direct = cache.join_or_begin_transport();
+        let routed = cache.join_or_begin_transport_unless_failed().unwrap();
+        assert_eq!(direct.raw_epoch(), restored_origin.raw_epoch());
+        assert_eq!(routed.raw_epoch(), restored_origin.raw_epoch());
+        assert!(restored_origin.with_current(|| ()).is_some());
         let _ = sibling.retire_for_scale_in();
     }
 }

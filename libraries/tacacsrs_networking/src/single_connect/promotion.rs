@@ -80,36 +80,16 @@ impl FirstReplyPublication {
             counters.single_connect(supported);
         }
 
-        if supported {
-            let candidate = Arc::clone(connection);
-            let mut published = false;
-            self.shared_connection
-                .publish_if_current(self.cache_generation, || {
-                    let mut stored = None;
-                    self.state.settle(self.epoch, true, || {
-                        published = true;
-                        stored = Some(candidate);
-                    });
-                    stored
-                })
-                .await;
-            if !published {
-                connection.disable_new_sessions();
-                self.state.abandon(self.epoch);
-            }
-        } else {
-            let mut settled = false;
-            self.shared_connection
-                .publish_if_current(self.cache_generation, || {
-                    self.state.settle(self.epoch, false, || {
-                        settled = true;
-                    });
-                    None
-                })
-                .await;
-            if !settled {
-                self.state.abandon(self.epoch);
-            }
+        let accepted = self
+            .shared_connection
+            .publish_if_current(self.cache_generation, connection, || {
+                let mut settled = false;
+                self.state.settle(self.epoch, supported, || settled = true);
+                settled.then_some(supported)
+            })
+            .await;
+        if !accepted {
+            self.state.abandon(self.epoch);
         }
     }
 }

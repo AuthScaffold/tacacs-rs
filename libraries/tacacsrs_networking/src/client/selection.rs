@@ -708,6 +708,14 @@ impl TacacsClient {
                 }
             };
 
+            // A sibling may have restored the pool while this owner waited for a
+            // physical permit. Release the unused permit before resuming selection.
+            if self.shared_connection.live_pooled_count() > 0 {
+                drop(slot_permit);
+                drop(_guard);
+                continue;
+            }
+
             let replacement_dial_guard = self.shared_connection.begin_replacement_dial();
             let origin = if self.report_transport_failure {
                 match self

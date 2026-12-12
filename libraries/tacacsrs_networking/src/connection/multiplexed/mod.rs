@@ -365,14 +365,15 @@ impl MultiplexedConnection {
     }
 
     async fn rotate_orphan_saturated_from_cache(self: &Arc<Self>) {
-        self.session_manager.disable_new_sessions();
         if let Some((cache, state)) = &self.cache_eviction {
             if let (Some(cache), Some(state)) = (cache.upgrade(), state.upgrade()) {
                 cache
                     .retire_draining_if_same(self, || state.update(SingleConnectionState::Initial))
                     .await;
+                return;
             }
         }
+        self.session_manager.disable_new_sessions();
     }
 
     fn has_other_pooled_sibling(&self) -> bool {
@@ -731,6 +732,15 @@ impl ConnectionRuntime {
 }
 
 impl MultiplexedConnection {
+    pub(crate) fn retire_for_orphan_rotation(&self, has_other_pooled_socket: bool) -> bool {
+        self.session_manager
+            .retire_for_orphan_rotation(has_other_pooled_socket)
+    }
+
+    pub(crate) fn notify_pool_changed(&self) {
+        self.session_manager.notify_pool_changed();
+    }
+
     pub(crate) fn can_create_sessions(self: &Arc<Self>) -> bool {
         self.session_manager.can_create_sessions()
     }
@@ -763,7 +773,7 @@ impl MultiplexedConnection {
         }
     }
 
-    pub(crate) fn pool_selection_metrics(&self) -> (usize, usize, usize, Option<u64>, bool) {
+    pub(crate) fn pool_selection_metrics(&self) -> crate::session::PoolSelectionMetrics {
         self.session_manager.pool_selection_metrics()
     }
 

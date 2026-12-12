@@ -136,6 +136,9 @@ impl TacacsClient {
                     && !err.is_queue_full()
                     && self.shared_connection.live_pooled_count() > 0 =>
             {
+                if let Some(observation) = observation {
+                    observation.retry_not_sent(&err);
+                }
                 self.execute_classified_until_once(operation, exchange, deadline, observation)
                     .await
             }

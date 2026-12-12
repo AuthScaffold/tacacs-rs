@@ -837,18 +837,29 @@ impl RequestAdmissionSlot {
                     self.phase.store(PHASE_RELEASED, Ordering::Release);
                     return Err(AdmissionError::Closed);
                 }
-                let arrival_rank = if self.seq != 0 {
+                let full = state.queued >= state.queued_limit;
+                let arrival_rank = if full {
+                    0
+                } else if self.seq != 0 {
                     if wire_barrier {
                         state.pending_wire.insert(self.seq);
-                        state.pending_wire.range(..=self.seq).count()
+                        state
+                            .pending_wire
+                            .range(..=self.seq)
+                            .take(state.queued_limit.saturating_add(1))
+                            .count()
                     } else {
                         state.pending_rate.insert(self.seq);
-                        state.pending_rate.range(..=self.seq).count()
+                        state
+                            .pending_rate
+                            .range(..=self.seq)
+                            .take(state.queued_limit.saturating_add(1))
+                            .count()
                     }
                 } else {
                     state.queued.saturating_add(1)
                 };
-                if state.queued >= state.queued_limit || arrival_rank > state.queued_limit {
+                if full || arrival_rank > state.queued_limit {
                     state.pending_rate.remove(&self.seq);
                     state.pending_wire.remove(&self.seq);
                     state.active -= 1;

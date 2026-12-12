@@ -319,16 +319,6 @@ impl TurnScheduler {
         state.selected.is_some() || state.queues.iter().any(|q| !q.is_empty())
     }
 
-    /// Reports whether another physical connection permit can be opened within `dynamic_max`.
-    pub(crate) fn can_open_another_connection(&self) -> bool {
-        let closed = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .closed;
-        !closed && self.budget.can_open_another_connection()
-    }
-
     /// Wakes only the single currently selected Smooth WRR turn holder (`O(1)` wakeup).
     pub(crate) fn wake_selected_waiter(&self) {
         let notify = {

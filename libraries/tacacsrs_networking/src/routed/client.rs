@@ -551,6 +551,56 @@ mod tests {
     use crate::{ConnectOptions, PreparedEndpoint};
     use super::*;
 
+    #[tokio::test]
+    async fn preflight_owner_does_not_consume_followers_queue_rank() {
+        use crate::admission::OperationQueueBudget;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = PreparedEndpoint::new(
+            listener.local_addr().unwrap().try_into().unwrap(),
+            crate::PreparedTransport::Tcp,
+            true,
+            None,
+            ConnectOptions::default().with_preflight(crate::ConnectPreflight::AccountingWatchdog),
+        );
+        let client =
+            RoutedClient::new(vec![Endpoint::new("preflight", endpoint, OperationKind::ALL)]);
+        let budget = OperationQueueBudget::new(1);
+        let deadline = crate::RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let owner = budget
+            .reserve(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
+        let follower = budget
+            .reserve(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
+        let mut owner_bind =
+            Box::pin(owner.scope_wire_activation(client.bind(OperationKind::Accounting, HOLD)));
+        assert!(futures::poll!(&mut owner_bind).is_pending());
+        let (mut peer, _) = listener.accept().await.unwrap();
+        assert!(matches!(
+            crate::PacketReader::new(None).read_packet(&mut peer).await,
+            crate::PacketReadResult::Success(_)
+        ));
+        {
+            let mut follower_bind = Box::pin(
+                follower.scope_wire_activation(client.bind(OperationKind::Accounting, HOLD)),
+            );
+            assert!(futures::poll!(&mut follower_bind).is_pending());
+            assert_eq!(budget.snapshot().queued, 1);
+            assert_eq!(budget.snapshot().active, 1);
+            assert_eq!(budget.snapshot().queue_full_rejections, 0);
+        }
+        drop(owner_bind);
+        drop((owner, follower));
+        assert_eq!(budget.snapshot().queued, 0);
+        assert_eq!(budget.snapshot().active, 0);
+        client.close_and_join(deadline).await.unwrap();
+    }
+
     fn test_setup_deadline() -> crate::ExchangeDeadline {
         crate::RequestDeadline::after(Duration::from_secs(60))
             .unwrap()

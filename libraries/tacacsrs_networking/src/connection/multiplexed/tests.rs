@@ -30,6 +30,88 @@ async fn wait_for_driver(connection: &MultiplexedConnection) {
     .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn simultaneous_orphan_rotations_keep_one_prompt_socket_usable() {
+    let cache = Arc::new(SharedConnectionCache::default());
+    let state = Arc::new(NegotiationState::new(SingleConnectionState::Supported));
+    let mut connections = Vec::new();
+    let mut peers = Vec::new();
+    let mut prompts = Vec::new();
+    for _ in 0..2 {
+        let mut connection = MultiplexedConnection::new_single_connect_confirmed(None, None);
+        connection.cache_eviction = Some((Arc::downgrade(&cache), Arc::downgrade(&state)));
+        let connection = Arc::new(connection);
+        prompts.push(connection.create_session().unwrap());
+        for _ in 0..36 {
+            let session = connection.create_session().unwrap();
+            let id = session.session_id();
+            let (_, _reply) = connection
+                .session_manager
+                .enqueue_round_trip(id, request(id))
+                .unwrap();
+            let crate::session::OutboundPoll::Ready(_, write) =
+                connection.session_manager.poll_next_outbound()
+            else {
+                panic!("orphan request must reach the wire");
+            };
+            drop(write);
+            drop(session);
+        }
+        let (client, peer) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(client);
+        connection.run_with_halves(reader, writer);
+        cache
+            .publish_if_current(cache.generation(), &connection, || Some(true))
+            .await;
+        if connections.is_empty() {
+            let crate::single_connect::PooledAcquire::Acquired {
+                session,
+                should_scale_out,
+            } = cache.acquire_pooled_session(|_| {}).await
+            else {
+                panic!("last socket still has wire headroom");
+            };
+            assert!(should_scale_out, "orphan pressure requests a sibling even below soft-pack");
+            session.complete();
+        }
+        peers.push(peer);
+        connections.push(connection);
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::join!(
+        connections[0].rotate_orphan_saturated_from_cache(),
+        connections[1].rotate_orphan_saturated_from_cache(),
+    );
+    assert_eq!(cache.live_pooled_count(), 1);
+    assert_eq!(
+        connections
+            .iter()
+            .filter(|conn| conn.can_create_sessions())
+            .count(),
+        1
+    );
+    assert!(connections.iter().all(|conn| conn.has_live_sessions()));
+    drop(prompts);
+    drop(peers);
+}
+
+#[tokio::test]
+async fn orphan_rotation_without_pool_membership_disables_admission() {
+    let cache = Arc::new(SharedConnectionCache::default());
+    let state = Arc::new(NegotiationState::new(SingleConnectionState::Supported));
+    for membership in [
+        None,
+        Some((std::sync::Weak::new(), std::sync::Weak::new())),
+        Some((Arc::downgrade(&cache), Arc::downgrade(&state))),
+    ] {
+        let mut connection = MultiplexedConnection::new_single_connect_confirmed(None, None);
+        connection.cache_eviction = membership;
+        let connection = Arc::new(connection);
+        connection.rotate_orphan_saturated_from_cache().await;
+        assert!(!connection.can_create_sessions());
+    }
+}
+
 #[tokio::test]
 async fn clean_idle_peer_close_is_successful_retirement() {
     let owner = crate::ServerCounters::default();

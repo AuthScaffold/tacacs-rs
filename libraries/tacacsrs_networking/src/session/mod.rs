@@ -28,5 +28,7 @@ pub(crate) use dedicated::DedicatedSession;
 pub(crate) use id::{ReservedSessionId, SessionIdAllocator, random_nonzero_session_id};
 #[cfg(test)]
 pub(crate) use manager::ExpectedResponseHeader;
-pub(crate) use manager::{OutboundPoll, PacketDispatchError, PulledOutbound, SessionManager};
+pub(crate) use manager::{
+    OutboundPoll, PacketDispatchError, PoolSelectionMetrics, PulledOutbound, SessionManager,
+};
 pub(crate) use shared::SharedSession;
