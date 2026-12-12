@@ -112,7 +112,31 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 waiters.retain(|(index, _)| !state.attempted.contains(index));
             }
-            let retry = poll_fn(|cx| {
+            // Non-blockingly poll registered notifications first so a recovery trial that
+            // completed right after `bind_attempt` rescans immediately without charging a wait
+            // slot or falsely returning unavailable!
+            let (already_ready, any_trial_active) = poll_fn(|cx| {
+                let mut trial_active = false;
+                for (index, waiter) in &mut waiters {
+                    let slot = &self.client.catalog.endpoints[*index];
+                    trial_active |= slot.operation(self.operation).circuit.trial_active();
+                    if waiter.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready((true, true));
+                    }
+                }
+                Poll::Ready((false, trial_active))
+            })
+            .await;
+            if already_ready {
+                continue;
+            }
+            if !any_trial_active {
+                break;
+            }
+            let caller_dl =
+                crate::admission::current_slot_deadline().map(crate::ExchangeDeadline::from);
+            let wait_guard = crate::admission::enter_wire_wait_guard(caller_dl)?;
+            let wait_fut = poll_fn(|cx| {
                 let mut trial_active = false;
                 for (index, waiter) in &mut waiters {
                     let slot = &self.client.catalog.endpoints[*index];
@@ -126,8 +150,12 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
                 } else {
                     Poll::Ready(false)
                 }
-            })
-            .await;
+            });
+            let retry = match caller_dl {
+                Some(dl) => dl.run(wait_fut).await.map_err(anyhow::Error::from)?,
+                None => wait_fut.await,
+            };
+            wait_guard.finish_pre_session_wait();
             if !retry {
                 break;
             }

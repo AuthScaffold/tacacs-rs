@@ -21,7 +21,7 @@
 use std::sync::Arc;
 
 use crate::connection::MultiplexedConnection;
-use crate::single_connect::cache::SharedConnectionCache;
+use crate::single_connect::cache::{ReplacementDialGuard, SharedConnectionCache};
 use crate::single_connect::{NegotiationState, SingleConnectFlag};
 
 /// One-shot capability publication owned by a negotiating [`MultiplexedConnection`].
@@ -30,6 +30,7 @@ pub(crate) struct FirstReplyPublication {
     cache_generation: u64,
     state: Arc<NegotiationState>,
     epoch: u64,
+    _replacement_dial: Option<ReplacementDialGuard>,
 }
 
 impl std::fmt::Debug for FirstReplyPublication {
@@ -55,7 +56,16 @@ impl FirstReplyPublication {
             shared_connection,
             state,
             epoch,
+            _replacement_dial: None,
         })
+    }
+
+    pub(crate) fn with_replacement_dial(
+        mut self,
+        replacement_dial: Option<ReplacementDialGuard>,
+    ) -> Self {
+        self._replacement_dial = replacement_dial;
+        self
     }
 
     /// Settles capability from the first validated reply on `connection`.

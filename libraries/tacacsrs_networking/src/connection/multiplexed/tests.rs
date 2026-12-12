@@ -678,6 +678,62 @@ async fn rejects_invalid_reply_metadata() {
     session.complete();
 }
 
+#[tokio::test]
+async fn stalled_peer_writer_times_out_and_tears_down_connection() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct PendingWriter(#[allow(dead_code)] std::sync::Arc<crate::statistics::ConnectionRecord>);
+    impl tokio::io::AsyncWrite for PendingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let counters = crate::ServerCounters::default();
+    let conn_counters = counters.for_connection(None, None);
+    let record =
+        std::sync::Arc::new(crate::statistics::ConnectionRecord::new(conn_counters.clone()));
+    let options = crate::PoolOptions::default();
+    let connection = Arc::new(MultiplexedConnection::new_scale_out(
+        None,
+        None,
+        crate::PacketBodyLimit::default(),
+        Some(conn_counters),
+        std::sync::Weak::new(),
+        std::sync::Weak::new(),
+        crate::TransportOrigin::fixed(None),
+        options,
+        Duration::from_millis(50),
+        None,
+    ));
+    let (_peer_tx, reader) = tokio::io::duplex(64);
+    connection.run_with_halves(reader, PendingWriter(record));
+
+    let session = connection.create_session().unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        session.round_trip(request(session.session_id())),
+    )
+    .await
+    .expect("stalled writer must time out via orphan_wedge_timeout instead of hanging forever");
+    assert!(result.is_err());
+    tokio::time::timeout(Duration::from_secs(1), connection.wait_driver_exited())
+        .await
+        .expect("driver must exit after write stall timeout");
+    assert_eq!(counters.snapshot().diagnostics.no_response_disconnects, 1);
+}
+
 async fn fixed_channel_error(response: impl FnOnce(&Packet) -> Vec<u8>) -> anyhow::Error {
     let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
     let session = connection.create_session().unwrap();

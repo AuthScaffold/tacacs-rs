@@ -446,6 +446,18 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     }
                     Ok(None) => {}
                     Err(error) => {
+                        if matches!(
+                            error.kind,
+                            super::endpoint::AcquireFailureKind::AdmissionRejected
+                        ) {
+                            return Err(error.source);
+                        }
+                        if matches!(
+                            error.kind,
+                            super::endpoint::AcquireFailureKind::ConnectLockTimeout
+                        ) {
+                            continue;
+                        }
                         let pass_label = match pass {
                             SelectionPass::ScheduledRecovery => "scheduled_recovery",
                             SelectionPass::Available => "available",
@@ -563,7 +575,14 @@ mod tests {
 
     struct ControlledAttempt {
         origin: crate::TransportOrigin,
+        override_origin: std::sync::Mutex<Option<crate::TransportOrigin>>,
         connecting: bool,
+    }
+
+    impl ControlledAttempt {
+        fn set_origin_override(&self, origin: crate::TransportOrigin) {
+            *self.override_origin.lock().unwrap() = Some(origin);
+        }
     }
 
     impl ControlledConnector {
@@ -575,17 +594,20 @@ mod tests {
 
     impl super::super::EndpointAttempt for ControlledAttempt {
         fn observed_transport(&self) -> Option<crate::ObservedTransport> {
+            let origin = self
+                .override_origin
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| self.origin.clone());
             let phase = if self.connecting {
                 crate::TransportPhase::Connecting
-            } else if self.origin.has_setup_stamp() {
-                self.origin.setup_phase()
+            } else if origin.has_setup_stamp() {
+                origin.setup_phase()
             } else {
                 crate::TransportPhase::Session
             };
-            Some(crate::ObservedTransport {
-                origin: self.origin.clone(),
-                phase,
-            })
+            Some(crate::ObservedTransport { origin, phase })
         }
     }
 
@@ -636,7 +658,11 @@ mod tests {
                 origin
             };
             let connecting = self.connecting.load(Ordering::Acquire);
-            Arc::new(ControlledAttempt { origin, connecting })
+            Arc::new(ControlledAttempt {
+                origin,
+                override_origin: std::sync::Mutex::new(None),
+                connecting,
+            })
         }
 
         fn close(&self, _connection: &usize) {}
@@ -2939,7 +2965,7 @@ mod tests {
         assert_eq!(**binding.cached_connection(), 2);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn late_connection_failure_cannot_evict_a_new_connection() {
         let client = controlled_client(ControlledConnector {
             fail_first: true,
@@ -2951,6 +2977,12 @@ mod tests {
             .await
             .err()
             .unwrap();
+        // Immediate overtake before `note_connect_failure` is blocked by backoff armed under `connect_lock`.
+        assert!(client
+            .bind(OperationKind::Accounting, Duration::from_secs(30))
+            .await
+            .is_err());
+        tokio::time::advance(Duration::from_millis(250)).await;
         let recovered = client
             .bind(OperationKind::Accounting, Duration::from_secs(30))
             .await
@@ -4578,5 +4610,421 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn routed_generation_replacement_shares_endpoint_max_connections_with_draining_getpass() {
+        use std::sync::atomic::AtomicUsize;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tacacsrs_protocol::enumerations::{
+            TacacsFlags, TacacsMajorVersion, TacacsMinorVersion, TacacsType,
+        };
+        use tacacsrs_protocol::header::Header;
+        use tacacsrs_protocol::packet::{Packet, PacketTrait};
+
+        let make_pkt = |tacacs_type, seq_no, flags, session_id, body: Vec<u8>| {
+            Packet::new(
+                Header {
+                    major_version: TacacsMajorVersion::TacacsPlusMajor1,
+                    minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    tacacs_type,
+                    seq_no,
+                    flags,
+                    session_id,
+                    length: u32::try_from(body.len()).unwrap(),
+                },
+                body,
+            )
+            .unwrap()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let open_sockets = Arc::new(AtomicUsize::new(0));
+        let peak_sockets = Arc::new(AtomicUsize::new(0));
+
+        let open_clone = Arc::clone(&open_sockets);
+        let peak_clone = Arc::clone(&peak_sockets);
+        let server_task = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let cur = open_clone.fetch_add(1, Ordering::AcqRel) + 1;
+                peak_clone.fetch_max(cur, Ordering::AcqRel);
+
+                let open_conn = Arc::clone(&open_clone);
+                tokio::spawn(async move {
+                    let mut hdr_buf = [0_u8; 12];
+                    while stream.read_exact(&mut hdr_buf).await.is_ok() {
+                        let hdr = Header::from_bytes(&hdr_buf).unwrap();
+                        let mut body = vec![0_u8; hdr.length as usize];
+                        stream.read_exact(&mut body).await.unwrap();
+                        let reply_body = match hdr.tacacs_type {
+                            TacacsType::TacPlusAuthentication => {
+                                if hdr.seq_no == 1 && body.first() == Some(&1) {
+                                    vec![0x05, 0x00, 0x00, 0x00, 0x00, 0x00]
+                                } else if hdr.seq_no == 1 && idx == 0 {
+                                    // Second AuthN session on Generation A returns ERROR!
+                                    vec![0x07, 0x00, 0x00, 0x00, 0x00, 0x00]
+                                } else {
+                                    vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00]
+                                }
+                            }
+                            TacacsType::TacPlusAuthorisation => {
+                                if idx == 0 {
+                                    vec![0x11, 0x00, 0x00, 0x00, 0x00, 0x00]
+                                } else {
+                                    vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00]
+                                }
+                            }
+                            TacacsType::TacPlusAccounting => {
+                                if idx == 0 {
+                                    vec![0x00, 0x00, 0x00, 0x00, 0x11]
+                                } else {
+                                    vec![0x00, 0x00, 0x00, 0x00, 0x01]
+                                }
+                            }
+                        };
+                        let reply_hdr = Header {
+                            major_version: hdr.major_version,
+                            minor_version: hdr.minor_version,
+                            tacacs_type: hdr.tacacs_type,
+                            seq_no: hdr.seq_no + 1,
+                            flags: TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG
+                                | TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                            session_id: hdr.session_id,
+                            length: u32::try_from(reply_body.len()).unwrap(),
+                        };
+                        stream.write_all(&reply_hdr.to_bytes()).await.unwrap();
+                        stream.write_all(&reply_body).await.unwrap();
+                    }
+                    open_conn.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
+        });
+
+        let pool = crate::PoolOptions::new(1, 8, crate::CongestionControl::Fixed).unwrap();
+        let prepared = PreparedEndpoint::new(
+            addr.try_into().unwrap(),
+            crate::PreparedTransport::Tcp,
+            true,
+            None,
+            ConnectOptions::default().with_pool_options(pool),
+        );
+        let client = RoutedClient::new(vec![Endpoint::new("sole", prepared, OperationKind::ALL)]);
+
+        let dl = crate::RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        // 1. Open an ASCII login conversation on Generation A and hold it at `GETPASS`.
+        let bound_auth = client
+            .bind(OperationKind::Authentication, HOLD)
+            .await
+            .unwrap();
+        let mut conv = bound_auth
+            .attempt()
+            .open_conversation(dl.into())
+            .await
+            .unwrap();
+        let start_pkt = make_pkt(
+            TacacsType::TacPlusAuthentication,
+            1,
+            TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+            conv.session_id().unwrap(),
+            vec![1, 15, 1, 1, 0, 0, 0, 0],
+        );
+        let getpass_reply = conv.round_trip_until(start_pkt, dl).await.unwrap();
+        assert_eq!(getpass_reply.body()[0], 0x05);
+
+        // 2. Trigger aggregate retirement on Generation A across ALL 3 supported operations!
+        for (op, ptype, body) in [
+            (
+                OperationKind::Authentication,
+                TacacsType::TacPlusAuthentication,
+                vec![2, 15, 1, 1, 0, 0, 0, 0],
+            ),
+            (
+                OperationKind::Authorization,
+                TacacsType::TacPlusAuthorisation,
+                vec![6, 15, 1, 1, 0, 0, 0, 0],
+            ),
+            (
+                OperationKind::Accounting,
+                TacacsType::TacPlusAccounting,
+                vec![0x02, 6, 15, 1, 1, 0, 0, 0, 0],
+            ),
+        ] {
+            let b = client.bind(op, HOLD).await.unwrap();
+            let mut c = b.attempt().open_conversation(dl.into()).await.unwrap();
+            let pkt = make_pkt(
+                ptype,
+                1,
+                TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                c.session_id().unwrap(),
+                body,
+            );
+            let _ = c.round_trip_until(pkt, dl).await.unwrap();
+            b.note_server_error().await;
+        }
+        assert_eq!(
+            client
+                .endpoint_diagnostics(HOLD)
+                .next()
+                .unwrap()
+                .last_retirement
+                .map(|r| r.reason),
+            Some(super::super::ConnectionRetirementReason::AggregateFailure),
+            "Generation A must be detached by aggregate failure"
+        );
+
+        // Generation A is now detached into retirement, while `conv` STILL holds Generation A's socket!
+        // 3. Spawn a request on Generation B: it MUST block waiting for Generation A's `max_connections = 1` permit!
+        let gen_b_task = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let b = client
+                    .bind(OperationKind::Authorization, HOLD)
+                    .await
+                    .unwrap();
+                assert_eq!(b.connection_generation(), 2);
+                let mut c = b.attempt().open_conversation(dl.into()).await.unwrap();
+                let pkt = make_pkt(
+                    TacacsType::TacPlusAuthorisation,
+                    1,
+                    TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                    c.session_id().unwrap(),
+                    vec![6, 15, 1, 1, 0, 0, 0, 0],
+                );
+                c.round_trip_until(pkt, dl).await.unwrap()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !gen_b_task.is_finished(),
+            "Generation B must wait for Generation A's physical socket permit when max_connections=1"
+        );
+        assert_eq!(peak_sockets.load(Ordering::Acquire), 1);
+
+        // 4. Finish the draining `GETPASS` conversation on Generation A -> closes A's socket -> unblocks Generation B!
+        let cont_pkt = make_pkt(
+            TacacsType::TacPlusAuthentication,
+            3,
+            TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+            conv.session_id().unwrap(),
+            vec![0, 0, 0, 0, 0],
+        );
+        let pass_reply = conv.round_trip_until(cont_pkt, dl).await.unwrap();
+        assert_eq!(pass_reply.body()[0], 0x01);
+        drop(conv);
+        drop(bound_auth);
+
+        let gen_b_reply = tokio::time::timeout(Duration::from_secs(2), gen_b_task)
+            .await
+            .expect("Generation B must proceed once Generation A releases its socket permit")
+            .unwrap();
+        assert_eq!(gen_b_reply.body()[0], 0x01);
+        assert_eq!(
+            peak_sockets.load(Ordering::Acquire),
+            1,
+            "peer must NEVER observe > max_connections (1) simultaneous sockets across routed generations"
+        );
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn max_queued_zero_rejects_followers_contending_on_connect_lock_and_recovery_trial() {
+        use crate::admission::{OperationQueueBudget, QueueFullError};
+
+        let budget = OperationQueueBudget::new(0);
+        let dl = crate::RequestDeadline::after(Duration::from_secs(10)).unwrap();
+
+        // 1. Contention on `EndpointSlot::connect_lock`:
+        let client = controlled_client(ControlledConnector {
+            block_first: true,
+            ..Default::default()
+        });
+        let owner = {
+            let client = client.clone();
+            tokio::spawn(async move { client.bind(OperationKind::Accounting, HOLD).await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), client.connector.entered.notified())
+            .await
+            .unwrap();
+
+        let follower_permit = budget
+            .reserve(dl)
+            .unwrap()
+            .finish_rate_admission(dl)
+            .unwrap();
+        let follower_err = follower_permit
+            .scope_wire_activation(client.bind(OperationKind::Accounting, HOLD))
+            .await
+            .err()
+            .expect("follower with max-queued-requests=0 must reject immediately on connect_lock contention");
+        assert!(
+            follower_err
+                .chain()
+                .any(|c| c.downcast_ref::<QueueFullError>().is_some()),
+            "expected QueueFullError, got: {follower_err:#}"
+        );
+        drop(follower_permit);
+        assert_eq!(budget.snapshot().queue_full_rejections, 1);
+        assert_eq!(client.connector.attempts.load(Ordering::Acquire), 1);
+        owner.abort();
+
+        // 2. Contention on `RoutedRequest::bind` recovery trial:
+        let trial_client = controlled_client(ControlledConnector::default());
+        trial_client
+            .bind(OperationKind::Accounting, HOLD)
+            .await
+            .unwrap()
+            .note_operation_failure()
+            .await;
+        // Claim the sole LastResort recovery trial and hold it active.
+        let held_trial = trial_client
+            .bind(OperationKind::Accounting, HOLD)
+            .await
+            .unwrap();
+        let trial_follower_permit = budget
+            .reserve(dl)
+            .unwrap()
+            .finish_rate_admission(dl)
+            .unwrap();
+        let trial_err = trial_follower_permit
+            .scope_wire_activation(trial_client.bind(OperationKind::Accounting, HOLD))
+            .await
+            .err()
+            .expect("follower with max-queued-requests=0 must reject instead of parking behind recovery trial");
+        assert!(trial_err
+            .chain()
+            .any(|c| c.downcast_ref::<QueueFullError>().is_some()));
+        drop(trial_follower_permit);
+        drop(held_trial);
+        assert_eq!(budget.snapshot().queue_full_rejections, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_server_deadline_on_isolated_sibling_does_not_open_circuit_or_detach_primary() {
+        let client = distinct_pair();
+        let bound_primary = client
+            .bind(OperationKind::Authentication, HOLD)
+            .await
+            .unwrap();
+        bound_primary.note_success().await;
+
+        let _ = client.connector.transport_source.advance();
+        // Allocate a sibling origin in the same epoch and mark it as an isolated member failure!
+        let sibling_origin = client
+            .connector
+            .transport_source
+            .sibling_origin()
+            .expect("generation is open");
+        sibling_origin.mark_isolated_member_failure();
+
+        // Simulate delayed `ServerDeadline` polls across multiple operations on that dead isolated sibling!
+        for op in [
+            OperationKind::Authentication,
+            OperationKind::Authorization,
+            OperationKind::Accounting,
+        ] {
+            let bound = client.bind(op, HOLD).await.unwrap();
+            bound.attempt().set_origin_override(sibling_origin.clone());
+            let deadline = crate::RequestDeadline::after(Duration::from_secs(5)).unwrap();
+            let res = bound
+                .run_exchange_deadlines(
+                    deadline,
+                    deadline,
+                    crate::routed::classify_anyhow_exchange_error,
+                    |_| std::future::pending::<anyhow::Result<()>>(),
+                )
+                .await;
+            assert!(res.is_err());
+        }
+
+        // Neither any operation circuit nor the primary generation may be detached!
+        for op in OperationKind::ALL {
+            assert_eq!(client.circuit_open("primary", op), Some(false));
+            assert_eq!(client.active_endpoint(op).await.unwrap().name(), "primary");
+        }
+        assert_eq!(client.connector.retired.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn custom_connector_advancing_epoch_on_close_does_not_deadlock() {
+        #[derive(Clone, Default)]
+        struct EpochAdvancingConnector {
+            epoch: crate::TransportEpoch,
+        }
+        struct EpochAttempt(crate::TransportOrigin);
+        impl super::super::EndpointAttempt for EpochAttempt {
+            fn observed_transport(&self) -> Option<crate::ObservedTransport> {
+                Some(crate::ObservedTransport {
+                    origin: self.0.clone(),
+                    phase: crate::TransportPhase::Session,
+                })
+            }
+        }
+        #[async_trait]
+        impl super::super::EndpointConnector for EpochAdvancingConnector {
+            type Connection = usize;
+            type Attempt = EpochAttempt;
+
+            async fn connect(
+                &self,
+                _endpoint: PreparedEndpoint,
+                _operation: OperationKind,
+            ) -> anyhow::Result<Arc<Self::Connection>> {
+                let _ = self.epoch.advance();
+                Ok(Arc::new(1))
+            }
+            async fn retire(&self, _connection: &Self::Connection) {}
+            fn transport_failure_origin(
+                &self,
+                _connection: &Self::Connection,
+            ) -> Option<crate::TransportOrigin> {
+                None
+            }
+            fn shared_transport_epoch(&self, _connection: &Self::Connection) -> Option<u64> {
+                Some(1)
+            }
+            fn start_attempt(&self, _connection: &Arc<Self::Connection>) -> Arc<Self::Attempt> {
+                let origin = self.epoch.current_origin();
+                origin.confirm_shared();
+                Arc::new(EpochAttempt(origin))
+            }
+            fn close(&self, _connection: &Self::Connection) {
+                // Previously deadlocked if called while `TransportOrigin::with_current` held `epoch`'s mutex!
+                let _ = self.epoch.advance();
+            }
+            async fn close_and_join(
+                &self,
+                _connection: &Self::Connection,
+                _deadline: crate::RequestDeadline,
+            ) -> anyhow::Result<()> {
+                let _ = self.epoch.advance();
+                Ok(())
+            }
+        }
+
+        let endpoint = Endpoint::new(
+            "primary",
+            PreparedEndpoint::new(
+                crate::ServerAddress::parse("127.0.0.1:49", 49).unwrap(),
+                crate::PreparedTransport::Tcp,
+                true,
+                None,
+                ConnectOptions::default(),
+            ),
+            OperationKind::ALL,
+        );
+        let client =
+            RoutedClient::with_connector(vec![endpoint], EpochAdvancingConnector::default());
+        let bound = client
+            .bind(OperationKind::Authentication, HOLD)
+            .await
+            .unwrap();
+        let dl = crate::RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        // Reporting TransportFailure invokes `invalidate_failure` under `origin.with_current(...)`
+        // and then detaches + calls `connector.close(...)`. Must never deadlock!
+        bound.observe_failure(dl).fail();
     }
 }

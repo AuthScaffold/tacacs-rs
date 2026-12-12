@@ -33,7 +33,18 @@ impl PreparedServer {
         server: Arc<TacacsPlusServer>,
         options: PrepareOptions,
     ) -> anyhow::Result<Self> {
-        let prepared = tacacsrs_config::prepare::prepare_endpoint(&server, options)?;
+        Self::new_with_shared_budget(server, options, None)
+    }
+
+    pub(super) fn new_with_shared_budget(
+        server: Arc<TacacsPlusServer>,
+        options: PrepareOptions,
+        shared_budget: Option<Arc<tacacsrs_networking::PhysicalSocketBudget>>,
+    ) -> anyhow::Result<Self> {
+        let mut prepared = tacacsrs_config::prepare::prepare_endpoint(&server, options)?;
+        if let Some(budget) = shared_budget {
+            prepared = prepared.with_shared_socket_budget(budget);
+        }
         let counters = prepared.counters();
         let client_certificate_sha256 = prepared.client_certificate_sha256();
         let operations = [
@@ -56,6 +67,22 @@ impl PreparedServer {
             failure_rollup: tacacsrs_logging::FailureRollupTable::new(),
             last_config_gen: AtomicU64::new(0),
         })
+    }
+
+    /// Applies this server's configured `max-connections` onto its shared
+    /// [`tacacsrs_networking::PhysicalSocketBudget`] only after the candidate server set commits.
+    pub(super) fn apply_committed_socket_cap(&self) {
+        let max_conns = usize::from(
+            self.endpoint
+                .prepared()
+                .pool_options()
+                .max_connections()
+                .get(),
+        );
+        self.endpoint
+            .prepared()
+            .socket_budget()
+            .set_configured_max(max_conns);
     }
 
     pub(crate) fn note_generation(&self, config_gen: u64) {

@@ -709,6 +709,7 @@ impl OperationQueueBudget {
                 budget: Arc::clone(&self.0),
                 seq,
                 deadline,
+                active_wait_deadline: Mutex::new((phase == PHASE_QUEUED).then_some(deadline)),
                 phase: AtomicU8::new(phase),
                 expired_recorded: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -741,6 +742,7 @@ impl OperationQueueBudget {
                 budget: Arc::clone(&self.0),
                 seq: 0,
                 deadline,
+                active_wait_deadline: Mutex::new(None),
                 phase: AtomicU8::new(PHASE_WIRE_ACTIVE),
                 expired_recorded: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -777,6 +779,9 @@ struct RequestAdmissionSlot {
     budget: Arc<QueueBudgetInner>,
     seq: u64,
     deadline: RequestDeadline,
+    /// Stage-specific wait deadline (e.g. shorter per-server timeout) active only while `PHASE_QUEUED`,
+    /// without shortening `self.deadline` across backup failover attempts.
+    active_wait_deadline: Mutex<Option<RequestDeadline>>,
     /// Mutated exclusively while holding `budget.state` so `active` and `queued`
     /// counters remain in exact lockstep with slot phases at all times.
     phase: AtomicU8,
@@ -800,6 +805,9 @@ impl RequestAdmissionSlot {
             RequestDeadline::at(stage.expires_at().min(self.deadline.expires_at()))
         });
         if effective.check().is_err() {
+            if wire_barrier {
+                return Err(self.leave_wait_on_stage_expiry());
+            }
             let err = self.record_expiry();
             self.release();
             return Err(err);
@@ -814,6 +822,11 @@ impl RequestAdmissionSlot {
                 if state.closed {
                     return Err(AdmissionError::Closed);
                 }
+                drop(state);
+                *self
+                    .active_wait_deadline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effective);
                 Ok(())
             }
             PHASE_OPTIMISTIC_ACTIVE | PHASE_WIRE_ACTIVE => {
@@ -846,10 +859,82 @@ impl RequestAdmissionSlot {
                 state.active -= 1;
                 state.queued += 1;
                 self.phase.store(PHASE_QUEUED, Ordering::Release);
+                drop(state);
+                *self
+                    .active_wait_deadline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effective);
                 Ok(())
             }
             PHASE_REJECTED_FULL => Err(AdmissionError::Full),
             _ => Err(AdmissionError::Closed),
+        }
+    }
+
+    /// Handles expiry of a per-server wire wait: records `wait_expiries` once and exits
+    /// `PHASE_QUEUED` back to `PHASE_WIRE_ACTIVE` while the caller's overall deadline still
+    /// has budget, so subsequent backup failover attempts never see a prematurely released slot.
+    fn leave_wait_on_stage_expiry(&self) -> AdmissionError {
+        let err = self.record_expiry();
+        *self
+            .active_wait_deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        if self.deadline.check().is_err() {
+            self.release();
+            return err;
+        }
+        let mut state = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            drop(state);
+            self.release();
+            return AdmissionError::Closed;
+        }
+        if self.phase.load(Ordering::Acquire) == PHASE_QUEUED {
+            state.pending_rate.remove(&self.seq);
+            state.pending_wire.remove(&self.seq);
+            state.queued -= 1;
+            state.active += 1;
+            self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
+        }
+        err
+    }
+
+    /// Unwinds a `PHASE_QUEUED` wait on timeout, error, or cancellation: records `wait_expiries`
+    /// if the active wait deadline elapsed, and restores `PHASE_WIRE_ACTIVE` while caller budget remains.
+    fn unwind_aborted_or_expired_wait(&self) {
+        let wait_dl = self
+            .active_wait_deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if wait_dl.unwrap_or(self.deadline).check().is_err() {
+            let _ = self.record_expiry();
+        }
+        if self.deadline.check().is_err() {
+            self.release();
+            return;
+        }
+        let mut state = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            drop(state);
+            self.release();
+            return;
+        }
+        if self.phase.load(Ordering::Acquire) == PHASE_QUEUED {
+            state.pending_rate.remove(&self.seq);
+            state.pending_wire.remove(&self.seq);
+            state.queued -= 1;
+            state.active += 1;
+            self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
         }
     }
 
@@ -858,6 +943,10 @@ impl RequestAdmissionSlot {
         if matches!(cur, PHASE_WIRE_ACTIVE | PHASE_RELEASED | PHASE_REJECTED_FULL) {
             return;
         }
+        *self
+            .active_wait_deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let mut state = self
             .budget
             .state
@@ -884,7 +973,12 @@ impl RequestAdmissionSlot {
         if matches!(self.phase.load(Ordering::Acquire), PHASE_RELEASED | PHASE_REJECTED_FULL) {
             return;
         }
-        let expired_now = self.deadline.check().is_err();
+        let wait_deadline = self
+            .active_wait_deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let expired_now = wait_deadline.unwrap_or(self.deadline).check().is_err();
         let mut state = self
             .budget
             .state
@@ -925,8 +1019,7 @@ pub(crate) fn enter_wire_wait_queue(
     if let Some(d) = deadline {
         if let Err(elapsed) = d.check() {
             let _ = CURRENT_ADMISSION_SLOT.try_with(|slot| {
-                let _ = slot.record_expiry();
-                slot.release();
+                let _ = slot.leave_wait_on_stage_expiry();
             });
             return Err(crate::PacketNotSent::from_source(elapsed.fault_code(), elapsed).into());
         }
@@ -952,6 +1045,55 @@ pub(crate) fn enter_wire_wait_queue(
             Err(crate::PacketNotSent::from_source(elapsed.fault_code(), elapsed).into())
         }
     }
+}
+
+/// RAII guard for a contended wire, negotiation, setup, or bind wait.
+///
+/// Unless disarmed via [`Self::finish_pre_session_wait`] or promoted by
+/// [`notify_wire_slot_acquired`], dropping this guard records `wait_expiries` if the
+/// stage/caller deadline elapsed and restores `PHASE_WIRE_ACTIVE` while caller budget
+/// remains for backup failover.
+pub(crate) struct WireWaitGuard {
+    slot: Option<Arc<RequestAdmissionSlot>>,
+    armed: bool,
+}
+
+impl WireWaitGuard {
+    /// Completes a pre-session wait (such as `connect_lock` or recovery-trial wait) back into `Active`.
+    pub(crate) fn finish_pre_session_wait(mut self) {
+        self.armed = false;
+        if let Some(ref slot) = self.slot {
+            slot.mark_wire_active();
+        }
+    }
+}
+
+impl Drop for WireWaitGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(ref slot) = self.slot {
+            if slot.phase.load(Ordering::Acquire) == PHASE_QUEUED {
+                slot.unwind_aborted_or_expired_wait();
+            }
+        }
+    }
+}
+
+/// Returns the current task's overall caller admission deadline, if scoped.
+pub(crate) fn current_slot_deadline() -> Option<RequestDeadline> {
+    CURRENT_ADMISSION_SLOT.try_with(|slot| slot.deadline).ok()
+}
+
+/// Enters the current task's operation wait queue and returns an RAII [`WireWaitGuard`]
+/// that unwinds `PHASE_QUEUED` and records stage-deadline expiries on any early exit.
+pub(crate) fn enter_wire_wait_guard(
+    deadline: Option<crate::ExchangeDeadline>,
+) -> anyhow::Result<WireWaitGuard> {
+    enter_wire_wait_queue(deadline)?;
+    let slot = CURRENT_ADMISSION_SLOT.try_with(Arc::clone).ok();
+    Ok(WireWaitGuard { slot, armed: true })
 }
 
 /// Promotes any deferred [`ActivePermit`] in the current task to `WireActive`
@@ -1040,10 +1182,15 @@ impl ActivePermit {
         self.slot.mark_wire_active();
     }
 
+    /// Records a wait expiry once on this permit's operation budget.
+    pub fn record_expiry(&self) {
+        let _ = self.slot.record_expiry();
+    }
+
     /// Scopes this permit's admission slot around `future` so upstream contention
     /// barriers and [`notify_wire_slot_acquired`] enforce exact queue bounds.
     pub async fn scope_wire_activation<F: Future>(&self, future: F) -> F::Output {
-        if self.slot.phase.load(Ordering::Acquire) == PHASE_WIRE_ACTIVE {
+        if self.slot.seq == 0 {
             future.await
         } else {
             CURRENT_ADMISSION_SLOT
@@ -1397,5 +1544,96 @@ mod tests {
         tokio::task::yield_now().await;
         limiter.close();
         assert_eq!(closed_waiter.await.unwrap(), Err(AdmissionError::Closed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shorter_stage_wait_deadline_records_wait_expiry_without_shortening_caller_budget() {
+        let budget = OperationQueueBudget::new(2);
+        let caller_deadline = RequestDeadline::after(Duration::from_secs(30)).unwrap();
+        let short_server_deadline = crate::ExchangeDeadline::earliest(
+            caller_deadline,
+            RequestDeadline::after(Duration::from_secs(5)).unwrap(),
+        );
+
+        let ticket = budget.reserve(caller_deadline).unwrap();
+        let permit = ticket.finish_rate_admission(caller_deadline).unwrap();
+
+        // Enter contended wire wait on primary server with a 5s per-server timeout via RAII
+        // `WireWaitGuard`, let it expire and drop (exactly like negotiation/setup/turn timeouts),
+        // and verify subsequent backup server contention in the SAME `scope_wire_activation`
+        // still queues cleanly!
+        permit
+            .scope_wire_activation(async {
+                {
+                    let _wait_guard =
+                        crate::admission::enter_wire_wait_guard(Some(short_server_deadline))
+                            .unwrap();
+                    assert_eq!(budget.snapshot().queued, 1);
+                    tokio::time::advance(Duration::from_secs(6)).await;
+                }
+                assert_eq!(budget.snapshot().queued, 0);
+                assert_eq!(budget.snapshot().active, 1);
+
+                // Also test entering wire wait with an already-expired stage deadline before failover:
+                let expired_stage = crate::ExchangeDeadline::earliest(
+                    caller_deadline,
+                    RequestDeadline::after(Duration::ZERO).unwrap(),
+                );
+                assert!(crate::admission::enter_wire_wait_guard(Some(expired_stage)).is_err());
+
+                // Failover to contended backup server with 24s of caller budget remaining:
+                let backup_deadline = crate::ExchangeDeadline::earliest(
+                    caller_deadline,
+                    RequestDeadline::after(Duration::from_secs(5)).unwrap(),
+                );
+                let _backup_guard = crate::admission::enter_wire_wait_guard(Some(backup_deadline))
+                    .expect(
+                    "backup wire wait after primary stage expiry must not fail as ServiceClosed",
+                );
+                assert_eq!(budget.snapshot().queued, 1);
+                crate::admission::notify_wire_slot_acquired();
+                assert_eq!(budget.snapshot().queued, 0);
+                assert_eq!(budget.snapshot().active, 1);
+            })
+            .await;
+        drop(permit);
+
+        let snap = budget.snapshot();
+        assert_eq!(snap.queued, 0);
+        assert_eq!(snap.active, 0);
+        assert_eq!(
+            snap.wait_expiries, 1,
+            "expiring at a shorter per-server wire wait must increment wait_expiries even when caller deadline remains unelapsed"
+        );
+
+        // Verify a non-expired stage wait does NOT permanently shorten the 30s caller deadline across failover.
+        let caller2 = RequestDeadline::after(Duration::from_secs(30)).unwrap();
+        let server1 = crate::ExchangeDeadline::earliest(
+            caller2,
+            RequestDeadline::after(Duration::from_secs(5)).unwrap(),
+        );
+        let permit2 = budget
+            .reserve(caller2)
+            .unwrap()
+            .finish_rate_admission(caller2)
+            .unwrap();
+        permit2
+            .scope_wire_activation(async {
+                crate::admission::enter_wire_wait_queue(Some(server1)).unwrap();
+                tokio::time::advance(Duration::from_secs(2)).await;
+                // Acquired wire on primary at t=2s, then failed over to backup at t=6s (past server1, within caller2):
+                crate::admission::notify_wire_slot_acquired();
+                tokio::time::advance(Duration::from_secs(4)).await;
+                let server2 = crate::ExchangeDeadline::earliest(
+                    caller2,
+                    RequestDeadline::after(Duration::from_secs(5)).unwrap(),
+                );
+                crate::admission::enter_wire_wait_queue(Some(server2))
+                    .expect("backup wire wait at t=6s must still have 24s of caller budget");
+                crate::admission::notify_wire_slot_acquired();
+            })
+            .await;
+        drop(permit2);
+        assert_eq!(budget.snapshot().wait_expiries, 1);
     }
 }

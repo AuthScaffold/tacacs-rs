@@ -14,14 +14,19 @@
 //! slot never touch the wire and report [`PacketNotSent`].
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use tacacsrs_logging::FaultCode;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::congestion::{OperationWeights, SharedOperationWeights};
 use crate::exchange_error::PacketNotSent;
 use crate::routed::OperationKind;
+
+/// Cooldown duration during which dynamic scale-out remains clamped after a peer cap rejection or LRU eviction.
+const DYNAMIC_CLAMP_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Deterministic Nginx-style Smooth Weighted Round-Robin selector over 3 lanes.
 #[derive(Debug, Default, Clone, Copy)]
@@ -64,6 +69,141 @@ impl SmoothWrr {
 }
 
 #[derive(Debug)]
+struct SocketBudgetState {
+    connections_in_use: usize,
+    configured_max: usize,
+    dynamic_max: usize,
+    clamp_until: Option<Instant>,
+    schedulers: Vec<Weak<TurnScheduler>>,
+}
+
+impl SocketBudgetState {
+    fn refresh_clamp(&mut self, now: Instant) {
+        if self.clamp_until.is_some_and(|until| now >= until) {
+            self.clamp_until = None;
+            self.dynamic_max = self.configured_max;
+        }
+    }
+
+    fn live_schedulers(&mut self) -> Vec<Arc<TurnScheduler>> {
+        let mut active = Vec::with_capacity(self.schedulers.len());
+        self.schedulers.retain(|weak| {
+            if let Some(sched) = weak.upgrade() {
+                active.push(sched);
+                true
+            } else {
+                false
+            }
+        });
+        active
+    }
+}
+
+/// Server-wide physical upstream connection budget shared across overlapping client generations
+/// and live configuration reloads for the same logical TACACS+ server.
+#[derive(Debug)]
+pub struct PhysicalSocketBudget {
+    state: Mutex<SocketBudgetState>,
+}
+
+impl PhysicalSocketBudget {
+    /// Creates a physical socket budget bounded by `max_connections` (`>= 1`).
+    #[must_use]
+    pub fn new(max_connections: usize) -> Arc<Self> {
+        let cap = max_connections.max(1);
+        Arc::new(Self {
+            state: Mutex::new(SocketBudgetState {
+                connections_in_use: 0,
+                configured_max: cap,
+                dynamic_max: cap,
+                clamp_until: None,
+                schedulers: Vec::new(),
+            }),
+        })
+    }
+
+    /// Updates `configured_max` on commit without losing `connections_in_use` from draining
+    /// sockets, waking waiting schedulers if capacity increased.
+    pub fn set_configured_max(&self, max_connections: usize) {
+        let cap = max_connections.max(1);
+        let to_wake = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let prev = state.configured_max;
+            state.configured_max = cap;
+            if state.clamp_until.is_none() || state.dynamic_max > cap {
+                state.dynamic_max = cap;
+            }
+            if cap > prev && state.connections_in_use < cap {
+                state.live_schedulers()
+            } else {
+                Vec::new()
+            }
+        };
+        for sched in to_wake {
+            sched.wake_selected_waiter();
+        }
+    }
+
+    pub(crate) fn register_scheduler(&self, scheduler: &Arc<TurnScheduler>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.schedulers.retain(|w| w.strong_count() > 0);
+        state.schedulers.push(Arc::downgrade(scheduler));
+    }
+
+    pub(crate) fn refresh_and_effective_max(&self, now: Instant) -> Option<usize> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let had_clamp = state.clamp_until.is_some();
+        state.refresh_clamp(now);
+        (had_clamp && state.clamp_until.is_none()).then_some(state.dynamic_max)
+    }
+
+    pub(crate) fn is_clamp_cooldown_active(&self, now: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.refresh_clamp(now);
+        state.clamp_until.is_some()
+    }
+
+    pub(crate) fn clamp_dynamic_max(&self, max_connections: usize, now: Instant) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let clamped = max_connections.clamp(1, state.configured_max);
+        state.dynamic_max = state.dynamic_max.min(clamped);
+        state.clamp_until = Some(now + DYNAMIC_CLAMP_COOLDOWN);
+        state.dynamic_max
+    }
+
+    pub(crate) fn can_open_another_connection(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.refresh_clamp(Instant::now());
+        state.connections_in_use < state.dynamic_max
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connections_in_use(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .connections_in_use
+    }
+
+    fn try_claim_permit(self: &Arc<Self>, use_dynamic_cap: bool) -> Option<ConnectionSlotPermit> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.refresh_clamp(Instant::now());
+        let limit = if use_dynamic_cap {
+            state.dynamic_max
+        } else {
+            state.configured_max
+        };
+        if state.connections_in_use >= limit {
+            return None;
+        }
+        state.connections_in_use += 1;
+        Some(ConnectionSlotPermit {
+            budget: Arc::clone(self),
+        })
+    }
+}
+
+#[derive(Debug)]
 struct TurnState {
     closed: bool,
     next_ticket: u64,
@@ -71,14 +211,12 @@ struct TurnState {
     weights: Arc<SharedOperationWeights>,
     queues: [VecDeque<(u64, Arc<Notify>)>; 3],
     selected: Option<(OperationKind, u64)>,
-    connections_in_use: usize,
-    configured_max: usize,
-    dynamic_max: usize,
 }
 
-/// Event-driven Smooth WRR turn coordinator and unified physical connection budget for [`crate::TacacsClient`].
+/// Per-[`crate::TacacsClient`] Smooth WRR turn coordinator backed by a shared [`PhysicalSocketBudget`].
 #[derive(Debug)]
 pub(crate) struct TurnScheduler {
+    budget: Arc<PhysicalSocketBudget>,
     state: Mutex<TurnState>,
 }
 
@@ -93,22 +231,22 @@ pub(crate) struct TurnTicket<'sched> {
 
 /// RAII lease on one physical upstream connection within `max_connections`.
 pub(crate) struct ConnectionSlotPermit {
-    scheduler: Arc<TurnScheduler>,
+    budget: Arc<PhysicalSocketBudget>,
 }
 
 impl Drop for ConnectionSlotPermit {
     fn drop(&mut self) {
-        let next_notify = {
+        let to_wake = {
             let mut state = self
-                .scheduler
+                .budget
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             state.connections_in_use = state.connections_in_use.saturating_sub(1);
-            Self::select_and_clone_notify_locked(&mut state)
+            state.live_schedulers()
         };
-        if let Some(notify) = next_notify {
-            notify.notify_one();
+        for sched in to_wake {
+            sched.wake_selected_waiter();
         }
     }
 }
@@ -124,9 +262,12 @@ impl ConnectionSlotPermit {
 }
 
 impl TurnScheduler {
-    pub(crate) fn new(max_connections: usize, weights: Arc<SharedOperationWeights>) -> Arc<Self> {
-        let cap = max_connections.max(1);
-        Arc::new(Self {
+    pub(crate) fn with_budget(
+        budget: Arc<PhysicalSocketBudget>,
+        weights: Arc<SharedOperationWeights>,
+    ) -> Arc<Self> {
+        let sched = Arc::new(Self {
+            budget: Arc::clone(&budget),
             state: Mutex::new(TurnState {
                 closed: false,
                 next_ticket: 1,
@@ -134,11 +275,15 @@ impl TurnScheduler {
                 weights,
                 queues: std::array::from_fn(|_| VecDeque::new()),
                 selected: None,
-                connections_in_use: 0,
-                configured_max: cap,
-                dynamic_max: cap,
             }),
-        })
+        });
+        budget.register_scheduler(&sched);
+        sched
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(max_connections: usize, weights: Arc<SharedOperationWeights>) -> Arc<Self> {
+        Self::with_budget(PhysicalSocketBudget::new(max_connections), weights)
     }
 
     /// Updates the Smooth WRR weight source in place while preserving all live connection permits and waiters.
@@ -149,32 +294,39 @@ impl TurnScheduler {
             .weights = weights;
     }
 
-    /// Clamps dynamic connection capacity after a peer connection-cap rejection.
+    /// Clamps dynamic connection capacity on the shared endpoint budget with a 30s cooldown.
     pub(crate) fn clamp_dynamic_max(&self, max_connections: usize) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let clamped = max_connections.clamp(1, state.configured_max);
-        state.dynamic_max = state.dynamic_max.min(clamped);
-        state.dynamic_max
+        self.budget
+            .clamp_dynamic_max(max_connections, Instant::now())
     }
 
-    /// Restores dynamic connection capacity to `configured_max` after scale-out cooldown expires.
-    pub(crate) fn reset_dynamic_max(&self) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.dynamic_max = state.configured_max;
-        state.dynamic_max
+    /// Refreshes any expired clamp cooldown on the shared budget, returning `Some(restored_max)` if cleared.
+    pub(crate) fn refresh_clamp(&self, now: Instant) -> Option<usize> {
+        self.budget.refresh_and_effective_max(now)
+    }
+
+    pub(crate) fn is_clamp_cooldown_active(&self, now: Instant) -> bool {
+        self.budget.is_clamp_cooldown_active(now)
     }
 
     #[cfg(test)]
     pub(crate) fn connections_in_use(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .connections_in_use
+        self.budget.connections_in_use()
     }
 
     pub(crate) fn has_waiters(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.selected.is_some() || state.queues.iter().any(|q| !q.is_empty())
+    }
+
+    /// Reports whether another physical connection permit can be opened within `dynamic_max`.
+    pub(crate) fn can_open_another_connection(&self) -> bool {
+        let closed = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed;
+        !closed && self.budget.can_open_another_connection()
     }
 
     /// Wakes only the single currently selected Smooth WRR turn holder (`O(1)` wakeup).
@@ -203,33 +355,52 @@ impl TurnScheduler {
         }
     }
 
-    /// Fast-path physical connection slot claim when no waiters are queued and capacity is free.
-    pub(crate) fn try_acquire_connection_fast(self: &Arc<Self>) -> Option<ConnectionSlotPermit> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.closed
-            || state.selected.is_some()
-            || state.queues.iter().any(|q| !q.is_empty())
-            || state.connections_in_use >= state.configured_max
-        {
-            return None;
+    /// Permanently closes this client's turn queue and wakes any waiters on this client.
+    pub(crate) fn close(&self) {
+        let all: Vec<Arc<Notify>> = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+            state.selected = None;
+            let mut notifications = Vec::new();
+            for queue in &mut state.queues {
+                for (_, notify) in queue.drain(..) {
+                    notifications.push(notify);
+                }
+            }
+            notifications
+        };
+        for notify in all {
+            notify.notify_one();
         }
-        state.connections_in_use += 1;
+    }
+
+    /// Fast-path physical connection slot claim when this client has no waiters and endpoint budget is free.
+    pub(crate) fn try_acquire_connection_fast(self: &Arc<Self>) -> Option<ConnectionSlotPermit> {
+        {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.closed
+                || state.selected.is_some()
+                || state.queues.iter().any(|q| !q.is_empty())
+            {
+                return None;
+            }
+        }
+        let permit = self.budget.try_claim_permit(false)?;
         crate::admission::notify_wire_slot_acquired();
-        Some(ConnectionSlotPermit {
-            scheduler: Arc::clone(self),
-        })
+        Some(permit)
     }
 
     /// Acquires a secondary scale-out physical connection slot if `connections_in_use < dynamic_max`.
     pub(crate) fn try_acquire_scale_out_slot(self: &Arc<Self>) -> Option<ConnectionSlotPermit> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.closed || state.connections_in_use >= state.dynamic_max {
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed
+        {
             return None;
         }
-        state.connections_in_use += 1;
-        Some(ConnectionSlotPermit {
-            scheduler: Arc::clone(self),
-        })
+        self.budget.try_claim_permit(true)
     }
 
     /// Claims a physical connection slot for the currently selected SWRR turn holder, if capacity is free.
@@ -250,13 +421,12 @@ impl TurnScheduler {
         if state.selected != Some((operation, ticket)) {
             return Ok(None);
         }
-        if state.connections_in_use >= state.configured_max {
+        let Some(permit) = self.budget.try_claim_permit(false) else {
             return Ok(None);
-        }
-        state.connections_in_use += 1;
+        };
         crate::admission::notify_wire_slot_acquired();
         Self::consume_turn_locked(&mut state, operation, ticket);
-        let next_notify = if state.connections_in_use < state.configured_max {
+        let next_notify = if self.budget.can_open_another_connection() {
             ConnectionSlotPermit::select_and_clone_notify_locked(&mut state)
         } else {
             None
@@ -265,9 +435,7 @@ impl TurnScheduler {
         if let Some(notify) = next_notify {
             notify.notify_one();
         }
-        Ok(Some(ConnectionSlotPermit {
-            scheduler: Arc::clone(self),
-        }))
+        Ok(Some(permit))
     }
 
     pub(crate) fn enqueue(&self, operation: OperationKind) -> anyhow::Result<TurnTicket<'_>> {
@@ -324,24 +492,6 @@ impl TurnScheduler {
             ConnectionSlotPermit::select_and_clone_notify_locked(&mut state)
         };
         if let Some(notify) = next_notify {
-            notify.notify_one();
-        }
-    }
-
-    pub(crate) fn close(&self) {
-        let all: Vec<Arc<Notify>> = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.closed = true;
-            state.selected = None;
-            let mut notifications = Vec::new();
-            for queue in &mut state.queues {
-                for (_, notify) in queue.drain(..) {
-                    notifications.push(notify);
-                }
-            }
-            notifications
-        };
-        for notify in all {
             notify.notify_one();
         }
     }

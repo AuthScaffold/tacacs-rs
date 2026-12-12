@@ -21,6 +21,8 @@ pub(super) struct CachedConnection<Connection: ?Sized> {
 pub(super) enum AcquireFailureKind {
     Establishment,
     Cached(crate::TransportOrigin),
+    AdmissionRejected,
+    ConnectLockTimeout,
 }
 
 pub(super) struct AcquireFailure {
@@ -296,7 +298,42 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             return Ok(Some(cached));
         }
         let previous = self.state().completed_connect_attempts;
-        let _guard = self.connect_lock.lock().await;
+        let _guard = match self.connect_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let caller_dl = crate::admission::current_slot_deadline();
+                let server_dl = self
+                    .endpoint
+                    .prepared()
+                    .connection_timeout()
+                    .and_then(|d| crate::RequestDeadline::after(d).ok());
+                let stage_dl = match (caller_dl, server_dl) {
+                    (Some(c), Some(s)) => Some(crate::ExchangeDeadline::earliest(c, s)),
+                    (Some(c), None) => Some(crate::ExchangeDeadline::from(c)),
+                    (None, Some(s)) => Some(crate::ExchangeDeadline::from(s)),
+                    (None, None) => None,
+                };
+                let wait_guard =
+                    crate::admission::enter_wire_wait_guard(stage_dl).map_err(|source| {
+                        AcquireFailure {
+                            generation: self.generation(),
+                            source,
+                            kind: AcquireFailureKind::AdmissionRejected,
+                        }
+                    })?;
+                let lock_fut = self.connect_lock.lock();
+                let guard = match stage_dl {
+                    Some(dl) => dl.run(lock_fut).await.map_err(|elapsed| AcquireFailure {
+                        generation: self.generation(),
+                        source: elapsed.into(),
+                        kind: AcquireFailureKind::ConnectLockTimeout,
+                    })?,
+                    None => lock_fut.await,
+                };
+                wait_guard.finish_pre_session_wait();
+                guard
+            }
+        };
         self.lifecycle
             .ensure_open()
             .map_err(|source| AcquireFailure {
@@ -328,11 +365,21 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             .await;
         let mut state = self.state();
         state.completed_connect_attempts = state.completed_connect_attempts.wrapping_add(1);
-        let pending = result.map_err(|source| AcquireFailure {
-            generation,
-            source,
-            kind: AcquireFailureKind::Establishment,
-        })?;
+        let pending = match result {
+            Ok(pending) => pending,
+            Err(source) => {
+                // Arm generation-idempotent backoff before releasing `connect_lock` so a
+                // concurrent fresh arrival cannot overtake this failure and dial immediately.
+                let _ = state
+                    .health
+                    .transport_failure(generation, recovery_interval);
+                return Err(AcquireFailure {
+                    generation,
+                    source,
+                    kind: AcquireFailureKind::Establishment,
+                });
+            }
+        };
         self.lifecycle
             .ensure_open()
             .map_err(|source| AcquireFailure {

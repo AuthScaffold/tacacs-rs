@@ -240,7 +240,12 @@ where
             let bound_server = match request.bind().await {
                 Ok(bound) => bound,
                 Err(error) => {
-                    let fault = if error.is::<tacacsrs_networking::DeadlineElapsed>() {
+                    let fault = if error
+                        .chain()
+                        .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
+                    {
+                        tacacsrs_logging::FaultCode::AdmissionQueueFull
+                    } else if error.is::<tacacsrs_networking::DeadlineElapsed>() {
                         tacacsrs_logging::FaultCode::RequestDeadlineElapsed
                     } else {
                         tacacsrs_logging::FaultCode::NoEligibleServer

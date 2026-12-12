@@ -22,6 +22,7 @@ const MIN_STABLE_CONNECTION_AGE: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub(super) struct EndpointHealth {
     generation: u64,
+    failed_generation: Option<(u64, Duration)>,
     connected_at: Option<Instant>,
     transport_epoch: Option<u64>,
     failures: [Option<FailureEvidence>; 3],
@@ -127,6 +128,7 @@ impl EndpointHealth {
             state.refresh_required = false;
         }
         state.generation = generation;
+        state.failed_generation = None;
         state.connected_at = None;
         state.transport_epoch = None;
         state.failures.fill(None);
@@ -148,9 +150,15 @@ impl EndpointHealth {
         if state.generation != generation {
             return Duration::ZERO;
         }
+        if let Some((recorded_gen, recorded_cooldown)) = state.failed_generation {
+            if recorded_gen == generation {
+                return recorded_cooldown;
+            }
+        }
         let now = Instant::now();
         if interval.is_zero() {
             state.reconnect_after = None;
+            state.failed_generation = Some((generation, Duration::ZERO));
             return Duration::ZERO;
         }
         let lived_stably = state
@@ -159,7 +167,7 @@ impl EndpointHealth {
         let was_productive =
             state.completed.is_some() && (state.consecutive_connect_failures == 0 || lived_stably);
 
-        if was_productive {
+        let cooldown = if was_productive {
             state.consecutive_connect_failures = 1;
             state.reconnect_after = None;
             Duration::ZERO
@@ -175,7 +183,9 @@ impl EndpointHealth {
             let cooldown = Duration::from_millis(raw_ms).min(interval);
             state.reconnect_after = Some(now + cooldown);
             cooldown
-        }
+        };
+        state.failed_generation = Some((generation, cooldown));
+        cooldown
     }
 
     pub(super) fn transport_epoch(&self) -> Option<u64> {

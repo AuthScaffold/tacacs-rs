@@ -72,6 +72,15 @@ pub(crate) struct UpstreamManager<
     /// old `RoutingLease` or `BoundServer` references so periodic and shutdown
     /// flushes continue draining their suppressed failure buckets.
     retiring_rollups: std::sync::Mutex<Vec<(u64, std::sync::Weak<PreparedServer>)>>,
+    /// Retains weak server-wide physical socket budgets keyed by `server.name` so
+    /// removing and re-adding a server while draining sockets hold permits still
+    /// enforces the single physical connection cap.
+    socket_budgets: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            std::sync::Weak<tacacsrs_networking::PhysicalSocketBudget>,
+        >,
+    >,
 }
 
 #[cfg(test)]
@@ -164,6 +173,13 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             .into_iter()
             .map(|server| PreparedServer::new(server, connect_options.clone()).map(Arc::new))
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut initial_budgets = std::collections::HashMap::with_capacity(servers.len());
+        for server in &servers {
+            initial_budgets.insert(
+                server.server.name.clone(),
+                Arc::downgrade(&server.endpoint.prepared().socket_budget()),
+            );
+        }
         let credential_lifetime = crate::runtime::CredentialLifetime::unbounded();
         let server_set = Arc::new(ServerSet::new(servers, connector));
         server_set
@@ -187,6 +203,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             ingress: crate::upstream::ingress::IngressStatistics::new(),
             ingress_rejections: tacacsrs_logging::FailureRollupTable::new(),
             retiring_rollups: std::sync::Mutex::new(Vec::new()),
+            socket_budgets: std::sync::Mutex::new(initial_budgets),
         })
     }
 

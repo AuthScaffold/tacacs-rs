@@ -523,6 +523,17 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         let apply = |state: &mut EndpointState<Connector::Connection>,
                      origin: Option<&crate::TransportOrigin>|
          -> Option<FailureEffect<Connector::Connection>> {
+            if matches!(kind, FailureKind::Transport | FailureKind::Server)
+                && origin.is_some_and(crate::TransportOrigin::is_isolated_member_failure)
+                && state.connection.as_ref().is_some_and(|cached| {
+                    cached.generation == failed_generation
+                        && connector
+                            .transport_failure_origin(&cached.connection)
+                            .is_none()
+                })
+            {
+                return None;
+            }
             match kind {
                 FailureKind::Server
                 | FailureKind::TrialError
@@ -713,9 +724,9 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         state: &mut EndpointState<Connector::Connection>,
         reason: super::ConnectionRetirementReason,
     ) -> (Option<Arc<Connector::Connection>>, [bool; 3]) {
-        if let Some(cached) = state.connection.as_ref() {
-            self.lifecycle.connector().close(&cached.connection);
-        }
+        // Defer `connector.close` to `finish_failure -> retire_detached` outside
+        // `TransportOrigin::with_current` and `EndpointSlot::state` so custom connectors
+        // that advance `TransportEpoch` on close can never re-enter the epoch mutex.
         let detached = self.detach_failed(state, generation, reason);
         let mut newly_opened = [false; 3];
         for affected in OperationKind::ALL {
@@ -948,6 +959,8 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 fence: match failure.kind {
                     AcquireFailureKind::Establishment => FailureFence::Establishment,
                     AcquireFailureKind::Cached(origin) => FailureFence::Cached(origin),
+                    AcquireFailureKind::AdmissionRejected
+                    | AcquireFailureKind::ConnectLockTimeout => return,
                 },
                 policy: FailurePolicy::from_request(request),
                 require_published_retainer: false,

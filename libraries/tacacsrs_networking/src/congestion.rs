@@ -45,10 +45,17 @@ pub const DEFAULT_OPERATION_WEIGHTS: [u16; 3] = [4, 2, 1];
 /// reflect OS scheduler jitter rather than upstream worker saturation.
 const QUEUE_NOISE_FLOOR_NS: u64 = 5_000_000;
 
-/// Rolling window bucket width (`500ms` × 4 buckets = `2s`) for baseline RTT aging.
-const MIN_RTT_BUCKET_WIDTH: Duration = Duration::from_millis(500);
+/// Rolling window bucket width (`2.5s` × 4 buckets = `10s`) for low-occupancy (`<= 2` in-flight) RTT aging.
+const MIN_RTT_BUCKET_WIDTH: Duration = Duration::from_millis(2500);
 
-/// Idle gap after which EWMA latency state resets to fresh connection conditions.
+/// Maximum duration of continuous high-occupancy (`> 2` in-flight) load before briefly draining
+/// to `2` in-flight (`ProbeRtt`) to re-measure true uncongested `RTprop`.
+const PROBE_RTT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Low-occupancy threshold (`<= 2` in-flight) eligible to refresh uncongested baseline RTT buckets.
+const LOW_OCCUPANCY_THRESHOLD: usize = 2;
+
+/// Idle gap after which EWMA latency state resets when the pipe was genuinely empty (`in_flight <= 1`).
 const IDLE_RESET_GAP: Duration = Duration::from_secs(2);
 
 /// Per-connection in-flight window control strategy.
@@ -268,6 +275,23 @@ struct MinRttBucket {
     min_ns: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PreClampProbe {
+    prev_cwnd: usize,
+    prev_long_ns: u64,
+    clamp_max_ns: u64,
+    drain_replies_left: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProbeRttState {
+    saved_cwnd: usize,
+    started_at: Instant,
+    max_duration: Duration,
+    samples_left: usize,
+    probe_min_ns: u64,
+}
+
 /// Per-connection adaptive congestion window controller.
 #[derive(Debug)]
 pub(crate) struct CongestionController {
@@ -275,8 +299,10 @@ pub(crate) struct CongestionController {
     min_window: usize,
     max_window: usize,
     cwnd: usize,
+    uncongested_rtt_ns: u64,
     long_rtt_ns: u64,
-    pre_clamp: Option<(usize, u64)>,
+    pre_clamp: Option<PreClampProbe>,
+    probe_rtt: Option<ProbeRttState>,
     cohort_min_ns: u64,
     cohort_max_ns: u64,
     cohort_sum_ns: u128,
@@ -285,6 +311,7 @@ pub(crate) struct CongestionController {
     cohort_max_bdp: Option<usize>,
     min_buckets: [Option<MinRttBucket>; 4],
     current_bucket: usize,
+    last_low_occ_at: Option<Instant>,
     last_sample_at: Option<Instant>,
 }
 
@@ -299,8 +326,10 @@ impl CongestionController {
             min_window,
             max_window,
             cwnd: max_window,
+            uncongested_rtt_ns: 0,
             long_rtt_ns: 0,
             pre_clamp: None,
+            probe_rtt: None,
             cohort_min_ns: u64::MAX,
             cohort_max_ns: 0,
             cohort_sum_ns: 0,
@@ -309,6 +338,7 @@ impl CongestionController {
             cohort_max_bdp: None,
             min_buckets: [None; 4],
             current_bucket: 0,
+            last_low_occ_at: None,
             last_sample_at: None,
         }
     }
@@ -317,6 +347,44 @@ impl CongestionController {
     #[must_use]
     pub(crate) const fn effective_window(&self) -> usize {
         self.cwnd
+    }
+
+    /// Expires `ProbeRtt` if its `max_duration` elapsed without replies and returns the active wire window.
+    #[must_use]
+    pub(crate) fn effective_window_at(&mut self, now: Instant) -> usize {
+        if let Some(probe) = self.probe_rtt {
+            if now.saturating_duration_since(probe.started_at) >= probe.max_duration {
+                if probe.probe_min_ns < u64::MAX {
+                    let measured = probe.probe_min_ns.max(1);
+                    self.uncongested_rtt_ns = measured;
+                    self.reset_min_buckets(now, measured);
+                }
+                self.last_low_occ_at = Some(now);
+                self.cwnd = probe.saved_cwnd.clamp(self.min_window, self.max_window);
+                self.probe_rtt = None;
+                self.reset_cohort();
+            }
+        }
+        self.cwnd
+    }
+
+    /// Deadline at which an active `ProbeRtt` expires even if no replies arrive.
+    #[must_use]
+    pub(crate) fn probe_rtt_deadline(&self) -> Option<Instant> {
+        let probe = self.probe_rtt?;
+        probe.started_at.checked_add(probe.max_duration)
+    }
+
+    /// Window used for session bin-packing and `soft_pack_limit` decisions.
+    ///
+    /// Preserves `saved_cwnd` during brief `ProbeRtt` drains so transient 2-packet
+    /// RTT probes never trigger spurious sibling connection scale-out.
+    #[must_use]
+    pub(crate) const fn scheduling_window(&self) -> usize {
+        match self.probe_rtt {
+            Some(probe) => probe.saved_cwnd,
+            None => self.cwnd,
+        }
     }
 
     /// Configured hard ceiling (`new + express + orphaned`) on one connection.
@@ -345,20 +413,112 @@ impl CongestionController {
         let rtt_ns = rtt.as_nanos().min(u128::from(u64::MAX / 8)) as u64;
         let rtt_ns = rtt_ns.max(1);
 
-        let was_idle = self
-            .last_sample_at
-            .is_some_and(|prev| now.saturating_duration_since(prev) >= IDLE_RESET_GAP);
+        let was_idle = in_flight_at_send <= 1
+            && self
+                .last_sample_at
+                .is_some_and(|prev| now.saturating_duration_since(prev) >= IDLE_RESET_GAP);
         self.last_sample_at = Some(now);
 
         if self.long_rtt_ns == 0 || was_idle {
+            if let Some(probe) = self.probe_rtt.take() {
+                self.cwnd = probe.saved_cwnd.clamp(self.min_window, self.max_window);
+            } else {
+                self.cwnd = self.cwnd.clamp(self.min_window, self.max_window);
+            }
+            self.uncongested_rtt_ns = rtt_ns;
             self.long_rtt_ns = rtt_ns;
+            self.pre_clamp = None;
+            self.last_low_occ_at = Some(now);
             self.reset_cohort();
             self.reset_min_buckets(now, rtt_ns);
             return;
         }
 
-        self.record_min_bucket(now, rtt_ns);
-        let window_min_ns = self.window_min_rtt_ns(now).unwrap_or(rtt_ns).max(1);
+        // Immediate downward RTprop update from any sample faster than current baseline.
+        if self.uncongested_rtt_ns == 0 || rtt_ns < self.uncongested_rtt_ns {
+            self.uncongested_rtt_ns = rtt_ns;
+            self.record_min_bucket(now, rtt_ns);
+        }
+
+        // Only genuinely low-occupancy samples (`in_flight_at_send <= 2`) refresh upward aging buckets,
+        // preventing sustained queue saturation from inflating the uncongested baseline!
+        if in_flight_at_send <= LOW_OCCUPANCY_THRESHOLD {
+            self.record_min_bucket(now, rtt_ns);
+            self.last_low_occ_at = Some(now);
+            if let Some(low_min) = self.window_min_rtt_ns(now) {
+                self.uncongested_rtt_ns = low_min.max(1);
+            }
+        }
+
+        // Handle active BBR-style `ProbeRtt`: accept only genuine low-occupancy (`<= 2`) samples,
+        // and cap probe duration strictly by `max_duration` (`50ms..=250ms`) so demand-limited or
+        // continuation-heavy pipes never stay stuck at `cwnd = 2`.
+        if let Some(mut probe) = self.probe_rtt {
+            if in_flight_at_send <= LOW_OCCUPANCY_THRESHOLD {
+                probe.probe_min_ns = probe.probe_min_ns.min(rtt_ns);
+                probe.samples_left = probe.samples_left.saturating_sub(1);
+            }
+            let timed_out = now.saturating_duration_since(probe.started_at) >= probe.max_duration;
+            if probe.samples_left > 0 && !timed_out {
+                self.probe_rtt = Some(probe);
+                return;
+            }
+            if probe.probe_min_ns < u64::MAX {
+                let measured = probe.probe_min_ns.max(1);
+                self.uncongested_rtt_ns = measured;
+                self.reset_min_buckets(now, measured);
+            }
+            self.last_low_occ_at = Some(now);
+            self.cwnd = probe.saved_cwnd.clamp(self.min_window, self.max_window);
+            self.probe_rtt = None;
+            self.reset_cohort();
+            return;
+        }
+
+        // Enter brief `ProbeRtt` (`cwnd = 2`) if continuous high-occupancy load prevented
+        // any low-occupancy sample for `PROBE_RTT_INTERVAL` (10s).
+        if self.max_window > LOW_OCCUPANCY_THRESHOLD
+            && self
+                .last_low_occ_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= PROBE_RTT_INTERVAL)
+        {
+            let saved_cwnd = self.cwnd;
+            let probe_cwnd = LOW_OCCUPANCY_THRESHOLD.min(self.max_window);
+            let max_duration = Duration::from_nanos(self.uncongested_rtt_ns.saturating_mul(3))
+                .clamp(Duration::from_millis(50), Duration::from_millis(250));
+            self.cwnd = probe_cwnd;
+            self.pre_clamp = None;
+            self.probe_rtt = Some(ProbeRttState {
+                saved_cwnd,
+                started_at: now,
+                max_duration,
+                samples_left: probe_cwnd,
+                probe_min_ns: u64::MAX,
+            });
+            self.reset_cohort();
+            return;
+        }
+
+        let window_min_ns = self.uncongested_rtt_ns.max(1);
+
+        // Wait for pre-clamp high-occupancy (`in_flight > cwnd`) packets to drain out of the pipe
+        // before collecting the post-clamp cohort for the dRTT/dcwnd step-shift derivative check.
+        if let Some(probe) = &mut self.pre_clamp {
+            if probe.drain_replies_left > 0 {
+                if in_flight_at_send <= self.cwnd {
+                    probe.drain_replies_left = 0;
+                    self.reset_cohort();
+                } else {
+                    probe.drain_replies_left -= 1;
+                    if probe.drain_replies_left == 0 {
+                        self.reset_cohort();
+                    }
+                    return;
+                }
+            } else if in_flight_at_send > self.cwnd {
+                return;
+            }
+        }
 
         self.cohort_min_ns = self.cohort_min_ns.min(rtt_ns);
         self.cohort_max_ns = self.cohort_max_ns.max(rtt_ns);
@@ -388,22 +548,28 @@ impl CongestionController {
         let cohort_mean_ns = (self.cohort_sum_ns / (self.cohort_samples as u128))
             .min(u128::from(u64::MAX / 8)) as u64;
 
-        // Pure propagation step-shift check: if the entire cohort jumped > 2x above
-        // historical long_rtt (or the pre-straddle long_rtt) with tight spread
-        // (max <= 1.35 * min), reset baseline and undo any single straddling clamp.
-        let reference_long_ns = self
-            .pre_clamp
-            .map_or(self.long_rtt_ns, |(_, prev_long)| prev_long.min(self.long_rtt_ns));
-        if self.cohort_min_ns > reference_long_ns.saturating_mul(2)
-            && self.cohort_max_ns.saturating_mul(20) <= self.cohort_min_ns.saturating_mul(27)
-        {
-            if let Some((prev_cwnd, _)) = self.pre_clamp.take() {
-                self.cwnd = self.cwnd.max(prev_cwnd).min(self.max_window);
+        // Pure propagation step-shift check (queue-invariance derivative test):
+        // Only rebase `min_buckets` and restore `prev_cwnd` when a preceding clamp reduced
+        // `cwnd` by >= 20% AND the subsequent cohort's `cohort_min_ns` STILL stays >= 85%
+        // of the pre-clamp peak `clamp_max_ns` with tight spread (`max <= 1.35 * min`).
+        // Under a continuously replenished worker-pool backlog, reducing `cwnd` reduces
+        // queueing delay proportionally (`dRTT/dcwnd > 0`), so `cohort_min_ns` drops well
+        // below 85% of `clamp_max_ns` and keeps clamping to the server worker limit.
+        if let Some(probe) = self.pre_clamp {
+            let is_step_shift = self.cwnd.saturating_mul(5) <= probe.prev_cwnd.saturating_mul(4)
+                && self.cohort_min_ns > probe.prev_long_ns.saturating_mul(2)
+                && self.cohort_max_ns.saturating_mul(20) <= self.cohort_min_ns.saturating_mul(27)
+                && self.cohort_min_ns.saturating_mul(20) >= probe.clamp_max_ns.saturating_mul(17);
+            if is_step_shift {
+                self.pre_clamp = None;
+                self.cwnd = self.cwnd.max(probe.prev_cwnd).min(self.max_window);
+                self.uncongested_rtt_ns = self.cohort_min_ns;
+                self.long_rtt_ns = cohort_mean_ns;
+                self.last_low_occ_at = Some(now);
+                self.reset_min_buckets(now, self.cohort_min_ns);
+                self.reset_cohort();
+                return;
             }
-            self.long_rtt_ns = cohort_mean_ns;
-            self.reset_min_buckets(now, self.cohort_min_ns);
-            self.reset_cohort();
-            return;
         }
 
         let prev_long_ns = self.long_rtt_ns;
@@ -426,14 +592,23 @@ impl CongestionController {
                 self.cwnd = self.cwnd.saturating_add(step).min(self.max_window);
             }
         } else {
-            // Genuine upstream queueing (or transition-straddling cohort): save pre-clamp
-            // state for one cohort in case the next cohort proves a pure step-shift.
-            self.pre_clamp = Some((prev_cwnd, prev_long_ns));
             let bdp = self.cohort_max_bdp.unwrap_or((self.cwnd * 3) / 4);
             let target = bdp.saturating_add(2).max(self.min_window);
             let floor = (self.cwnd / 2).max(self.min_window);
             let damped = usize::midpoint(self.cwnd, target).max(floor);
-            self.cwnd = damped.clamp(self.min_window, self.max_window);
+            let new_cwnd = damped.clamp(self.min_window, self.max_window);
+            if self.pre_clamp.is_none() && new_cwnd.saturating_mul(5) <= prev_cwnd.saturating_mul(4)
+            {
+                self.pre_clamp = Some(PreClampProbe {
+                    prev_cwnd,
+                    prev_long_ns,
+                    clamp_max_ns: self.cohort_max_ns,
+                    drain_replies_left: prev_cwnd,
+                });
+            } else {
+                self.pre_clamp = None;
+            }
+            self.cwnd = new_cwnd;
         }
 
         self.reset_cohort();
@@ -590,6 +765,194 @@ mod tests {
             (worker_limit..=worker_limit + 6).contains(&ctrl.effective_window()),
             "stop-reading server at N={worker_limit} must clamp cwnd near N (got {})",
             ctrl.effective_window()
+        );
+    }
+
+    #[test]
+    fn continuous_replenished_worker_pool_does_not_undo_clamp_or_rebase_min_rtt() {
+        use std::collections::VecDeque;
+
+        let mut ctrl = CongestionController::new(PoolOptions::default());
+        let mut now = Instant::now();
+        let worker_limit = 8_usize;
+        let service = Duration::from_millis(50);
+
+        // Seed true propagation + service floor (`50ms`) with an initial uncongested burst of 8.
+        now += service;
+        for d in 1..=worker_limit as u64 {
+            ctrl.on_reply(now, service, worker_limit, d);
+        }
+
+        // Now simulate a continuously replenished backlog: whenever a batch of 8 finishes,
+        // the caller immediately tops `in_flight` back up to `ctrl.effective_window()`, so
+        // post-clamp cohorts have uniform high RTT (`~cwnd / 8 * 50ms`) with tiny spread!
+        let mut queue: VecDeque<(Instant, usize, u64)> = VecDeque::new();
+        let mut delivered = worker_limit as u64;
+
+        for _step in 0..40 {
+            let target = ctrl.effective_window();
+            while queue.len() < target {
+                let in_flight_after = queue.len() + 1;
+                queue.push_back((now, in_flight_after, delivered));
+            }
+            let batch = queue.len().min(worker_limit);
+            now += service;
+            for _ in 0..batch {
+                let (sent_at, in_flight_at_send, delivered_at_send) = queue.pop_front().unwrap();
+                delivered += 1;
+                let completed_in_rtt = delivered - delivered_at_send;
+                ctrl.on_reply(now, now - sent_at, in_flight_at_send, completed_in_rtt);
+            }
+            // Immediately replenish up to current `effective_window()` before next worker tick.
+            let replenished = ctrl.effective_window();
+            while queue.len() < replenished {
+                let in_flight_after = queue.len() + 1;
+                queue.push_back((now, in_flight_after, delivered));
+            }
+        }
+
+        assert!(
+            ctrl.effective_window() <= worker_limit + 6,
+            "continuously replenished worker-pool queue must converge near worker_limit={worker_limit}, not restore pre-clamp cwnd (got {})",
+            ctrl.effective_window()
+        );
+    }
+
+    #[test]
+    fn sustained_120s_worker_saturation_across_1_4_and_8_workers_stays_clamped() {
+        use std::collections::VecDeque;
+
+        for (worker_limit, max_allowed_final_cwnd) in [(1_usize, 6_usize), (4, 10), (8, 14)] {
+            let mut ctrl = CongestionController::new(PoolOptions::default());
+            let start = Instant::now();
+            let mut now = start;
+            let service = Duration::from_millis(50);
+
+            // Seed true uncongested 50ms baseline at low occupancy.
+            now += service;
+            ctrl.on_reply(now, service, 1, 1);
+
+            let mut queue: VecDeque<(Instant, usize, u64)> = VecDeque::new();
+            let mut delivered = 1_u64;
+            let mut final_10s_max_cwnd = 0_usize;
+
+            // 2,400 ticks * 50ms = 120 seconds of non-stop saturation!
+            for _step in 0..2_400 {
+                let target = ctrl.effective_window();
+                while queue.len() < target {
+                    let in_flight_after = queue.len() + 1;
+                    queue.push_back((now, in_flight_after, delivered));
+                }
+                let batch = queue.len().min(worker_limit);
+                now += service;
+                for _ in 0..batch {
+                    let (sent_at, in_flight_at_send, delivered_at_send) =
+                        queue.pop_front().unwrap();
+                    delivered += 1;
+                    ctrl.on_reply(
+                        now,
+                        now - sent_at,
+                        in_flight_at_send,
+                        delivered - delivered_at_send,
+                    );
+                }
+                let replenished = ctrl.effective_window();
+                while queue.len() < replenished {
+                    let in_flight_after = queue.len() + 1;
+                    queue.push_back((now, in_flight_after, delivered));
+                }
+                if now.duration_since(start) >= Duration::from_secs(110) {
+                    final_10s_max_cwnd = final_10s_max_cwnd.max(ctrl.effective_window());
+                }
+            }
+
+            assert!(
+                final_10s_max_cwnd <= max_allowed_final_cwnd,
+                "worker_limit={worker_limit}: final 10s (110s..120s) max cwnd drifted to {final_10s_max_cwnd} (expected <= {max_allowed_final_cwnd})"
+            );
+        }
+    }
+
+    #[test]
+    fn moderate_upward_downward_shifts_and_slow_serial_busy_pipe() {
+        let mut ctrl = CongestionController::new(PoolOptions::default());
+        let mut now = Instant::now();
+
+        // 1. Seed at 10ms, then apply a moderate 1.6x upward propagation shift to 16ms (< 2x,
+        // so `PreClampProbe` CANNOT fire — recovery MUST come from `ProbeRtt` sampling at cwnd=2!).
+        now += Duration::from_millis(10);
+        ctrl.on_reply(now, Duration::from_millis(10), 1, 1);
+
+        for _round in 0..60 {
+            let cwnd = ctrl.effective_window_at(now);
+            now += Duration::from_millis(350);
+            for i in 1..=cwnd {
+                ctrl.on_reply(now, Duration::from_millis(16), i, cwnd as u64);
+            }
+        }
+        assert!(
+            ctrl.effective_window() >= 40,
+            "moderate 1.6x upward shift (10ms -> 16ms) must recover high cwnd via ProbeRtt (got {})",
+            ctrl.effective_window()
+        );
+
+        // 2. Downward propagation shift (16ms -> 2ms) immediately lowers uncongested baseline.
+        let two_ms_ns = u64::try_from(Duration::from_millis(2).as_nanos()).unwrap();
+        now += Duration::from_millis(2);
+        ctrl.on_reply(now, Duration::from_millis(2), 16, 16);
+        assert_eq!(ctrl.uncongested_rtt_ns, two_ms_ns);
+
+        // 3. Slow busy pipe (2.5s between replies while `in_flight_at_send == 8 > 1`) must NOT reset baseline to 2.5s!
+        now += Duration::from_millis(2500);
+        ctrl.on_reply(now, Duration::from_millis(2500), 8, 1);
+        assert_eq!(
+            ctrl.uncongested_rtt_ns,
+            two_ms_ns,
+            "busy pipe taking > IDLE_RESET_GAP per reply must not treat queueing stall as idle reset"
+        );
+    }
+
+    #[test]
+    fn idle_during_probe_rtt_restores_saved_window_and_demand_limited_probe_is_brief() {
+        let mut ctrl = CongestionController::new(PoolOptions::default());
+        let mut now = Instant::now();
+
+        // 1. Seed at 20ms, then send moderate demand-limited load (in_flight = 8) past 10s to enter ProbeRtt.
+        now += Duration::from_millis(20);
+        ctrl.on_reply(now, Duration::from_millis(20), 1, 1);
+        now += Duration::from_secs(11);
+        ctrl.on_reply(now, Duration::from_millis(20), 8, 8);
+        assert_eq!(
+            ctrl.effective_window(),
+            2,
+            "must enter ProbeRtt after 10s without low-occ sample"
+        );
+        assert_eq!(
+            ctrl.scheduling_window(),
+            48,
+            "scheduling_window must preserve saved_cwnd during brief ProbeRtt so soft_pack never scales out spuriously"
+        );
+
+        // 2. Go idle (>= 2s) mid-ProbeRtt -> first request after idle (`in_flight == 1`) MUST restore saved_cwnd (48)!
+        now += Duration::from_millis(2500);
+        ctrl.on_reply(now, Duration::from_millis(20), 1, 1);
+        assert_eq!(
+            ctrl.effective_window(),
+            48,
+            "going idle mid-ProbeRtt must restore saved_cwnd instead of leaving cwnd stuck at 2"
+        );
+
+        // 3. Re-enter ProbeRtt under demand-limited load where only high-in_flight replies arrive:
+        // ProbeRtt MUST exit after `max_duration` (<= 250ms), NOT wait for 48 replies!
+        now += Duration::from_secs(11);
+        ctrl.on_reply(now, Duration::from_millis(20), 8, 8);
+        assert_eq!(ctrl.effective_window(), 2);
+        now += Duration::from_millis(260);
+        ctrl.on_reply(now, Duration::from_millis(25), 8, 8);
+        assert_eq!(
+            ctrl.effective_window(),
+            48,
+            "ProbeRtt must exit by max_duration (<= 250ms) even when fewer than saved_cwnd replies arrive"
         );
     }
 }

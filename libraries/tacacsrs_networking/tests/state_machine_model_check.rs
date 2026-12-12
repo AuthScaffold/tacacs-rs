@@ -1239,3 +1239,302 @@ fn stateright_proves_unified_socket_cap_getpass_scale_in_and_express_abort() {
         .unwrap();
     assert!(!s3.abort_dispatched_at_hard_limit);
 }
+
+// ============================================================================
+// Model 5: Graceful Orphan Rotation, Last-Socket GETPASS Deferral & Stale Scale-Out
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RotationModelState {
+    epoch: u8,
+    pool_count: u8,
+    primary_epoch: Option<u8>,
+    draining_epoch: Option<u8>,
+    draining_has_getpass: bool,
+    primary_has_getpass: bool,
+    primary_orphans_75pct: bool,
+    replacement_dial_epoch: Option<u8>,
+    inflight_scale_out_epoch: Option<u8>,
+    published_stale_or_empty_scale_out: bool,
+    starved_behind_getpass_rotation: bool,
+    lost_draining_getpass_outcome: bool,
+    draining_wedge_poisoned_replacement: bool,
+    steps: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RotationModelAction {
+    OpenGetpassOnPrimary,
+    SaturateOrphans75Pct,
+    StartScaleOutDial,
+    RotatePrimaryOnOrphans,
+    BeginReplacementDialAfterRotation,
+    DrainingSocketWedgesDuringReplacementDial,
+    FinishReplacementDialAfterRotation,
+    PublishInFlightScaleOut,
+    CompleteGetpassOnPrimary,
+    CompleteDrainingGetpass,
+}
+
+struct DrainingRotationAndScaleOutModel {
+    max_connections: u8,
+    buggy_rotate_last_socket_with_getpass: bool,
+    buggy_replacement_advances_draining_epoch: bool,
+    buggy_publish_scale_out_on_empty_or_stale: bool,
+    buggy_draining_wedge_unisolated_during_dial: bool,
+}
+
+impl Model for DrainingRotationAndScaleOutModel {
+    type State = RotationModelState;
+    type Action = RotationModelAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![RotationModelState {
+            epoch: 1,
+            pool_count: 1,
+            primary_epoch: Some(1),
+            draining_epoch: None,
+            draining_has_getpass: false,
+            primary_has_getpass: false,
+            primary_orphans_75pct: false,
+            replacement_dial_epoch: None,
+            inflight_scale_out_epoch: None,
+            published_stale_or_empty_scale_out: false,
+            starved_behind_getpass_rotation: false,
+            lost_draining_getpass_outcome: false,
+            draining_wedge_poisoned_replacement: false,
+            steps: 0,
+        }]
+    }
+
+    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+        if s.steps >= 7 {
+            return;
+        }
+        if s.primary_epoch.is_some() && !s.primary_has_getpass {
+            actions.push(RotationModelAction::OpenGetpassOnPrimary);
+        }
+        if s.primary_epoch.is_some() && !s.primary_orphans_75pct {
+            actions.push(RotationModelAction::SaturateOrphans75Pct);
+        }
+        if s.pool_count >= 1
+            && s.pool_count < self.max_connections
+            && s.inflight_scale_out_epoch.is_none()
+        {
+            actions.push(RotationModelAction::StartScaleOutDial);
+        }
+        if s.primary_epoch.is_some() && s.primary_orphans_75pct && s.draining_epoch.is_none() {
+            let can_open_another = (s.pool_count
+                + u8::from(s.draining_epoch.is_some())
+                + u8::from(s.replacement_dial_epoch.is_some())
+                + u8::from(s.inflight_scale_out_epoch.is_some()))
+                < self.max_connections;
+            let has_other_pooled = s.pool_count > 1;
+            let defer = !self.buggy_rotate_last_socket_with_getpass
+                && s.primary_has_getpass
+                && !has_other_pooled
+                && !can_open_another;
+            if !defer {
+                actions.push(RotationModelAction::RotatePrimaryOnOrphans);
+            }
+        }
+        if s.pool_count == 0 && s.replacement_dial_epoch.is_none() {
+            let open_sockets = u8::from(s.draining_epoch.is_some())
+                + u8::from(s.inflight_scale_out_epoch.is_some());
+            if open_sockets < self.max_connections {
+                actions.push(RotationModelAction::BeginReplacementDialAfterRotation);
+            }
+        }
+        if s.replacement_dial_epoch.is_some() && s.draining_epoch.is_some() {
+            actions.push(RotationModelAction::DrainingSocketWedgesDuringReplacementDial);
+        }
+        if s.replacement_dial_epoch.is_some() {
+            actions.push(RotationModelAction::FinishReplacementDialAfterRotation);
+        }
+        if s.inflight_scale_out_epoch.is_some() {
+            actions.push(RotationModelAction::PublishInFlightScaleOut);
+        }
+        if s.primary_has_getpass {
+            actions.push(RotationModelAction::CompleteGetpassOnPrimary);
+        }
+        if s.draining_has_getpass {
+            actions.push(RotationModelAction::CompleteDrainingGetpass);
+        }
+    }
+
+    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = s.clone();
+        next.steps += 1;
+        match action {
+            RotationModelAction::OpenGetpassOnPrimary => {
+                next.primary_has_getpass = true;
+            }
+            RotationModelAction::SaturateOrphans75Pct => {
+                next.primary_orphans_75pct = true;
+            }
+            RotationModelAction::StartScaleOutDial => {
+                next.inflight_scale_out_epoch = Some(next.epoch);
+            }
+            RotationModelAction::RotatePrimaryOnOrphans => {
+                let p_ep = next.primary_epoch.take()?;
+                next.pool_count -= 1;
+                next.primary_orphans_75pct = false;
+                if next.primary_has_getpass {
+                    next.primary_has_getpass = false;
+                    next.draining_epoch = Some(p_ep);
+                    next.draining_has_getpass = true;
+                    if next.pool_count == 0 && self.max_connections == 1 {
+                        // Socket disabled new sessions while holding the ONLY ConnectionSlotPermit!
+                        next.starved_behind_getpass_rotation = true;
+                    }
+                }
+            }
+            RotationModelAction::BeginReplacementDialAfterRotation => {
+                let preserve_draining =
+                    !self.buggy_replacement_advances_draining_epoch && next.draining_has_getpass;
+                if !preserve_draining {
+                    next.epoch += 1;
+                }
+                next.replacement_dial_epoch = Some(next.epoch);
+            }
+            RotationModelAction::DrainingSocketWedgesDuringReplacementDial => {
+                let d_ep = next.draining_epoch.take()?;
+                next.draining_has_getpass = false;
+                let isolated = !self.buggy_draining_wedge_unisolated_during_dial
+                    && next.replacement_dial_epoch.is_some();
+                if !isolated && d_ep == next.epoch {
+                    next.draining_wedge_poisoned_replacement = true;
+                }
+            }
+            RotationModelAction::FinishReplacementDialAfterRotation => {
+                let dial_ep = next.replacement_dial_epoch.take()?;
+                next.primary_epoch = Some(dial_ep);
+                next.pool_count += 1;
+            }
+            RotationModelAction::PublishInFlightScaleOut => {
+                let dial_ep = next.inflight_scale_out_epoch.take()?;
+                let accept = if self.buggy_publish_scale_out_on_empty_or_stale {
+                    next.pool_count < self.max_connections
+                } else {
+                    dial_ep == next.epoch
+                        && next.pool_count > 0
+                        && next.pool_count < self.max_connections
+                };
+                if accept {
+                    if next.pool_count == 0 || dial_ep != next.epoch {
+                        next.published_stale_or_empty_scale_out = true;
+                    }
+                    next.pool_count += 1;
+                }
+            }
+            RotationModelAction::CompleteGetpassOnPrimary => {
+                next.primary_has_getpass = false;
+            }
+            RotationModelAction::CompleteDrainingGetpass => {
+                let d_ep = next.draining_epoch.take()?;
+                next.draining_has_getpass = false;
+                if d_ep != next.epoch {
+                    next.lost_draining_getpass_outcome = true;
+                }
+            }
+        }
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::<Self>::always(
+                "last socket with free wire headroom never starves behind GETPASS rotation",
+                |_, s| !s.starved_behind_getpass_rotation,
+            ),
+            Property::<Self>::always(
+                "draining GETPASS conversation retains valid epoch across replacement dial",
+                |_, s| !s.lost_draining_getpass_outcome,
+            ),
+            Property::<Self>::always(
+                "scale-out never repopulates an empty pool or publishes an obsolete epoch",
+                |_, s| !s.published_stale_or_empty_scale_out,
+            ),
+            Property::<Self>::always(
+                "dying draining socket never poisons in-flight replacement dial",
+                |_, s| !s.draining_wedge_poisoned_replacement,
+            ),
+        ]
+    }
+}
+
+#[test]
+fn stateright_proves_rotation_getpass_deferral_draining_epoch_and_scale_out_fencing() {
+    for max_connections in [1_u8, 2_u8] {
+        let checker = DrainingRotationAndScaleOutModel {
+            max_connections,
+            buggy_rotate_last_socket_with_getpass: false,
+            buggy_replacement_advances_draining_epoch: false,
+            buggy_publish_scale_out_on_empty_or_stale: false,
+            buggy_draining_wedge_unisolated_during_dial: false,
+        }
+        .checker()
+        .spawn_bfs()
+        .join();
+        checker.assert_properties();
+    }
+
+    // Negative mutation A (Round 3 Finding #2): rotating `max_connections = 1` while GETPASS holds permit.
+    let buggy_getpass_starve = DrainingRotationAndScaleOutModel {
+        max_connections: 1,
+        buggy_rotate_last_socket_with_getpass: true,
+        buggy_replacement_advances_draining_epoch: false,
+        buggy_publish_scale_out_on_empty_or_stale: false,
+        buggy_draining_wedge_unisolated_during_dial: false,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    buggy_getpass_starve.assert_any_discovery(
+        "last socket with free wire headroom never starves behind GETPASS rotation",
+    );
+
+    // Negative mutation B (Round 3 Finding #3): replacement `begin_transport()` fences draining GETPASS.
+    let buggy_draining_epoch = DrainingRotationAndScaleOutModel {
+        max_connections: 2,
+        buggy_rotate_last_socket_with_getpass: false,
+        buggy_replacement_advances_draining_epoch: true,
+        buggy_publish_scale_out_on_empty_or_stale: false,
+        buggy_draining_wedge_unisolated_during_dial: false,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    buggy_draining_epoch.assert_any_discovery(
+        "draining GETPASS conversation retains valid epoch across replacement dial",
+    );
+
+    // Negative mutation C (Round 3 Finding #9): slow scale-out publishes into empty pool or stale epoch.
+    let buggy_scale_out_pub = DrainingRotationAndScaleOutModel {
+        max_connections: 2,
+        buggy_rotate_last_socket_with_getpass: false,
+        buggy_replacement_advances_draining_epoch: false,
+        buggy_publish_scale_out_on_empty_or_stale: true,
+        buggy_draining_wedge_unisolated_during_dial: false,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    buggy_scale_out_pub.assert_any_discovery(
+        "scale-out never repopulates an empty pool or publishes an obsolete epoch",
+    );
+
+    // Negative mutation D (Opus Finding #3): dying draining socket poisons in-flight replacement dial!
+    let buggy_draining_wedge = DrainingRotationAndScaleOutModel {
+        max_connections: 2,
+        buggy_rotate_last_socket_with_getpass: false,
+        buggy_replacement_advances_draining_epoch: false,
+        buggy_publish_scale_out_on_empty_or_stale: false,
+        buggy_draining_wedge_unisolated_during_dial: true,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    buggy_draining_wedge
+        .assert_any_discovery("dying draining socket never poisons in-flight replacement dial");
+}

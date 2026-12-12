@@ -354,6 +354,14 @@ impl MultiplexedConnection {
         }
     }
 
+    fn note_peer_idle_eof(&self) {
+        if let Some((cache, _)) = &self.cache_eviction {
+            if let Some(cache) = cache.upgrade() {
+                cache.note_peer_idle_eof(self);
+            }
+        }
+    }
+
     async fn rotate_orphan_saturated_from_cache(self: &Arc<Self>) {
         self.session_manager.disable_new_sessions();
         if let Some((cache, state)) = &self.cache_eviction {
@@ -363,6 +371,13 @@ impl MultiplexedConnection {
                     .await;
             }
         }
+    }
+
+    fn has_other_pooled_sibling(&self) -> bool {
+        self.cache_eviction
+            .as_ref()
+            .and_then(|(cache, _)| cache.upgrade())
+            .is_some_and(|cache| cache.live_pooled_count() > 1)
     }
 
     async fn evict_from_cache(self: &Arc<Self>) {
@@ -547,7 +562,18 @@ impl ConnectionRuntime {
         loop {
             let read_frame = async {
                 match reader.fill_buf().await {
-                    Ok([]) if self.session_manager.retire_if_idle() => None,
+                    Ok([]) => {
+                        // Record peer-FIN before `retire_if_idle` disables new sessions so a
+                        // concurrent selector cannot prune the incumbent into `retiring` first.
+                        if let Some(conn) = owner.and_then(Weak::upgrade) {
+                            conn.note_peer_idle_eof();
+                        }
+                        if self.session_manager.retire_if_idle() {
+                            None
+                        } else {
+                            Some(self.packet_reader.read_packet(reader).await)
+                        }
+                    }
                     Ok(_) => Some(self.packet_reader.read_packet(reader).await),
                     Err(error) => {
                         self.packet_reader.record_io_error(&error);
@@ -569,12 +595,25 @@ impl ConnectionRuntime {
                         return Ok(MultiplexedCloseReason::Retired);
                     }
 
-                    () = self.session_manager.wait_for_orphan_rotation() => {
+                    () = self.session_manager.wait_for_orphan_rotation(|| {
+                        owner
+                            .and_then(Weak::upgrade)
+                            .is_some_and(|conn| conn.has_other_pooled_sibling())
+                    }) => {
                         if let Some(conn) = owner.and_then(Weak::upgrade) {
                             conn.rotate_orphan_saturated_from_cache().await;
                         } else {
                             self.session_manager.disable_new_sessions();
                         }
+                    }
+
+                    () = self.session_manager.wait_for_orphan_wedge() => {
+                        if let Some(counters) = self.packet_writer.counters() {
+                            counters.disconnect_reason(crate::DisconnectReason::NoResponse);
+                        }
+                        return Err(FaultCode::ServerTimeout.error(
+                            "multiplexed TACACS+ connection wedged with unanswered orphaned sessions",
+                        ));
                     }
 
                     result = &mut read_frame => break result,
@@ -644,6 +683,11 @@ impl ConnectionRuntime {
                 Ok(dispatch) => {
                     self.session_manager
                         .set_single_connection_state(flag.is_set());
+                    if flag.is_set() {
+                        if let Some(conn) = owner.and_then(Weak::upgrade) {
+                            conn.transport_origin().confirm_shared();
+                        }
+                    }
                     if let Some(publication) = self.session_manager.take_publication() {
                         if let Some(conn) = owner.and_then(Weak::upgrade) {
                             publication

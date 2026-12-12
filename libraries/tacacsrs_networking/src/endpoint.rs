@@ -57,6 +57,7 @@ pub struct PreparedEndpoint {
     pub(crate) connection_guard: Option<Arc<dyn ConnectionGuard>>,
     pub(crate) revocation_verifier: Option<Arc<dyn crate::RevocationVerifier>>,
     pub(crate) operation_weights: Option<Arc<crate::SharedOperationWeights>>,
+    pub(crate) socket_budget: Arc<crate::PhysicalSocketBudget>,
     pub(crate) counters: crate::ServerCounters,
     pub(crate) preparation_payload: crate::PreparationPayload,
     pub(crate) log_identity: Arc<tacacsrs_logging::EndpointLogIdentity>,
@@ -124,6 +125,9 @@ impl PreparedEndpoint {
         log_identity.source_ip = source_ip;
         log_identity.client_cert_sha256 = client_cert_sha256;
 
+        let max_conns = usize::from(options.pool_options().max_connections().get());
+        let socket_budget = crate::PhysicalSocketBudget::new(max_conns);
+
         Self {
             address,
             single_connection,
@@ -134,6 +138,7 @@ impl PreparedEndpoint {
             connection_guard: None,
             revocation_verifier: None,
             operation_weights: None,
+            socket_budget,
             counters: crate::ServerCounters::default(),
             preparation_payload: crate::PreparationPayload::default(),
             log_identity: Arc::new(log_identity),
@@ -201,10 +206,28 @@ impl PreparedEndpoint {
     }
 
     /// Overrides the per-server connection pool and per-connection wire window options.
+    ///
+    /// Allocates an isolated [`crate::PhysicalSocketBudget`] for the modified clone so
+    /// candidate preparation never mutates a live endpoint's cap before commit.
     #[must_use]
     pub fn with_pool_options(mut self, pool: crate::PoolOptions) -> Self {
         self.options = self.options.with_pool_options(pool);
+        self.socket_budget =
+            crate::PhysicalSocketBudget::new(usize::from(pool.max_connections().get()));
         self
+    }
+
+    /// Shares an existing [`crate::PhysicalSocketBudget`] across a re-prepared server identity.
+    #[must_use]
+    pub fn with_shared_socket_budget(mut self, budget: Arc<crate::PhysicalSocketBudget>) -> Self {
+        self.socket_budget = budget;
+        self
+    }
+
+    /// Returns the shared physical socket budget for this endpoint.
+    #[must_use]
+    pub fn socket_budget(&self) -> Arc<crate::PhysicalSocketBudget> {
+        Arc::clone(&self.socket_budget)
     }
 
     /// Returns the configured per-server connection pool and wire window options.

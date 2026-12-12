@@ -91,6 +91,7 @@ enum SetupCompletion {
 #[derive(Debug, Default)]
 struct EpochState {
     epoch: u64,
+    generation_open: bool,
     progress: Arc<EpochProgress>,
 }
 
@@ -101,22 +102,25 @@ pub struct TransportEpoch {
 }
 
 impl TransportEpoch {
-    /// Captures a sibling socket identity within the active pool generation.
+    /// Captures a sibling socket identity within the active pool generation, if open.
     ///
-    /// Unlike [`Self::advance`], this preserves `current.epoch` so surviving
-    /// pool members remain valid in [`TransportOrigin::with_current`], while
+    /// Unlike [`Self::advance`], this preserves `current.epoch` so surviving and
+    /// draining pool members remain valid in [`TransportOrigin::with_current`], while
     /// allocating an independent [`EpochProgress`] setup stamp for the new socket.
     #[must_use]
-    pub(crate) fn sibling_origin(&self) -> TransportOrigin {
+    pub(crate) fn sibling_origin(&self) -> Option<TransportOrigin> {
         let current = self
             .current
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        TransportOrigin {
+        if !current.generation_open {
+            return None;
+        }
+        Some(TransportOrigin {
             epoch: Some(current.epoch),
             progress: Some(Arc::default()),
             current: Some(Arc::clone(&self.current)),
-        }
+        })
     }
 
     /// Invalidates the current pool generation without starting a new socket setup.
@@ -126,6 +130,7 @@ impl TransportEpoch {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         current.epoch = current.epoch.wrapping_add(1);
+        current.generation_open = false;
         current.progress = Arc::default();
     }
 
@@ -151,11 +156,79 @@ impl TransportEpoch {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         current.epoch = current.epoch.wrapping_add(1);
+        current.generation_open = true;
         current.progress = Arc::default();
         TransportOrigin {
             epoch: Some(current.epoch),
             progress: Some(Arc::clone(&current.progress)),
             current: Some(Arc::clone(&self.current)),
+        }
+    }
+
+    /// Joins the active un-failed pool generation when draining conversations are still live
+    /// on a rotated socket, or advances to a new epoch otherwise.
+    pub(crate) fn join_or_advance(
+        &self,
+        preserve_draining_epoch: bool,
+        has_recorded_failure: bool,
+    ) -> TransportOrigin {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !preserve_draining_epoch || !current.generation_open || has_recorded_failure {
+            current.epoch = current.epoch.wrapping_add(1);
+            current.generation_open = true;
+            current.progress = Arc::default();
+            TransportOrigin {
+                epoch: Some(current.epoch),
+                progress: Some(Arc::clone(&current.progress)),
+                current: Some(Arc::clone(&self.current)),
+            }
+        } else {
+            TransportOrigin {
+                epoch: Some(current.epoch),
+                progress: Some(Arc::default()),
+                current: Some(Arc::clone(&self.current)),
+            }
+        }
+    }
+
+    /// Joins the active pool generation while draining conversations remain live, or opens a
+    /// fresh epoch unless `recorded` names a failure of the current pool generation.
+    pub(crate) fn join_or_advance_unless_failed(
+        &self,
+        preserve_draining_epoch: bool,
+        recorded: impl FnOnce() -> Option<TransportOrigin>,
+    ) -> Result<TransportOrigin, TransportOrigin> {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(failed) = recorded().filter(|failed| {
+            failed.epoch == Some(current.epoch)
+                && failed
+                    .current
+                    .as_ref()
+                    .is_some_and(|tracker| Arc::ptr_eq(tracker, &self.current))
+        }) {
+            return Err(failed);
+        }
+        if !preserve_draining_epoch || !current.generation_open {
+            current.epoch = current.epoch.wrapping_add(1);
+            current.generation_open = true;
+            current.progress = Arc::default();
+            Ok(TransportOrigin {
+                epoch: Some(current.epoch),
+                progress: Some(Arc::clone(&current.progress)),
+                current: Some(Arc::clone(&self.current)),
+            })
+        } else {
+            Ok(TransportOrigin {
+                epoch: Some(current.epoch),
+                progress: Some(Arc::default()),
+                current: Some(Arc::clone(&self.current)),
+            })
         }
     }
 
@@ -165,6 +238,7 @@ impl TransportEpoch {
     /// through [`TransportOrigin::with_current`] cannot be overtaken by a
     /// replacement that a concurrent caller starts. `recorded` runs under the
     /// epoch lock and must not lock this tracker again.
+    #[cfg(test)]
     pub(crate) fn advance_unless_failed(
         &self,
         recorded: impl FnOnce() -> Option<TransportOrigin>,
@@ -183,6 +257,7 @@ impl TransportEpoch {
             return Err(failed);
         }
         current.epoch = current.epoch.wrapping_add(1);
+        current.generation_open = true;
         current.progress = Arc::default();
         Ok(TransportOrigin {
             epoch: Some(current.epoch),
@@ -211,6 +286,12 @@ impl TransportOrigin {
             current: None,
             progress: None,
         }
+    }
+
+    /// Returns the raw pool generation epoch of this origin, regardless of single-connect confirmation.
+    #[must_use]
+    pub(crate) const fn raw_epoch(&self) -> Option<u64> {
+        self.epoch
     }
 
     /// Returns the originating shared epoch, excluding unshared sessions.
@@ -380,6 +461,11 @@ impl TransportOrigin {
     pub(crate) fn same_source(&self, other: &Self) -> bool {
         self.epoch == other.epoch
             && match (&self.current, &other.current) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+            && match (&self.progress, &other.progress) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
                 _ => false,

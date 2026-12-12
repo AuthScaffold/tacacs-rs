@@ -73,7 +73,7 @@ pub use congestion::{
     DEFAULT_OPERATION_WEIGHTS, MAX_CONNECTIONS_PER_SERVER_LIMIT, OperationWeights, PoolOptions,
     SharedOperationWeights,
 };
-pub use scheduler::SmoothWrr;
+pub use scheduler::{PhysicalSocketBudget, SmoothWrr};
 pub use telemetry::classify_exchange_fault;
 pub use statistics::{
     ConnectionDetails, DiagnosticsSnapshot, DisconnectReason, OperationStatistics, ServerCounters,

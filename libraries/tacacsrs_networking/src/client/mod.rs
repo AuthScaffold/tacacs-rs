@@ -54,7 +54,6 @@ use lifecycle::ClientLifecycle;
 use crate::transport_observation::PendingConnect;
 
 struct ScaleOutState {
-    backoff_until: Option<tokio::time::Instant>,
     dialling: bool,
     tasks: Vec<Arc<DriverTask>>,
 }
@@ -96,12 +95,11 @@ impl TacacsClient {
     /// Creates a client without opening a network connection.
     fn from_prepared(endpoint: PreparedEndpoint) -> Self {
         let single_connection_enabled = endpoint.single_connection();
-        let max_conns = usize::from(endpoint.pool_options().max_connections().get());
         endpoint
             .counters()
             .set_effective_max_connections(endpoint.pool_options().max_connections().get());
         let weights = endpoint.operation_weights().cloned().unwrap_or_default();
-        let turn_scheduler = TurnScheduler::new(max_conns, weights);
+        let turn_scheduler = TurnScheduler::with_budget(endpoint.socket_budget(), weights);
         Self {
             endpoint,
             lifecycle: Arc::default(),
@@ -116,7 +114,6 @@ impl TacacsClient {
             pending_connect: Arc::default(),
             turn_scheduler,
             scale_out: Arc::new(Mutex::new(ScaleOutState {
-                backoff_until: None,
                 dialling: false,
                 tasks: Vec::new(),
             })),

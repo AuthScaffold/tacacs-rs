@@ -187,14 +187,18 @@ impl AdmissionRegistry {
         let permit = self.operations[index]
             .acquire_continuation(wait_deadline)
             .map_err(|error| map_wait_error(error, wait_timeout))?;
-        self.operation_rates[index]
-            .acquire(wait_deadline)
-            .await
-            .map_err(|error| map_wait_error(error, wait_timeout))?;
-        self.upstream_rate
-            .acquire(wait_deadline)
-            .await
-            .map_err(|error| map_wait_error(error, wait_timeout))?;
+        if let Err(error) = self.operation_rates[index].acquire(wait_deadline).await {
+            if matches!(error, PoolError::Expired) {
+                permit.record_expiry();
+            }
+            return Err(map_wait_error(error, wait_timeout));
+        }
+        if let Err(error) = self.upstream_rate.acquire(wait_deadline).await {
+            if matches!(error, PoolError::Expired) {
+                permit.record_expiry();
+            }
+            return Err(map_wait_error(error, wait_timeout));
+        }
         Ok(permit)
     }
 
@@ -594,5 +598,45 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(start.elapsed(), Duration::from_millis(250));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn continuation_rate_wait_expiry_increments_wait_expiries_and_releases_active() {
+        let auth = RequestLimits::new(1024, 4)
+            .unwrap()
+            .with_max_packets_per_second(1)
+            .unwrap();
+        let policy = RuntimePolicy::new(
+            FailoverStrategy::default(),
+            FailoverStrategy::default(),
+            OperationPolicies::new(auth, auth, auth),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let registry = AdmissionRegistry::new(&policy);
+
+        // Exhaust the 1 pkt/s burst token.
+        drop(
+            registry
+                .acquire(OperationKind::Authentication, Duration::from_secs(1))
+                .await
+                .unwrap(),
+        );
+
+        let short = RequestDeadline::after(Duration::from_millis(100)).unwrap();
+        assert!(matches!(
+            registry
+                .admit_continuation(
+                    OperationKind::Authentication,
+                    short,
+                    Duration::from_millis(100)
+                )
+                .await,
+            Err(AdmissionError::CapacityTimeout { .. })
+        ));
+        let stats = &registry.statistics()[OperationKind::Authentication.index()];
+        assert_eq!(stats.wait_expiries, 1);
+        assert_eq!(stats.active, 0);
+        assert_eq!(stats.queued, 0);
     }
 }

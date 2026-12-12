@@ -36,7 +36,16 @@ pub(super) async fn run_write_loop(
                     shutdown_writer_bounded(writer).await;
                     return Ok(());
                 }
-                OutboundPoll::Pending => notified.await,
+                OutboundPoll::Pending => {
+                    if let Some(probe_deadline) = connection.probe_rtt_deadline() {
+                        tokio::select! {
+                            () = &mut notified => {}
+                            () = tokio::time::sleep_until(probe_deadline) => {}
+                        }
+                    } else {
+                        notified.await;
+                    }
+                }
             }
         };
 
@@ -61,17 +70,29 @@ pub(super) async fn run_write_loop(
             tracing::trace!(session_id = %correlation, "Sending TACACS+ packet on multiplexed connection");
         }
 
-        match packet_writer.write_packet(writer, packet).await {
-            PacketWriteResult::Success => {
-                if let Err(error) = writer.flush().await {
-                    if let Some(counters) = packet_writer.counters() {
-                        counters.io_error(&error, true);
+        let stall_timeout = connection.write_stall_timeout();
+        let write_outcome = tokio::time::timeout(stall_timeout, async {
+            match packet_writer.write_packet(writer, packet).await {
+                PacketWriteResult::Success => {
+                    if let Err(error) = writer.flush().await {
+                        if let Some(counters) = packet_writer.counters() {
+                            counters.io_error(&error, true);
+                        }
+                        return Err(error).fault_context(
+                            FaultCode::ConnWriteFailed,
+                            "failed to flush TACACS+ packet",
+                        );
                     }
-                    return Err(error).fault_context(
-                        FaultCode::ConnWriteFailed,
-                        "failed to flush TACACS+ packet",
-                    );
+                    Ok(())
                 }
+                PacketWriteResult::WriteError(error) => Err(error)
+                    .fault_context(FaultCode::ConnWriteFailed, "failed to write TACACS+ packet"),
+            }
+        })
+        .await;
+
+        match write_outcome {
+            Ok(Ok(())) => {
                 drop(_active_write);
                 if let Some(completion) = abort_written.take() {
                     let _ = completion.send(());
@@ -81,9 +102,13 @@ pub(super) async fn run_write_loop(
                     tracing::trace!(session_id = %correlation, "Sent TACACS+ packet");
                 }
             }
-            PacketWriteResult::WriteError(error) => {
-                return Err(error)
-                    .fault_context(FaultCode::ConnWriteFailed, "failed to write TACACS+ packet");
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                if let Some(counters) = packet_writer.counters() {
+                    counters.disconnect_reason(crate::DisconnectReason::NoResponse);
+                }
+                return Err(FaultCode::ConnWriteFailed
+                    .error("timed out writing TACACS+ packet to stalled upstream peer"));
             }
         }
     }

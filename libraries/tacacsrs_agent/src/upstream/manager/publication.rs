@@ -123,6 +123,10 @@ impl NativePreparation {
     fn run(
         mut self,
         baseline: &[Arc<PreparedServer>],
+        live_budgets: &std::collections::HashMap<
+            String,
+            Arc<tacacsrs_networking::PhysicalSocketBudget>,
+        >,
         options: tacacsrs_config::prepare::PrepareOptions,
         #[cfg(test)] pause: Option<Box<dyn FnOnce() + Send>>,
     ) -> Self {
@@ -149,7 +153,15 @@ impl NativePreparation {
                 .cloned();
             let slot = match reusable {
                 Some(slot) => Ok(slot),
-                None => PreparedServer::new(server, options.clone()).map(Arc::new),
+                None => {
+                    let shared_budget = baseline
+                        .iter()
+                        .find(|state| state.server.name == server.name)
+                        .map(|state| state.endpoint.prepared().socket_budget())
+                        .or_else(|| live_budgets.get(&server.name).cloned());
+                    PreparedServer::new_with_shared_budget(server, options.clone(), shared_budget)
+                        .map(Arc::new)
+                }
             };
             match slot {
                 Ok(slot) => self.prepared_servers.push(slot),
@@ -572,6 +584,19 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 None => None,
             },
         };
+        let live_budgets: std::collections::HashMap<
+            String,
+            Arc<tacacsrs_networking::PhysicalSocketBudget>,
+        > = {
+            let mut map = self
+                .socket_budgets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|_, weak| weak.strong_count() > 0);
+            map.iter()
+                .filter_map(|(name, weak)| Some((name.clone(), weak.upgrade()?)))
+                .collect()
+        };
         let baseline = previous.clone();
         let options = match candidate.preparation.as_ref() {
             Some(preparation) => self
@@ -594,6 +619,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         let prepare = move || {
             worker.run(
                 &baseline.servers,
+                &live_budgets,
                 options,
                 #[cfg(test)]
                 pause,
@@ -741,6 +767,22 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                     materialization
                 },
             );
+            // Enforce updated socket caps and record weak budget handles BEFORE releasing
+            // `active_snapshot` so readers of `new_set` immediately observe any cap reduction.
+            {
+                let mut budgets = self
+                    .socket_budgets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                budgets.retain(|_, weak| weak.strong_count() > 0);
+                for server in &new_set.servers {
+                    server.apply_committed_socket_cap();
+                    budgets.insert(
+                        server.server.name.clone(),
+                        Arc::downgrade(&server.endpoint.prepared().socket_budget()),
+                    );
+                }
+            }
             generation
         };
         after_commit();
@@ -875,6 +917,7 @@ mod tests {
             let mut handle = Box::pin(tokio::task::spawn_blocking(move || {
                 worker.run(
                     &[],
+                    &std::collections::HashMap::new(),
                     options,
                     Some(Box::new(move || {
                         let _ = barrier.recv();

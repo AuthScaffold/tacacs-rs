@@ -5,8 +5,18 @@
 //! the shared-connection cache as a capability; the
 //! [`single_connect`](crate::single_connect) module owns the cache slot, epoch,
 //! closed flag, and the publication fence.
+//!
+//! ## Lock Ordering
+//!
+//! Synchronous mutexes across `tacacsrs-networking` obey a strict DAG without cycles:
+//! - `SharedConnectionCache::slots` (`tokio::sync::RwLock`) -> `TransportEpoch::current`
+//!   -> `SharedConnectionCache::transport_failure` / `ClientLifecycle::state` / `ScaleOutState` (leaf).
+//! - `SessionManager::state` -> `ServerCounters` (leaf) / `QueueBudgetInner::state` (leaf).
+//! - `PendingConnect` (`tokio::sync::Mutex`) -> `TurnScheduler::state` -> `QueueBudgetInner::state` (leaf).
+//! - `ScaleOutState` (`TacacsClient::scale_out`) is a strict leaf lock: never acquire
+//!   `TransportEpoch`, `TurnScheduler`, `ClientLifecycle`, or `ServerCounters` while holding it.
 
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tacacsrs_logging::FaultClassified as _;
@@ -18,17 +28,46 @@ use crate::exchange_error::PacketNotSent;
 use crate::routed::OperationKind;
 use crate::scheduler::ConnectionSlotPermit;
 use crate::session::{ClientConversation, ClientSession, DedicatedSession};
-use crate::single_connect::{FirstReplyPublication, PooledAcquire, SingleConnectionState};
+use crate::single_connect::{
+    FirstReplyPublication, PooledAcquire, ReplacementDialGuard, SingleConnectionState,
+};
 use crate::transport::{BoxedTransport, Transport};
 use crate::transport_observation::SetupProgress;
 
-use super::TacacsClient;
-
-/// Cooldown before retrying pool scale-out after a secondary connection dial is rejected.
-const SCALE_OUT_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+use super::{ScaleOutState, TacacsClient};
 
 /// Idle duration after which non-primary (`index > 0`) spillover connections retire cleanly.
 const EXTRA_CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// RAII guard that resets `ScaleOutState::dialling` if scale-out setup returns early or is aborted.
+struct ScaleOutDialGuard(Option<Arc<Mutex<ScaleOutState>>>);
+
+impl ScaleOutDialGuard {
+    const fn new(state: Arc<Mutex<ScaleOutState>>) -> Self {
+        Self(Some(state))
+    }
+
+    fn disarm_into_arc(&mut self) -> Arc<Mutex<ScaleOutState>> {
+        self.0
+            .take()
+            .expect("ScaleOutDialGuard must only be disarmed once")
+    }
+
+    fn take(&mut self) -> Self {
+        Self(self.0.take())
+    }
+}
+
+impl Drop for ScaleOutDialGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take() {
+            state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .dialling = false;
+        }
+    }
+}
 
 struct ConnectAttemptGuard<'client> {
     client: &'client TacacsClient,
@@ -132,7 +171,7 @@ impl TacacsClient {
         if let Some(permit) = self.turn_scheduler.try_acquire_connection_fast() {
             return Ok(permit);
         }
-        crate::admission::enter_wire_wait_queue(deadline)?;
+        let _wait_guard = crate::admission::enter_wire_wait_guard(deadline)?;
         let ticket = self.turn_scheduler.enqueue(operation)?;
         loop {
             let notified = ticket.notified();
@@ -165,31 +204,48 @@ impl TacacsClient {
     }
 
     fn maybe_spawn_scale_out(&self) {
+        if self.lifecycle.ensure_open().is_err() || self.shared_connection.live_pooled_count() == 0
+        {
+            return;
+        }
         let now = tokio::time::Instant::now();
-        let expected_generation = self.shared_connection.generation();
-        let live_count = self.shared_connection.live_pooled_count();
-        let mut scale = self
-            .scale_out
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        scale.tasks.retain(|task| !task.is_finished());
-        if scale.backoff_until.is_some_and(|until| now >= until) {
-            scale.backoff_until = None;
-            let restored = self.turn_scheduler.reset_dynamic_max();
+        if let Some(restored) = self.turn_scheduler.refresh_clamp(now) {
             if let Ok(cap) = u16::try_from(restored) {
                 self.endpoint.counters().set_effective_max_connections(cap);
             }
         }
-        if scale.dialling || live_count == 0 || self.lifecycle.ensure_open().is_err() {
+        if self.turn_scheduler.is_clamp_cooldown_active(now) {
             return;
         }
+
+        // Keep `scale_out` as a strict leaf lock: never acquire `TransportEpoch`,
+        // `TurnScheduler`, or `ServerCounters` while holding `scale_out`.
+        {
+            let mut scale = self
+                .scale_out
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            scale.tasks.retain(|task| !task.is_finished());
+            if scale.dialling {
+                return;
+            }
+            scale.dialling = true;
+        }
+
+        let mut dial_guard = ScaleOutDialGuard::new(Arc::clone(&self.scale_out));
+
+        if self.lifecycle.ensure_open().is_err() || self.shared_connection.live_pooled_count() == 0
+        {
+            return;
+        }
+        let expected_generation = self.shared_connection.generation();
         let Some(origin) = self.shared_connection.begin_sibling_transport() else {
             return;
         };
         let Some(slot_permit) = self.turn_scheduler.try_acquire_scale_out_slot() else {
             return;
         };
-        scale.dialling = true;
+        let sibling_dial_guard = self.shared_connection.begin_sibling_dial();
         let max_connections = usize::from(self.endpoint.pool_options().max_connections().get());
 
         let endpoint = self.endpoint.clone();
@@ -197,10 +253,12 @@ impl TacacsClient {
         let shared_connection = Arc::clone(&self.shared_connection);
         let single_state = Arc::clone(&self.single_connection_state);
         let turn_scheduler = Arc::clone(&self.turn_scheduler);
-        let scale_out_arc = Arc::clone(&self.scale_out);
+        let scale_out_arc = dial_guard.disarm_into_arc();
         let wedge_timeout = self.orphan_wedge_timeout();
 
         let task = Arc::new(DriverTask::spawn(async move {
+            let mut task_dial_guard = ScaleOutDialGuard::new(Arc::clone(&scale_out_arc));
+            let mut sibling_dial_guard = sibling_dial_guard;
             let setup_deadline = endpoint
                 .connection_timeout()
                 .and_then(|t| crate::RequestDeadline::after(t).ok())
@@ -232,20 +290,26 @@ impl TacacsClient {
                             expected_generation,
                             Arc::clone(&conn),
                             max_connections,
+                            &mut sibling_dial_guard,
+                            || single_state.update(SingleConnectionState::Supported),
                         )
                         .await;
+                    drop(sibling_dial_guard);
                     let published_at = tokio::time::Instant::now();
-                    {
-                        let mut guard =
-                            scale_out_arc.lock().unwrap_or_else(PoisonError::into_inner);
-                        guard.dialling = false;
+                    drop(task_dial_guard.take());
+                    if shared_connection.take_lru_eviction_detected() {
+                        let surviving = shared_connection.live_pooled_count().max(1);
+                        let clamped = turn_scheduler.clamp_dynamic_max(surviving);
+                        if let Ok(cap) = u16::try_from(clamped) {
+                            endpoint.counters().set_effective_max_connections(cap);
+                        }
                     }
                     turn_scheduler.wake_selected_waiter();
 
                     if published {
                         // Monitor non-primary spillover connection: scale back in when idle
-                        // with zero live sessions, and clamp dynamic_max ONLY if the peer
-                        // abruptly resets/closes it before serving any reply.
+                        // with zero live sessions, and clamp dynamic_max if either this extra
+                        // socket or an LRU-evicted incumbent abruptly closed!
                         let weak_conn = Arc::downgrade(&conn);
                         let weak_cache = Arc::downgrade(&shared_connection);
                         drop(conn);
@@ -259,6 +323,13 @@ impl TacacsClient {
                                 () = tokio::time::sleep(EXTRA_CONNECTION_IDLE_TIMEOUT / 3) => {}
                                 () = conn.wait_driver_exited() => {}
                             }
+                            if cache.take_lru_eviction_detected() {
+                                let surviving = cache.live_pooled_count().max(1);
+                                let clamped = turn_scheduler.clamp_dynamic_max(surviving);
+                                if let Ok(cap) = u16::try_from(clamped) {
+                                    endpoint.counters().set_effective_max_connections(cap);
+                                }
+                            }
                             if conn.driver_finished() {
                                 if conn.abrupt_close() && conn.last_reply_at().is_none() {
                                     let _ = cache.evict_if_same(&conn, || {}).await;
@@ -266,13 +337,6 @@ impl TacacsClient {
                                     if surviving > 0 {
                                         let clamped =
                                             turn_scheduler.clamp_dynamic_max(surviving.max(1));
-                                        let mut guard = scale_out_arc
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner);
-                                        guard.backoff_until = Some(
-                                            tokio::time::Instant::now()
-                                                + SCALE_OUT_FAILURE_COOLDOWN,
-                                        );
                                         if let Ok(cap) = u16::try_from(clamped) {
                                             endpoint.counters().set_effective_max_connections(cap);
                                         }
@@ -289,37 +353,40 @@ impl TacacsClient {
                             }
                         }
                     } else {
-                        conn.disable_new_sessions();
+                        let _ = conn.retire_for_scale_in();
                     }
                 }
                 Err(error) => {
+                    drop(sibling_dial_guard);
                     let surviving = shared_connection.live_pooled_count();
-                    {
-                        let mut guard =
-                            scale_out_arc.lock().unwrap_or_else(PoisonError::into_inner);
-                        guard.dialling = false;
-                        if surviving > 0 {
-                            let clamped = turn_scheduler.clamp_dynamic_max(surviving.max(1));
-                            guard.backoff_until =
-                                Some(tokio::time::Instant::now() + SCALE_OUT_FAILURE_COOLDOWN);
-                            if let Ok(cap) = u16::try_from(clamped) {
-                                endpoint.counters().set_effective_max_connections(cap);
-                            }
-                            tracing::debug!(
-                                server.name = endpoint.server_name(),
-                                server.addr = %endpoint.address(),
-                                clamped_max_connections = clamped,
-                                error = %format_args!("{error:#}"),
-                                "Isolated scale-out connection failure; keeping active pooled connections"
-                            );
+                    if surviving == 0 && shared_connection.take_lru_eviction_detected() {
+                        shared_connection.record_transport_failure(&origin);
+                    }
+                    let clamped =
+                        (surviving > 0).then(|| turn_scheduler.clamp_dynamic_max(surviving.max(1)));
+                    drop(task_dial_guard.take());
+                    if let Some(clamped) = clamped {
+                        if let Ok(cap) = u16::try_from(clamped) {
+                            endpoint.counters().set_effective_max_connections(cap);
                         }
+                        tracing::debug!(
+                            server.name = endpoint.server_name(),
+                            server.addr = %endpoint.address(),
+                            clamped_max_connections = clamped,
+                            error = %format_args!("{error:#}"),
+                            "Isolated scale-out connection failure; keeping active pooled connections"
+                        );
                     }
                     turn_scheduler.wake_selected_waiter();
                 }
             }
             Ok(())
         }));
-        scale.tasks.push(task);
+        self.scale_out
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .tasks
+            .push(task);
     }
 
     async fn create_open_session(
@@ -338,6 +405,8 @@ impl TacacsClient {
                 .await?;
             return Ok(ClientSession::dedicated(session));
         }
+
+        let mut session_wait_guard: Option<crate::admission::WireWaitGuard> = None;
 
         loop {
             self.lifecycle.ensure_open()?;
@@ -386,7 +455,10 @@ impl TacacsClient {
                     if self.single_connection_state() == SingleConnectionState::Supported
                         && self.shared_connection.live_pooled_count() > 0
                     {
-                        crate::admission::enter_wire_wait_queue(deadline)?;
+                        if session_wait_guard.is_none() {
+                            session_wait_guard =
+                                Some(crate::admission::enter_wire_wait_guard(deadline)?);
+                        }
                         let ticket = self.turn_scheduler.enqueue(operation)?;
                         let waited = loop {
                             let notified = ticket.notified();
@@ -461,7 +533,10 @@ impl TacacsClient {
                     if let Some(observation) = observation {
                         observation.transport(origin)?;
                     }
-                    crate::admission::enter_wire_wait_queue(deadline)?;
+                    if session_wait_guard.is_none() {
+                        session_wait_guard =
+                            Some(crate::admission::enter_wire_wait_guard(deadline)?);
+                    }
                     self.single_connection_state
                         .wait_for_negotiation(id, || self.lifecycle.ensure_open(), deadline)
                         .await?;
@@ -499,7 +574,9 @@ impl TacacsClient {
             };
 
             if !owner {
-                crate::admission::enter_wire_wait_queue(deadline)?;
+                if session_wait_guard.is_none() {
+                    session_wait_guard = Some(crate::admission::enter_wire_wait_guard(deadline)?);
+                }
                 attempt
                     .wait(
                         || self.lifecycle.ensure_open().is_ok(),
@@ -543,8 +620,12 @@ impl TacacsClient {
                 }
             };
 
+            let replacement_dial_guard = self.shared_connection.begin_replacement_dial();
             let origin = if self.report_transport_failure {
-                match self.shared_connection.begin_transport_unless_failed() {
+                match self
+                    .shared_connection
+                    .join_or_begin_transport_unless_failed()
+                {
                     Ok(origin) => origin,
                     Err(failed) => {
                         if let Some(observation) = observation {
@@ -556,7 +637,7 @@ impl TacacsClient {
                     }
                 }
             } else {
-                self.shared_connection.begin_transport()
+                self.shared_connection.join_or_begin_transport()
             };
             attempt.start(origin.clone())?;
             if let Some(observation) = observation {
@@ -570,7 +651,11 @@ impl TacacsClient {
                 deadline.check()?;
             }
 
-            let session = self.start_negotiating_session_with_transport(transport?, origin)?;
+            let session = self.start_negotiating_session_with_transport(
+                transport?,
+                origin,
+                Some(replacement_dial_guard),
+            )?;
             return Ok(session);
         }
     }
@@ -626,6 +711,7 @@ impl TacacsClient {
         self.start_negotiating_session_with_transport(
             transport,
             self.shared_connection.begin_transport(),
+            None,
         )
     }
 
@@ -633,12 +719,14 @@ impl TacacsClient {
         &self,
         transport: BoxedTransport,
         origin: crate::TransportOrigin,
+        replacement_dial: Option<ReplacementDialGuard>,
     ) -> anyhow::Result<ClientSession> {
         let Some(publication) = FirstReplyPublication::begin(
             Arc::clone(&self.shared_connection),
             Arc::clone(&self.single_connection_state),
             origin.clone(),
-        ) else {
+        )
+        .map(|pub_handle| pub_handle.with_replacement_dial(replacement_dial)) else {
             return Ok(ClientSession::dedicated(
                 self.create_dedicated_session_with_transport(transport),
             ));

@@ -260,7 +260,7 @@ impl ManagerState {
         let load = live_in_flight
             .saturating_add(self.queued_initial_live)
             .saturating_add(self.unstarted_sessions);
-        let effective_live_window = self.congestion.effective_window().min(physical_headroom);
+        let effective_live_window = self.congestion.scheduling_window().min(physical_headroom);
         let soft_pack = PoolOptions::soft_pack_limit(effective_live_window);
         (load, effective_live_window, soft_pack)
     }
@@ -705,6 +705,7 @@ impl SessionManager {
     /// or the socket closes.
     pub(crate) fn cancel_or_orphan_round_trip(&self, session_id: u32, ticket: u64) -> bool {
         let mut notify_cap = false;
+        let mut notify_write = false;
         let mut wake_orphan_timer = false;
 
         let was_unsent = {
@@ -751,6 +752,13 @@ impl SessionManager {
                         state.live_sessions = state.live_sessions.saturating_sub(1);
                     }
                     state.orphaned_in_flight += 1;
+                    let (load, live_win, _) = state.live_load_and_window();
+                    if load < live_win {
+                        notify_cap = true;
+                    }
+                    if !state.initial_queue.is_empty() {
+                        notify_write = true;
+                    }
                     wake_orphan_timer = true;
                     self.publish_wire_state(state);
                     false
@@ -759,6 +767,9 @@ impl SessionManager {
             }
         };
 
+        if notify_write {
+            self.write_notify.notify_one();
+        }
         if notify_cap {
             self.notify_capacity_one();
         }
@@ -847,10 +858,14 @@ impl SessionManager {
         }
         let hard_limit = state.pool_options.hard_in_flight_limit();
         let max_new = state.congestion.max_new_session_window().min(hard_limit);
+        let physical_headroom = max_new.saturating_sub(state.orphaned_in_flight);
         let live_in_flight = state
             .wire_in_flight
             .saturating_sub(state.orphaned_in_flight);
-        let (_, effective_live_limit, _) = state.live_load_and_window();
+        let effective_wire_limit = state
+            .congestion
+            .effective_window_at(Instant::now())
+            .min(physical_headroom);
 
         // 1. Express lane: ABORTs always send (requiring zero reply credit) without reordering
         // blocked CONTINUEs; CONTINUEs send when wire_in_flight < hard_limit.
@@ -956,7 +971,7 @@ impl SessionManager {
             // 2. Initial lane: pull when both active cwnd and physical server cliff allow.
             let mut initial_found = None;
             let mut initial_sid = 0_u32;
-            if live_in_flight < effective_live_limit && state.wire_in_flight < max_new {
+            if live_in_flight < effective_wire_limit && state.wire_in_flight < max_new {
                 while let Some((session_id, ticket)) = state.initial_queue.pop_front() {
                     let matches_ticket = matches!(
                         state.routes.get(&session_id).map(|r| &r.phase),
@@ -1189,6 +1204,7 @@ impl SessionManager {
 
     pub(crate) fn remove_session(&self, session_id: u32) {
         let mut notify_cap = false;
+        let mut notify_write = false;
         let mut wake_wedge = false;
 
         let became_empty = {
@@ -1240,6 +1256,13 @@ impl SessionManager {
                         state.live_sessions = state.live_sessions.saturating_sub(1);
                     }
                     state.orphaned_in_flight += 1;
+                    let (load, live_win, _) = state.live_load_and_window();
+                    if load < live_win {
+                        notify_cap = true;
+                    }
+                    if !state.initial_queue.is_empty() {
+                        notify_write = true;
+                    }
                     wake_wedge = true;
                     self.publish_wire_state(state);
                     state.live_sessions == 0 && state.active_writes == 0
@@ -1248,6 +1271,9 @@ impl SessionManager {
             }
         };
 
+        if notify_write {
+            self.write_notify.notify_one();
+        }
         if notify_cap {
             self.notify_capacity_one();
         }
@@ -1284,16 +1310,44 @@ impl SessionManager {
         }
     }
 
+    /// Bounded timeout for stalled frame writes and completely wedged orphan connections.
+    #[must_use]
+    pub(crate) const fn write_stall_timeout(&self) -> Duration {
+        self.orphan_wedge_timeout
+    }
+
+    /// Deadline at which an active `ProbeRtt` window clamp expires even without incoming replies.
+    #[must_use]
+    pub(crate) fn probe_rtt_deadline(&self) -> Option<Instant> {
+        self.lock_state().congestion.probe_rtt_deadline()
+    }
+
     /// Computes when this connection should gracefully rotate out of the pool because
-    /// unanswered orphans consume at least half of its new-session window.
-    fn orphan_rotation_deadline(&self) -> Option<Instant> {
+    /// unanswered orphans consume at least 75% of its new-session window.
+    ///
+    /// When this is the last usable socket (`!has_other_pooled_socket`), no physical
+    /// connection slot is available for a replacement, AND active conversations (`live_sessions > 0`,
+    /// e.g. an ASCII login at `GETPASS`) hold the socket open while wire headroom remains
+    /// (`orphaned_in_flight < max_new`), rotation defers until `live_sessions` finishes so
+    /// new requests can continue using the remaining wire headroom instead of timing out.
+    fn orphan_rotation_deadline(&self, has_other_pooled_socket: bool) -> Option<Instant> {
         if !self.can_accept_new_sessions.load(Ordering::Acquire) {
             return None;
         }
+        let can_open_another = self
+            .turn_scheduler
+            .as_ref()
+            .is_some_and(|s| s.can_open_another_connection());
         let state = self.lock_state();
-        let _ = self.orphan_wedge_timeout;
         let max_new = state.congestion.max_new_session_window();
         if state.orphaned_in_flight.saturating_mul(4) < max_new.saturating_mul(3).max(4) {
+            return None;
+        }
+        if state.live_sessions > 0
+            && !has_other_pooled_socket
+            && !can_open_another
+            && state.orphaned_in_flight < max_new
+        {
             return None;
         }
         let earliest = state
@@ -1307,20 +1361,70 @@ impl SessionManager {
         earliest.checked_add(ORPHAN_ROTATION_DELAY)
     }
 
-    /// Waits until unanswered orphans saturate half the connection window past [`ORPHAN_ROTATION_DELAY`].
-    pub(crate) async fn wait_for_orphan_rotation(&self) {
+    /// Computes when a completely wedged connection (unanswered orphans with zero replies
+    /// for `orphan_wedge_timeout`) must be torn down to release its physical socket permit.
+    fn orphan_wedge_deadline(&self) -> Option<Instant> {
+        let state = self.lock_state();
+        if state.orphaned_in_flight == 0 {
+            return None;
+        }
+        let earliest_orphan = state
+            .routes
+            .values()
+            .filter_map(|route| match route.phase {
+                RoutePhase::Orphaned { orphaned_at, .. } => Some(orphaned_at),
+                _ => None,
+            })
+            .min()?;
+        let silence_since = state
+            .last_reply_at
+            .map_or(earliest_orphan, |last| last.max(earliest_orphan));
+        silence_since.checked_add(self.orphan_wedge_timeout)
+    }
+
+    /// Waits until unanswered orphans saturate the connection window past [`ORPHAN_ROTATION_DELAY`].
+    pub(crate) async fn wait_for_orphan_rotation(
+        &self,
+        has_other_pooled_socket: impl Fn() -> bool,
+    ) {
         loop {
             let notified = self.close_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            match self.orphan_rotation_deadline() {
+            let other = has_other_pooled_socket();
+            match self.orphan_rotation_deadline(other) {
                 Some(deadline) => {
                     if Instant::now() >= deadline {
                         return;
                     }
                     tokio::select! {
                         () = tokio::time::sleep_until(deadline) => {
-                            if self.orphan_rotation_deadline().is_some_and(|d| Instant::now() >= d) {
+                            if self.orphan_rotation_deadline(has_other_pooled_socket()).is_some_and(|d| Instant::now() >= d) {
+                                return;
+                            }
+                        }
+                        () = &mut notified => {}
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+
+    /// Waits until unanswered orphans go completely unanswered with zero socket replies for `orphan_wedge_timeout`.
+    pub(crate) async fn wait_for_orphan_wedge(&self) {
+        loop {
+            let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.orphan_wedge_deadline() {
+                Some(deadline) => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep_until(deadline) => {
+                            if self.orphan_wedge_deadline().is_some_and(|d| Instant::now() >= d) {
                                 return;
                             }
                         }
@@ -2237,6 +2341,200 @@ mod tests {
         };
         assert_eq!(p4.packet.header().session_id, id4);
         drop(g4);
+    }
+
+    #[tokio::test]
+    async fn orphaning_in_flight_session_wakes_initial_writer_when_cwnd_below_max_new() {
+        // Adaptive mode with hard_limit = 16 -> express = 2, max_new = 14, min_window = 4.
+        let options = PoolOptions::new(1, 16, crate::CongestionControl::Adaptive).unwrap();
+        let manager = Arc::new(SessionManager::new_pooled(
+            SingleConnectionState::Supported,
+            None,
+            None,
+            options,
+            Duration::from_secs(10),
+            None,
+        ));
+        // Clamp `cwnd` well below `max_new (14)` so `effective_live_window < max_new - 1`.
+        {
+            let mut st = manager.lock_state();
+            let now = Instant::now();
+            st.congestion
+                .on_reply(now, Duration::from_millis(10), 14, 1);
+            for d in 2..=30 {
+                st.congestion.on_reply(
+                    now + Duration::from_millis(d * 50),
+                    Duration::from_millis(250),
+                    14,
+                    4,
+                );
+            }
+            assert!(st.congestion.effective_window() + 1 < st.congestion.max_new_session_window());
+        }
+        let cwnd = manager.lock_state().congestion.effective_window();
+
+        let mut live_handles = Vec::new();
+        for _ in 0..cwnd {
+            let s = manager.create_session().unwrap();
+            let sid = s.session_id();
+            let (_t, _rx) = manager
+                .enqueue_round_trip(sid, accounting_packet(sid, 1))
+                .unwrap();
+            let OutboundPoll::Ready(_, g) = manager.poll_next_outbound() else {
+                panic!("pull up to cwnd");
+            };
+            drop(g);
+            live_handles.push(s);
+        }
+
+        // Next initial START blocks on `live_in_flight == cwnd`.
+        let waiting = manager.create_session().unwrap();
+        let waiting_id = waiting.session_id();
+        let (_tw, _rxw) = manager
+            .enqueue_round_trip(waiting_id, accounting_packet(waiting_id, 1))
+            .unwrap();
+        assert!(matches!(manager.poll_next_outbound(), OutboundPoll::Pending));
+
+        let write_notified = manager.write_notify.notified();
+        tokio::pin!(write_notified);
+        write_notified.as_mut().enable();
+
+        // Drop one in-flight handle (`InFlight -> Orphaned`): `live_in_flight` drops to `cwnd - 1`,
+        // while `max_new - orphaned == 3 >= cwnd`, opening `effective_live_window`!
+        drop(live_handles.pop().unwrap());
+
+        tokio::time::timeout(Duration::from_millis(50), write_notified)
+            .await
+            .expect("InFlight -> Orphaned must wake write_notify when live_window opens");
+        let OutboundPoll::Ready(pulled, g) = manager.poll_next_outbound() else {
+            panic!("queued START must now pull onto remaining physical wire headroom");
+        };
+        assert_eq!(pulled.packet.header().session_id, waiting_id);
+        drop(g);
+    }
+
+    #[tokio::test]
+    async fn last_socket_with_live_getpass_defers_orphan_rotation_until_conversation_completes() {
+        let scheduler = crate::scheduler::TurnScheduler::new(
+            1,
+            Arc::new(crate::SharedOperationWeights::new(crate::OperationWeights::default())),
+        );
+        let _sole_permit = scheduler.try_acquire_connection_fast().unwrap();
+        // hard_limit = 5 -> express = 1, max_new = 4. 3 orphans = 75% of max_new, leaving 1 free slot!
+        let options = PoolOptions::new(1, 5, crate::CongestionControl::Fixed).unwrap();
+        let manager = Arc::new(SessionManager::new_pooled(
+            SingleConnectionState::Supported,
+            None,
+            None,
+            options,
+            Duration::from_secs(5),
+            Some(Arc::clone(&scheduler)),
+        ));
+
+        // Open an interactive GETPASS session (`Idle + answered + !session_closed`).
+        let getpass = manager.create_session().unwrap();
+        let gp_id = getpass.session_id();
+        let (_tg, _rxg) = manager
+            .enqueue_round_trip(gp_id, accounting_packet(gp_id, 1))
+            .unwrap();
+        let OutboundPoll::Ready(_, gg) = manager.poll_next_outbound() else {
+            panic!("pull getpass START");
+        };
+        drop(gg);
+        manager
+            .send_message_to_session(accounting_packet(gp_id, 2))
+            .unwrap();
+
+        // Create 3 unanswered orphans (`3/4 == 75%` of `max_new`, `< 4`).
+        for _ in 0..3 {
+            let s = manager.create_session().unwrap();
+            let sid = s.session_id();
+            let (_t, _rx) = manager
+                .enqueue_round_trip(sid, accounting_packet(sid, 1))
+                .unwrap();
+            let OutboundPoll::Ready(_, g) = manager.poll_next_outbound() else {
+                panic!("pull orphan candidate");
+            };
+            drop(g);
+            drop(s);
+        }
+        assert_eq!(manager.orphaned_in_flight(), 3);
+
+        // With `max_connections == 1` (`!can_open_another`), `!has_other_pooled_socket`, and `live_sessions == 1`,
+        // rotation MUST defer so new sessions can use the 4th wire slot while GETPASS is open!
+        assert!(
+            manager.orphan_rotation_deadline(false).is_none(),
+            "last socket with free wire headroom must not rotate while GETPASS holds the only socket permit"
+        );
+        // If another pooled socket DOES exist, rotation proceeds normally!
+        assert!(manager.orphan_rotation_deadline(true).is_some());
+        // Wedge deadline remains armed regardless so a completely silent peer is still torn down!
+        assert!(manager.orphan_wedge_deadline().is_some());
+
+        // Once the GETPASS conversation completes, rotation arms immediately!
+        getpass.complete();
+        assert!(manager.orphan_rotation_deadline(false).is_some());
+    }
+
+    #[tokio::test]
+    async fn probe_rtt_gates_wire_pulls_at_two_while_preserving_soft_pack_and_expiring_on_timeout()
+    {
+        let options = PoolOptions::default(); // max_new = 48, soft_pack = 36
+        let manager = Arc::new(SessionManager::new_pooled(
+            SingleConnectionState::Supported,
+            None,
+            None,
+            options,
+            Duration::from_secs(10),
+            None,
+        ));
+        // Force `ProbeRtt` (`effective_window == 2`, `scheduling_window == 48`) starting at `Instant::now()`.
+        {
+            let mut st = manager.lock_state();
+            let now = Instant::now();
+            let seed_at = now.checked_sub(Duration::from_secs(11)).unwrap_or(now);
+            st.congestion
+                .on_reply(seed_at, Duration::from_millis(10), 1, 1);
+            st.congestion.on_reply(now, Duration::from_millis(10), 8, 8);
+            assert_eq!(st.congestion.effective_window(), 2);
+            assert_eq!(st.congestion.scheduling_window(), 48);
+        }
+        let (_, sched_win, soft_pack) = manager.load_window_and_soft_pack();
+        assert_eq!(sched_win, 48);
+        assert_eq!(soft_pack, 36);
+
+        // Enqueue 3 initial STARTs: only 2 may pull onto the wire while ProbeRtt is active!
+        let mut sessions = Vec::new();
+        let mut receivers = Vec::new();
+        for _ in 0..3 {
+            let s = manager.create_session().unwrap();
+            let sid = s.session_id();
+            let (_t, rx) = manager
+                .enqueue_round_trip(sid, accounting_packet(sid, 1))
+                .unwrap();
+            sessions.push(s);
+            receivers.push(rx);
+        }
+        let OutboundPoll::Ready(_, g1) = manager.poll_next_outbound() else {
+            panic!("1st START must pull during ProbeRtt");
+        };
+        drop(g1);
+        let OutboundPoll::Ready(_, g2) = manager.poll_next_outbound() else {
+            panic!("2nd START must pull during ProbeRtt");
+        };
+        drop(g2);
+        assert!(
+            matches!(manager.poll_next_outbound(), OutboundPoll::Pending),
+            "3rd START must stay buffered in initial_queue while ProbeRtt holds wire window at 2"
+        );
+        assert!(manager.probe_rtt_deadline().is_some());
+
+        // Wait past `max_duration` (50ms for 10ms RTT) without any replies -> ProbeRtt expires and 3rd START pulls!
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let OutboundPoll::Ready(_, g3) = manager.poll_next_outbound() else {
+            panic!("3rd START must pull once ProbeRtt max_duration elapses even without replies");
+        };
+        drop(g3);
     }
 
     mod proptest_session_manager {

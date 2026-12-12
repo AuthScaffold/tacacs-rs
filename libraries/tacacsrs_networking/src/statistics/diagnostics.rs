@@ -1080,8 +1080,11 @@ mod tests {
                         sut.origins.push((ref_state.epoch, sut.epoch.advance()));
                     }
                     DiagEpochTransition::SiblingOrigin => {
-                        sut.origins
-                            .push((ref_state.epoch, sut.epoch.sibling_origin()));
+                        let origin = sut
+                            .epoch
+                            .sibling_origin()
+                            .unwrap_or_else(|| sut.epoch.current_origin());
+                        sut.origins.push((ref_state.epoch, origin));
                     }
                     DiagEpochTransition::InvalidateEpoch => {
                         sut.epoch.invalidate();
