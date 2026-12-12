@@ -162,14 +162,20 @@ impl TacacsClient {
         Ok(())
     }
 
+    /// Acquires a single-connect pool slot, returning `Ok(None)` if single-connect was
+    /// declined (`SingleConnectionState::NotSupported`) so the caller switches immediately
+    /// to fire-when-ready dedicated mode.
     async fn acquire_connection_slot(
         &self,
         operation: OperationKind,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
-    ) -> anyhow::Result<ConnectionSlotPermit> {
+    ) -> anyhow::Result<Option<ConnectionSlotPermit>> {
+        if self.single_connection_state() == SingleConnectionState::NotSupported {
+            return Ok(None);
+        }
         if let Some(permit) = self.turn_scheduler.try_acquire_connection_fast() {
-            return Ok(permit);
+            return Ok(Some(permit));
         }
         let _wait_guard = crate::admission::enter_wire_wait_guard(deadline)?;
         let ticket = self.turn_scheduler.enqueue(operation)?;
@@ -179,6 +185,10 @@ impl TacacsClient {
             notified.as_mut().enable();
             self.lifecycle.ensure_open()?;
             self.check_recorded_transport_failure(observation)?;
+            if self.single_connection_state() == SingleConnectionState::NotSupported {
+                self.turn_scheduler.finish_turn(&ticket);
+                return Ok(None);
+            }
             if let Some(deadline) = deadline {
                 if let Err(elapsed) = deadline.check() {
                     return Err(PacketNotSent::from_source(elapsed.fault_code(), elapsed).into());
@@ -188,7 +198,7 @@ impl TacacsClient {
                 .turn_scheduler
                 .try_claim_connection_for_turn(operation, ticket.id())?
             {
-                return Ok(permit);
+                return Ok(Some(permit));
             }
             match deadline {
                 Some(deadline) => {
@@ -296,6 +306,7 @@ impl TacacsClient {
                         .await;
                     drop(sibling_dial_guard);
                     let published_at = tokio::time::Instant::now();
+                    let _ = published_at;
                     drop(task_dial_guard.take());
                     if shared_connection.take_lru_eviction_detected() {
                         let surviving = shared_connection.live_pooled_count().max(1);
@@ -307,31 +318,97 @@ impl TacacsClient {
                     turn_scheduler.wake_selected_waiter();
 
                     if published {
-                        // Monitor non-primary spillover connection: scale back in when idle
-                        // with zero live sessions, and clamp dynamic_max if either this extra
-                        // socket or an LRU-evicted incumbent abruptly closed!
+                        // 1. Spawn at most ONE sleeping periodic scale-in pruner per pool (never hot-spinning!).
+                        let start_pruner = {
+                            let mut scale =
+                                scale_out_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                            if scale.pruner_running {
+                                false
+                            } else {
+                                scale.pruner_running = true;
+                                true
+                            }
+                        };
+                        if start_pruner {
+                            let pruner_cache = Arc::downgrade(&shared_connection);
+                            let pruner_state = Arc::downgrade(&single_state);
+                            let pruner_sched = Arc::downgrade(&turn_scheduler);
+                            let pruner_scale = Arc::clone(&scale_out_arc);
+                            let pruner_ep = endpoint.clone();
+                            let pruner_task = Arc::new(DriverTask::spawn(async move {
+                                struct PrunerGuard(Arc<Mutex<ScaleOutState>>);
+                                impl Drop for PrunerGuard {
+                                    fn drop(&mut self) {
+                                        self.0
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .pruner_running = false;
+                                    }
+                                }
+                                let _pruner_guard = PrunerGuard(Arc::clone(&pruner_scale));
+                                loop {
+                                    tokio::time::sleep(EXTRA_CONNECTION_IDLE_TIMEOUT / 3).await;
+                                    let Some(cache) = pruner_cache.upgrade() else {
+                                        break;
+                                    };
+                                    if cache.take_lru_eviction_detected() {
+                                        if let Some(sched) = pruner_sched.upgrade() {
+                                            let surviving = cache.live_pooled_count().max(1);
+                                            let clamped = sched.clamp_dynamic_max(surviving);
+                                            if let Ok(cap) = u16::try_from(clamped) {
+                                                pruner_ep
+                                                    .counters()
+                                                    .set_effective_max_connections(cap);
+                                            }
+                                        }
+                                    }
+                                    let remaining = cache
+                                        .prune_idle_non_best_connections(
+                                            EXTRA_CONNECTION_IDLE_TIMEOUT,
+                                            |last| {
+                                                if let Some(st) = pruner_state.upgrade() {
+                                                    let next = match last.single_connection_state()
+                                                    {
+                                                        SingleConnectionState::NotSupported => {
+                                                            SingleConnectionState::NotSupported
+                                                        }
+                                                        _ => SingleConnectionState::Initial,
+                                                    };
+                                                    st.update(next);
+                                                }
+                                                if let Some(sched) = pruner_sched.upgrade() {
+                                                    sched.wake_all_waiters();
+                                                }
+                                            },
+                                        )
+                                        .await;
+                                    if remaining <= 1 {
+                                        break;
+                                    }
+                                }
+                                Ok(())
+                            }));
+                            scale_out_arc
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .tasks
+                                .push(pruner_task);
+                        }
+
+                        // 2. One-shot <= 2s check for immediate zero-reply cap resets on this newly opened socket.
                         let weak_conn = Arc::downgrade(&conn);
                         let weak_cache = Arc::downgrade(&shared_connection);
                         drop(conn);
-                        loop {
-                            let (Some(conn), Some(cache)) =
-                                (weak_conn.upgrade(), weak_cache.upgrade())
-                            else {
-                                break;
-                            };
+                        if let Some(conn) = weak_conn.upgrade() {
                             tokio::select! {
-                                () = tokio::time::sleep(EXTRA_CONNECTION_IDLE_TIMEOUT / 3) => {}
+                                () = tokio::time::sleep(Duration::from_secs(2)) => {}
                                 () = conn.wait_driver_exited() => {}
                             }
-                            if cache.take_lru_eviction_detected() {
-                                let surviving = cache.live_pooled_count().max(1);
-                                let clamped = turn_scheduler.clamp_dynamic_max(surviving);
-                                if let Ok(cap) = u16::try_from(clamped) {
-                                    endpoint.counters().set_effective_max_connections(cap);
-                                }
-                            }
-                            if conn.driver_finished() {
-                                if conn.abrupt_close() && conn.last_reply_at().is_none() {
+                            if conn.driver_finished()
+                                && conn.abrupt_close()
+                                && conn.last_reply_at().is_none()
+                            {
+                                if let Some(cache) = weak_cache.upgrade() {
                                     let _ = cache.evict_if_same(&conn, || {}).await;
                                     let surviving = cache.live_pooled_count();
                                     if surviving > 0 {
@@ -342,14 +419,13 @@ impl TacacsClient {
                                         }
                                     }
                                 }
-                                break;
                             }
-                            let idle_since = conn.last_reply_at().unwrap_or(published_at);
-                            let idle_long_enough = conn.wire_in_flight() == 0
-                                && !conn.has_live_sessions()
-                                && idle_since.elapsed() >= EXTRA_CONNECTION_IDLE_TIMEOUT;
-                            if idle_long_enough && cache.retire_extra_if_idle(&conn).await {
-                                break;
+                        }
+                        if shared_connection.take_lru_eviction_detected() {
+                            let surviving = shared_connection.live_pooled_count().max(1);
+                            let clamped = turn_scheduler.clamp_dynamic_max(surviving);
+                            if let Ok(cap) = u16::try_from(clamped) {
+                                endpoint.counters().set_effective_max_connections(cap);
                             }
                         }
                     } else {
@@ -397,11 +473,8 @@ impl TacacsClient {
     ) -> anyhow::Result<ClientSession> {
         if !self.endpoint.single_connection() {
             self.check_recorded_transport_failure(observation)?;
-            let permit = self
-                .acquire_connection_slot(operation, deadline, observation)
-                .await?;
             let session = self
-                .create_fresh_dedicated_session(deadline, observation, permit)
+                .create_fresh_dedicated_session(deadline, observation)
                 .await?;
             return Ok(ClientSession::dedicated(session));
         }
@@ -417,11 +490,8 @@ impl TacacsClient {
 
             match self.single_connection_state() {
                 SingleConnectionState::NotSupported => {
-                    let permit = self
-                        .acquire_connection_slot(operation, deadline, observation)
-                        .await?;
                     let session = self
-                        .create_fresh_dedicated_session(deadline, observation, permit)
+                        .create_fresh_dedicated_session(deadline, observation)
                         .await?;
                     return Ok(ClientSession::dedicated(session));
                 }
@@ -612,11 +682,29 @@ impl TacacsClient {
                 }
             }
 
+            if self.single_connection_state() == SingleConnectionState::NotSupported {
+                drop(fast_permit);
+                drop(_guard);
+                let session = self
+                    .create_fresh_dedicated_session(deadline, observation)
+                    .await?;
+                return Ok(ClientSession::dedicated(session));
+            }
+
             let slot_permit = match fast_permit {
                 Some(permit) => permit,
                 None => {
-                    self.acquire_connection_slot(operation, deadline, observation)
+                    let Some(permit) = self
+                        .acquire_connection_slot(operation, deadline, observation)
                         .await?
+                    else {
+                        drop(_guard);
+                        let session = self
+                            .create_fresh_dedicated_session(deadline, observation)
+                            .await?;
+                        return Ok(ClientSession::dedicated(session));
+                    };
+                    permit
                 }
             };
 
@@ -790,11 +878,11 @@ impl TacacsClient {
         &self,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
-        permit: ConnectionSlotPermit,
     ) -> anyhow::Result<DedicatedSession> {
         if let Some(deadline) = deadline {
             deadline.check()?;
         }
+        crate::admission::notify_wire_slot_acquired();
         let cache = self
             .report_transport_failure
             .then_some(&self.shared_connection);
@@ -804,7 +892,7 @@ impl TacacsClient {
         }
         let transport = self
             .lifecycle
-            .establish(self.endpoint.clone(), setup, Some(permit))
+            .establish(self.endpoint.clone(), setup, None)
             .await?;
         if let Some(deadline) = deadline {
             deadline.check()?;

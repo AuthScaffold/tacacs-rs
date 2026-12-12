@@ -54,6 +54,7 @@ use self::write_loop::run_write_loop;
 pub(crate) struct MultiplexedConnection {
     session_manager: Arc<SessionManager>,
     runtime: Arc<ConnectionRuntime>,
+    created_at: tokio::time::Instant,
     driver: OnceLock<DriverTask>,
     driver_exited: AtomicBool,
     driver_exited_notify: tokio::sync::Notify,
@@ -309,6 +310,7 @@ impl MultiplexedConnection {
                 endpoint_identity,
             }),
             session_manager,
+            created_at: tokio::time::Instant::now(),
             driver: OnceLock::new(),
             driver_exited: AtomicBool::new(false),
             driver_exited_notify: tokio::sync::Notify::new(),
@@ -761,8 +763,20 @@ impl MultiplexedConnection {
         }
     }
 
-    pub(crate) fn load_window_and_soft_pack(&self) -> (usize, usize, usize) {
-        self.session_manager.load_window_and_soft_pack()
+    pub(crate) fn pool_selection_metrics(&self) -> (usize, usize, usize, Option<u64>, bool) {
+        self.session_manager.pool_selection_metrics()
+    }
+
+    pub(crate) fn smoothed_rtt_ns(&self) -> Option<u64> {
+        self.session_manager.smoothed_rtt_ns()
+    }
+
+    pub(crate) fn idle_since(&self) -> tokio::time::Instant {
+        self.last_reply_at().unwrap_or(self.created_at)
+    }
+
+    pub(crate) fn age(&self) -> Duration {
+        self.created_at.elapsed()
     }
 
     pub(crate) fn wire_in_flight(&self) -> usize {

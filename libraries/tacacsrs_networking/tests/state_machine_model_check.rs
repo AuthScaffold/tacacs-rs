@@ -1015,8 +1015,9 @@ impl Model for UnifiedSocketAndSessionModel {
                 if s.pooled_sockets > 0 {
                     actions.push(UnifiedPoolAction::CloseDeclinedInitialSocket);
                 }
-                let can_dial_ded = s.permits_held < self.max_connections;
-                if can_dial_ded {
+                // Dedicated mode dispatches fire-when-ready (bounded at model horizon `<= 3` for finite BFS)
+                // without consuming `PhysicalSocketBudget` permits even while the declined initial probe drains!
+                if s.dedicated_sockets < 3 {
                     actions.push(UnifiedPoolAction::DialDedicatedSocket);
                 }
                 if s.dedicated_sockets > 0 {
@@ -1086,12 +1087,10 @@ impl Model for UnifiedSocketAndSessionModel {
             UnifiedPoolAction::DialDedicatedSocket => {
                 next.physical_sockets_open += 1;
                 next.dedicated_sockets += 1;
-                next.permits_held += 1;
             }
             UnifiedPoolAction::CloseDedicatedSocket => {
                 next.physical_sockets_open -= 1;
                 next.dedicated_sockets -= 1;
-                next.permits_held -= 1;
             }
             UnifiedPoolAction::ScaleOutSpillover => {
                 next.physical_sockets_open += 1;
@@ -1154,8 +1153,8 @@ impl Model for UnifiedSocketAndSessionModel {
     fn properties(&self) -> Vec<Property<Self>> {
         let mut props = vec![
             Property::<Self>::always(
-                "physical open sockets never exceed max-connections",
-                |model, s| s.physical_sockets_open <= model.max_connections,
+                "single-connect pooled and draining sockets never exceed max-connections",
+                |model, s| (s.pooled_sockets + s.draining_sockets) <= model.max_connections,
             ),
             Property::<Self>::always(
                 "scale-in never evicts a live GETPASS conversation",
@@ -1166,6 +1165,13 @@ impl Model for UnifiedSocketAndSessionModel {
             && !self.buggy_scale_in_evicts_getpass
             && !self.buggy_continue_blocks_abort
         {
+            props.push(Property::<Self>::sometimes(
+                "witness: dedicated mode dispatches fire-when-ready past max-connections",
+                |model, s| {
+                    s.mode == SingleConnectMode::NotSupported
+                        && s.dedicated_sockets > model.max_connections
+                },
+            ));
             props.push(Property::<Self>::sometimes(
                 "witness: express ABORT dispatches past hard_limit-blocked CONTINUE",
                 |_, s| s.abort_dispatched_at_hard_limit,
@@ -1190,7 +1196,7 @@ fn stateright_proves_unified_socket_cap_getpass_scale_in_and_express_abort() {
         checker.assert_properties();
     }
 
-    // Negative mutation A (Finding #5): uncounted initial/draining socket breaches `max_connections = 1`!
+    // Negative mutation A (Finding #5): uncounted draining socket breaches `max_connections = 1`!
     let buggy_cap = UnifiedSocketAndSessionModel {
         max_connections: 1,
         buggy_uncounted_initial_or_draining: true,
@@ -1200,7 +1206,9 @@ fn stateright_proves_unified_socket_cap_getpass_scale_in_and_express_abort() {
     .checker()
     .spawn_bfs()
     .join();
-    buggy_cap.assert_any_discovery("physical open sockets never exceed max-connections");
+    buggy_cap.assert_any_discovery(
+        "single-connect pooled and draining sockets never exceed max-connections",
+    );
 
     // Negative mutation B (Finding #13): `retire_if_idle` on scale-in evicts live `GETPASS` session!
     let buggy_scale_in = UnifiedSocketAndSessionModel {
@@ -1537,4 +1545,229 @@ fn stateright_proves_rotation_getpass_deferral_draining_epoch_and_scale_out_fenc
     .join();
     buggy_draining_wedge
         .assert_any_discovery("dying draining socket never poisons in-flight replacement dial");
+}
+
+// ============================================================================
+// Model 6: Multi-Node Same-AZ VIP Latency-Ranked Pool Selection & Scale-In
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct VipSocket {
+    /// `None` = newly dialed unprobed VIP socket; `Some(rtt_ms)` = measured backend node EWMA RTT.
+    srtt_ms: Option<u8>,
+    has_getpass: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VipPoolState {
+    sockets: Vec<VipSocket>,
+    last_selected_rtt_ms: Option<u8>,
+    selected_slow_while_fast_idle: bool,
+    retired_sole_fast_node: bool,
+    retired_live_getpass: bool,
+    migrated_sole_fast_survivor: bool,
+    steps: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum VipPoolAction {
+    ScaleOutUnprobed,
+    ProbeUnprobedAsFastNode,
+    ProbeUnprobedAsSlowNode,
+    DispatchSteadyRequest,
+    ParkGetpassOnSlowNode,
+    FinishGetpassOnSlowNode,
+    RunSlowestFirstScaleIn,
+}
+
+struct VipLatencyPoolModel {
+    buggy_index0_stickiness: bool,
+}
+
+impl Model for VipLatencyPoolModel {
+    type State = VipPoolState;
+    type Action = VipPoolAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        // Start with initial `slots[0]` hashed onto an overloaded VIP node (`80ms`).
+        vec![VipPoolState {
+            sockets: vec![VipSocket {
+                srtt_ms: Some(80),
+                has_getpass: false,
+            }],
+            last_selected_rtt_ms: None,
+            selected_slow_while_fast_idle: false,
+            retired_sole_fast_node: false,
+            retired_live_getpass: false,
+            migrated_sole_fast_survivor: false,
+            steps: 0,
+        }]
+    }
+
+    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+        if s.steps >= 6 {
+            return;
+        }
+        if s.sockets.len() < 3 && !s.sockets.iter().any(|c| c.srtt_ms.is_none()) {
+            actions.push(VipPoolAction::ScaleOutUnprobed);
+        }
+        if s.sockets.iter().any(|c| c.srtt_ms.is_none()) {
+            actions.push(VipPoolAction::ProbeUnprobedAsFastNode);
+            actions.push(VipPoolAction::ProbeUnprobedAsSlowNode);
+        }
+        if !s.sockets.is_empty() {
+            actions.push(VipPoolAction::DispatchSteadyRequest);
+        }
+        if s.sockets
+            .iter()
+            .any(|c| c.srtt_ms == Some(80) && !c.has_getpass)
+        {
+            actions.push(VipPoolAction::ParkGetpassOnSlowNode);
+        }
+        if s.sockets
+            .iter()
+            .any(|c| c.srtt_ms == Some(80) && c.has_getpass)
+        {
+            actions.push(VipPoolAction::FinishGetpassOnSlowNode);
+        }
+        if s.sockets.len() > 1 {
+            actions.push(VipPoolAction::RunSlowestFirstScaleIn);
+        }
+    }
+
+    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = s.clone();
+        next.steps += 1;
+        match action {
+            VipPoolAction::ScaleOutUnprobed => {
+                next.sockets.push(VipSocket {
+                    srtt_ms: None,
+                    has_getpass: false,
+                });
+            }
+            VipPoolAction::ProbeUnprobedAsFastNode => {
+                if let Some(sock) = next.sockets.iter_mut().find(|c| c.srtt_ms.is_none()) {
+                    sock.srtt_ms = Some(2);
+                }
+            }
+            VipPoolAction::ProbeUnprobedAsSlowNode => {
+                if let Some(sock) = next.sockets.iter_mut().find(|c| c.srtt_ms.is_none()) {
+                    sock.srtt_ms = Some(90);
+                }
+            }
+            VipPoolAction::DispatchSteadyRequest => {
+                let has_fast_idle = next.sockets.iter().any(|c| c.srtt_ms == Some(2));
+                let chosen = if self.buggy_index0_stickiness {
+                    0
+                } else if let Some(pos) = next.sockets.iter().position(|c| c.srtt_ms.is_none()) {
+                    pos
+                } else {
+                    next.sockets
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, c)| c.srtt_ms.unwrap_or(u8::MAX))
+                        .map(|(i, _)| i)?
+                };
+                let chosen_rtt = next.sockets[chosen].srtt_ms;
+                next.last_selected_rtt_ms = chosen_rtt;
+                if has_fast_idle && chosen_rtt.is_some_and(|rtt| rtt > 10) {
+                    next.selected_slow_while_fast_idle = true;
+                }
+            }
+            VipPoolAction::ParkGetpassOnSlowNode => {
+                if let Some(sock) = next
+                    .sockets
+                    .iter_mut()
+                    .find(|c| c.srtt_ms == Some(80) && !c.has_getpass)
+                {
+                    sock.has_getpass = true;
+                }
+            }
+            VipPoolAction::FinishGetpassOnSlowNode => {
+                if let Some(sock) = next
+                    .sockets
+                    .iter_mut()
+                    .find(|c| c.srtt_ms == Some(80) && c.has_getpass)
+                {
+                    sock.has_getpass = false;
+                }
+            }
+            VipPoolAction::RunSlowestFirstScaleIn => {
+                let had_fast = next.sockets.iter().any(|c| c.srtt_ms == Some(2));
+                if !self.buggy_index0_stickiness {
+                    next.sockets.sort_by_key(|c| match c.srtt_ms {
+                        Some(rtt) => (0_u8, rtt),
+                        None => (1_u8, u8::MAX),
+                    });
+                }
+                let mut i = 1;
+                while i < next.sockets.len() {
+                    if !next.sockets[i].has_getpass {
+                        let removed = next.sockets.remove(i);
+                        if removed.has_getpass {
+                            next.retired_live_getpass = true;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if had_fast && !next.sockets.iter().any(|c| c.srtt_ms == Some(2)) {
+                    next.retired_sole_fast_node = true;
+                }
+                if next.sockets.len() == 1 && next.sockets[0].srtt_ms == Some(2) {
+                    next.migrated_sole_fast_survivor = true;
+                }
+            }
+        }
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        let mut props = vec![
+            Property::<Self>::always(
+                "steady traffic never picks slow VIP node while fast VIP node is available",
+                |_, s| !s.selected_slow_while_fast_idle,
+            ),
+            Property::<Self>::always(
+                "scale-in never retires the sole fast VIP node in favor of a slow node",
+                |_, s| !s.retired_sole_fast_node,
+            ),
+            Property::<Self>::always(
+                "scale-in never retires a slow VIP socket holding a live GETPASS session",
+                |_, s| !s.retired_live_getpass,
+            ),
+        ];
+        if !self.buggy_index0_stickiness {
+            props.push(Property::<Self>::sometimes(
+                "witness: pool migrates cleanly onto sole fast VIP node and retires initial slow node",
+                |_, s| s.migrated_sole_fast_survivor,
+            ));
+        }
+        props
+    }
+}
+
+#[test]
+fn stateright_proves_vip_latency_ranking_and_slowest_first_scale_in() {
+    let checker = VipLatencyPoolModel {
+        buggy_index0_stickiness: false,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    checker.assert_properties();
+
+    // Negative mutation: fixed `slots[0]` preference keeps routing to 80ms node and retires 2ms node!
+    let buggy = VipLatencyPoolModel {
+        buggy_index0_stickiness: true,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    buggy.assert_any_discovery(
+        "steady traffic never picks slow VIP node while fast VIP node is available",
+    );
+    buggy.assert_any_discovery(
+        "scale-in never retires the sole fast VIP node in favor of a slow node",
+    );
 }

@@ -55,18 +55,20 @@ use crate::transport_observation::PendingConnect;
 
 struct ScaleOutState {
     dialling: bool,
+    pruner_running: bool,
     tasks: Vec<Arc<DriverTask>>,
 }
 
-/// A configured TACACS+ client that manages a bounded connection pool and fair scheduler.
+/// A configured TACACS+ client that manages a bounded single-connection pool and fair scheduler.
 ///
 /// When the server configuration enables single-connection mode, the first
 /// operation opens a negotiating multiplexed connection and waits for the first
-/// reply to confirm single-connection support. Once confirmed, sessions pack
-/// onto warm connection `0` under normal load and scale out up to
-/// `max_connections` during load or latency spikes. If single-connection mode
-/// is disabled or unsupported, dedicated connections are bounded by the same
-/// `max_connections` limit and scheduled in Smooth WRR order.
+/// reply to confirm single-connection support. Once confirmed, the pool maintains
+/// up to `max_connections` multiplexed sockets (often fronting a multi-node VIP),
+/// ranking connections by per-socket EWMA RTT so traffic prefers the least-loaded
+/// backend node and slower idle sockets scale back in cleanly. If single-connection
+/// mode is disabled or unsupported, dedicated connections dispatch fire-when-ready
+/// under caller/policy rate limits.
 ///
 /// [`Self::close`] permanently rejects new work. [`Self::close_and_join`]
 /// drains existing sessions until its deadline, then forces transport closure
@@ -115,6 +117,7 @@ impl TacacsClient {
             turn_scheduler,
             scale_out: Arc::new(Mutex::new(ScaleOutState {
                 dialling: false,
+                pruner_running: false,
                 tasks: Vec::new(),
             })),
             report_transport_failure: false,

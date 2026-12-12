@@ -39,8 +39,12 @@ use crate::connection::failure::record_failure;
 use crate::session::SharedSession;
 use crate::single_connect::SingleConnectionState;
 
-/// Window after a scale-out dial within which an abrupt or peer-FIN incumbent close is treated as LRU eviction.
-const SCALE_OUT_LRU_EVICTION_WINDOW: Duration = Duration::from_secs(2);
+/// Post-publish window (`500ms`) within which an abrupt mid-flight I/O reset of an
+/// incumbent socket is correlated with plain-TCP accept-new / evict-old connection caps.
+const POST_PUBLISH_ABRUPT_EVICTION_WINDOW: Duration = Duration::from_millis(500);
+
+/// Maximum duration (`2s`) an uncompleted sibling negotiation can veto further scale-out.
+const MAX_NEGOTIATION_SCALE_OUT_VETO: Duration = Duration::from_secs(2);
 
 /// RAII guard tracking an in-progress replacement dial/negotiation so dying draining sockets
 /// in `retiring` never poison the active pool epoch while replacement setup is running.
@@ -98,7 +102,7 @@ struct PoolMeta {
     in_flight_sibling_dials: usize,
     lru_repopulate_tokens: usize,
     lru_clamp_pending: bool,
-    last_scale_out_at: Option<Instant>,
+    last_scale_out_published_at: Option<Instant>,
 }
 
 impl PoolMeta {
@@ -112,11 +116,6 @@ impl PoolMeta {
         self.retiring.retain(|conn| !conn.driver_finished());
         connection.disable_new_sessions();
         self.retiring.push(connection);
-    }
-
-    fn was_recent_scale_out(&self) -> bool {
-        self.last_scale_out_at
-            .is_some_and(|at| at.elapsed() <= SCALE_OUT_LRU_EVICTION_WINDOW)
     }
 
     fn preserve_epoch_on_dial(&mut self) -> bool {
@@ -153,11 +152,7 @@ impl SharedConnectionCache {
     }
 
     pub(crate) fn begin_sibling_dial(self: &Arc<Self>) -> SiblingDialGuard {
-        {
-            let mut meta = self.lock_meta();
-            meta.in_flight_sibling_dials += 1;
-            meta.last_scale_out_at = Some(Instant::now());
-        }
+        self.lock_meta().in_flight_sibling_dials += 1;
         SiblingDialGuard {
             cache: Arc::clone(self),
             repopulate_claimed: false,
@@ -170,18 +165,16 @@ impl SharedConnectionCache {
     }
 
     /// Correlates a peer-initiated clean `IdleEof` on an active pooled member with an
-    /// active or recent scale-out dial so accept-new / FIN-old peers still clamp and survive.
+    /// active sibling dial so an incoming sibling can repopulate an emptied pool without
+    /// falsely clamping `dynamic_max` behind a multi-node load-balanced VIP.
     pub(crate) fn note_peer_idle_eof(&self, eof_conn: &MultiplexedConnection) {
         let mut meta = self.lock_meta();
         let is_retiring = meta
             .retiring
             .iter()
             .any(|conn| std::ptr::eq(Arc::as_ptr(conn), eof_conn));
-        if !is_retiring && (meta.in_flight_sibling_dials > 0 || meta.was_recent_scale_out()) {
-            meta.lru_clamp_pending = true;
-            if meta.in_flight_sibling_dials > 0 {
-                meta.lru_repopulate_tokens = meta.lru_repopulate_tokens.saturating_add(1);
-            }
+        if !is_retiring && meta.in_flight_sibling_dials > 0 {
+            meta.lru_repopulate_tokens = meta.lru_repopulate_tokens.saturating_add(1);
         }
     }
 
@@ -264,7 +257,10 @@ impl SharedConnectionCache {
                 .iter()
                 .any(|conn| std::ptr::eq(Arc::as_ptr(conn), failed_conn));
             let sibling_dialling = meta.in_flight_sibling_dials > 0;
-            if !is_retiring && (sibling_dialling || meta.was_recent_scale_out()) {
+            let just_published = meta
+                .last_scale_out_published_at
+                .is_some_and(|at| at.elapsed() <= POST_PUBLISH_ABRUPT_EVICTION_WINDOW);
+            if !is_retiring && (sibling_dialling || just_published) {
                 meta.lru_clamp_pending = true;
                 if sibling_dialling {
                     meta.lru_repopulate_tokens = meta.lru_repopulate_tokens.saturating_add(1);
@@ -344,8 +340,8 @@ impl SharedConnectionCache {
         self.slots.read().await.first().cloned()
     }
 
-    /// Acquires a session from the pool using warm bin-packing on `slots[0]`
-    /// and least-loaded spillover across `slots[1..]`.
+    /// Acquires a session from the pool using VIP-aware EWMA-RTT fast-band packing
+    /// and Shortest-Expected-Delay (`srtt * (load + 1)`) spillover across backend nodes.
     pub(crate) async fn acquire_pooled_session<OnAllRejected>(
         &self,
         on_all_rejected: OnAllRejected,
@@ -353,18 +349,33 @@ impl SharedConnectionCache {
     where
         OnAllRejected: FnOnce(&Arc<MultiplexedConnection>) + Send,
     {
+        /// Jitter tolerance (`2ms`) within which two same-AZ VIP nodes are treated as equal-speed.
+        const FAST_BAND_JITTER_NS: u64 = 2_000_000;
+
         if self.lock_meta().closed {
             return PooledAcquire::Empty;
         }
         let mut dead_found = false;
-        let mut can_scale_out = true;
+        let mut should_scale_out = false;
         {
             let slots = self.slots.read().await;
             if slots.is_empty() {
                 return PooledAcquire::Empty;
             }
-            let mut best_spillover: Option<(&Arc<MultiplexedConnection>, usize)> = None;
             let mut any_alive_or_negotiating = false;
+            let mut any_negotiating = false;
+            let mut viable_count = 0_usize;
+            let mut min_srtt_ns: Option<u64> = None;
+
+            struct Candidate<'a> {
+                conn: &'a Arc<MultiplexedConnection>,
+                load: usize,
+                window: usize,
+                soft_pack: usize,
+                srtt_ns: Option<u64>,
+                clamped: bool,
+            }
+            let mut candidates: Vec<Candidate<'_>> = Vec::with_capacity(slots.len());
 
             for conn in slots.iter() {
                 if conn.driver_finished() {
@@ -374,7 +385,10 @@ impl SharedConnectionCache {
                 let state = conn.single_connection_state();
                 if state == SingleConnectionState::Negotiating {
                     any_alive_or_negotiating = true;
-                    can_scale_out = false;
+                    if conn.age() < MAX_NEGOTIATION_SCALE_OUT_VETO {
+                        any_negotiating = true;
+                    }
+                    viable_count += 1;
                     continue;
                 }
                 if !conn.can_create_sessions() {
@@ -382,37 +396,72 @@ impl SharedConnectionCache {
                     continue;
                 }
                 any_alive_or_negotiating = true;
-                let (load, window, soft_pack) = conn.load_window_and_soft_pack();
-                if load < soft_pack || window < soft_pack {
-                    can_scale_out = false;
+                viable_count += 1;
+                let (load, window, soft_pack, srtt_ns, clamped) = conn.pool_selection_metrics();
+                if let Some(rtt) = srtt_ns {
+                    min_srtt_ns = Some(min_srtt_ns.map_or(rtt, |cur| cur.min(rtt)));
                 }
-                if load < soft_pack && load < window {
-                    match conn.try_create_session_within_window() {
-                        Ok(Some(session)) => {
-                            return PooledAcquire::Acquired {
-                                session,
-                                should_scale_out: false,
-                            };
-                        }
-                        Ok(None) => {}
-                        Err(_) => {
-                            dead_found = true;
-                            continue;
-                        }
-                    }
-                } else if load < window
-                    && best_spillover.is_none_or(|(_, best_load)| load < best_load)
-                {
-                    best_spillover = Some((conn, load));
-                }
+                candidates.push(Candidate {
+                    conn,
+                    load,
+                    window,
+                    soft_pack,
+                    srtt_ns,
+                    clamped,
+                });
             }
 
-            if let Some((candidate, _)) = best_spillover {
-                match candidate.try_create_session_within_window() {
+            let fast_band_limit_ns = min_srtt_ns
+                .map(|min_rtt| (min_rtt.saturating_mul(5) / 4).saturating_add(FAST_BAND_JITTER_NS));
+            let in_fast_band = |srtt_ns: Option<u64>| -> bool {
+                match (srtt_ns, fast_band_limit_ns) {
+                    (Some(rtt), Some(limit)) => rtt <= limit,
+                    (None, _) | (_, None) => true,
+                }
+            };
+
+            // Scale out when no sibling is currently negotiating AND either:
+            // (a) every fast-band socket has reached `soft_pack` (with `window >= soft_pack`), OR
+            // (b) only 1 socket is open and its backend VIP node is actively congestion-clamped (`load >= 2`).
+            if !any_negotiating && !candidates.is_empty() {
+                let any_unclamped_fast_headroom = candidates.iter().any(|c| {
+                    in_fast_band(c.srtt_ns)
+                        && !c.clamped
+                        && (c.load < c.soft_pack || c.window < c.soft_pack)
+                });
+                let single_clamped_under_load =
+                    viable_count == 1 && candidates[0].clamped && candidates[0].load >= 2;
+                let all_fast_at_soft_pack = !candidates.iter().any(|c| {
+                    in_fast_band(c.srtt_ns) && (c.load < c.soft_pack || c.window < c.soft_pack)
+                });
+                should_scale_out = single_clamped_under_load
+                    || (all_fast_at_soft_pack && !any_unclamped_fast_headroom);
+            }
+
+            // Priority 0: Give newly scaled-out unprobed sockets (`srtt_ns == None && load == 0`)
+            // one immediate discovery request to negotiate single-connect and measure VIP node RTT.
+            // Priority 1: Fast-band sockets with `load < soft_pack` ordered by lowest `srtt_ns`.
+            // Priority 2: Shortest Expected Delay (`srtt_ns * (load + 1)`) across all `load < window` sockets.
+            let default_rtt = min_srtt_ns.unwrap_or(1_000_000).max(1);
+            candidates.retain(|c| c.load < c.window);
+            candidates.sort_by_key(|c| {
+                if c.srtt_ns.is_none() && c.load == 0 {
+                    (0_u8, 0_u128)
+                } else if in_fast_band(c.srtt_ns) && c.load < c.soft_pack {
+                    (1_u8, u128::from(c.srtt_ns.unwrap_or(default_rtt)))
+                } else {
+                    let est_rtt = u128::from(c.srtt_ns.unwrap_or(default_rtt));
+                    let sed = est_rtt.saturating_mul((c.load as u128) + 1);
+                    (2_u8, sed)
+                }
+            });
+
+            for chosen in candidates {
+                match chosen.conn.try_create_session_within_window() {
                     Ok(Some(session)) => {
                         return PooledAcquire::Acquired {
                             session,
-                            should_scale_out: can_scale_out,
+                            should_scale_out,
                         };
                     }
                     Ok(None) => {}
@@ -423,9 +472,7 @@ impl SharedConnectionCache {
             }
 
             if any_alive_or_negotiating && !dead_found {
-                return PooledAcquire::Busy {
-                    should_scale_out: can_scale_out,
-                };
+                return PooledAcquire::Busy { should_scale_out };
             }
         }
 
@@ -468,9 +515,7 @@ impl SharedConnectionCache {
             }
             PooledAcquire::Empty
         } else {
-            PooledAcquire::Busy {
-                should_scale_out: can_scale_out,
-            }
+            PooledAcquire::Busy { should_scale_out }
         }
     }
 
@@ -549,34 +594,67 @@ impl SharedConnectionCache {
         }
     }
 
-    /// Retires an extra (`index > 0`) spillover connection if it is completely idle
-    /// and at least one other viable pooled connection remains.
-    pub(crate) async fn retire_extra_if_idle(
+    /// Promotes the lowest-EWMA-RTT viable connection to `slots[0]` and retires any
+    /// slower/extra (`index >= 1`) connections that have been completely idle for `idle_timeout`.
+    ///
+    /// Returns the number of viable connections remaining in `slots`.
+    pub(crate) async fn prune_idle_non_best_connections<OnAllRejected>(
         &self,
-        candidate: &Arc<MultiplexedConnection>,
-    ) -> bool {
+        idle_timeout: Duration,
+        on_all_rejected: OnAllRejected,
+    ) -> usize
+    where
+        OnAllRejected: FnOnce(&Arc<MultiplexedConnection>) + Send,
+    {
         let mut slots = self.slots.write().await;
-        let viable_others = slots
-            .iter()
-            .filter(|c| !Arc::ptr_eq(c, candidate) && PoolMeta::is_viable_member(c))
-            .count();
-        if viable_others == 0 {
-            return false;
+        let mut last_dead_removed = None;
+        let mut retired_now = Vec::new();
+        let mut idx = 0;
+        while idx < slots.len() {
+            if !PoolMeta::is_viable_member(&slots[idx]) {
+                let removed = slots.remove(idx);
+                last_dead_removed = Some(Arc::clone(&removed));
+                retired_now.push(removed);
+            } else {
+                idx += 1;
+            }
         }
-        let Some(pos) = slots.iter().position(|c| Arc::ptr_eq(c, candidate)) else {
-            return true;
-        };
-        if pos == 0 {
-            return false;
+        // Snapshot each socket's RTT once (`sort_by_cached_key`) so concurrent replies
+        // cannot violate `Ord` consistency, keeping the fastest VIP node at `slots[0]`.
+        slots.sort_by_cached_key(|conn| match conn.smoothed_rtt_ns() {
+            Some(srtt) => (0_u8, srtt),
+            None => (1_u8, u64::MAX),
+        });
+        if slots.len() > 1 {
+            let mut i = 1;
+            while i < slots.len() {
+                let idle_long_enough = slots[i].wire_in_flight() == 0
+                    && !slots[i].has_live_sessions()
+                    && slots[i].idle_since().elapsed() >= idle_timeout;
+                if idle_long_enough && slots[i].retire_for_scale_in() {
+                    retired_now.push(slots.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
         }
-        if !candidate.retire_for_scale_in() {
-            return false;
+        let became_empty = slots.is_empty();
+        {
+            let mut meta = self.lock_meta();
+            for conn in retired_now {
+                meta.retain_retiring(conn);
+            }
+            meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+            if became_empty {
+                meta.confirmed_epoch = 0;
+            }
         }
-        let removed = slots.remove(pos);
-        let mut meta = self.lock_meta();
-        meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
-        meta.retain_retiring(removed);
-        true
+        if became_empty {
+            if let Some(ref removed) = last_dead_removed {
+                on_all_rejected(removed);
+            }
+        }
+        slots.len()
     }
 
     /// Publishes the initial negotiated connection atomically under `slots` + `PoolMeta`.
@@ -656,7 +734,7 @@ impl SharedConnectionCache {
                     .raw_epoch()
                     .unwrap_or_default();
             }
-            meta.last_scale_out_at = Some(Instant::now());
+            meta.last_scale_out_published_at = Some(Instant::now());
             slots.push(connection);
             meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
         }

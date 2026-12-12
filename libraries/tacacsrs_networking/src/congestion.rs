@@ -300,6 +300,7 @@ pub(crate) struct CongestionController {
     max_window: usize,
     cwnd: usize,
     uncongested_rtt_ns: u64,
+    srtt_ns: u64,
     long_rtt_ns: u64,
     pre_clamp: Option<PreClampProbe>,
     probe_rtt: Option<ProbeRttState>,
@@ -327,6 +328,7 @@ impl CongestionController {
             max_window,
             cwnd: max_window,
             uncongested_rtt_ns: 0,
+            srtt_ns: 0,
             long_rtt_ns: 0,
             pre_clamp: None,
             probe_rtt: None,
@@ -387,10 +389,40 @@ impl CongestionController {
         }
     }
 
+    /// Per-reply EWMA round-trip time (`ns`) reflecting the load of the VIP backend node
+    /// this connection hashed onto, or `None` before the first reply arrives.
+    #[must_use]
+    pub(crate) const fn smoothed_rtt_ns(&self) -> Option<u64> {
+        if self.srtt_ns > 0 {
+            Some(self.srtt_ns)
+        } else {
+            None
+        }
+    }
+
+    /// Reports whether adaptive congestion control has clamped this socket's window to `<= 75%`
+    /// of `max_window`, indicating queueing on the backend node behind the VIP.
+    #[must_use]
+    pub(crate) const fn is_congestion_clamped(&self) -> bool {
+        self.scheduling_window().saturating_mul(4) <= self.max_window.saturating_mul(3)
+    }
+
     /// Configured hard ceiling (`new + express + orphaned`) on one connection.
     #[must_use]
     pub(crate) const fn max_new_session_window(&self) -> usize {
         self.max_window
+    }
+
+    /// Incorporates a validated late reply from a timed-out orphaned route into `srtt_ns`
+    /// so backends timing out requests cannot hide elevated latency behind cancelled sessions.
+    pub(crate) fn record_late_orphan_rtt(&mut self, rtt: Duration) {
+        #[allow(clippy::cast_possible_truncation)]
+        let rtt_ns = (rtt.as_nanos().min(u128::from(u64::MAX / 8)) as u64).max(1);
+        if self.srtt_ns == 0 {
+            self.srtt_ns = rtt_ns;
+        } else {
+            self.srtt_ns = (self.srtt_ns.saturating_mul(7) + rtt_ns) / 8;
+        }
     }
 
     /// Updates the window once per completed cohort of replies.
@@ -404,11 +436,6 @@ impl CongestionController {
         in_flight_at_send: usize,
         completed_in_rtt: u64,
     ) {
-        if self.mode == CongestionControl::Fixed || self.max_window <= self.min_window {
-            self.cwnd = self.max_window;
-            return;
-        }
-
         #[allow(clippy::cast_possible_truncation)]
         let rtt_ns = rtt.as_nanos().min(u128::from(u64::MAX / 8)) as u64;
         let rtt_ns = rtt_ns.max(1);
@@ -418,6 +445,31 @@ impl CongestionController {
                 .last_sample_at
                 .is_some_and(|prev| now.saturating_duration_since(prev) >= IDLE_RESET_GAP);
         self.last_sample_at = Some(now);
+
+        if self.srtt_ns == 0 || was_idle {
+            self.srtt_ns = rtt_ns;
+        } else {
+            // Cap isolated low-occupancy server-delay outliers (e.g. intentional 3s AUTHC_FAIL
+            // anti-brute-force delays on an unloaded node) so a single slow auth reply does not
+            // make a healthy VIP node appear overloaded.
+            let sample_for_srtt =
+                if in_flight_at_send <= LOW_OCCUPANCY_THRESHOLD && self.uncongested_rtt_ns > 0 {
+                    let floor_cap = self
+                        .uncongested_rtt_ns
+                        .saturating_mul(8)
+                        .saturating_add(50_000_000);
+                    let srtt_cap = self.srtt_ns.saturating_mul(4);
+                    rtt_ns.min(floor_cap.max(srtt_cap))
+                } else {
+                    rtt_ns
+                };
+            self.srtt_ns = (self.srtt_ns.saturating_mul(7) + sample_for_srtt) / 8;
+        }
+
+        if self.mode == CongestionControl::Fixed || self.max_window <= self.min_window {
+            self.cwnd = self.max_window;
+            return;
+        }
 
         if self.long_rtt_ns == 0 || was_idle {
             if let Some(probe) = self.probe_rtt.take() {

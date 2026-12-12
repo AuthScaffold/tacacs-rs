@@ -82,6 +82,7 @@ enum RoutePhase {
         reply: ReplySender,
     },
     Orphaned {
+        sent_at: Instant,
         orphaned_at: Instant,
         expected: ExpectedResponseHeader,
     },
@@ -476,8 +477,28 @@ impl SessionManager {
     }
 
     /// Current `(load, effective_window, soft_pack_limit)` for pooled bin-packing.
+    #[cfg(test)]
     pub(crate) fn load_window_and_soft_pack(&self) -> (usize, usize, usize) {
         self.lock_state().live_load_and_window()
+    }
+
+    /// Coherent snapshot of `(load, scheduling_window, soft_pack, smoothed_rtt_ns, is_congestion_clamped)`
+    /// for VIP-aware latency-ranked pooled socket selection.
+    pub(crate) fn pool_selection_metrics(&self) -> (usize, usize, usize, Option<u64>, bool) {
+        let state = self.lock_state();
+        let (load, window, soft_pack) = state.live_load_and_window();
+        (
+            load,
+            window,
+            soft_pack,
+            state.congestion.smoothed_rtt_ns(),
+            state.congestion.is_congestion_clamped(),
+        )
+    }
+
+    /// Per-reply EWMA round-trip time (`ns`), if at least one reply has been observed.
+    pub(crate) fn smoothed_rtt_ns(&self) -> Option<u64> {
+        self.lock_state().congestion.smoothed_rtt_ns()
     }
 
     /// Last instant a valid reply arrived on this connection, if any.
@@ -739,12 +760,15 @@ impl SessionManager {
                 }
                 RoutePhase::InFlight {
                     ticket: current_ticket,
+                    sent_at,
                     expected,
                     ..
                 } if *current_ticket == ticket => {
+                    let sent_at = *sent_at;
                     let expected = *expected;
                     let was_live = route.is_live_session();
                     route.phase = RoutePhase::Orphaned {
+                        sent_at,
                         orphaned_at: Instant::now(),
                         expected,
                     };
@@ -1245,10 +1269,14 @@ impl SessionManager {
                     // Retain route (and `live_sessions` count) until poll_next_outbound / finish_active_write flushes the abort.
                     false
                 }
-                RoutePhase::InFlight { expected, .. } => {
+                RoutePhase::InFlight {
+                    sent_at, expected, ..
+                } => {
                     // Strictly retain both wire_in_flight credit and ReservedSessionId until reply or close.
+                    let sent_at = *sent_at;
                     let expected = *expected;
                     route.phase = RoutePhase::Orphaned {
+                        sent_at,
                         orphaned_at: Instant::now(),
                         expected,
                     };
@@ -1577,11 +1605,13 @@ impl SessionManager {
                     Some(reply)
                 }
                 RoutePhase::Orphaned {
+                    sent_at,
                     orphaned_at,
                     expected,
                 } => {
                     if let Err(source) = expected.validate(&packet) {
                         route.phase = RoutePhase::Orphaned {
+                            sent_at,
                             orphaned_at,
                             expected,
                         };
@@ -1593,6 +1623,9 @@ impl SessionManager {
                     state.orphaned_in_flight = state.orphaned_in_flight.saturating_sub(1);
                     state.delivered_total = state.delivered_total.wrapping_add(1);
                     state.last_reply_at = Some(now);
+                    state
+                        .congestion
+                        .record_late_orphan_rtt(now.saturating_duration_since(sent_at));
                     self.publish_wire_state(state);
                     should_signal_close = state.live_sessions == 0 && state.active_writes == 0;
                     None

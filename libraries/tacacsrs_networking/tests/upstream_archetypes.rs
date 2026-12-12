@@ -1129,11 +1129,11 @@ async fn archetype_e_work_conserving_idle_and_weighted_fair_under_contention() {
     server_task.abort();
 }
 
-/// Regression test for dedicated concurrency cap: both `TacacsClient::from_prepared` and
-/// `with_operation_weights` must enforce `max_connections` concurrently open sockets when
-/// `single_connection` is disabled.
+/// Dedicated (`single_connection = false`) mode dispatches fire-when-ready without
+/// blocking behind single-connect `max_connections` (including when stalled `GETPASS`
+/// conversations hold dedicated sockets open).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dedicated_mode_enforces_max_connections_across_both_constructors() {
+async fn dedicated_mode_dispatches_fire_when_ready_beyond_single_connect_pool_cap() {
     for attach_weights in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1152,7 +1152,7 @@ async fn dedicated_mode_enforces_max_connections_across_both_constructors() {
                     if let PacketReadResult::Success(pkt) = reader.read_packet(&mut stream).await {
                         let cur = open_ref.fetch_add(1, Ordering::SeqCst) + 1;
                         peak_ref.fetch_max(cur, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        tokio::time::sleep(Duration::from_millis(60)).await;
                         let _ = writer
                             .write_packet(&mut stream, build_reply(&pkt, false))
                             .await;
@@ -1170,48 +1170,154 @@ async fn dedicated_mode_enforces_max_connections_across_both_constructors() {
             None,
             ConnectOptions::default()
                 .with_timeout(Duration::from_secs(5))
-                .with_pool_options(PoolOptions::new(3, 14, CongestionControl::Fixed).unwrap()),
+                .with_pool_options(PoolOptions::new(2, 14, CongestionControl::Fixed).unwrap()),
         );
-        let counters = endpoint.counters();
         let mut client = TacacsClient::connect_prepared(endpoint).await.unwrap();
         if attach_weights {
             client = client.with_operation_weights(Arc::new(SharedOperationWeights::default()));
         }
         let client = Arc::new(client);
-        let client_peak = Arc::new(AtomicUsize::new(0));
 
-        let barrier = Arc::new(Barrier::new(18));
+        let barrier = Arc::new(Barrier::new(12));
         let mut tasks = JoinSet::new();
-        for i in 0..18 {
+        for i in 0..12 {
             let client = Arc::clone(&client);
             let barrier = Arc::clone(&barrier);
-            let counters = counters.clone();
-            let c_peak = Arc::clone(&client_peak);
             tasks.spawn(async move {
                 barrier.wait().await;
-                let res = client
+                client
                     .execute(&accounting_exchange(&format!("ded-{i}")))
-                    .await;
-                let connected = usize::try_from(counters.snapshot().diagnostics.connected).unwrap();
-                c_peak.fetch_max(connected, Ordering::SeqCst);
-                res.unwrap();
+                    .await
+                    .unwrap();
             });
         }
         while let Some(res) = tasks.join_next().await {
             res.unwrap();
         }
         assert!(
-            peak_sockets.load(Ordering::SeqCst) <= 3,
-            "dedicated concurrent exchanges exceeded max_connections=3 (attach_weights={attach_weights}): got {}",
+            peak_sockets.load(Ordering::SeqCst) > 2,
+            "dedicated fire-when-ready mode must not throttle at single-connect max_connections=2 (attach_weights={attach_weights}): got peak {}",
             peak_sockets.load(Ordering::SeqCst)
-        );
-        assert!(
-            client_peak.load(Ordering::SeqCst) <= 3,
-            "client connected gauge exceeded max_connections=3 (attach_weights={attach_weights}): got {}",
-            client_peak.load(Ordering::SeqCst)
         );
         server_task.abort();
     }
+}
+
+/// Multi-node same-AZ VIP test: Connection 0 lands on an overloaded backend node (65ms RTT),
+/// triggering scale-out of Connection 1 onto an unloaded backend node (1ms RTT). Verifies that
+/// Connection 1 receives an immediate RTT discovery probe and captures all steady-state traffic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vip_pool_migrates_steady_traffic_from_slow_backend_node_to_fast_backend_node() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let node0_served = Arc::new(AtomicUsize::new(0));
+    let node1_served = Arc::new(AtomicUsize::new(0));
+
+    let srv_accepted = Arc::clone(&accepted);
+    let srv_n0 = Arc::clone(&node0_served);
+    let srv_n1 = Arc::clone(&node1_served);
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let conn_idx = srv_accepted.fetch_add(1, Ordering::SeqCst);
+            let counter = if conn_idx == 0 {
+                Arc::clone(&srv_n0)
+            } else {
+                Arc::clone(&srv_n1)
+            };
+            let node_delay = if conn_idx == 0 {
+                Duration::from_millis(65)
+            } else {
+                Duration::from_millis(1)
+            };
+            tokio::spawn(async move {
+                let (mut rd, wr) = tokio::io::split(stream);
+                let wr = Arc::new(tokio::sync::Mutex::new(wr));
+                let reader = PacketReader::new(None);
+                while let PacketReadResult::Success(pkt) = reader.read_packet(&mut rd).await {
+                    let wr_clone = Arc::clone(&wr);
+                    let cnt = Arc::clone(&counter);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(node_delay).await;
+                        cnt.fetch_add(1, Ordering::SeqCst);
+                        let writer = PacketWriter::new(None);
+                        let mut guard = wr_clone.lock().await;
+                        let _ = writer
+                            .write_packet(&mut *guard, build_reply(&pkt, true))
+                            .await;
+                        let _ = tokio::io::AsyncWriteExt::flush(&mut *guard).await;
+                    });
+                }
+            });
+        }
+    });
+
+    // `hard_limit = 6` -> `max_new = 5`, `soft_pack = 3`: burst of 4 triggers scale-out onto Node 1!
+    let endpoint = PreparedEndpoint::new(
+        ServerAddress::new(&addr.ip().to_string(), addr.port()).unwrap(),
+        PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default()
+            .with_timeout(Duration::from_secs(5))
+            .with_pool_options(PoolOptions::new(3, 6, CongestionControl::Adaptive).unwrap()),
+    );
+    let client = Arc::new(TacacsClient::connect_prepared(endpoint).await.unwrap());
+
+    // 1. Confirm single-connect on Connection 0 (Node 0: 65ms RTT).
+    client
+        .execute(&accounting_exchange("warmup"))
+        .await
+        .unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    // 2. Burst of 5 concurrent requests exceeds `soft_pack = 3` on Node 0 -> scales out Connection 1 (Node 1: 1ms RTT).
+    let mut burst = JoinSet::new();
+    for i in 0..5 {
+        let c = Arc::clone(&client);
+        burst.spawn(async move {
+            c.execute(&accounting_exchange(&format!("burst-{i}")))
+                .await
+                .unwrap();
+        });
+    }
+    while let Some(r) = burst.join_next().await {
+        r.unwrap();
+    }
+    // Give background scale-out dial a moment to publish if still finishing.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while accepted.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("VIP pool must scale out a second connection under load");
+
+    // Send 1 probe request so Connection 1 completes its 1ms discovery round-trip, then record baseline counts.
+    client
+        .execute(&accounting_exchange("discover-node1"))
+        .await
+        .unwrap();
+    let n0_before = node0_served.load(Ordering::SeqCst);
+    let n1_before = node1_served.load(Ordering::SeqCst);
+
+    // 3. Steady-state sequential requests (`load == 1 < soft_pack`) MUST now route 100% to fast Node 1 (1ms),
+    // NOT snap back to slow `slots[0]` Node 0 (65ms)!
+    for i in 0..12 {
+        client
+            .execute(&accounting_exchange(&format!("steady-{i}")))
+            .await
+            .unwrap();
+    }
+    let n0_delta = node0_served.load(Ordering::SeqCst) - n0_before;
+    let n1_delta = node1_served.load(Ordering::SeqCst) - n1_before;
+    assert_eq!(
+        n0_delta, 0,
+        "slow 65ms VIP node must receive 0 steady-state requests once fast 1ms VIP node is open"
+    );
+    assert_eq!(n1_delta, 12);
+
+    server_task.abort();
 }
 
 /// Regression test for sibling scale-out epoch fencing: spawning a secondary connection
