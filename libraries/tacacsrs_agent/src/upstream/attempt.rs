@@ -143,6 +143,12 @@ impl UpstreamRequestError {
     }
 
     #[must_use]
+    pub(crate) fn is_setup_cancelled(&self) -> bool {
+        matches!(self.kind, AttemptFailureKind::NotSent)
+            && tacacsrs_networking::routed::is_anyhow_setup_cancelled(&self.source)
+    }
+
+    #[must_use]
     pub(crate) const fn fault_code(&self) -> tacacsrs_logging::FaultCode {
         self.fault
     }

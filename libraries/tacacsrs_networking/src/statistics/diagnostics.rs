@@ -928,4 +928,224 @@ mod tests {
         assert_eq!(after_late.orphaned_in_flight, 0);
         assert!(after_late.connections.is_empty());
     }
+
+    mod proptest_fencing {
+        use proptest::prelude::*;
+        use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
+
+        use super::*;
+        use crate::{TransportEpoch, TransportOrigin};
+
+        #[derive(Clone, Debug)]
+        struct RefConn {
+            open: bool,
+            wire: u64,
+            orphan: u64,
+        }
+
+        #[derive(Clone, Debug)]
+        struct RefDiagEpochState {
+            epoch: u64,
+            origins: Vec<u64>,
+            conns: Vec<RefConn>,
+        }
+
+        #[derive(Clone, Debug)]
+        enum DiagEpochTransition {
+            AdvanceEpoch,
+            SiblingOrigin,
+            InvalidateEpoch,
+            OpenConn,
+            UpdateWire { idx: usize, wire: u64, orphan: u64 },
+            CloseConn { idx: usize, graceful: bool },
+        }
+
+        struct DiagEpochMachine;
+
+        impl ReferenceStateMachine for DiagEpochMachine {
+            type State = RefDiagEpochState;
+            type Transition = DiagEpochTransition;
+
+            fn init_state() -> BoxedStrategy<Self::State> {
+                Just(RefDiagEpochState {
+                    epoch: 0,
+                    origins: Vec::new(),
+                    conns: Vec::new(),
+                })
+                .boxed()
+            }
+
+            fn transitions(state: &Self::State) -> BoxedStrategy<Self::Transition> {
+                let mut choices: Vec<BoxedStrategy<Self::Transition>> = vec![
+                    Just(DiagEpochTransition::AdvanceEpoch).boxed(),
+                    Just(DiagEpochTransition::SiblingOrigin).boxed(),
+                    Just(DiagEpochTransition::InvalidateEpoch).boxed(),
+                    Just(DiagEpochTransition::OpenConn).boxed(),
+                ];
+                let len = state.conns.len();
+                if len > 0 {
+                    choices.push(
+                        (0..len, 0_u64..=56, 0_u64..=28)
+                            .prop_map(|(idx, wire, orphan)| DiagEpochTransition::UpdateWire {
+                                idx,
+                                wire: wire.max(orphan),
+                                orphan,
+                            })
+                            .boxed(),
+                    );
+                    choices.push(
+                        (0..len, any::<bool>())
+                            .prop_map(|(idx, graceful)| DiagEpochTransition::CloseConn {
+                                idx,
+                                graceful,
+                            })
+                            .boxed(),
+                    );
+                }
+                proptest::strategy::Union::new(choices).boxed()
+            }
+
+            fn preconditions(state: &Self::State, transition: &Self::Transition) -> bool {
+                match *transition {
+                    DiagEpochTransition::UpdateWire { idx, .. }
+                    | DiagEpochTransition::CloseConn { idx, .. } => idx < state.conns.len(),
+                    _ => true,
+                }
+            }
+
+            fn apply(mut state: Self::State, transition: &Self::Transition) -> Self::State {
+                match *transition {
+                    DiagEpochTransition::AdvanceEpoch => {
+                        state.epoch += 1;
+                        state.origins.push(state.epoch);
+                    }
+                    DiagEpochTransition::SiblingOrigin => {
+                        state.origins.push(state.epoch);
+                    }
+                    DiagEpochTransition::InvalidateEpoch => {
+                        state.epoch += 1;
+                    }
+                    DiagEpochTransition::OpenConn => {
+                        state.conns.push(RefConn {
+                            open: true,
+                            wire: 0,
+                            orphan: 0,
+                        });
+                    }
+                    DiagEpochTransition::UpdateWire { idx, wire, orphan } => {
+                        if state.conns[idx].open {
+                            state.conns[idx].wire = wire;
+                            state.conns[idx].orphan = orphan;
+                        }
+                    }
+                    DiagEpochTransition::CloseConn { idx, .. } => {
+                        state.conns[idx].open = false;
+                        state.conns[idx].wire = 0;
+                        state.conns[idx].orphan = 0;
+                    }
+                }
+                state
+            }
+        }
+
+        struct LiveDiagEpochSut {
+            epoch: TransportEpoch,
+            origins: Vec<(u64, TransportOrigin)>,
+            owner: ServerCounters,
+            conns: Vec<(ServerCounters, Option<ConnectionRecord>)>,
+        }
+
+        impl StateMachineTest for DiagEpochMachine {
+            type SystemUnderTest = LiveDiagEpochSut;
+            type Reference = Self;
+
+            fn init_test(
+                _: &<Self::Reference as ReferenceStateMachine>::State,
+            ) -> Self::SystemUnderTest {
+                LiveDiagEpochSut {
+                    epoch: TransportEpoch::default(),
+                    origins: Vec::new(),
+                    owner: ServerCounters::default(),
+                    conns: Vec::new(),
+                }
+            }
+
+            fn apply(
+                mut sut: Self::SystemUnderTest,
+                ref_state: &<Self::Reference as ReferenceStateMachine>::State,
+                transition: <Self::Reference as ReferenceStateMachine>::Transition,
+            ) -> Self::SystemUnderTest {
+                match transition {
+                    DiagEpochTransition::AdvanceEpoch => {
+                        sut.origins.push((ref_state.epoch, sut.epoch.advance()));
+                    }
+                    DiagEpochTransition::SiblingOrigin => {
+                        sut.origins
+                            .push((ref_state.epoch, sut.epoch.sibling_origin()));
+                    }
+                    DiagEpochTransition::InvalidateEpoch => {
+                        sut.epoch.invalidate();
+                    }
+                    DiagEpochTransition::OpenConn => {
+                        let c = sut.owner.for_connection(None, None);
+                        let rec = ConnectionRecord::new(c.clone());
+                        sut.conns.push((c, Some(rec)));
+                    }
+                    DiagEpochTransition::UpdateWire { idx, wire, orphan } => {
+                        // Intentionally callable even after `CloseConn` via the retained `ServerCounters` clone!
+                        sut.conns[idx]
+                            .0
+                            .update_connection_wire_state(wire, orphan, Some(48));
+                    }
+                    DiagEpochTransition::CloseConn { idx, graceful } => {
+                        if let Some(rec) = sut.conns[idx].1.take() {
+                            rec.close(graceful);
+                        }
+                    }
+                }
+                sut
+            }
+
+            fn check_invariants(
+                sut: &Self::SystemUnderTest,
+                ref_state: &<Self::Reference as ReferenceStateMachine>::State,
+            ) {
+                for &(born, ref origin) in &sut.origins {
+                    assert_eq!(origin.with_current(|| ()).is_some(), born == ref_state.epoch);
+                }
+                let snap = sut.owner.snapshot().diagnostics;
+                let open_count =
+                    u64::try_from(ref_state.conns.iter().filter(|c| c.open).count()).unwrap();
+                let total_wire: u64 = ref_state.conns.iter().map(|c| c.wire).sum();
+                let total_orphan: u64 = ref_state.conns.iter().map(|c| c.orphan).sum();
+                assert_eq!(snap.connected, open_count);
+                assert_eq!(snap.expected_replies, total_wire);
+                assert_eq!(snap.orphaned_in_flight, total_orphan);
+            }
+
+            fn teardown(
+                mut sut: Self::SystemUnderTest,
+                _: <Self::Reference as ReferenceStateMachine>::State,
+            ) {
+                sut.conns.clear();
+                let snap = sut.owner.snapshot().diagnostics;
+                assert_eq!(snap.connected, 0);
+                assert_eq!(snap.expected_replies, 0);
+                assert_eq!(snap.orphaned_in_flight, 0);
+            }
+        }
+
+        prop_state_machine! {
+            #![proptest_config(ProptestConfig {
+                cases: 96,
+                failure_persistence: None,
+                .. ProptestConfig::default()
+            })]
+
+            #[test]
+            fn epoch_and_connection_diagnostics_match_reference_state_machine(
+                sequential 1..40 => DiagEpochMachine
+            );
+        }
+    }
 }

@@ -200,6 +200,13 @@ impl FixedExchangeError {
             .any(|cause| cause.is::<crate::admission::QueueFullError>())
     }
 
+    /// Returns whether connection setup was cancelled before transmission (`SetupCancelled`).
+    #[must_use]
+    pub fn is_setup_cancelled(&self) -> bool {
+        self.state == TransmissionState::NotSent
+            && crate::routed::is_anyhow_setup_cancelled(&self.source)
+    }
+
     /// Returns a known failure category from the detailed error chain.
     #[must_use]
     pub fn known_category(&self) -> Option<FailureCategory> {

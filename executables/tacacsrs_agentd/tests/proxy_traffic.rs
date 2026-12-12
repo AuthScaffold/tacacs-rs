@@ -14,6 +14,9 @@
 #[path = "proxy_traffic/coverage.rs"]
 mod coverage;
 
+#[path = "proxy_traffic/proving.rs"]
+mod proving;
+
 #[path = "proxy_traffic/transport.rs"]
 mod transport;
 
@@ -281,6 +284,14 @@ impl Daemon {
         let staged = self.directory.0.join("config.json.new");
         std::fs::write(&staged, config.to_string()).unwrap();
         std::fs::rename(staged, self.directory.0.join("config.json")).unwrap();
+    }
+
+    /// Replaces the `--runtime-policy` file atomically, as an operator tool would.
+    fn rewrite_policy(&self, policy: &serde_json::Value) {
+        let staged = self.directory.0.join("policy.json.new");
+        let document = serde_json::json!({ "tacacsrs:runtime-policy": policy });
+        std::fs::write(&staged, document.to_string()).unwrap();
+        std::fs::rename(staged, self.directory.0.join("policy.json")).unwrap();
     }
 
     fn log(&self) -> String {

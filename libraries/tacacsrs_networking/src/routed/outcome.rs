@@ -49,7 +49,7 @@ pub(super) struct OutcomeReporter<Connector: EndpointConnector> {
     operation: OperationKind,
     generation: u64,
     pub(super) attempt: Arc<Connector::Attempt>,
-    request: Arc<Mutex<AttemptState>>,
+    pub(super) request: Arc<Mutex<AttemptState>>,
     state: Mutex<Option<ReportState>>,
 }
 

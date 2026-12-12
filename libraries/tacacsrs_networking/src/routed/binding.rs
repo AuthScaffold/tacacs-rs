@@ -36,6 +36,12 @@ pub fn is_anyhow_timeout(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Returns `true` when `error`'s causal chain contains a cancelled setup sentinel (`SetupCancelled`).
+#[must_use]
+pub fn is_anyhow_setup_cancelled(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<SetupCancelled>())
+}
+
 /// Classifies an [`anyhow::Error`] from a conversation or transport operation.
 #[must_use]
 pub fn classify_anyhow_exchange_error(error: &anyhow::Error) -> ExchangeFailure {
@@ -174,6 +180,32 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     /// Reports a validated upstream outcome. Only the first terminal report takes effect.
     pub fn report_outcome(&self, outcome: AttemptOutcome) {
         self.report.report(ObservedOutcome::Reply(outcome));
+    }
+
+    /// Unmarks this endpoint in `AttemptState` when its pre-reload cached connection
+    /// was detached before transmission (`SetupCancelled`) while the endpoint's
+    /// retirement grace deadline is still open.
+    #[must_use]
+    pub fn allow_rebind_after_setup_cancel(&self) -> bool {
+        let slot = &self.report.client.catalog.endpoints[self.report.index];
+        if slot.lifecycle.ensure_open().is_err() {
+            return false;
+        }
+        let still_current = slot
+            .state()
+            .connection
+            .as_ref()
+            .is_some_and(|c| c.generation == self.cached.generation);
+        if still_current {
+            return false;
+        }
+        self.report
+            .request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attempted
+            .retain(|&idx| idx != self.report.index);
+        true
     }
 
     /// Runs one upstream exchange bounded by `caller_deadline` and `server_deadline`.

@@ -1,72 +1,21 @@
-//! Explicit-state breadth-first model checker (TLC-style exhaustive state-space verification)
-//! for the concurrent state machines in `tacacsrs-networking`:
+//! Formal explicit-state model checking with [`stateright`] for the concurrent state
+//! machines in `tacacsrs-networking`:
 //!
-//! 1. **Admission Queue & Contention State Machine** (`OptimisticActive -> Queued -> WireActive -> Released`):
-//!    Proves exact gauge conservation (`active`, `queued`) and hard `queued <= queued_limit`
-//!    (including `queued == 0` when `queued_limit == 0`) across all concurrent arrival,
-//!    rate-wait, wire-wait, failover re-queue, and cancellation interleavings.
-//! 2. **Wire Cliff, Orphan Retention & Diagnostics Publication State Machine**:
-//!    Proves `server_unanswered <= CLIFF` across caller timeouts, `>1s` delays, late server
-//!    replies, and graceful orphan-saturation socket rotation, plus monotonic lockstep
-//!    diagnostics fencing (`disconnected => published_wire == 0`).
-//! 3. **Pool Epoch Sibling Fencing State Machine**:
-//!    Proves that scaling out sibling connections preserves `TransportOrigin::with_current`
-//!    failure attribution on surviving primary connections while fencing retired generations.
+//! 1. [`AdmissionModel`]: Verifies safety (`Property::always`), temporal liveness
+//!    (`Property::eventually`), and non-vacuity (`Property::sometimes`) across
+//!    `OptimisticActive -> Queued -> WireActive -> Released`, including `queued_limit == 0`
+//!    contention rejection and backup failover re-queueing.
+//! 2. [`CliffModel`]: Verifies hard per-connection server cliff conservation
+//!    (`server_unanswered <= CLIFF`), orphan credit retention past `1s`, graceful
+//!    orphan-saturation rotation, and lockstep diagnostics fencing.
+//! 3. [`PoolEpochModel`]: Verifies that scaling out sibling connections preserves
+//!    `TransportOrigin::with_current` failure attribution on surviving primary sockets
+//!    while fencing retired pool generations.
 //!
-//! Each model also runs a negative mutation check confirming the BFS explorer actively
-//! discovers minimal counterexample traces for the pre-fix concurrency bugs.
+//! Each suite also runs negative mutation checks asserting `stateright` discovers
+//! minimal counterexample paths when pre-fix concurrency bugs are reintroduced.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::Hash;
-
-/// Exhaustive breadth-first explicit-state model checker (isomorphic to TLC's safety search).
-///
-/// Explores 100% of states reachable from `init` under `next_states` and checks `invariant`
-/// on every state. Returns `Ok(visited_count)` if `invariant` holds everywhere, or
-/// `Err(counterexample_trace)` with a shortest action sequence from `init` to a violation.
-fn bfs_verify<S, FNext, FInv>(
-    init: S,
-    mut next_states: FNext,
-    mut invariant: FInv,
-) -> Result<usize, Vec<(&'static str, S)>>
-where
-    S: Clone + Eq + Hash,
-    FNext: FnMut(&S) -> Vec<(&'static str, S)>,
-    FInv: FnMut(&S) -> Result<(), &'static str>,
-{
-    if invariant(&init).is_err() {
-        return Err(vec![("Init", init)]);
-    }
-    let mut visited: HashSet<S> = HashSet::new();
-    let mut parent: HashMap<S, (S, &'static str)> = HashMap::new();
-    let mut queue: VecDeque<S> = VecDeque::new();
-
-    visited.insert(init.clone());
-    queue.push_back(init);
-
-    while let Some(state) = queue.pop_front() {
-        for (action, succ) in next_states(&state) {
-            if !visited.contains(&succ) {
-                if invariant(&succ).is_err() {
-                    let mut trace = vec![(action, succ)];
-                    let mut cur = state;
-                    while let Some((prev, act)) = parent.remove(&cur) {
-                        trace.push((act, cur));
-                        cur = prev;
-                    }
-                    trace.push(("Init", cur));
-                    trace.reverse();
-                    return Err(trace);
-                }
-                visited.insert(succ.clone());
-                parent.insert(succ.clone(), (state.clone(), action));
-                queue.push_back(succ);
-            }
-        }
-    }
-
-    Ok(visited.len())
-}
+use stateright::{Checker, Model, Property};
 
 // ============================================================================
 // Model 1: RequestAdmissionSlot + Wire Contention + Failover Re-Queueing
@@ -75,7 +24,6 @@ where
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ReqPhase {
     Idle,
-    /// Legacy buggy snapshot state (`immediate == true` captured at ingress).
     BuggySnapshotImmediate,
     OptimisticActive,
     Queued,
@@ -85,186 +33,179 @@ enum ReqPhase {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct AdmissionState {
-    queued_limit: u8,
-    wire_capacity: u8,
     wire_in_use: u8,
     active_gauge: u8,
     queued_gauge: u8,
-    /// Counts tasks physically parked at a rate/wire contention barrier.
     parked_waiters: u8,
+    saw_contention_reject: bool,
     reqs: [ReqPhase; 3],
 }
 
-fn step_admission(
-    s: &AdmissionState,
-    buggy_snapshot_mode: bool,
-) -> Vec<(&'static str, AdmissionState)> {
-    let mut out = Vec::new();
-    for i in 0..s.reqs.len() {
-        match s.reqs[i] {
-            ReqPhase::Idle => {
-                let mut next = s.clone();
-                if buggy_snapshot_mode {
-                    // Pre-fix bug: snapshots `wire_in_use < wire_capacity && parked_waiters == 0`
-                    // without reserving wire capacity atomically.
-                    let immediate = s.wire_in_use < s.wire_capacity && s.parked_waiters == 0;
-                    if immediate {
-                        next.active_gauge += 1;
-                        next.reqs[i] = ReqPhase::BuggySnapshotImmediate;
-                        out.push(("ReserveSnapshotImmediate", next));
-                    } else if s.queued_gauge < s.queued_limit {
-                        next.queued_gauge += 1;
-                        next.reqs[i] = ReqPhase::Queued;
-                        out.push(("ReserveQueued", next));
-                    } else {
-                        next.reqs[i] = ReqPhase::Released;
-                        out.push(("RejectIngressFull", next));
-                    }
-                } else if s.queued_gauge == 0 {
-                    next.active_gauge += 1;
-                    next.reqs[i] = ReqPhase::OptimisticActive;
-                    out.push(("ReserveOptimistic", next));
-                } else if s.queued_gauge < s.queued_limit {
-                    next.queued_gauge += 1;
-                    next.reqs[i] = ReqPhase::Queued;
-                    out.push(("ReserveBehindQueue", next));
-                } else {
-                    next.reqs[i] = ReqPhase::Released;
-                    out.push(("RejectIngressFull", next));
-                }
-            }
-            ReqPhase::BuggySnapshotImmediate => {
-                if s.wire_in_use < s.wire_capacity && s.parked_waiters == 0 {
-                    let mut next = s.clone();
-                    next.wire_in_use += 1;
-                    next.reqs[i] = ReqPhase::WireActive;
-                    out.push(("FastAcquireWire", next));
-                } else {
-                    // Pre-fix bug: task already finished admission with `immediate=true`,
-                    // so when it hits `TurnScheduler`, it parks without checking `queued_limit`!
-                    let mut next = s.clone();
-                    next.parked_waiters += 1;
-                    next.reqs[i] = ReqPhase::Queued;
-                    out.push(("BuggyParkWithoutQueueCheck", next));
-                }
-            }
-            ReqPhase::OptimisticActive => {
-                // Fast path: wire slot free and no waiters ahead.
-                if s.wire_in_use < s.wire_capacity && s.parked_waiters == 0 {
-                    let mut next = s.clone();
-                    next.wire_in_use += 1;
-                    next.reqs[i] = ReqPhase::WireActive;
-                    out.push(("AcquireWireFast", next));
-                }
-                // Contended path (rate limiter or wire barrier): atomic `enter_wait`.
-                {
-                    let mut next = s.clone();
-                    if s.queued_gauge < s.queued_limit {
-                        next.active_gauge -= 1;
-                        next.queued_gauge += 1;
-                        next.parked_waiters += 1;
-                        next.reqs[i] = ReqPhase::Queued;
-                        out.push(("EnterContendedWait", next));
-                    } else {
-                        next.active_gauge -= 1;
-                        next.reqs[i] = ReqPhase::Released;
-                        out.push(("RejectAtContentionQueueFull", next));
-                    }
-                }
-                // Caller cancellation/drop while optimistic.
-                {
-                    let mut next = s.clone();
-                    next.active_gauge -= 1;
-                    next.reqs[i] = ReqPhase::Released;
-                    out.push(("DropOptimistic", next));
-                }
-            }
-            ReqPhase::Queued => {
-                // Wake from contention and acquire wire slot (`notify_wire_slot_acquired`).
-                if s.wire_in_use < s.wire_capacity {
-                    let mut next = s.clone();
-                    next.wire_in_use += 1;
-                    if !buggy_snapshot_mode {
-                        next.queued_gauge -= 1;
-                        next.active_gauge += 1;
-                    }
-                    next.parked_waiters = next.parked_waiters.saturating_sub(1);
-                    next.reqs[i] = ReqPhase::WireActive;
-                    out.push(("PromoteQueuedToWire", next));
-                }
-                // Cancel/expire while queued.
-                {
-                    let mut next = s.clone();
-                    if buggy_snapshot_mode {
-                        next.active_gauge = next.active_gauge.saturating_sub(1);
-                    } else {
-                        next.queued_gauge -= 1;
-                    }
-                    next.parked_waiters = next.parked_waiters.saturating_sub(1);
-                    next.reqs[i] = ReqPhase::Released;
-                    out.push(("CancelQueued", next));
-                }
-            }
-            ReqPhase::WireActive => {
-                // Complete or drop wire session.
-                {
-                    let mut next = s.clone();
-                    next.wire_in_use -= 1;
-                    next.active_gauge -= 1;
-                    next.reqs[i] = ReqPhase::Released;
-                    out.push(("CompleteWire", next));
-                }
-                // Pre-send `NotSent` failover onto a contended backup server (`WireActive -> enter_wait`).
-                if !buggy_snapshot_mode {
-                    let mut next = s.clone();
-                    next.wire_in_use -= 1;
-                    if s.queued_gauge < s.queued_limit {
-                        next.active_gauge -= 1;
-                        next.queued_gauge += 1;
-                        next.parked_waiters += 1;
-                        next.reqs[i] = ReqPhase::Queued;
-                        out.push(("FailoverIntoContendedBackup", next));
-                    } else {
-                        next.active_gauge -= 1;
-                        next.reqs[i] = ReqPhase::Released;
-                        out.push(("FailoverRejectedQueueFull", next));
-                    }
-                }
-            }
-            ReqPhase::Released => {}
-        }
-    }
-    out
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AdmissionAction {
+    Arrive(usize),
+    AcquireWireFast(usize),
+    EnterContendedWait(usize),
+    DropOptimistic(usize),
+    PromoteQueuedToWire(usize),
+    CancelQueued(usize),
+    CompleteWire(usize),
+    FailoverIntoContendedBackup(usize),
 }
 
-#[test]
-fn bfs_model_proves_admission_queue_conservation_and_zero_queue_strictness() {
-    for queued_limit in 0..=2 {
-        let init = AdmissionState {
-            queued_limit,
-            wire_capacity: 1,
+struct AdmissionModel {
+    queued_limit: u8,
+    wire_capacity: u8,
+    buggy_snapshot_mode: bool,
+}
+
+impl Model for AdmissionModel {
+    type State = AdmissionState;
+    type Action = AdmissionAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![AdmissionState {
             wire_in_use: 0,
             active_gauge: 0,
             queued_gauge: 0,
             parked_waiters: 0,
+            saw_contention_reject: false,
             reqs: [ReqPhase::Idle; 3],
-        };
-        let visited = bfs_verify(
-            init,
-            |s| step_admission(s, false),
-            |s| {
-                let opt_or_wire = u8::try_from(
-                    s.reqs
-                        .iter()
-                        .filter(|&&p| {
-                            matches!(p, ReqPhase::OptimisticActive | ReqPhase::WireActive)
-                        })
-                        .count(),
-                )
-                .unwrap();
-                let queued =
-                    u8::try_from(s.reqs.iter().filter(|&&p| p == ReqPhase::Queued).count())
-                        .unwrap();
+        }]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        for i in 0..state.reqs.len() {
+            match state.reqs[i] {
+                ReqPhase::Idle => actions.push(AdmissionAction::Arrive(i)),
+                ReqPhase::BuggySnapshotImmediate => {
+                    if state.wire_in_use < self.wire_capacity && state.parked_waiters == 0 {
+                        actions.push(AdmissionAction::AcquireWireFast(i));
+                    } else {
+                        actions.push(AdmissionAction::EnterContendedWait(i));
+                    }
+                }
+                ReqPhase::OptimisticActive => {
+                    if state.wire_in_use < self.wire_capacity && state.parked_waiters == 0 {
+                        actions.push(AdmissionAction::AcquireWireFast(i));
+                    }
+                    actions.push(AdmissionAction::EnterContendedWait(i));
+                    actions.push(AdmissionAction::DropOptimistic(i));
+                }
+                ReqPhase::Queued => {
+                    if state.wire_in_use < self.wire_capacity {
+                        actions.push(AdmissionAction::PromoteQueuedToWire(i));
+                    }
+                    actions.push(AdmissionAction::CancelQueued(i));
+                }
+                ReqPhase::WireActive => {
+                    actions.push(AdmissionAction::CompleteWire(i));
+                    if !self.buggy_snapshot_mode {
+                        actions.push(AdmissionAction::FailoverIntoContendedBackup(i));
+                    }
+                }
+                ReqPhase::Released => {}
+            }
+        }
+    }
+
+    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = s.clone();
+        match action {
+            AdmissionAction::Arrive(i) => {
+                if self.buggy_snapshot_mode {
+                    let immediate = s.wire_in_use < self.wire_capacity && s.parked_waiters == 0;
+                    if immediate {
+                        next.active_gauge += 1;
+                        next.reqs[i] = ReqPhase::BuggySnapshotImmediate;
+                    } else if s.queued_gauge < self.queued_limit {
+                        next.queued_gauge += 1;
+                        next.reqs[i] = ReqPhase::Queued;
+                    } else {
+                        next.reqs[i] = ReqPhase::Released;
+                    }
+                } else if s.queued_gauge == 0 {
+                    next.active_gauge += 1;
+                    next.reqs[i] = ReqPhase::OptimisticActive;
+                } else if s.queued_gauge < self.queued_limit {
+                    next.queued_gauge += 1;
+                    next.reqs[i] = ReqPhase::Queued;
+                } else {
+                    next.reqs[i] = ReqPhase::Released;
+                }
+            }
+            AdmissionAction::AcquireWireFast(i) => {
+                next.wire_in_use += 1;
+                next.reqs[i] = ReqPhase::WireActive;
+            }
+            AdmissionAction::EnterContendedWait(i) => {
+                if s.reqs[i] == ReqPhase::BuggySnapshotImmediate {
+                    next.parked_waiters += 1;
+                    next.reqs[i] = ReqPhase::Queued;
+                } else if s.queued_gauge < self.queued_limit {
+                    next.active_gauge -= 1;
+                    next.queued_gauge += 1;
+                    next.parked_waiters += 1;
+                    next.reqs[i] = ReqPhase::Queued;
+                } else {
+                    next.active_gauge -= 1;
+                    next.saw_contention_reject = true;
+                    next.reqs[i] = ReqPhase::Released;
+                }
+            }
+            AdmissionAction::DropOptimistic(i) => {
+                next.active_gauge -= 1;
+                next.reqs[i] = ReqPhase::Released;
+            }
+            AdmissionAction::PromoteQueuedToWire(i) => {
+                next.wire_in_use += 1;
+                if !self.buggy_snapshot_mode {
+                    next.queued_gauge -= 1;
+                    next.active_gauge += 1;
+                }
+                next.parked_waiters = next.parked_waiters.saturating_sub(1);
+                next.reqs[i] = ReqPhase::WireActive;
+            }
+            AdmissionAction::CancelQueued(i) => {
+                if self.buggy_snapshot_mode {
+                    next.active_gauge = next.active_gauge.saturating_sub(1);
+                } else {
+                    next.queued_gauge -= 1;
+                }
+                next.parked_waiters = next.parked_waiters.saturating_sub(1);
+                next.reqs[i] = ReqPhase::Released;
+            }
+            AdmissionAction::CompleteWire(i) => {
+                next.wire_in_use -= 1;
+                next.active_gauge -= 1;
+                next.reqs[i] = ReqPhase::Released;
+            }
+            AdmissionAction::FailoverIntoContendedBackup(i) => {
+                next.wire_in_use -= 1;
+                if s.queued_gauge < self.queued_limit {
+                    next.active_gauge -= 1;
+                    next.queued_gauge += 1;
+                    next.parked_waiters += 1;
+                    next.reqs[i] = ReqPhase::Queued;
+                } else {
+                    next.active_gauge -= 1;
+                    next.saw_contention_reject = true;
+                    next.reqs[i] = ReqPhase::Released;
+                }
+            }
+        }
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        let mut props = vec![
+            Property::<Self>::always(
+                "parked waiters bounded by max-queued-requests",
+                |model, s| {
+                    s.queued_gauge <= model.queued_limit && s.parked_waiters <= model.queued_limit
+                },
+            ),
+            Property::<Self>::always("wire_in_use bounded by physical capacity", |model, s| {
                 let wire = u8::try_from(
                     s.reqs
                         .iter()
@@ -272,55 +213,71 @@ fn bfs_model_proves_admission_queue_conservation_and_zero_queue_strictness() {
                         .count(),
                 )
                 .unwrap();
+                s.wire_in_use == wire && s.wire_in_use <= model.wire_capacity
+            }),
+        ];
+        if !self.buggy_snapshot_mode {
+            props.push(Property::<Self>::always(
+                "exact active and queued gauge conservation",
+                |_, s| {
+                    let active = u8::try_from(
+                        s.reqs
+                            .iter()
+                            .filter(|&&p| {
+                                matches!(p, ReqPhase::OptimisticActive | ReqPhase::WireActive)
+                            })
+                            .count(),
+                    )
+                    .unwrap();
+                    let queued =
+                        u8::try_from(s.reqs.iter().filter(|&&p| p == ReqPhase::Queued).count())
+                            .unwrap();
+                    s.active_gauge == active && s.queued_gauge == queued
+                },
+            ));
+            props.push(Property::<Self>::eventually(
+                "all requests eventually release with zero leaked gauges",
+                |_, s| {
+                    s.reqs.iter().all(|&p| p == ReqPhase::Released)
+                        && s.active_gauge == 0
+                        && s.queued_gauge == 0
+                        && s.wire_in_use == 0
+                },
+            ));
+            props.push(Property::<Self>::sometimes(
+                "witness: contention queue-full rejection is reachable",
+                |_, s| s.saw_contention_reject,
+            ));
+        }
+        props
+    }
+}
 
-                if s.active_gauge != opt_or_wire {
-                    return Err("active gauge drifted from OptimisticActive + WireActive");
-                }
-                if s.queued_gauge != queued {
-                    return Err("queued gauge drifted from Queued slots");
-                }
-                if s.wire_in_use != wire || s.wire_in_use > s.wire_capacity {
-                    return Err("wire_in_use violated physical capacity");
-                }
-                if s.queued_gauge > s.queued_limit || s.parked_waiters > s.queued_limit {
-                    return Err("parked waiters exceeded max-queued-requests");
-                }
-                if s.reqs.iter().all(|&p| p == ReqPhase::Released)
-                    && (s.active_gauge != 0 || s.queued_gauge != 0 || s.wire_in_use != 0)
-                {
-                    return Err("leaked gauge after all requests released");
-                }
-                Ok(())
-            },
-        )
-        .expect(
-            "fixed admission model must satisfy all invariants across 100% of reachable states",
-        );
-        assert!(visited > 40, "expected non-trivial state space, explored {visited} states");
+#[test]
+fn stateright_proves_admission_queue_safety_liveness_and_catches_snapshot_toctou() {
+    for queued_limit in 0..=2 {
+        let checker = AdmissionModel {
+            queued_limit,
+            wire_capacity: 1,
+            buggy_snapshot_mode: false,
+        }
+        .checker()
+        .spawn_bfs()
+        .join();
+        checker.assert_properties();
+        assert!(checker.unique_state_count() > 40);
     }
 
-    // Negative mutation proof: pre-fix `has_immediate_capacity` snapshot violates `parked_waiters <= 0`!
-    let buggy_init = AdmissionState {
+    // Negative mutation proof: pre-fix `has_immediate_capacity` snapshot violates `queued_limit == 0`!
+    let buggy = AdmissionModel {
         queued_limit: 0,
         wire_capacity: 1,
-        wire_in_use: 0,
-        active_gauge: 0,
-        queued_gauge: 0,
-        parked_waiters: 0,
-        reqs: [ReqPhase::Idle; 3],
-    };
-    let counterexample = bfs_verify(
-        buggy_init,
-        |s| step_admission(s, true),
-        |s| {
-            if s.parked_waiters > s.queued_limit {
-                return Err("TOCTOU bypass parked waiter with max_queued_requests = 0");
-            }
-            Ok(())
-        },
-    )
-    .expect_err("BFS checker must catch the pre-fix TOCTOU snapshot race");
-    assert!(counterexample.len() <= 5);
+        buggy_snapshot_mode: true,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    buggy.assert_any_discovery("parked waiters bounded by max-queued-requests");
 }
 
 // ============================================================================
@@ -329,6 +286,7 @@ fn bfs_model_proves_admission_queue_conservation_and_zero_queue_strictness() {
 
 const MODEL_CLIFF: u8 = 4;
 const MODEL_WINDOW: u8 = 3;
+const MAX_DISPATCHES: u8 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SocketModel {
@@ -336,22 +294,11 @@ struct SocketModel {
     open: bool,
     active_routes: u8,
     orphaned_routes: u8,
-    /// Aged (`>= 1s`) orphans still awaiting server reply on this open socket.
     aged_orphans: u8,
-    /// Ground-truth unanswered packets sitting in the upstream server's per-socket queue.
     server_unanswered: u8,
-    /// Published diagnostics gauges (`ConnectionScope`).
     diag_disconnected: bool,
     diag_wire: u8,
     diag_orphan: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct CliffModelState {
-    sockets: [SocketModel; 2],
-    /// Pending stale unlocked diagnostics tuple `(sock_idx, wire, orphan)` when testing pre-fix bug.
-    pending_stale_diag: Option<(u8, u8, u8)>,
-    dispatched_total: u8,
 }
 
 impl SocketModel {
@@ -392,6 +339,32 @@ impl SocketModel {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CliffModelState {
+    sockets: [SocketModel; 2],
+    pending_stale_diag: Option<(u8, u8, u8)>,
+    dispatched_total: u8,
+    saw_rotation: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CliffAction {
+    FlushStaleUnlockedDiag,
+    DialReplacementSocket(usize),
+    SendPacket(usize),
+    CallerTimeoutOrphansRoute(usize),
+    AgeOrphanPast1s(usize),
+    RotateOrphanSaturatedSocket(usize),
+    DeliverActiveReply(usize),
+    DiscardLateOrphanReply(usize),
+    PeerDisconnect(usize),
+}
+
+struct CliffModel {
+    buggy_expire_orphan_credits: bool,
+    buggy_unlocked_diag: bool,
+}
+
 fn sync_socket_diag(sock: &mut SocketModel, buggy_expire_orphan_credits: bool) {
     if !sock.diag_disconnected {
         sock.diag_wire = sock.wire_in_flight(buggy_expire_orphan_credits);
@@ -403,85 +376,135 @@ fn sync_socket_diag(sock: &mut SocketModel, buggy_expire_orphan_credits: bool) {
     }
 }
 
-fn step_cliff_model(
-    s: &CliffModelState,
-    buggy_expire_orphan_credits: bool,
-    buggy_unlocked_diag: bool,
-) -> Vec<(&'static str, CliffModelState)> {
-    const MAX_DISPATCHES: u8 = 7;
-    let mut out = Vec::new();
+impl Model for CliffModel {
+    type State = CliffModelState;
+    type Action = CliffAction;
 
-    // Flush a delayed pre-unlock stale diagnostics snapshot (only reachable in buggy_unlocked_diag mode).
-    if let Some((idx, w, o)) = s.pending_stale_diag {
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![CliffModelState {
+            sockets: [SocketModel::fresh_pooled(), SocketModel::empty_closed()],
+            pending_stale_diag: None,
+            dispatched_total: 0,
+            saw_rotation: false,
+        }]
+    }
+
+    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+        if s.pending_stale_diag.is_some() {
+            actions.push(CliffAction::FlushStaleUnlockedDiag);
+        }
+        for idx in 0..2 {
+            let sock = s.sockets[idx];
+            if !sock.open
+                && !s.sockets.iter().any(|peer| peer.in_pool && peer.open)
+                && s.dispatched_total < MAX_DISPATCHES
+            {
+                actions.push(CliffAction::DialReplacementSocket(idx));
+            }
+            if !sock.open {
+                continue;
+            }
+            let wif = sock.wire_in_flight(self.buggy_expire_orphan_credits);
+            if sock.in_pool && wif < MODEL_WINDOW && s.dispatched_total < MAX_DISPATCHES {
+                actions.push(CliffAction::SendPacket(idx));
+            }
+            if sock.active_routes > 0 {
+                actions.push(CliffAction::CallerTimeoutOrphansRoute(idx));
+            }
+            if sock.orphaned_routes > sock.aged_orphans {
+                actions.push(CliffAction::AgeOrphanPast1s(idx));
+            }
+            if !self.buggy_expire_orphan_credits && sock.in_pool && sock.aged_orphans >= 2 {
+                actions.push(CliffAction::RotateOrphanSaturatedSocket(idx));
+            }
+            if sock.active_routes > 0 && sock.server_unanswered > 0 {
+                actions.push(CliffAction::DeliverActiveReply(idx));
+            }
+            if sock.orphaned_routes > 0 && sock.server_unanswered > 0 {
+                actions.push(CliffAction::DiscardLateOrphanReply(idx));
+            }
+            actions.push(CliffAction::PeerDisconnect(idx));
+        }
+    }
+
+    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = s.clone();
-        next.pending_stale_diag = None;
-        let sock = &mut next.sockets[usize::from(idx)];
-        // Pre-fix bug: `set_active_wire` had no `disconnected` fence and ran outside `ManagerState` lock!
-        sock.diag_wire = w;
-        sock.diag_orphan = o;
-        out.push(("FlushStaleUnlockedDiag", next));
-    }
-
-    for idx in 0..2 {
-        let sock = s.sockets[idx];
-
-        // Open a fresh replacement socket in an unused slot if no pooled socket is open.
-        if !sock.open
-            && !s.sockets.iter().any(|peer| peer.in_pool && peer.open)
-            && s.dispatched_total < MAX_DISPATCHES
-        {
-            let mut next = s.clone();
-            next.sockets[idx] = SocketModel::fresh_pooled();
-            out.push(("DialReplacementSocket", next));
-        }
-
-        if !sock.open {
-            continue;
-        }
-
-        // 1. Send a new packet on an open pooled socket if `wire_in_flight < MODEL_WINDOW`.
-        let wif = sock.wire_in_flight(buggy_expire_orphan_credits);
-        if sock.in_pool && wif < MODEL_WINDOW && s.dispatched_total < MAX_DISPATCHES {
-            let mut next = s.clone();
-            next.dispatched_total += 1;
-            let ns = &mut next.sockets[idx];
-            ns.active_routes += 1;
-            ns.server_unanswered += 1;
-            sync_socket_diag(ns, buggy_expire_orphan_credits);
-            if buggy_unlocked_diag && next.pending_stale_diag.is_none() {
-                next.pending_stale_diag =
-                    Some((u8::try_from(idx).unwrap(), ns.diag_wire, ns.diag_orphan));
+        match action {
+            CliffAction::FlushStaleUnlockedDiag => {
+                let (idx, w, o) = next.pending_stale_diag.take()?;
+                let sock = &mut next.sockets[usize::from(idx)];
+                sock.diag_wire = w;
+                sock.diag_orphan = o;
             }
-            out.push(("SendPacket", next));
-        }
-
-        // 2. Caller deadline expires on an active route -> transitions to Orphaned while packet stays on server!
-        if sock.active_routes > 0 {
-            let mut next = s.clone();
-            let ns = &mut next.sockets[idx];
-            ns.active_routes -= 1;
-            ns.orphaned_routes += 1;
-            sync_socket_diag(ns, buggy_expire_orphan_credits);
-            out.push(("CallerTimeoutOrphansRoute", next));
-        }
-
-        // 3. 1 second elapses while server is still stalled -> orphan ages (`>= 1s`).
-        if sock.orphaned_routes > sock.aged_orphans {
-            let mut next = s.clone();
-            let ns = &mut next.sockets[idx];
-            ns.aged_orphans += 1;
-            sync_socket_diag(ns, buggy_expire_orphan_credits);
-            out.push(("AgeOrphanPast1s", next));
-        }
-
-        // 4. Graceful orphan-saturation rotation: when aged orphans consume >= 50% of window (`>= 2`),
-        // rotate socket out of `in_pool` into draining (`retiring`), closing once `active_routes == 0`.
-        if !buggy_expire_orphan_credits && sock.in_pool && sock.aged_orphans >= 2 {
-            let mut next = s.clone();
-            let ns = &mut next.sockets[idx];
-            ns.in_pool = false;
-            if ns.active_routes == 0 {
+            CliffAction::DialReplacementSocket(idx) => {
+                next.sockets[idx] = SocketModel::fresh_pooled();
+            }
+            CliffAction::SendPacket(idx) => {
+                next.dispatched_total += 1;
+                let ns = &mut next.sockets[idx];
+                ns.active_routes += 1;
+                ns.server_unanswered += 1;
+                sync_socket_diag(ns, self.buggy_expire_orphan_credits);
+                if self.buggy_unlocked_diag && next.pending_stale_diag.is_none() {
+                    next.pending_stale_diag =
+                        Some((u8::try_from(idx).unwrap(), ns.diag_wire, ns.diag_orphan));
+                }
+            }
+            CliffAction::CallerTimeoutOrphansRoute(idx) => {
+                let ns = &mut next.sockets[idx];
+                ns.active_routes -= 1;
+                ns.orphaned_routes += 1;
+                sync_socket_diag(ns, self.buggy_expire_orphan_credits);
+            }
+            CliffAction::AgeOrphanPast1s(idx) => {
+                let ns = &mut next.sockets[idx];
+                ns.aged_orphans += 1;
+                sync_socket_diag(ns, self.buggy_expire_orphan_credits);
+            }
+            CliffAction::RotateOrphanSaturatedSocket(idx) => {
+                next.saw_rotation = true;
+                let ns = &mut next.sockets[idx];
+                ns.in_pool = false;
+                if ns.active_routes == 0 {
+                    ns.open = false;
+                    ns.orphaned_routes = 0;
+                    ns.aged_orphans = 0;
+                    ns.server_unanswered = 0;
+                    ns.diag_disconnected = true;
+                    ns.diag_wire = 0;
+                    ns.diag_orphan = 0;
+                }
+            }
+            CliffAction::DeliverActiveReply(idx) => {
+                let ns = &mut next.sockets[idx];
+                ns.active_routes -= 1;
+                ns.server_unanswered -= 1;
+                if !ns.in_pool && ns.active_routes == 0 {
+                    ns.open = false;
+                    ns.orphaned_routes = 0;
+                    ns.aged_orphans = 0;
+                    ns.server_unanswered = 0;
+                    ns.diag_disconnected = true;
+                    ns.diag_wire = 0;
+                    ns.diag_orphan = 0;
+                } else {
+                    sync_socket_diag(ns, self.buggy_expire_orphan_credits);
+                }
+            }
+            CliffAction::DiscardLateOrphanReply(idx) => {
+                let ns = &mut next.sockets[idx];
+                if ns.aged_orphans > 0 {
+                    ns.aged_orphans -= 1;
+                }
+                ns.orphaned_routes -= 1;
+                ns.server_unanswered -= 1;
+                sync_socket_diag(ns, self.buggy_expire_orphan_credits);
+            }
+            CliffAction::PeerDisconnect(idx) => {
+                let ns = &mut next.sockets[idx];
+                ns.in_pool = false;
                 ns.open = false;
+                ns.active_routes = 0;
                 ns.orphaned_routes = 0;
                 ns.aged_orphans = 0;
                 ns.server_unanswered = 0;
@@ -489,132 +512,86 @@ fn step_cliff_model(
                 ns.diag_wire = 0;
                 ns.diag_orphan = 0;
             }
-            out.push(("RotateOrphanSaturatedSocket", next));
         }
-
-        // 5. Server finishes processing an active route's reply.
-        if sock.active_routes > 0 && sock.server_unanswered > 0 {
-            let mut next = s.clone();
-            let ns = &mut next.sockets[idx];
-            ns.active_routes -= 1;
-            ns.server_unanswered -= 1;
-            if !ns.in_pool && ns.active_routes == 0 {
-                ns.open = false;
-                ns.orphaned_routes = 0;
-                ns.aged_orphans = 0;
-                ns.server_unanswered = 0;
-                ns.diag_disconnected = true;
-                ns.diag_wire = 0;
-                ns.diag_orphan = 0;
-            } else {
-                sync_socket_diag(ns, buggy_expire_orphan_credits);
-            }
-            out.push(("DeliverActiveReply", next));
-        }
-
-        // 6. Server finishes processing a delayed orphan reply.
-        if sock.orphaned_routes > 0 && sock.server_unanswered > 0 {
-            let mut next = s.clone();
-            let ns = &mut next.sockets[idx];
-            if ns.aged_orphans > 0 {
-                ns.aged_orphans -= 1;
-            }
-            ns.orphaned_routes -= 1;
-            ns.server_unanswered -= 1;
-            sync_socket_diag(ns, buggy_expire_orphan_credits);
-            out.push(("DiscardLateOrphanReply", next));
-        }
-
-        // 7. Peer abruptly resets/closes socket.
-        {
-            let mut next = s.clone();
-            let ns = &mut next.sockets[idx];
-            ns.in_pool = false;
-            ns.open = false;
-            ns.active_routes = 0;
-            ns.orphaned_routes = 0;
-            ns.aged_orphans = 0;
-            ns.server_unanswered = 0;
-            ns.diag_disconnected = true;
-            ns.diag_wire = 0;
-            ns.diag_orphan = 0;
-            out.push(("PeerDisconnect", next));
-        }
+        Some(next)
     }
 
-    out
+    fn properties(&self) -> Vec<Property<Self>> {
+        let mut props = vec![
+            Property::<Self>::always("upstream per-socket packet cliff never exceeded", |_, s| {
+                s.sockets
+                    .iter()
+                    .all(|sock| sock.server_unanswered <= MODEL_CLIFF)
+            }),
+            Property::<Self>::always(
+                "disconnected socket never resurrects diagnostics gauges",
+                |_, s| {
+                    s.sockets.iter().all(|sock| {
+                        !sock.diag_disconnected || (sock.diag_wire == 0 && sock.diag_orphan == 0)
+                    })
+                },
+            ),
+        ];
+        if !self.buggy_expire_orphan_credits && !self.buggy_unlocked_diag {
+            props.push(Property::<Self>::always(
+                "lockstep wire accounting and diagnostics conservation",
+                |_, s| {
+                    s.sockets.iter().all(|sock| {
+                        !sock.open
+                            || (sock.wire_in_flight(false) >= sock.server_unanswered
+                                && sock.diag_wire == sock.wire_in_flight(false)
+                                && sock.diag_orphan == sock.orphaned_routes)
+                    })
+                },
+            ));
+            props.push(Property::<Self>::eventually(
+                "sockets eventually drain to zero unanswered packets",
+                |_, s| {
+                    s.sockets
+                        .iter()
+                        .all(|sock| sock.server_unanswered == 0 && sock.diag_wire == 0)
+                },
+            ));
+            props.push(Property::<Self>::sometimes(
+                "witness: graceful orphan-saturation rotation is reachable",
+                |_, s| s.saw_rotation,
+            ));
+        }
+        props
+    }
 }
 
 #[test]
-fn bfs_model_proves_wire_cliff_safety_and_lockstep_diagnostics_fencing() {
-    let init = CliffModelState {
-        sockets: [SocketModel::fresh_pooled(), SocketModel::empty_closed()],
-        pending_stale_diag: None,
-        dispatched_total: 0,
-    };
+fn stateright_proves_wire_cliff_safety_liveness_and_catches_orphan_and_diag_bugs() {
+    let checker = CliffModel {
+        buggy_expire_orphan_credits: false,
+        buggy_unlocked_diag: false,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    checker.assert_properties();
+    assert!(checker.unique_state_count() > 200);
 
-    let visited = bfs_verify(
-        init.clone(),
-        |s| step_cliff_model(s, false, false),
-        |s| {
-            for sock in &s.sockets {
-                if sock.server_unanswered > MODEL_CLIFF {
-                    return Err("upstream per-connection packet cliff exceeded");
-                }
-                if sock.open && sock.wire_in_flight(false) < sock.server_unanswered {
-                    return Err("wire_in_flight undercounted physical unanswered packets");
-                }
-                if sock.diag_disconnected && (sock.diag_wire != 0 || sock.diag_orphan != 0) {
-                    return Err("disconnected socket resurrected non-zero diagnostics gauge");
-                }
-                if sock.open
-                    && (sock.diag_wire != sock.wire_in_flight(false)
-                        || sock.diag_orphan != sock.orphaned_routes)
-                {
-                    return Err("diagnostics gauge drifted from ManagerState");
-                }
-            }
-            Ok(())
-        },
-    )
-    .expect("fixed wire/orphan/diagnostics model must hold across 100% of reachable states");
-    assert!(visited > 200, "explored {visited} states");
+    // Negative mutation A: expiring orphan wire credits after 1s violates `MODEL_CLIFF`!
+    let buggy_orphan = CliffModel {
+        buggy_expire_orphan_credits: true,
+        buggy_unlocked_diag: false,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    buggy_orphan.assert_any_discovery("upstream per-socket packet cliff never exceeded");
 
-    // Negative mutation proof A: expiring orphan wire credits after 1s breaches `MODEL_CLIFF = 4`!
-    assert!(
-        bfs_verify(
-            init.clone(),
-            |s| step_cliff_model(s, true, false),
-            |s| {
-                for sock in &s.sockets {
-                    if sock.server_unanswered > MODEL_CLIFF {
-                        return Err("upstream cliff breached by 1s orphan credit recycling");
-                    }
-                }
-                Ok(())
-            },
-        )
-        .is_err(),
-        "BFS checker must catch pre-fix 1s orphan credit recycling cliff violation"
-    );
-
-    // Negative mutation proof B: post-unlock diagnostics publication resurrects gauges after disconnect!
-    assert!(
-        bfs_verify(
-            init,
-            |s| step_cliff_model(s, false, true),
-            |s| {
-                for sock in &s.sockets {
-                    if sock.diag_disconnected && sock.diag_wire != 0 {
-                        return Err("stale post-unlock diagnostics resurrected wire gauge");
-                    }
-                }
-                Ok(())
-            },
-        )
-        .is_err(),
-        "BFS checker must catch pre-fix post-unlock diagnostics resurrection"
-    );
+    // Negative mutation B: post-unlock diagnostics publication resurrects gauges after disconnect!
+    let buggy_diag = CliffModel {
+        buggy_expire_orphan_credits: false,
+        buggy_unlocked_diag: true,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    buggy_diag.assert_any_discovery("disconnected socket never resurrects diagnostics gauges");
 }
 
 // ============================================================================
@@ -628,156 +605,147 @@ struct PoolEpochState {
     sibling_origin: Option<u8>,
     retired_origin: Option<u8>,
     recorded_failure_epoch: Option<u8>,
+    lost_primary_failure: bool,
+    stale_retired_poisoned: bool,
 }
 
-fn step_pool_epoch(
-    s: &PoolEpochState,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PoolEpochAction {
+    DialPrimary,
+    ScaleOutSibling,
+    DropSiblingIsolated,
+    DropLastPrimary,
+    RetirePoolGeneration,
+    LateRetiredSocketError,
+}
+
+struct PoolEpochModel {
     buggy_scale_out_advances: bool,
-) -> Vec<(&'static str, PoolEpochState)> {
-    const MAX_EPOCH: u8 = 4;
-    let mut out = Vec::new();
+}
 
-    // 1. Open primary connection (`begin_transport` advances epoch).
-    if s.primary_origin.is_none() && s.current_epoch < MAX_EPOCH {
-        let mut next = s.clone();
-        next.current_epoch += 1;
-        next.primary_origin = Some(next.current_epoch);
-        out.push(("DialPrimary", next));
+impl Model for PoolEpochModel {
+    type State = PoolEpochState;
+    type Action = PoolEpochAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![PoolEpochState {
+            current_epoch: 0,
+            primary_origin: None,
+            sibling_origin: None,
+            retired_origin: None,
+            recorded_failure_epoch: None,
+            lost_primary_failure: false,
+            stale_retired_poisoned: false,
+        }]
     }
 
-    // 2. Scale out secondary sibling connection while primary is alive.
-    if s.primary_origin.is_some() && s.sibling_origin.is_none() && s.current_epoch < MAX_EPOCH {
-        let mut next = s.clone();
-        if buggy_scale_out_advances {
-            next.current_epoch += 1;
-            next.sibling_origin = Some(next.current_epoch);
-        } else {
-            next.sibling_origin = Some(next.current_epoch);
+    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+        const MAX_EPOCH: u8 = 4;
+        if s.primary_origin.is_none() && s.current_epoch < MAX_EPOCH {
+            actions.push(PoolEpochAction::DialPrimary);
         }
-        out.push(("ScaleOutSibling", next));
-    }
-
-    // 3. Sibling drops alone while primary survives -> isolated without recording pool TransportFailure.
-    if s.sibling_origin.is_some() && s.primary_origin.is_some() {
-        let mut next = s.clone();
-        next.sibling_origin = None;
-        out.push(("DropSiblingIsolated", next));
-    }
-
-    // 4. Primary drops when sibling is already gone (last connection in pool fails!):
-    // `origin.with_current` records failure iff `origin == current_epoch`.
-    if let (Some(p_ep), None) = (s.primary_origin, s.sibling_origin) {
-        let mut next = s.clone();
-        next.primary_origin = None;
-        if p_ep == next.current_epoch {
-            next.recorded_failure_epoch = Some(p_ep);
+        if s.primary_origin.is_some() && s.sibling_origin.is_none() && s.current_epoch < MAX_EPOCH {
+            actions.push(PoolEpochAction::ScaleOutSibling);
         }
-        out.push(("DropLastPrimary", next));
-    }
-
-    // 5. Retire entire pool (`stop_accepting_new_sessions` invalidates epoch and moves primary to retired).
-    if let Some(p_ep) = s.primary_origin {
-        if s.current_epoch < MAX_EPOCH {
-            let mut next = s.clone();
-            next.current_epoch += 1;
-            next.retired_origin = Some(p_ep);
-            next.primary_origin = None;
-            next.sibling_origin = None;
-            next.recorded_failure_epoch = None;
-            out.push(("RetirePoolGeneration", next));
+        if s.sibling_origin.is_some() && s.primary_origin.is_some() {
+            actions.push(PoolEpochAction::DropSiblingIsolated);
+        }
+        if s.primary_origin.is_some() && s.sibling_origin.is_none() {
+            actions.push(PoolEpochAction::DropLastPrimary);
+        }
+        if s.primary_origin.is_some() && s.current_epoch < MAX_EPOCH {
+            actions.push(PoolEpochAction::RetirePoolGeneration);
+        }
+        if s.retired_origin.is_some() {
+            actions.push(PoolEpochAction::LateRetiredSocketError);
         }
     }
 
-    // 6. Late failure on a retired generation connection attempts `origin.with_current`.
-    if let Some(r_ep) = s.retired_origin {
+    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = s.clone();
-        next.retired_origin = None;
-        if r_ep == next.current_epoch {
-            next.recorded_failure_epoch = Some(r_ep);
+        match action {
+            PoolEpochAction::DialPrimary => {
+                next.current_epoch += 1;
+                next.primary_origin = Some(next.current_epoch);
+                next.recorded_failure_epoch = None;
+            }
+            PoolEpochAction::ScaleOutSibling => {
+                if self.buggy_scale_out_advances {
+                    next.current_epoch += 1;
+                }
+                next.sibling_origin = Some(next.current_epoch);
+            }
+            PoolEpochAction::DropSiblingIsolated => {
+                next.sibling_origin = None;
+            }
+            PoolEpochAction::DropLastPrimary => {
+                let p_ep = next.primary_origin.take()?;
+                if p_ep == next.current_epoch {
+                    next.recorded_failure_epoch = Some(p_ep);
+                } else {
+                    next.lost_primary_failure = true;
+                }
+            }
+            PoolEpochAction::RetirePoolGeneration => {
+                let p_ep = next.primary_origin.take()?;
+                next.current_epoch += 1;
+                next.retired_origin = Some(p_ep);
+                next.sibling_origin = None;
+                next.recorded_failure_epoch = None;
+            }
+            PoolEpochAction::LateRetiredSocketError => {
+                let r_ep = next.retired_origin.take()?;
+                if r_ep == next.current_epoch {
+                    next.recorded_failure_epoch = Some(r_ep);
+                    next.stale_retired_poisoned = true;
+                }
+            }
         }
-        out.push(("LateRetiredSocketError", next));
+        Some(next)
     }
 
-    out
+    fn properties(&self) -> Vec<Property<Self>> {
+        let mut props = vec![
+            Property::<Self>::always("primary pool failure attributed", |_, s| {
+                !s.lost_primary_failure
+            }),
+            Property::<Self>::always("stale retired socket fenced", |_, s| {
+                !s.stale_retired_poisoned
+            }),
+        ];
+        if !self.buggy_scale_out_advances {
+            props.push(Property::<Self>::sometimes(
+                "witness: sibling scale-out is reachable",
+                |_, s| s.sibling_origin.is_some(),
+            ));
+        }
+        props
+    }
 }
 
 #[test]
-fn bfs_model_proves_sibling_scale_out_preserves_primary_fencing_and_blocks_retired() {
-    let init = PoolEpochState {
-        current_epoch: 0,
-        primary_origin: None,
-        sibling_origin: None,
-        retired_origin: None,
-        recorded_failure_epoch: None,
-    };
+fn stateright_proves_sibling_epoch_fencing_and_discovers_exact_4_step_counterexample() {
+    let checker = PoolEpochModel {
+        buggy_scale_out_advances: false,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    checker.assert_properties();
 
-    // Check transition invariant: whenever `DropLastPrimary` fires, `recorded_failure_epoch` MUST be `Some`,
-    // and `LateRetiredSocketError` MUST NEVER overwrite `recorded_failure_epoch`!
-    let visited = bfs_verify(
-        init.clone(),
-        |s| {
-            step_pool_epoch(s, false)
-                .into_iter()
-                .map(|(act, mut next)| {
-                    if act == "DropLastPrimary" && next.recorded_failure_epoch.is_none() {
-                        // Tag unrecorded failure as a sentinel (`u8::MAX`) so state invariant flags it.
-                        next.recorded_failure_epoch = Some(u8::MAX);
-                    }
-                    if act == "LateRetiredSocketError"
-                        && next.recorded_failure_epoch != s.recorded_failure_epoch
-                    {
-                        next.recorded_failure_epoch = Some(u8::MAX - 1);
-                    }
-                    (act, next)
-                })
-                .collect()
-        },
-        |s| {
-            if s.recorded_failure_epoch == Some(u8::MAX) {
-                return Err("primary pool failure lost after sibling scale-out");
-            }
-            if s.recorded_failure_epoch == Some(u8::MAX - 1) {
-                return Err("late retired socket poisoned newer pool epoch");
-            }
-            Ok(())
-        },
-    )
-    .expect(
-        "sibling epoch model must satisfy both liveness attribution and stale-generation fencing",
-    );
-    assert!(visited > 15, "explored {visited} states");
-
-    // Negative mutation proof: `begin_transport()` on sibling scale-out loses primary failure in 4 steps!
-    let ce = bfs_verify(
-        init,
-        |s| {
-            step_pool_epoch(s, true)
-                .into_iter()
-                .map(|(act, mut next)| {
-                    if act == "DropLastPrimary" && next.recorded_failure_epoch.is_none() {
-                        next.recorded_failure_epoch = Some(u8::MAX);
-                    }
-                    (act, next)
-                })
-                .collect()
-        },
-        |s| {
-            if s.recorded_failure_epoch == Some(u8::MAX) {
-                return Err("primary failure dropped after scale-out advanced epoch");
-            }
-            Ok(())
-        },
-    )
-    .expect_err("BFS checker must catch pre-fix sibling epoch advance bug");
-    let actions: Vec<&str> = ce.iter().map(|(a, _)| *a).collect();
-    assert_eq!(
-        actions,
+    let buggy = PoolEpochModel {
+        buggy_scale_out_advances: true,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    buggy.assert_discovery(
+        "primary pool failure attributed",
         vec![
-            "Init",
-            "DialPrimary",
-            "ScaleOutSibling",
-            "DropSiblingIsolated",
-            "DropLastPrimary"
-        ]
+            PoolEpochAction::DialPrimary,
+            PoolEpochAction::ScaleOutSibling,
+            PoolEpochAction::DropSiblingIsolated,
+            PoolEpochAction::DropLastPrimary,
+        ],
     );
 }

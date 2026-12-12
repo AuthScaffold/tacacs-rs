@@ -306,6 +306,11 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
         self.binding.report_outcome(outcome);
     }
 
+    #[must_use]
+    pub(crate) fn allow_rebind_after_setup_cancel(&self) -> bool {
+        self.binding.allow_rebind_after_setup_cancel()
+    }
+
     #[inline]
     pub(crate) fn record_failure(
         &self,

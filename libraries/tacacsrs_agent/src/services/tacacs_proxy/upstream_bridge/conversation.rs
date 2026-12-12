@@ -235,76 +235,86 @@ where
     ) -> anyhow::Result<Self::Conversation> {
         use tacacsrs_networking::retry::AttemptDisposition;
 
-        let bound_server = match request.bind().await {
-            Ok(bound) => bound,
-            Err(error) => {
-                let fault = if error.is::<tacacsrs_networking::DeadlineElapsed>() {
-                    tacacsrs_logging::FaultCode::RequestDeadlineElapsed
-                } else {
-                    tacacsrs_logging::FaultCode::NoEligibleServer
-                };
-                request.record_local_rejection(fault, &format_args!("{error:#}"));
-                return Err(error);
-            }
-        };
-        let attempt_server_deadline = server_deadline.capped(bound_server.timeout_duration());
-        let will_retry_not_sent = request
-            .failover_plan()
-            .retry_after(attempt_index + 1, AttemptDisposition::NotSent)
-            && request.has_untried();
-        let not_sent_outcome = if will_retry_not_sent {
-            tacacsrs_logging::FailureOutcome::FailoverRescued
-        } else {
-            tacacsrs_logging::FailureOutcome::TerminalFailure
-        };
-        let operation = request.operation();
-        let conversation = match bound_server
-            .run_exchange_deadlines(
-                caller_deadline,
-                attempt_server_deadline,
-                classify_anyhow_exchange_error,
-                |deadline| {
-                    bound_server
-                        .attempt()
-                        .open_conversation_for(operation, deadline)
-                },
-            )
-            .await
-        {
-            Ok(Ok(conversation)) => conversation,
-            Ok(Err(error)) => {
-                if error
-                    .chain()
-                    .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
+        let mut rebound_after_cancel = false;
+        let (bound_server, conversation) = loop {
+            let bound_server = match request.bind().await {
+                Ok(bound) => bound,
+                Err(error) => {
+                    let fault = if error.is::<tacacsrs_networking::DeadlineElapsed>() {
+                        tacacsrs_logging::FaultCode::RequestDeadlineElapsed
+                    } else {
+                        tacacsrs_logging::FaultCode::NoEligibleServer
+                    };
+                    request.record_local_rejection(fault, &format_args!("{error:#}"));
+                    return Err(error);
+                }
+            };
+            let attempt_server_deadline = server_deadline.capped(bound_server.timeout_duration());
+            let will_retry_not_sent = request
+                .failover_plan()
+                .retry_after(attempt_index + 1, AttemptDisposition::NotSent)
+                && request.has_untried();
+            let not_sent_outcome = if will_retry_not_sent {
+                tacacsrs_logging::FailureOutcome::FailoverRescued
+            } else {
+                tacacsrs_logging::FailureOutcome::TerminalFailure
+            };
+            let operation = request.operation();
+            match bound_server
+                .run_exchange_deadlines(
+                    caller_deadline,
+                    attempt_server_deadline,
+                    classify_anyhow_exchange_error,
+                    |deadline| {
+                        bound_server
+                            .attempt()
+                            .open_conversation_for(operation, deadline)
+                    },
+                )
+                .await
+            {
+                Ok(Ok(conversation)) => break (bound_server, conversation),
+                Ok(Err(error))
+                    if !rebound_after_cancel
+                        && tacacsrs_networking::routed::is_anyhow_setup_cancelled(&error)
+                        && bound_server.allow_rebind_after_setup_cancel() =>
                 {
-                    request.record_local_rejection(
-                        tacacsrs_logging::FaultCode::AdmissionQueueFull,
-                        &format_args!("{error:#}"),
-                    );
-                } else {
+                    rebound_after_cancel = true;
+                }
+                Ok(Err(error)) => {
+                    if error
+                        .chain()
+                        .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
+                    {
+                        request.record_local_rejection(
+                            tacacsrs_logging::FaultCode::AdmissionQueueFull,
+                            &format_args!("{error:#}"),
+                        );
+                    } else {
+                        bound_server.record_failure(
+                            crate::config::PolicyService::TacacsProxy,
+                            request.generation(),
+                            request.operation(),
+                            tacacsrs_networking::classify_exchange_fault(&error),
+                            not_sent_outcome,
+                            &format_args!("{error:#}"),
+                        );
+                    }
+                    return Err(error);
+                }
+                Err(elapsed) => {
+                    let fault = tacacsrs_logging::FaultClassified::fault_code(&elapsed);
+                    let err = anyhow::Error::from(elapsed);
                     bound_server.record_failure(
                         crate::config::PolicyService::TacacsProxy,
                         request.generation(),
                         request.operation(),
-                        tacacsrs_networking::classify_exchange_fault(&error),
+                        fault,
                         not_sent_outcome,
-                        &format_args!("{error:#}"),
+                        &err,
                     );
+                    return Err(err);
                 }
-                return Err(error);
-            }
-            Err(elapsed) => {
-                let fault = tacacsrs_logging::FaultClassified::fault_code(&elapsed);
-                let err = anyhow::Error::from(elapsed);
-                bound_server.record_failure(
-                    crate::config::PolicyService::TacacsProxy,
-                    request.generation(),
-                    request.operation(),
-                    fault,
-                    not_sent_outcome,
-                    &err,
-                );
-                return Err(err);
             }
         };
         Ok(ManagedProxyConversation {
