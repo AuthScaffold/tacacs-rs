@@ -21,7 +21,7 @@ use crate::transport::{BoxedTransport, Transport};
 /// an enclosing exchange deadline cancels `complete().await` mid-poll.
 struct DedicatedTeardownGuard {
     conn: Option<BoxedDedicatedConnection>,
-    permit: Option<crate::scheduler::DedicatedSlotPermit>,
+    permit: Option<crate::scheduler::ConnectionSlotPermit>,
 }
 
 impl DedicatedTeardownGuard {
@@ -51,7 +51,7 @@ impl Drop for DedicatedTeardownGuard {
 
 pub(crate) struct DedicatedSession {
     connection: Mutex<Option<BoxedDedicatedConnection>>,
-    slot_permit: std::sync::Mutex<Option<crate::scheduler::DedicatedSlotPermit>>,
+    slot_permit: std::sync::Mutex<Option<crate::scheduler::ConnectionSlotPermit>>,
     session_id: u32,
     expected_response_sequence: Mutex<Option<u8>>,
     complete: AtomicBool,
@@ -87,7 +87,8 @@ impl DedicatedSession {
         }
     }
 
-    pub(crate) fn attach_permit(&self, permit: Option<crate::scheduler::DedicatedSlotPermit>) {
+    #[cfg(test)]
+    pub(crate) fn attach_permit(&self, permit: Option<crate::scheduler::ConnectionSlotPermit>) {
         *self
             .slot_permit
             .lock()
@@ -623,13 +624,12 @@ mod tests {
             clean_finished: Arc::clone(&clean_finished),
             waker: Arc::clone(&waker),
         };
-        let notify = Arc::new(Notify::new());
         let weights = Arc::new(crate::SharedOperationWeights::default());
-        let scheduler = crate::scheduler::TurnScheduler::new(1, weights, notify);
+        let scheduler = crate::scheduler::TurnScheduler::new(1, weights);
         let permit = scheduler
-            .try_acquire_dedicated_fast()
+            .try_acquire_connection_fast()
             .expect("initial single dedicated slot must be free");
-        assert!(scheduler.try_acquire_dedicated_fast().is_none());
+        assert!(scheduler.try_acquire_connection_fast().is_none());
 
         let session = DedicatedSession::new(BoxedTransport::new(transport), None);
         session.attach_permit(Some(permit));
@@ -644,7 +644,7 @@ mod tests {
         // Background task must pick up the in-flight shutdown while holding the dedicated permit!
         second_poll_entered.notified().await;
         assert!(
-            scheduler.try_acquire_dedicated_fast().is_none(),
+            scheduler.try_acquire_connection_fast().is_none(),
             "dedicated slot permit must remain held until background shutdown completes"
         );
 
@@ -654,7 +654,7 @@ mod tests {
             w.wake();
         }
         tokio::time::timeout(Duration::from_secs(1), async {
-            while scheduler.try_acquire_dedicated_fast().is_none() {
+            while scheduler.try_acquire_connection_fast().is_none() {
                 tokio::task::yield_now().await;
             }
         })

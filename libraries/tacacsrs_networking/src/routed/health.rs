@@ -127,7 +127,7 @@ impl EndpointHealth {
             state.refresh_required = false;
         }
         state.generation = generation;
-        state.connected_at = Some(now);
+        state.connected_at = None;
         state.transport_epoch = None;
         state.failures.fill(None);
         state.completed = None;
@@ -235,10 +235,14 @@ impl EndpointHealth {
         generation: u64,
         epoch: Option<u64>,
         operation: OperationKind,
+        established_at: Option<Instant>,
     ) {
         let state = self;
         if state.generation == generation {
             let now = Instant::now();
+            if state.connected_at.is_none() || (epoch.is_some() && state.transport_epoch != epoch) {
+                state.connected_at = Some(established_at.unwrap_or(now));
+            }
             state.transport_epoch = epoch;
             state.failures.fill(None);
             state.completed = Some((now, operation));
@@ -249,5 +253,50 @@ impl EndpointHealth {
                 state.consecutive_connect_failures = 0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_handshake_does_not_count_toward_one_second_stability_threshold() {
+        let interval = Duration::from_secs(30);
+        let mut health = EndpointHealth::default();
+
+        // Generation 1 fails cold dial -> enters 250ms backoff (`consecutive_connect_failures == 1`).
+        assert!(health.begin_connect(1, interval));
+        assert_eq!(health.transport_failure(1, interval), BASE_CONNECT_BACKOFF);
+        tokio::time::advance(BASE_CONNECT_BACKOFF).await;
+
+        // Generation 2 starts connecting at t=250ms, takes 1.2s (> 1s!) to finish its TLS handshake,
+        // completes one reply 50ms later, and immediately drops 10ms after that!
+        assert!(health.begin_connect(2, interval));
+        tokio::time::advance(Duration::from_millis(1200)).await;
+        let post_handshake = Instant::now();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        health.completed(2, Some(1), OperationKind::Authentication, Some(post_handshake));
+        assert_eq!(
+            health.consecutive_connect_failures, 1,
+            "50ms of post-handshake life must not clear flap streak despite 1.2s handshake"
+        );
+
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let cooldown = health.transport_failure(2, interval);
+        assert_eq!(
+            cooldown,
+            Duration::from_millis(500),
+            "60ms post-handshake drop must escalate exponential backoff instead of zero-delay looping"
+        );
+        assert_eq!(health.consecutive_connect_failures, 2);
+
+        // Once the connection genuinely lives >= 1s AFTER handshake, flap streak clears to 0!
+        tokio::time::advance(cooldown).await;
+        assert!(health.begin_connect(3, interval));
+        let established_gen3 = Instant::now();
+        tokio::time::advance(Duration::from_millis(1050)).await;
+        health.completed(3, Some(2), OperationKind::Authentication, Some(established_gen3));
+        assert_eq!(health.consecutive_connect_failures, 0);
     }
 }

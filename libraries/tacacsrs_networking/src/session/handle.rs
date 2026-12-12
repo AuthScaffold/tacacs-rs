@@ -38,14 +38,6 @@ impl ClientSession {
     }
 
     pub(crate) fn dedicated(session: DedicatedSession) -> Self {
-        Self::dedicated_with_permit(session, None)
-    }
-
-    pub(crate) fn dedicated_with_permit(
-        session: DedicatedSession,
-        permit: Option<crate::scheduler::DedicatedSlotPermit>,
-    ) -> Self {
-        session.attach_permit(permit);
         Self {
             inner: ClientSessionInner::Dedicated {
                 session: Box::new(session),

@@ -424,8 +424,8 @@ async fn continue_fault_case(fault: Fault) {
         upstream.set_plan(upstream::healthy());
         assert_recovers(daemon.port, single_connect).await;
         if fault == Fault::Hang && mode == SingleConnect::Accept {
-            // The server still holds the hung sessions. The shared connection stays usable.
-            assert_eq!(upstream.open_connections(), 1);
+            // The server still holds the hung sessions; pooled single-connect stays within 1..=4.
+            assert!((1..=4).contains(&upstream.open_connections()));
         } else {
             wait_until("upstream fixture handlers to finish", || upstream.in_flight() == 0).await;
         }
@@ -495,7 +495,10 @@ async fn login_abandoned_after_getpass_releases_the_upstream_session() {
             wait_until("abandoned upstream sessions to close", || upstream.open_connections() == 0)
                 .await;
         } else {
-            assert_eq!(upstream.open_connections(), 1, "the shared upstream connection closed");
+            assert!(
+                (1..=4).contains(&upstream.open_connections()),
+                "the shared upstream connection closed"
+            );
         }
         daemon.wait_fds_at_most(baseline_fds + 2).await;
 

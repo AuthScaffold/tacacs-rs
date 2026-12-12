@@ -68,18 +68,18 @@ struct TurnState {
     closed: bool,
     next_ticket: u64,
     wrr: SmoothWrr,
-    queues: [VecDeque<u64>; 3],
+    weights: Arc<SharedOperationWeights>,
+    queues: [VecDeque<(u64, Arc<Notify>)>; 3],
     selected: Option<(OperationKind, u64)>,
-    dedicated_in_use: usize,
-    max_dedicated: usize,
+    connections_in_use: usize,
+    configured_max: usize,
+    dynamic_max: usize,
 }
 
-/// Event-driven Smooth WRR turn coordinator and dedicated-connection semaphore for [`crate::TacacsClient`].
+/// Event-driven Smooth WRR turn coordinator and unified physical connection budget for [`crate::TacacsClient`].
 #[derive(Debug)]
 pub(crate) struct TurnScheduler {
     state: Mutex<TurnState>,
-    weights: Arc<SharedOperationWeights>,
-    changed: Arc<Notify>,
 }
 
 /// RAII registration for one queued caller awaiting a connection or wire window slot.
@@ -87,50 +87,89 @@ pub(crate) struct TurnTicket<'sched> {
     scheduler: &'sched TurnScheduler,
     operation: OperationKind,
     ticket: u64,
-    active: bool,
+    notify: Arc<Notify>,
+    active: std::sync::atomic::AtomicBool,
 }
 
-/// RAII lease on one dedicated connection slot within `max_connections`.
-pub(crate) struct DedicatedSlotPermit {
+/// RAII lease on one physical upstream connection within `max_connections`.
+pub(crate) struct ConnectionSlotPermit {
     scheduler: Arc<TurnScheduler>,
 }
 
-impl Drop for DedicatedSlotPermit {
+impl Drop for ConnectionSlotPermit {
     fn drop(&mut self) {
-        let mut state = self
-            .scheduler
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.dedicated_in_use = state.dedicated_in_use.saturating_sub(1);
-        drop(state);
-        self.scheduler.changed.notify_waiters();
+        let next_notify = {
+            let mut state = self
+                .scheduler
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.connections_in_use = state.connections_in_use.saturating_sub(1);
+            Self::select_and_clone_notify_locked(&mut state)
+        };
+        if let Some(notify) = next_notify {
+            notify.notify_one();
+        }
+    }
+}
+
+impl ConnectionSlotPermit {
+    fn select_and_clone_notify_locked(state: &mut TurnState) -> Option<Arc<Notify>> {
+        TurnScheduler::ensure_selected_state_locked(state);
+        let (op, ticket) = state.selected?;
+        state.queues[op.index()]
+            .iter()
+            .find_map(|(t, n)| (*t == ticket).then(|| Arc::clone(n)))
     }
 }
 
 impl TurnScheduler {
-    pub(crate) fn new(
-        max_dedicated: usize,
-        weights: Arc<SharedOperationWeights>,
-        changed: Arc<Notify>,
-    ) -> Arc<Self> {
+    pub(crate) fn new(max_connections: usize, weights: Arc<SharedOperationWeights>) -> Arc<Self> {
+        let cap = max_connections.max(1);
         Arc::new(Self {
             state: Mutex::new(TurnState {
                 closed: false,
                 next_ticket: 1,
                 wrr: SmoothWrr::default(),
+                weights,
                 queues: std::array::from_fn(|_| VecDeque::new()),
                 selected: None,
-                dedicated_in_use: 0,
-                max_dedicated: max_dedicated.max(1),
+                connections_in_use: 0,
+                configured_max: cap,
+                dynamic_max: cap,
             }),
-            weights,
-            changed,
         })
     }
 
-    pub(crate) fn notify_handle(&self) -> &Arc<Notify> {
-        &self.changed
+    /// Updates the Smooth WRR weight source in place while preserving all live connection permits and waiters.
+    pub(crate) fn set_weights(&self, weights: Arc<SharedOperationWeights>) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .weights = weights;
+    }
+
+    /// Clamps dynamic connection capacity after a peer connection-cap rejection.
+    pub(crate) fn clamp_dynamic_max(&self, max_connections: usize) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let clamped = max_connections.clamp(1, state.configured_max);
+        state.dynamic_max = state.dynamic_max.min(clamped);
+        state.dynamic_max
+    }
+
+    /// Restores dynamic connection capacity to `configured_max` after scale-out cooldown expires.
+    pub(crate) fn reset_dynamic_max(&self) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.dynamic_max = state.configured_max;
+        state.dynamic_max
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connections_in_use(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .connections_in_use
     }
 
     pub(crate) fn has_waiters(&self) -> bool {
@@ -138,28 +177,67 @@ impl TurnScheduler {
         state.selected.is_some() || state.queues.iter().any(|q| !q.is_empty())
     }
 
-    /// Fast-path dedicated slot claim when no waiters are queued and capacity is free.
-    pub(crate) fn try_acquire_dedicated_fast(self: &Arc<Self>) -> Option<DedicatedSlotPermit> {
+    /// Wakes only the single currently selected Smooth WRR turn holder (`O(1)` wakeup).
+    pub(crate) fn wake_selected_waiter(&self) {
+        let notify = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            ConnectionSlotPermit::select_and_clone_notify_locked(&mut state)
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+    }
+
+    /// Wakes every queued waiter on broad state transitions (mode switch, pool empty, or close).
+    pub(crate) fn wake_all_waiters(&self) {
+        let all: Vec<Arc<Notify>> = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state
+                .queues
+                .iter()
+                .flat_map(|q| q.iter().map(|(_, n)| Arc::clone(n)))
+                .collect()
+        };
+        for notify in all {
+            notify.notify_one();
+        }
+    }
+
+    /// Fast-path physical connection slot claim when no waiters are queued and capacity is free.
+    pub(crate) fn try_acquire_connection_fast(self: &Arc<Self>) -> Option<ConnectionSlotPermit> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed
             || state.selected.is_some()
             || state.queues.iter().any(|q| !q.is_empty())
-            || state.dedicated_in_use >= state.max_dedicated
+            || state.connections_in_use >= state.configured_max
         {
             return None;
         }
-        state.dedicated_in_use += 1;
-        Some(DedicatedSlotPermit {
+        state.connections_in_use += 1;
+        crate::admission::notify_wire_slot_acquired();
+        Some(ConnectionSlotPermit {
             scheduler: Arc::clone(self),
         })
     }
 
-    /// Claims a dedicated slot for the currently selected SWRR turn holder, if capacity is free.
-    pub(crate) fn try_claim_dedicated_for_turn(
+    /// Acquires a secondary scale-out physical connection slot if `connections_in_use < dynamic_max`.
+    pub(crate) fn try_acquire_scale_out_slot(self: &Arc<Self>) -> Option<ConnectionSlotPermit> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed || state.connections_in_use >= state.dynamic_max {
+            return None;
+        }
+        state.connections_in_use += 1;
+        Some(ConnectionSlotPermit {
+            scheduler: Arc::clone(self),
+        })
+    }
+
+    /// Claims a physical connection slot for the currently selected SWRR turn holder, if capacity is free.
+    pub(crate) fn try_claim_connection_for_turn(
         self: &Arc<Self>,
         operation: OperationKind,
         ticket: u64,
-    ) -> anyhow::Result<Option<DedicatedSlotPermit>> {
+    ) -> anyhow::Result<Option<ConnectionSlotPermit>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
             return Err(PacketNotSent::new(
@@ -168,22 +246,26 @@ impl TurnScheduler {
             )
             .into());
         }
-        self.ensure_selected_locked(&mut state);
+        Self::ensure_selected_state_locked(&mut state);
         if state.selected != Some((operation, ticket)) {
             return Ok(None);
         }
-        if state.dedicated_in_use >= state.max_dedicated {
+        if state.connections_in_use >= state.configured_max {
             return Ok(None);
         }
-        state.dedicated_in_use += 1;
+        state.connections_in_use += 1;
+        crate::admission::notify_wire_slot_acquired();
         Self::consume_turn_locked(&mut state, operation, ticket);
-        let wake_more = state.dedicated_in_use < state.max_dedicated
-            && state.queues.iter().any(|q| !q.is_empty());
+        let next_notify = if state.connections_in_use < state.configured_max {
+            ConnectionSlotPermit::select_and_clone_notify_locked(&mut state)
+        } else {
+            None
+        };
         drop(state);
-        if wake_more {
-            self.changed.notify_waiters();
+        if let Some(notify) = next_notify {
+            notify.notify_one();
         }
-        Ok(Some(DedicatedSlotPermit {
+        Ok(Some(ConnectionSlotPermit {
             scheduler: Arc::clone(self),
         }))
     }
@@ -199,12 +281,18 @@ impl TurnScheduler {
         }
         let ticket = state.next_ticket;
         state.next_ticket = state.next_ticket.wrapping_add(1);
-        state.queues[operation.index()].push_back(ticket);
+        let notify = Arc::new(Notify::new());
+        state.queues[operation.index()].push_back((ticket, Arc::clone(&notify)));
+        Self::ensure_selected_state_locked(&mut state);
+        if state.selected == Some((operation, ticket)) {
+            notify.notify_one();
+        }
         Ok(TurnTicket {
             scheduler: self,
             operation,
             ticket,
-            active: true,
+            notify,
+            active: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
@@ -218,41 +306,49 @@ impl TurnScheduler {
             )
             .into());
         }
-        self.ensure_selected_locked(&mut state);
+        Self::ensure_selected_state_locked(&mut state);
         Ok(state.selected == Some((operation, ticket)))
     }
 
-    /// Marks the active SWRR turn complete and wakes remaining waiters.
-    pub(crate) fn finish_turn(&self, ticket: &mut TurnTicket<'_>) {
-        if !ticket.active {
+    /// Marks the active SWRR turn complete and wakes only the next selected waiter (`O(1)`).
+    pub(crate) fn finish_turn(&self, ticket: &TurnTicket<'_>) {
+        if !ticket
+            .active
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
             return;
         }
-        ticket.active = false;
-        let has_more = {
+        let next_notify = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             Self::consume_turn_locked(&mut state, ticket.operation, ticket.ticket);
-            state.queues.iter().any(|q| !q.is_empty())
+            ConnectionSlotPermit::select_and_clone_notify_locked(&mut state)
         };
-        if has_more {
-            self.changed.notify_waiters();
+        if let Some(notify) = next_notify {
+            notify.notify_one();
         }
     }
 
     pub(crate) fn close(&self) {
-        {
+        let all: Vec<Arc<Notify>> = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.closed = true;
             state.selected = None;
+            let mut notifications = Vec::new();
             for queue in &mut state.queues {
-                queue.clear();
+                for (_, notify) in queue.drain(..) {
+                    notifications.push(notify);
+                }
             }
+            notifications
+        };
+        for notify in all {
+            notify.notify_one();
         }
-        self.changed.notify_waiters();
     }
 
-    fn ensure_selected_locked(&self, state: &mut TurnState) {
+    fn ensure_selected_state_locked(state: &mut TurnState) {
         if let Some((op, ticket)) = state.selected {
-            if state.queues[op.index()].front() == Some(&ticket) {
+            if state.queues[op.index()].front().map(|(t, _)| *t) == Some(ticket) {
                 return;
             }
             state.selected = None;
@@ -262,8 +358,9 @@ impl TurnScheduler {
             !state.queues[1].is_empty(),
             !state.queues[2].is_empty(),
         ];
-        if let Some(chosen) = state.wrr.select(non_empty, self.weights.load()) {
-            if let Some(&front) = state.queues[chosen.index()].front() {
+        let weights = state.weights.load();
+        if let Some(chosen) = state.wrr.select(non_empty, weights) {
+            if let Some(&(front, _)) = state.queues[chosen.index()].front() {
                 state.selected = Some((chosen, front));
             }
         }
@@ -274,28 +371,32 @@ impl TurnScheduler {
             state.selected = None;
         }
         let queue = &mut state.queues[operation.index()];
-        if queue.front() == Some(&ticket) {
+        if queue.front().map(|(t, _)| *t) == Some(ticket) {
             queue.pop_front();
-        } else if let Some(pos) = queue.iter().position(|&t| t == ticket) {
+        } else if let Some(pos) = queue.iter().position(|(t, _)| *t == ticket) {
             queue.remove(pos);
         }
     }
 
     fn cancel_ticket(&self, operation: OperationKind, ticket: u64) {
-        let mut wake = false;
-        {
+        let next_notify = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.selected == Some((operation, ticket)) {
+            let was_selected = state.selected == Some((operation, ticket));
+            if was_selected {
                 state.selected = None;
-                wake = true;
             }
             let queue = &mut state.queues[operation.index()];
-            if let Some(pos) = queue.iter().position(|&t| t == ticket) {
+            if let Some(pos) = queue.iter().position(|(t, _)| *t == ticket) {
                 queue.remove(pos);
             }
-        }
-        if wake {
-            self.changed.notify_waiters();
+            if was_selected {
+                ConnectionSlotPermit::select_and_clone_notify_locked(&mut state)
+            } else {
+                None
+            }
+        };
+        if let Some(notify) = next_notify {
+            notify.notify_one();
         }
     }
 }
@@ -308,11 +409,15 @@ impl TurnTicket<'_> {
     pub(crate) const fn operation(&self) -> OperationKind {
         self.operation
     }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
 }
 
 impl Drop for TurnTicket<'_> {
     fn drop(&mut self) {
-        if self.active {
+        if self.active.load(std::sync::atomic::Ordering::Acquire) {
             self.scheduler.cancel_ticket(self.operation, self.ticket);
         }
     }
@@ -378,31 +483,37 @@ mod tests {
     }
 
     #[test]
-    fn turn_scheduler_cancels_dropped_waiters_and_enforces_dedicated_slots() {
-        let notify = Arc::new(Notify::new());
-        let sched = TurnScheduler::new(1, Arc::new(SharedOperationWeights::default()), notify);
+    fn turn_scheduler_cancels_dropped_waiters_and_preserves_permits_on_weight_swap() {
+        let sched = TurnScheduler::new(1, Arc::new(SharedOperationWeights::default()));
 
-        let permit1 = sched.try_acquire_dedicated_fast().unwrap();
-        assert!(sched.try_acquire_dedicated_fast().is_none());
+        let permit1 = sched.try_acquire_connection_fast().unwrap();
+        assert!(sched.try_acquire_connection_fast().is_none());
+
+        // Swapping weights in place must preserve `connections_in_use == 1`!
+        let custom_weights =
+            Arc::new(SharedOperationWeights::new(OperationWeights::new(8, 2, 1).unwrap()));
+        sched.set_weights(custom_weights);
+        assert_eq!(sched.connections_in_use(), 1);
+        assert!(sched.try_acquire_connection_fast().is_none());
 
         let first = sched.enqueue(OperationKind::Authentication).unwrap();
         assert!(sched.is_turn(first.operation(), first.id()).unwrap());
 
         let dropped = sched.enqueue(OperationKind::Authorization).unwrap();
-        let mut live = sched.enqueue(OperationKind::Accounting).unwrap();
+        let live = sched.enqueue(OperationKind::Accounting).unwrap();
         drop(dropped);
         drop(first);
 
         assert!(sched.is_turn(live.operation(), live.id()).unwrap());
         assert!(sched
-            .try_claim_dedicated_for_turn(live.operation(), live.id())
+            .try_claim_connection_for_turn(live.operation(), live.id())
             .unwrap()
             .is_none());
         drop(permit1);
         let _permit2 = sched
-            .try_claim_dedicated_for_turn(live.operation(), live.id())
+            .try_claim_connection_for_turn(live.operation(), live.id())
             .unwrap()
             .unwrap();
-        sched.finish_turn(&mut live);
+        sched.finish_turn(&live);
     }
 }

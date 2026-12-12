@@ -13,6 +13,7 @@ use crate::single_connect::SharedConnectionCache;
 #[derive(Debug, Default)]
 struct EpochProgress {
     shared: AtomicBool,
+    isolated_member_failure: AtomicBool,
     setup: OnceLock<SetupStamp>,
 }
 
@@ -229,6 +230,23 @@ impl TransportOrigin {
         }
     }
 
+    /// Marks that this pooled socket failed while at least one healthy sibling remained in the pool.
+    pub(crate) fn mark_isolated_member_failure(&self) {
+        if let Some(progress) = &self.progress {
+            progress
+                .isolated_member_failure
+                .store(true, Ordering::Release);
+        }
+    }
+
+    /// Reports whether this origin belongs to a pooled member whose failure was isolated by siblings.
+    #[must_use]
+    pub(crate) fn is_isolated_member_failure(&self) -> bool {
+        self.progress
+            .as_ref()
+            .is_some_and(|progress| progress.isolated_member_failure.load(Ordering::Acquire))
+    }
+
     fn completion(&self) -> Option<&SetupCompletion> {
         self.setup_stamp()?.completion.get()
     }
@@ -270,7 +288,7 @@ impl TransportOrigin {
         }
     }
 
-    fn connected_at(&self) -> Option<Instant> {
+    pub(crate) fn connected_at(&self) -> Option<Instant> {
         match self.completion()? {
             SetupCompletion::Connected(at) => Some(*at),
             _ => None,
@@ -418,6 +436,18 @@ impl SetupProgress {
         Self {
             origin: OnceLock::from(origin),
             cache: cache.map(Arc::downgrade).unwrap_or_default(),
+            owner_deadline,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn sibling(
+        origin: TransportOrigin,
+        owner_deadline: Option<ExchangeDeadline>,
+    ) -> Self {
+        origin.begin_setup();
+        Self {
+            origin: OnceLock::from(origin),
             owner_deadline,
             ..Self::default()
         }

@@ -635,6 +635,16 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                     }
                 }
                 FailureKind::Transport => {
+                    if origin.is_some_and(crate::TransportOrigin::is_isolated_member_failure)
+                        && state.connection.as_ref().is_some_and(|cached| {
+                            cached.generation == failed_generation
+                                && connector
+                                    .transport_failure_origin(&cached.connection)
+                                    .is_none()
+                        })
+                    {
+                        return None;
+                    }
                     let transport_epoch = origin
                         .and_then(crate::TransportOrigin::shared_epoch)
                         .or_else(|| state.health.transport_epoch());

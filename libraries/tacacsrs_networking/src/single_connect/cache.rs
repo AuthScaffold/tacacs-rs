@@ -147,7 +147,9 @@ impl SharedConnectionCache {
                 .filter_map(Weak::upgrade)
                 .any(|conn| conn.can_create_sessions() && !conn.driver_finished())
         };
-        if !has_healthy_sibling {
+        if has_healthy_sibling {
+            origin.mark_isolated_member_failure();
+        } else {
             self.record_transport_failure(origin);
         }
     }
@@ -412,7 +414,7 @@ impl SharedConnectionCache {
         if pos == 0 {
             return false;
         }
-        if !candidate.retire_if_idle() {
+        if !candidate.retire_for_scale_in() {
             return false;
         }
         let removed = slots.remove(pos);

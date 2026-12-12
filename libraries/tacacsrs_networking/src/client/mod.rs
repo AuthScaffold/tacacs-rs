@@ -54,8 +54,6 @@ use lifecycle::ClientLifecycle;
 use crate::transport_observation::PendingConnect;
 
 struct ScaleOutState {
-    configured_max: usize,
-    dynamic_max: usize,
     backoff_until: Option<tokio::time::Instant>,
     dialling: bool,
     tasks: Vec<Arc<DriverTask>>,
@@ -82,9 +80,7 @@ pub struct TacacsClient {
     single_connection_state: Arc<NegotiationState>,
     /// Coalesces concurrent initial transport establishment attempts before negotiation begins.
     pending_connect: Arc<PendingConnect>,
-    capacity_notify: Arc<tokio::sync::Notify>,
     turn_scheduler: Arc<TurnScheduler>,
-    weights: Arc<SharedOperationWeights>,
     scale_out: Arc<Mutex<ScaleOutState>>,
     report_transport_failure: bool,
 }
@@ -104,10 +100,8 @@ impl TacacsClient {
         endpoint
             .counters()
             .set_effective_max_connections(endpoint.pool_options().max_connections().get());
-        let capacity_notify = Arc::new(tokio::sync::Notify::new());
         let weights = endpoint.operation_weights().cloned().unwrap_or_default();
-        let turn_scheduler =
-            TurnScheduler::new(max_conns, Arc::clone(&weights), Arc::clone(&capacity_notify));
+        let turn_scheduler = TurnScheduler::new(max_conns, weights);
         Self {
             endpoint,
             lifecycle: Arc::default(),
@@ -120,12 +114,8 @@ impl TacacsClient {
                 },
             )),
             pending_connect: Arc::default(),
-            capacity_notify,
             turn_scheduler,
-            weights,
             scale_out: Arc::new(Mutex::new(ScaleOutState {
-                configured_max: max_conns,
-                dynamic_max: max_conns,
                 backoff_until: None,
                 dialling: false,
                 tasks: Vec::new(),
@@ -135,12 +125,12 @@ impl TacacsClient {
     }
 
     /// Attaches live-updatable operation weights for Smooth WRR scheduling under contention.
+    ///
+    /// Preserves the existing turn scheduler instance so any live physical connection
+    /// permits and queued waiters remain intact across weight-source updates.
     #[must_use]
-    pub fn with_operation_weights(mut self, weights: Arc<SharedOperationWeights>) -> Self {
-        let max_conns = usize::from(self.endpoint.pool_options().max_connections().get());
-        self.turn_scheduler =
-            TurnScheduler::new(max_conns, Arc::clone(&weights), Arc::clone(&self.capacity_notify));
-        self.weights = weights;
+    pub fn with_operation_weights(self, weights: Arc<SharedOperationWeights>) -> Self {
+        self.turn_scheduler.set_weights(weights);
         self
     }
 
@@ -201,7 +191,6 @@ impl TacacsClient {
         self.turn_scheduler.close();
         self.shared_connection.mark_closed();
         self.single_connection_state.wake_waiters();
-        self.capacity_notify.notify_waiters();
         {
             let state = self
                 .scale_out

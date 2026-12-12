@@ -16,7 +16,7 @@ use crate::connection::MultiplexedConnection;
 use crate::connection::task::DriverTask;
 use crate::exchange_error::PacketNotSent;
 use crate::routed::OperationKind;
-use crate::scheduler::DedicatedSlotPermit;
+use crate::scheduler::ConnectionSlotPermit;
 use crate::session::{ClientConversation, ClientSession, DedicatedSession};
 use crate::single_connect::{FirstReplyPublication, PooledAcquire, SingleConnectionState};
 use crate::transport::{BoxedTransport, Transport};
@@ -123,19 +123,19 @@ impl TacacsClient {
         Ok(())
     }
 
-    async fn acquire_dedicated_slot(
+    async fn acquire_connection_slot(
         &self,
         operation: OperationKind,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
-    ) -> anyhow::Result<DedicatedSlotPermit> {
-        if let Some(permit) = self.turn_scheduler.try_acquire_dedicated_fast() {
+    ) -> anyhow::Result<ConnectionSlotPermit> {
+        if let Some(permit) = self.turn_scheduler.try_acquire_connection_fast() {
             return Ok(permit);
         }
         crate::admission::enter_wire_wait_queue(deadline)?;
-        let _ticket = self.turn_scheduler.enqueue(operation)?;
+        let ticket = self.turn_scheduler.enqueue(operation)?;
         loop {
-            let notified = self.turn_scheduler.notify_handle().notified();
+            let notified = ticket.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             self.lifecycle.ensure_open()?;
@@ -147,7 +147,7 @@ impl TacacsClient {
             }
             if let Some(permit) = self
                 .turn_scheduler
-                .try_claim_dedicated_for_turn(operation, _ticket.id())?
+                .try_claim_connection_for_turn(operation, ticket.id())?
             {
                 return Ok(permit);
             }
@@ -175,26 +175,28 @@ impl TacacsClient {
         scale.tasks.retain(|task| !task.is_finished());
         if scale.backoff_until.is_some_and(|until| now >= until) {
             scale.backoff_until = None;
-            scale.dynamic_max = scale.configured_max;
-            if let Ok(cap) = u16::try_from(scale.dynamic_max) {
+            let restored = self.turn_scheduler.reset_dynamic_max();
+            if let Ok(cap) = u16::try_from(restored) {
                 self.endpoint.counters().set_effective_max_connections(cap);
             }
         }
-        if scale.dialling
-            || live_count == 0
-            || live_count >= scale.dynamic_max
-            || self.lifecycle.ensure_open().is_err()
-        {
+        if scale.dialling || live_count == 0 || self.lifecycle.ensure_open().is_err() {
             return;
         }
+        let Some(origin) = self.shared_connection.begin_sibling_transport() else {
+            return;
+        };
+        let Some(slot_permit) = self.turn_scheduler.try_acquire_scale_out_slot() else {
+            return;
+        };
         scale.dialling = true;
-        let max_connections = scale.dynamic_max;
+        let max_connections = usize::from(self.endpoint.pool_options().max_connections().get());
 
         let endpoint = self.endpoint.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
         let shared_connection = Arc::clone(&self.shared_connection);
         let single_state = Arc::clone(&self.single_connection_state);
-        let capacity_notify = Arc::clone(&self.capacity_notify);
+        let turn_scheduler = Arc::clone(&self.turn_scheduler);
         let scale_out_arc = Arc::clone(&self.scale_out);
         let wedge_timeout = self.orphan_wedge_timeout();
 
@@ -203,17 +205,13 @@ impl TacacsClient {
                 .connection_timeout()
                 .and_then(|t| crate::RequestDeadline::after(t).ok())
                 .map(ExchangeDeadline::from);
-            let setup = Arc::new(SetupProgress::dedicated(setup_deadline, None));
-            let result = lifecycle.establish(endpoint.clone(), setup).await;
+            let setup = Arc::new(SetupProgress::sibling(origin.clone(), setup_deadline));
+            let result = lifecycle
+                .establish(endpoint.clone(), setup, Some(slot_permit))
+                .await;
 
             match result {
                 Ok(transport) => {
-                    let Some(origin) = shared_connection.begin_sibling_transport() else {
-                        let mut guard =
-                            scale_out_arc.lock().unwrap_or_else(PoisonError::into_inner);
-                        guard.dialling = false;
-                        return Ok(());
-                    };
                     let counters = transport.counters();
                     let conn = Arc::new(MultiplexedConnection::new_scale_out(
                         Some(Arc::clone(endpoint.log_identity())),
@@ -225,7 +223,7 @@ impl TacacsClient {
                         origin,
                         endpoint.pool_options(),
                         wedge_timeout,
-                        Some(Arc::clone(&capacity_notify)),
+                        Some(Arc::clone(&turn_scheduler)),
                     ));
                     let (reader, writer) = transport.split();
                     conn.run_with_halves(reader, writer);
@@ -236,60 +234,62 @@ impl TacacsClient {
                             max_connections,
                         )
                         .await;
+                    let published_at = tokio::time::Instant::now();
                     {
                         let mut guard =
                             scale_out_arc.lock().unwrap_or_else(PoisonError::into_inner);
                         guard.dialling = false;
                     }
-                    capacity_notify.notify_waiters();
+                    turn_scheduler.wake_selected_waiter();
 
                     if published {
-                        // Monitor non-primary spillover connection: scale back in when idle,
-                        // and clamp dynamic_max if the peer immediately closes/resets it before
-                        // serving any reply (connection-cap enforcement after TCP accept).
+                        // Monitor non-primary spillover connection: scale back in when idle
+                        // with zero live sessions, and clamp dynamic_max ONLY if the peer
+                        // abruptly resets/closes it before serving any reply.
                         let weak_conn = Arc::downgrade(&conn);
                         let weak_cache = Arc::downgrade(&shared_connection);
                         drop(conn);
                         loop {
-                            let notified = capacity_notify.notified();
-                            tokio::select! {
-                                () = tokio::time::sleep(EXTRA_CONNECTION_IDLE_TIMEOUT / 3) => {}
-                                () = notified => {}
-                            }
                             let (Some(conn), Some(cache)) =
                                 (weak_conn.upgrade(), weak_cache.upgrade())
                             else {
                                 break;
                             };
+                            tokio::select! {
+                                () = tokio::time::sleep(EXTRA_CONNECTION_IDLE_TIMEOUT / 3) => {}
+                                () = conn.wait_driver_exited() => {}
+                            }
                             if conn.driver_finished() {
-                                if conn.last_reply_at().is_none() {
+                                if conn.abrupt_close() && conn.last_reply_at().is_none() {
                                     let _ = cache.evict_if_same(&conn, || {}).await;
                                     let surviving = cache.live_pooled_count();
                                     if surviving > 0 {
-                                        let clamped = surviving.max(1);
+                                        let clamped =
+                                            turn_scheduler.clamp_dynamic_max(surviving.max(1));
                                         let mut guard = scale_out_arc
                                             .lock()
                                             .unwrap_or_else(PoisonError::into_inner);
-                                        guard.dynamic_max = guard.dynamic_max.min(clamped);
                                         guard.backoff_until = Some(
                                             tokio::time::Instant::now()
                                                 + SCALE_OUT_FAILURE_COOLDOWN,
                                         );
-                                        if let Ok(cap) = u16::try_from(guard.dynamic_max) {
+                                        if let Ok(cap) = u16::try_from(clamped) {
                                             endpoint.counters().set_effective_max_connections(cap);
                                         }
                                     }
                                 }
                                 break;
                             }
+                            let idle_since = conn.last_reply_at().unwrap_or(published_at);
                             let idle_long_enough = conn.wire_in_flight() == 0
-                                && conn.last_reply_at().is_some_and(|at| {
-                                    at.elapsed() >= EXTRA_CONNECTION_IDLE_TIMEOUT
-                                });
+                                && !conn.has_live_sessions()
+                                && idle_since.elapsed() >= EXTRA_CONNECTION_IDLE_TIMEOUT;
                             if idle_long_enough && cache.retire_extra_if_idle(&conn).await {
                                 break;
                             }
                         }
+                    } else {
+                        conn.disable_new_sessions();
                     }
                 }
                 Err(error) => {
@@ -299,8 +299,7 @@ impl TacacsClient {
                             scale_out_arc.lock().unwrap_or_else(PoisonError::into_inner);
                         guard.dialling = false;
                         if surviving > 0 {
-                            let clamped = surviving.max(1);
-                            guard.dynamic_max = clamped;
+                            let clamped = turn_scheduler.clamp_dynamic_max(surviving.max(1));
                             guard.backoff_until =
                                 Some(tokio::time::Instant::now() + SCALE_OUT_FAILURE_COOLDOWN);
                             if let Ok(cap) = u16::try_from(clamped) {
@@ -315,7 +314,7 @@ impl TacacsClient {
                             );
                         }
                     }
-                    capacity_notify.notify_waiters();
+                    turn_scheduler.wake_selected_waiter();
                 }
             }
             Ok(())
@@ -332,12 +331,12 @@ impl TacacsClient {
         if !self.endpoint.single_connection() {
             self.check_recorded_transport_failure(observation)?;
             let permit = self
-                .acquire_dedicated_slot(operation, deadline, observation)
+                .acquire_connection_slot(operation, deadline, observation)
                 .await?;
             let session = self
-                .create_fresh_dedicated_session(deadline, observation)
+                .create_fresh_dedicated_session(deadline, observation, permit)
                 .await?;
-            return Ok(ClientSession::dedicated_with_permit(session, Some(permit)));
+            return Ok(ClientSession::dedicated(session));
         }
 
         loop {
@@ -350,12 +349,12 @@ impl TacacsClient {
             match self.single_connection_state() {
                 SingleConnectionState::NotSupported => {
                     let permit = self
-                        .acquire_dedicated_slot(operation, deadline, observation)
+                        .acquire_connection_slot(operation, deadline, observation)
                         .await?;
                     let session = self
-                        .create_fresh_dedicated_session(deadline, observation)
+                        .create_fresh_dedicated_session(deadline, observation, permit)
                         .await?;
-                    return Ok(ClientSession::dedicated_with_permit(session, Some(permit)));
+                    return Ok(ClientSession::dedicated(session));
                 }
                 SingleConnectionState::Supported => {
                     if !self.turn_scheduler.has_waiters() {
@@ -388,15 +387,15 @@ impl TacacsClient {
                         && self.shared_connection.live_pooled_count() > 0
                     {
                         crate::admission::enter_wire_wait_queue(deadline)?;
-                        let mut ticket = self.turn_scheduler.enqueue(operation)?;
+                        let ticket = self.turn_scheduler.enqueue(operation)?;
                         let waited = loop {
-                            let notified = self.capacity_notify.notified();
+                            let notified = ticket.notified();
                             tokio::pin!(notified);
                             notified.as_mut().enable();
                             self.lifecycle.ensure_open()?;
                             self.check_recorded_transport_failure(observation)?;
                             if self.single_connection_state() != SingleConnectionState::Supported {
-                                self.turn_scheduler.finish_turn(&mut ticket);
+                                self.turn_scheduler.finish_turn(&ticket);
                                 break None;
                             }
                             if self
@@ -414,7 +413,7 @@ impl TacacsClient {
                                         session,
                                         should_scale_out,
                                     } => {
-                                        self.turn_scheduler.finish_turn(&mut ticket);
+                                        self.turn_scheduler.finish_turn(&ticket);
                                         if should_scale_out {
                                             self.maybe_spawn_scale_out();
                                         }
@@ -426,7 +425,7 @@ impl TacacsClient {
                                         }
                                     }
                                     PooledAcquire::Empty => {
-                                        self.turn_scheduler.finish_turn(&mut ticket);
+                                        self.turn_scheduler.finish_turn(&ticket);
                                         break None;
                                     }
                                 }
@@ -471,13 +470,13 @@ impl TacacsClient {
                 SingleConnectionState::Initial => {}
             }
 
-            let (attempt, owner) = {
+            let (attempt, owner, fast_permit) = {
                 let mut pending = self
                     .pending_connect
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(attempt) = pending.as_ref() {
-                    (Arc::clone(attempt), false)
+                    (Arc::clone(attempt), false, None)
                 } else {
                     match self.single_connection_state() {
                         SingleConnectionState::NotSupported
@@ -491,8 +490,9 @@ impl TacacsClient {
                                 &self.pending_connect,
                                 deadline,
                             ));
+                            let fast_permit = self.turn_scheduler.try_acquire_connection_fast();
                             *pending = Some(Arc::clone(&attempt));
-                            (attempt, true)
+                            (attempt, true, fast_permit)
                         }
                     }
                 }
@@ -535,6 +535,14 @@ impl TacacsClient {
                 }
             }
 
+            let slot_permit = match fast_permit {
+                Some(permit) => permit,
+                None => {
+                    self.acquire_connection_slot(operation, deadline, observation)
+                        .await?
+                }
+            };
+
             let origin = if self.report_transport_failure {
                 match self.shared_connection.begin_transport_unless_failed() {
                     Ok(origin) => origin,
@@ -556,7 +564,7 @@ impl TacacsClient {
             }
             let transport = self
                 .lifecycle
-                .establish(self.endpoint.clone(), attempt)
+                .establish(self.endpoint.clone(), attempt, Some(slot_permit))
                 .await;
             if let Some(deadline) = deadline {
                 deadline.check()?;
@@ -606,11 +614,13 @@ impl TacacsClient {
         &self,
         deadline: Option<crate::RequestDeadline>,
     ) -> anyhow::Result<ClientSession> {
+        let permit = self.turn_scheduler.try_acquire_connection_fast();
         let transport = self
             .lifecycle
             .establish(
                 self.endpoint.clone(),
                 Arc::new(SetupProgress::dedicated(deadline.map(Into::into), None)),
+                permit,
             )
             .await?;
         self.start_negotiating_session_with_transport(
@@ -646,7 +656,7 @@ impl TacacsClient {
             origin,
             self.endpoint.pool_options(),
             self.orphan_wedge_timeout(),
-            Some(Arc::clone(&self.capacity_notify)),
+            Some(Arc::clone(&self.turn_scheduler)),
         ));
         let session = connection.create_session().map(ClientSession::shared)?;
         let (reader, writer) = transport.split();
@@ -660,7 +670,7 @@ impl TacacsClient {
 
     pub(super) fn update_single_connection_state(&self, new_state: SingleConnectionState) {
         self.single_connection_state.update(new_state);
-        self.capacity_notify.notify_waiters();
+        self.turn_scheduler.wake_all_waiters();
     }
 
     fn update_state_after_shared_connection_rejection(
@@ -692,6 +702,7 @@ impl TacacsClient {
         &self,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
+        permit: ConnectionSlotPermit,
     ) -> anyhow::Result<DedicatedSession> {
         if let Some(deadline) = deadline {
             deadline.check()?;
@@ -705,7 +716,7 @@ impl TacacsClient {
         }
         let transport = self
             .lifecycle
-            .establish(self.endpoint.clone(), setup)
+            .establish(self.endpoint.clone(), setup, Some(permit))
             .await?;
         if let Some(deadline) = deadline {
             deadline.check()?;

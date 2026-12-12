@@ -238,9 +238,12 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         origin
             .with_current(|| {
                 if operation_health {
-                    state
-                        .health
-                        .completed(generation, origin.shared_epoch(), operation);
+                    state.health.completed(
+                        generation,
+                        origin.shared_epoch(),
+                        operation,
+                        origin.connected_at(),
+                    );
                 }
             })
             .is_some()

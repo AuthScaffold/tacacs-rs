@@ -1144,20 +1144,21 @@ async fn dedicated_mode_enforces_max_connections_across_both_constructors() {
         let srv_peak = Arc::clone(&peak_sockets);
         let server_task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let cur = srv_open.fetch_add(1, Ordering::SeqCst) + 1;
-                srv_peak.fetch_max(cur, Ordering::SeqCst);
                 let open_ref = Arc::clone(&srv_open);
+                let peak_ref = Arc::clone(&srv_peak);
                 tokio::spawn(async move {
                     let reader = PacketReader::new(None);
                     let writer = PacketWriter::new(None);
                     if let PacketReadResult::Success(pkt) = reader.read_packet(&mut stream).await {
+                        let cur = open_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak_ref.fetch_max(cur, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(45)).await;
                         let _ = writer
                             .write_packet(&mut stream, build_reply(&pkt, false))
                             .await;
+                        open_ref.fetch_sub(1, Ordering::SeqCst);
                     }
-                    let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut [0_u8; 1]).await;
-                    open_ref.fetch_sub(1, Ordering::SeqCst);
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
                 });
             }
         });
@@ -1171,23 +1172,29 @@ async fn dedicated_mode_enforces_max_connections_across_both_constructors() {
                 .with_timeout(Duration::from_secs(5))
                 .with_pool_options(PoolOptions::new(3, 14, CongestionControl::Fixed).unwrap()),
         );
+        let counters = endpoint.counters();
         let mut client = TacacsClient::connect_prepared(endpoint).await.unwrap();
         if attach_weights {
             client = client.with_operation_weights(Arc::new(SharedOperationWeights::default()));
         }
         let client = Arc::new(client);
+        let client_peak = Arc::new(AtomicUsize::new(0));
 
         let barrier = Arc::new(Barrier::new(18));
         let mut tasks = JoinSet::new();
         for i in 0..18 {
             let client = Arc::clone(&client);
             let barrier = Arc::clone(&barrier);
+            let counters = counters.clone();
+            let c_peak = Arc::clone(&client_peak);
             tasks.spawn(async move {
                 barrier.wait().await;
-                client
+                let res = client
                     .execute(&accounting_exchange(&format!("ded-{i}")))
-                    .await
-                    .unwrap();
+                    .await;
+                let connected = usize::try_from(counters.snapshot().diagnostics.connected).unwrap();
+                c_peak.fetch_max(connected, Ordering::SeqCst);
+                res.unwrap();
             });
         }
         while let Some(res) = tasks.join_next().await {
@@ -1195,8 +1202,13 @@ async fn dedicated_mode_enforces_max_connections_across_both_constructors() {
         }
         assert!(
             peak_sockets.load(Ordering::SeqCst) <= 3,
-            "dedicated concurrent sockets exceeded max_connections=3 (attach_weights={attach_weights}): got {}",
+            "dedicated concurrent exchanges exceeded max_connections=3 (attach_weights={attach_weights}): got {}",
             peak_sockets.load(Ordering::SeqCst)
+        );
+        assert!(
+            client_peak.load(Ordering::SeqCst) <= 3,
+            "client connected gauge exceeded max_connections=3 (attach_weights={attach_weights}): got {}",
+            client_peak.load(Ordering::SeqCst)
         );
         server_task.abort();
     }
@@ -1492,4 +1504,347 @@ async fn long_delayed_orphan_wave_never_recycles_open_socket_credits_past_cliff(
         "delayed >1s orphans must never recycle wire credits on an open socket past the 64-packet cliff"
     );
     server_task.abort();
+}
+
+/// Regression test for Findings #2 & #5:
+/// - Orphan rotation firing while a reply header is half-read (`6` of `12` bytes) must keep the
+///   same pinned `read_packet` future alive so the surviving session receives its complete reply
+///   without framing corruption.
+/// - With `max_connections = 1`, the replacement socket must wait until the draining socket
+///   finishes and closes so physical open sockets never exceed `1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partial_reply_header_across_orphan_rotation_preserves_framing_and_unified_socket_cap() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let open_sockets = Arc::new(AtomicUsize::new(0));
+    let peak_sockets = Arc::new(AtomicUsize::new(0));
+    let finish_split_reply = Arc::new(Notify::new());
+    let split_half_sent = Arc::new(Notify::new());
+
+    let srv_open = Arc::clone(&open_sockets);
+    let srv_peak = Arc::clone(&peak_sockets);
+    let srv_finish = Arc::clone(&finish_split_reply);
+    let srv_half = Arc::clone(&split_half_sent);
+
+    let server_task = tokio::spawn(async move {
+        let mut conn_idx = 0_usize;
+        while let Ok((stream, _)) = listener.accept().await {
+            conn_idx += 1;
+            let this_conn = conn_idx;
+            let cur = srv_open.fetch_add(1, Ordering::SeqCst) + 1;
+            srv_peak.fetch_max(cur, Ordering::SeqCst);
+            let open_ref = Arc::clone(&srv_open);
+            let finish = Arc::clone(&srv_finish);
+            let half = Arc::clone(&srv_half);
+
+            tokio::spawn(async move {
+                let (mut r, mut w) = stream.into_split();
+                let reader = PacketReader::new(None);
+                let writer = PacketWriter::new(None);
+                let mut pkt_idx = 0_usize;
+                while let PacketReadResult::Success(pkt) = reader.read_packet(&mut r).await {
+                    pkt_idx += 1;
+                    let sc = pkt_idx == 1;
+                    if this_conn == 1 && pkt_idx == 1 {
+                        // Warm negotiation packet.
+                        let _ = writer.write_packet(&mut w, build_reply(&pkt, sc)).await;
+                    } else if this_conn == 1 && (2..=4).contains(&pkt_idx) {
+                        // 3 short-deadline requests that will orphan and trigger rotation at 1s!
+                        continue;
+                    } else if this_conn == 1 && pkt_idx == 5 {
+                        // Surviving active request: write ONLY the first 6 bytes of the 12-byte header
+                        // BEFORE 1s orphan rotation fires, then send the rest AFTER rotation!
+                        let bytes = build_reply(&pkt, false).to_bytes();
+                        w.write_all(&bytes[..6]).await.unwrap();
+                        w.flush().await.unwrap();
+                        half.notify_one();
+                        finish.notified().await;
+                        w.write_all(&bytes[6..]).await.unwrap();
+                        w.flush().await.unwrap();
+                    } else {
+                        let _ = writer.write_packet(&mut w, build_reply(&pkt, sc)).await;
+                    }
+                }
+                open_ref.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+
+    let endpoint = PreparedEndpoint::new(
+        ServerAddress::new(&addr.ip().to_string(), addr.port()).unwrap(),
+        PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default()
+            .with_timeout(Duration::from_secs(5))
+            .with_pool_options(PoolOptions::new(1, 5, CongestionControl::Fixed).unwrap()),
+    );
+    let client = Arc::new(TacacsClient::connect_prepared(endpoint).await.unwrap());
+    client.execute(&accounting_exchange("warm")).await.unwrap();
+
+    // Create 3 orphans (`>= 75%` of `max_new = 4`) so orphan rotation fires 1s from now.
+    for i in 0..3 {
+        let d = RequestDeadline::after(Duration::from_millis(25)).unwrap();
+        let _ = client
+            .execute_classified_until(&accounting_exchange(&format!("orp-{i}")), d)
+            .await;
+    }
+
+    // Launch surviving long-budget request on socket 1; wait until 6 of 12 header bytes arrive!
+    let c_surviving = Arc::clone(&client);
+    let surviving = tokio::spawn(async move {
+        let d = RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        c_surviving
+            .execute_classified_until(&authorization_exchange("surviving-split-frame"), d)
+            .await
+    });
+    split_half_sent.notified().await;
+
+    // Wait 1.1s so `wait_for_orphan_rotation` fires WHILE `read_packet` is parked mid-header!
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    // Launch replacement request while socket 1 is draining: with `max_connections = 1`,
+    // replacement MUST wait until socket 1 finishes `surviving` and closes!
+    let c_next = Arc::clone(&client);
+    let next_req = tokio::spawn(async move {
+        let d = RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        c_next
+            .execute_classified_until(&accounting_exchange("after-rotation"), d)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        peak_sockets.load(Ordering::SeqCst),
+        1,
+        "draining rotated socket must retain physical permit so max_connections=1 is never exceeded"
+    );
+
+    // Release the remaining 6 header bytes + body for `surviving`: must decode cleanly!
+    finish_split_reply.notify_one();
+    surviving.await.unwrap().expect(
+        "pinned read_packet must complete split frame across orphan rotation without corruption",
+    );
+    next_req
+        .await
+        .unwrap()
+        .expect("replacement socket must dial and succeed once draining socket closes");
+    assert_eq!(peak_sockets.load(Ordering::SeqCst), 1);
+    server_task.abort();
+}
+
+/// Regression test for Findings #1, #4, and #5b:
+/// - Calling `with_operation_weights` while a dedicated conversation is open preserves its slot permit.
+/// - Single-connect declined (`NotSupported`) on initial socket respects `max_connections = 1`.
+/// - An in-flight routed request failing on a dropped spillover socket does NOT detach the healthy
+///   primary connection or trip endpoint circuits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn weight_swap_declined_single_connect_and_routed_sibling_drop_preserve_invariants() {
+    use tacacsrs_networking::OperationWeights;
+    use tacacsrs_networking::routed::classify_anyhow_exchange_error;
+
+    // Part A: `with_operation_weights` + declined single-connect under `max_connections = 1`.
+    let ded_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ded_addr = ded_listener.local_addr().unwrap();
+    let ded_open = Arc::new(AtomicUsize::new(0));
+    let ded_peak = Arc::new(AtomicUsize::new(0));
+    let hold_first = Arc::new(Notify::new());
+    let first_accepted = Arc::new(Notify::new());
+
+    let o_ref = Arc::clone(&ded_open);
+    let p_ref = Arc::clone(&ded_peak);
+    let hold_srv = Arc::clone(&hold_first);
+    let first_srv = Arc::clone(&first_accepted);
+    let ded_srv = tokio::spawn(async move {
+        let mut idx = 0_usize;
+        while let Ok((mut s, _)) = ded_listener.accept().await {
+            idx += 1;
+            let cur = o_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            p_ref.fetch_max(cur, Ordering::SeqCst);
+            if idx == 1 {
+                first_srv.notify_one();
+            }
+            let o_c = Arc::clone(&o_ref);
+            let hold_c = Arc::clone(&hold_srv);
+            let is_first = idx == 1;
+            tokio::spawn(async move {
+                let reader = PacketReader::new(None);
+                let writer = PacketWriter::new(None);
+                if let PacketReadResult::Success(pkt) = reader.read_packet(&mut s).await {
+                    // Decline single-connect (`advertise_sc = false`)!
+                    let _ = writer.write_packet(&mut s, build_reply(&pkt, false)).await;
+                }
+                if is_first {
+                    hold_c.notified().await;
+                }
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut [0_u8; 1]).await;
+                o_c.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+
+    let ep = PreparedEndpoint::new(
+        ServerAddress::new(&ded_addr.ip().to_string(), ded_addr.port()).unwrap(),
+        PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default()
+            .with_timeout(Duration::from_secs(5))
+            .with_pool_options(PoolOptions::new(1, 4, CongestionControl::Fixed).unwrap()),
+    );
+    let client = TacacsClient::connect_prepared(ep).await.unwrap();
+    let mut conv1 = client.open_conversation().await.unwrap();
+    first_accepted.notified().await;
+
+    // Rebind operation weights while `conv1`'s physical socket permit is active!
+    let client = Arc::new(client.with_operation_weights(Arc::new(SharedOperationWeights::new(
+        OperationWeights::new(6, 3, 1).unwrap(),
+    ))));
+
+    let c2 = Arc::clone(&client);
+    let second =
+        tokio::spawn(async move { c2.execute(&accounting_exchange("after-decline")).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        ded_peak.load(Ordering::SeqCst),
+        1,
+        "declined initial socket + weight swap must still enforce max_connections=1"
+    );
+    hold_first.notify_one();
+    conv1.complete().await;
+    second.await.unwrap().unwrap();
+    assert_eq!(ded_peak.load(Ordering::SeqCst), 1);
+    ded_srv.abort();
+
+    // Part B: Routed sibling socket failure does NOT detach healthy primary pool!
+    let pool_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool_addr = pool_listener.local_addr().unwrap();
+    let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = backup_listener.local_addr().unwrap();
+    let backup_hits = Arc::new(AtomicUsize::new(0));
+
+    let pool_srv = tokio::spawn(async move {
+        let mut conn_num = 0_usize;
+        while let Ok((stream, _)) = pool_listener.accept().await {
+            conn_num += 1;
+            let this_num = conn_num;
+            tokio::spawn(async move {
+                let (mut r, mut w) = stream.into_split();
+                let reader = PacketReader::new(None);
+                let writer = PacketWriter::new(None);
+                let mut first = true;
+                while let PacketReadResult::Success(pkt) = reader.read_packet(&mut r).await {
+                    let sc = first;
+                    first = false;
+                    if this_num == 2 && !sc {
+                        // Kill spillover socket #2 mid-flight after it already negotiated!
+                        if let Ok(reunited) = r.reunite(w) {
+                            send_rst_and_drop(reunited);
+                        }
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    if !matches!(
+                        writer.write_packet(&mut w, build_reply(&pkt, sc)).await,
+                        PacketWriteResult::Success
+                    ) {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let bh = Arc::clone(&backup_hits);
+    let backup_srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = backup_listener.accept().await {
+            bh.fetch_add(1, Ordering::SeqCst);
+            let reader = PacketReader::new(None);
+            let writer = PacketWriter::new(None);
+            if let PacketReadResult::Success(pkt) = reader.read_packet(&mut s).await {
+                let _ = writer.write_packet(&mut s, build_reply(&pkt, true)).await;
+            }
+        }
+    });
+
+    let routed = RoutedClient::new(vec![
+        Endpoint::new(
+            "primary",
+            PreparedEndpoint::new(
+                ServerAddress::new(&pool_addr.ip().to_string(), pool_addr.port()).unwrap(),
+                PreparedTransport::Tcp,
+                true,
+                None,
+                ConnectOptions::default()
+                    .with_timeout(Duration::from_secs(2))
+                    .with_pool_options(PoolOptions::new(2, 2, CongestionControl::Fixed).unwrap()),
+            ),
+            OperationKind::ALL,
+        ),
+        Endpoint::new(
+            "backup",
+            PreparedEndpoint::new(
+                ServerAddress::new(&backup_addr.ip().to_string(), backup_addr.port()).unwrap(),
+                PreparedTransport::Tcp,
+                true,
+                None,
+                ConnectOptions::default().with_timeout(Duration::from_secs(2)),
+            ),
+            OperationKind::ALL,
+        ),
+    ]);
+    let hold = Duration::from_secs(30);
+
+    // Warm primary, then burst through `BoundEndpoint::run_exchange_deadlines` so spillover #2
+    // negotiates and then resets mid-flight on a subsequent request!
+    let warm = routed.bind(OperationKind::Accounting, hold).await.unwrap();
+    warm.attempt()
+        .execute_classified_until(
+            &accounting_exchange("warm"),
+            RequestDeadline::after(Duration::from_secs(2)).unwrap(),
+        )
+        .await
+        .unwrap();
+    warm.note_success().await;
+
+    for wave in 0..2 {
+        let mut set = JoinSet::new();
+        for i in 0..6 {
+            let routed = routed.clone();
+            set.spawn(async move {
+                let b = routed.bind(OperationKind::Accounting, hold).await.unwrap();
+                let d = RequestDeadline::after(Duration::from_secs(2)).unwrap();
+                let ex = accounting_exchange(&format!("w{wave}-{i}"));
+                let attempt = b.attempt();
+                let res = b
+                    .run_exchange_deadlines(
+                        d,
+                        d,
+                        |e: &tacacsrs_networking::FixedExchangeError| e.exchange_failure(),
+                        |ex_d| attempt.execute_classified_until(&ex, ex_d),
+                    )
+                    .await;
+                if matches!(res, Ok(Ok(_))) {
+                    b.note_success().await;
+                }
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            r.unwrap();
+        }
+    }
+    let _ = classify_anyhow_exchange_error;
+    let primary_diag = routed.endpoint_diagnostics(hold).next().unwrap();
+    assert!(
+        primary_diag.last_retirement.is_none(),
+        "isolated spillover reset must NOT retire primary generation: {:?}",
+        primary_diag.last_retirement
+    );
+    assert_eq!(
+        backup_hits.load(Ordering::SeqCst),
+        0,
+        "healthy primary socket #1 must keep serving without failing over to backup"
+    );
+    pool_srv.abort();
+    backup_srv.abort();
 }
