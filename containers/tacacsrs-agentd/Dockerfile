@@ -44,13 +44,13 @@ COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
 COPY libraries ./libraries
 COPY executables ./executables
-COPY lde/containers/config/certificates ./lde/containers/config/certificates
+COPY tests/fixtures/certificates ./tests/fixtures/certificates
 
 # The sample certificate files for the networking crate are worktree symlinks.
 # Copy the target files into the image. This copy supports Windows checkouts
 # that do not preserve symlinks.
 RUN rm -f libraries/tacacsrs_networking/examples/samples/client.*
-COPY lde/containers/config/certificates/client.* ./libraries/tacacsrs_networking/examples/samples/
+COPY tests/fixtures/certificates/client.* ./libraries/tacacsrs_networking/examples/samples/
 
 # -----------------------------------------------------------------------------
 # test: run the agent daemon test suite

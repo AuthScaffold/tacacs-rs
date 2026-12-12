@@ -20,7 +20,7 @@ use crate::{
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../lde/containers/config/certificates")
+            .join("../../tests/fixtures/certificates")
             .join(name),
     )
     .unwrap()

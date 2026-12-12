@@ -25,9 +25,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY .cargo .cargo
 COPY libraries libraries
 COPY executables executables
-COPY lde/containers/config/certificates lde/containers/config/certificates
+COPY tests/fixtures/certificates tests/fixtures/certificates
 RUN rm -f libraries/tacacsrs_networking/examples/samples/client.*
-COPY lde/containers/config/certificates/client.* libraries/tacacsrs_networking/examples/samples/
+COPY tests/fixtures/certificates/client.* libraries/tacacsrs_networking/examples/samples/
 COPY .github/steps/armhf .github/steps/armhf
 COPY tests/e2e tests/e2e
 

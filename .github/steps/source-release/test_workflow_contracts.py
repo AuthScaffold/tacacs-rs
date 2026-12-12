@@ -363,7 +363,7 @@ def test_testkit_is_marked_internal_test_only_while_revocation_remains_released(
 
 def test_armhf_helper_builds_and_executes_the_affected_packages():
     helper = (ROOT / ".github/steps/armhf/verify.sh").read_text()
-    assert "find Cargo.toml Cargo.lock .cargo libraries executables tests/e2e lde .github/steps/armhf" in helper
+    assert "find Cargo.toml Cargo.lock .cargo libraries executables tests/e2e tests/fixtures .github/steps/armhf" in helper
     assert "cargo build --locked --release --bins" in helper
     assert "cargo test --locked" in helper
     assert "--no-run" not in helper
@@ -385,7 +385,7 @@ def test_armhf_helper_builds_and_executes_the_affected_packages():
     context = (ROOT / ".dockerignore").read_text()
     for included in ("libraries/*/tests/**", "executables/*/tests/**",
                      "tests/e2e/**",
-                     "lde/containers/config/certificates/**",
+                     "tests/fixtures/**",
                      "libraries/tacacsrs_agent_ipc_emulator/examples/policy.rego",
                      "libraries/tacacsrs_agent_ipc_emulator/examples/policy_data.json"):
         assert f"!{included}" in context
