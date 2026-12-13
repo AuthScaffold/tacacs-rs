@@ -118,7 +118,7 @@ impl PoolMeta {
 /// Under light or moderate load, sessions pack onto connection `0` so extra
 /// spillover connections go idle and close cleanly. Under heavy load or high
 /// round-trip latency, additional connections up to `max_connections` join the
-/// pool and absorb bursts without crossing per-connection server reply limits.
+/// pool and absorb bursts within the client's per-connection unanswered-request limits.
 #[derive(Default)]
 pub(crate) struct SharedConnectionCache {
     /// Active pooled shared connections in warm-packing preference order.

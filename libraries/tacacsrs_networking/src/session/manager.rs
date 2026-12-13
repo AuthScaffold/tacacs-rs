@@ -1028,7 +1028,7 @@ impl SessionManager {
         if let Some(pulled) = express_found {
             OutboundPoll::Ready(pulled, ActiveWriteGuard(self, express_sid, express_is_abort))
         } else {
-            // 2. Initial lane: pull when both active cwnd and physical server cliff allow.
+            // 2. Initial lane: enforce the adaptive window and configured request-credit limit.
             let mut initial_found = None;
             let mut initial_sid = 0_u32;
             if live_in_flight < effective_wire_limit && state.wire_in_flight < max_new {

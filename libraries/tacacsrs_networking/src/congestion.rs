@@ -1,10 +1,15 @@
 //! Per-server connection pool sizing and adaptive per-connection congestion control.
 //!
-//! [`PoolOptions`] defines the physical upper bounds for one upstream TACACS+
-//! server: how many concurrent connections the client may open (`max_connections`)
-//! and how many unanswered requests may be on the wire of a single connection
-//! at once (`max_in_flight_per_connection`), reserving bounded express headroom
-//! for pinned multi-packet authentication continuations (`CONTINUE` and `ABORT`).
+//! [`PoolOptions`] defines client-side limits for a single-connect pool:
+//! `max_connections` bounds pooled connections and `max_in_flight_per_connection`
+//! bounds unanswered requests per connection, including orphaned requests.
+//! A bounded share of request credits is reserved for pinned `CONTINUE` packets.
+//! `ABORT` packets expect no reply and consume no reply credit.
+//!
+//! Open conversations waiting for downstream input after a challenge consume
+//! no unanswered-request credit. Server output queues are a separate resource:
+//! tac_plus-ng's `MAXIMUM_QUEUED_PACKETS` bounds queued output and delayed replies.
+//! The client window is configurable admission policy, not a discovered server capacity.
 //!
 //! [`CongestionController`] adapts the per-connection new-session window inside
 //! `min_window..=new_session_limit` using integer Gradient2 queueing-trend
@@ -30,7 +35,10 @@ pub const DEFAULT_MAX_CONNECTIONS_PER_SERVER: u16 = 4;
 /// Maximum configurable concurrent connections per upstream server.
 pub const MAX_CONNECTIONS_PER_SERVER_LIMIT: u16 = 256;
 
-/// Default hard unanswered wire packet limit per connection (`48` new + `8` express < `64`).
+/// Conservative client default: `56` unanswered requests (`48` new + `8` continuation credits).
+///
+/// This policy bounds outstanding work without imposing a limit on parked login
+/// conversations. It is not derived from a universal TACACS+ server in-flight limit.
 pub const DEFAULT_MAX_IN_FLIGHT_PER_CONNECTION: u8 = 56;
 
 /// Maximum express continuation slots reserved on a single connection.
@@ -407,7 +415,7 @@ impl CongestionController {
         self.scheduling_window().saturating_mul(4) <= self.max_window.saturating_mul(3)
     }
 
-    /// Configured hard ceiling (`new + express + orphaned`) on one connection.
+    /// Configured ceiling for new-session requests before reserving space for orphans.
     #[must_use]
     pub(crate) const fn max_new_session_window(&self) -> usize {
         self.max_window

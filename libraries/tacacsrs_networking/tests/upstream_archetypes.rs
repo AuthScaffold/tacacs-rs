@@ -1,11 +1,18 @@
 //! Stress and fault-injection tests for pathological upstream server archetypes.
 //!
 //! Validates first-principles behavior across:
-//! - Archetype A: Hard 64-packet per-connection cliff (`tac_plus-ng`) and timeout orphan storms.
+//! - Archetype A: Synthetic per-connection unanswered-request limit and timeout orphan storms.
 //! - Archetype B: Worker-limited stop-reading servers, express `CONTINUE` priority, and pre-send `NotSent` failover.
 //! - Archetype C: Hard active-connection limits isolating scale-out rejections without poisoning siblings.
 //! - Archetype D: Spurious mid-flight `RST` recovery with zero 30-second cold outage + exponential dead-peer backoff.
 //! - Archetype E: Work-conserving full window utilization when idle + `4:2:1` Smooth WRR under contention.
+//!
+//! The synthetic peer counts requests from receipt until reply transmission,
+//! including simulated processing time. It does not reproduce tac_plus-ng's
+//! `MAXIMUM_QUEUED_PACKETS`: that implementation limits queued output and delayed
+//! replies, while a login awaiting input after a delivered `GETPASS` has no queued reply.
+//! The separate parked-login regression checks that client wire credits follow
+//! unanswered requests rather than the number of open conversations.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -146,21 +153,163 @@ fn send_rst_and_drop(stream: TcpStream) {
     drop(stream);
 }
 
-/// Archetype A: Enforces a hard `64`-packet per-connection cliff (modeling `tac_plus-ng`
-/// `MAXIMUM_QUEUED_PACKETS = 64`), killing any socket whose unanswered packet count exceeds 64.
+/// Exercises client credit accounting with an in-process peer, independently of
+/// any server output-queue limit. Parked prompts must leave room for accounting
+/// and remain resumable on the same connection.
+#[tokio::test]
+async fn eighty_parked_getpass_sessions_leave_wire_capacity_and_can_resume() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = PreparedEndpoint::new(
+            listener.local_addr().unwrap().try_into().unwrap(),
+            PreparedTransport::Tcp,
+            true,
+            None,
+            ConnectOptions::default()
+                .with_pool_options(PoolOptions::new(1, 56, CongestionControl::Fixed).unwrap()),
+        );
+        let counters = endpoint.counters();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut prompts = std::collections::HashSet::new();
+            let mut accounted = 0;
+            let mut resumed = 0;
+            while let PacketReadResult::Success(packet) =
+                PacketReader::new(None).read_packet(&mut stream).await
+            {
+                let header = packet.header();
+                match (header.tacacs_type, header.seq_no) {
+                    (TacacsType::TacPlusAuthentication, 1) => {
+                        assert!(prompts.insert(header.session_id));
+                    }
+                    (TacacsType::TacPlusAuthentication, 3) => {
+                        assert!(prompts.remove(&header.session_id));
+                        resumed += 1;
+                    }
+                    (TacacsType::TacPlusAccounting, 1) => {
+                        assert_eq!(prompts.len(), 80);
+                        accounted += 1;
+                    }
+                    _ => panic!("unexpected request"),
+                }
+                assert!(matches!(
+                    PacketWriter::new(None)
+                        .write_packet(&mut stream, build_reply(&packet, true))
+                        .await,
+                    PacketWriteResult::Success
+                ));
+            }
+            assert!(prompts.is_empty());
+            assert_eq!(accounted, 80);
+            assert_eq!(resumed, 80);
+        });
+        let auth_packet = |session_id, seq_no, body: Vec<u8>| {
+            Packet::new(
+                Header {
+                    major_version: TacacsMajorVersion::TacacsPlusMajor1,
+                    minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    tacacs_type: TacacsType::TacPlusAuthentication,
+                    seq_no,
+                    flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                    session_id,
+                    length: u32::try_from(body.len()).unwrap(),
+                },
+                body,
+            )
+            .unwrap()
+        };
+        let client = Arc::new(TacacsClient::connect_prepared(endpoint).await.unwrap());
+        let mut conversations = Vec::new();
+        for index in 0..80 {
+            let mut conversation = client.open_conversation().await.unwrap();
+            let body = AuthenticationStart {
+                action: TacacsAuthenticationAction::TacPlusAuthenLogin,
+                priv_lvl: PrivilegeLevel::USER,
+                authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+                authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+                user: format!("parked-{index}"),
+                port: "tty0".into(),
+                rem_address: "192.0.2.1".into(),
+                data: Vec::new(),
+            }
+            .to_bytes()
+            .unwrap();
+            let reply = conversation
+                .round_trip(auth_packet(conversation.session_id().unwrap(), 1, body))
+                .await
+                .unwrap();
+            assert_eq!(
+                AuthenticationReply::from_bytes(reply.body())
+                    .unwrap()
+                    .status,
+                TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass,
+            );
+            conversations.push(conversation);
+            assert_eq!(counters.snapshot().diagnostics.expected_replies, 0);
+        }
+        let mut accounting = JoinSet::new();
+        for index in 0..80 {
+            let client = Arc::clone(&client);
+            accounting.spawn(async move {
+                client
+                    .execute(&accounting_exchange(&format!("while-parked-{index}")))
+                    .await
+                    .unwrap();
+            });
+        }
+        while let Some(result) = accounting.join_next().await {
+            result.unwrap();
+        }
+        assert_eq!(counters.snapshot().connection_opens, 1);
+        assert_eq!(counters.snapshot().diagnostics.expected_replies, 0);
+
+        for mut conversation in conversations {
+            let body = AuthenticationContinue {
+                flags: TacacsAuthenticationContinueFlags::empty(),
+                user_msg: "fixture-response".into(),
+                data: Vec::new(),
+            }
+            .to_bytes()
+            .unwrap();
+            let reply = conversation
+                .round_trip(auth_packet(conversation.session_id().unwrap(), 3, body))
+                .await
+                .unwrap();
+            assert_eq!(
+                AuthenticationReply::from_bytes(reply.body())
+                    .unwrap()
+                    .status,
+                TacacsAuthenticationStatus::TacPlusAuthenStatusPass,
+            );
+            conversation.complete().await;
+        }
+        client
+            .close_and_join(RequestDeadline::after(Duration::from_secs(1)).unwrap())
+            .await
+            .unwrap();
+        peer.await.unwrap();
+    })
+    .await
+    .expect("parked sessions must not exhaust the request window");
+}
+
+/// Synthetic peer that closes a socket above 64 unanswered requests, including
+/// requests still being processed. The threshold is a fixture policy, not a
+/// measured tac_plus-ng in-flight or session limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn archetype_a_per_connection_64_packet_cliff_and_orphan_timeout_storm() {
-    const CLIFF: usize = 64;
+async fn archetype_a_synthetic_unanswered_limit_and_orphan_timeout_storm() {
+    const SYNTHETIC_UNANSWERED_LIMIT: usize = 64;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let cliff_resets = Arc::new(AtomicUsize::new(0));
+    let limit_resets = Arc::new(AtomicUsize::new(0));
     let peak_per_conn = Arc::new(AtomicUsize::new(0));
     let accepted_conns = Arc::new(AtomicUsize::new(0));
     let delay_ms = Arc::new(AtomicUsize::new(20));
 
-    let server_resets = Arc::clone(&cliff_resets);
+    let server_resets = Arc::clone(&limit_resets);
     let server_peak = Arc::clone(&peak_per_conn);
     let server_conns = Arc::clone(&accepted_conns);
     let server_delay = Arc::clone(&delay_ms);
@@ -205,7 +354,7 @@ async fn archetype_a_per_connection_64_packet_cliff_and_orphan_timeout_storm() {
                     first = false;
                     let cur = conn_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(cur, Ordering::SeqCst);
-                    if cur > CLIFF {
+                    if cur > SYNTHETIC_UNANSWERED_LIMIT {
                         resets.fetch_add(1, Ordering::SeqCst);
                         killed.store(true, Ordering::Release);
                         drop(tx);
@@ -238,7 +387,7 @@ async fn archetype_a_per_connection_64_packet_cliff_and_orphan_timeout_storm() {
     );
     let client = Arc::new(TacacsClient::connect_prepared(endpoint).await.unwrap());
 
-    // Phase 1: 240 concurrent requests against a 64-cliff server.
+    // Phase 1: 240 concurrent requests against the synthetic bounded peer.
     let mut wave1 = JoinSet::new();
     for i in 0..240 {
         let client = Arc::clone(&client);
@@ -252,7 +401,7 @@ async fn archetype_a_per_connection_64_packet_cliff_and_orphan_timeout_storm() {
             .expect("wave 1 exchange must succeed");
     }
 
-    assert_eq!(cliff_resets.load(Ordering::SeqCst), 0, "must never exceed 64-packet cliff");
+    assert_eq!(limit_resets.load(Ordering::SeqCst), 0, "synthetic peer limit exceeded");
     assert!(
         peak_per_conn.load(Ordering::SeqCst) <= 56,
         "per-connection in-flight exceeded configured 56 limit: {}",
@@ -266,7 +415,7 @@ async fn archetype_a_per_connection_64_packet_cliff_and_orphan_timeout_storm() {
 
     // Phase 2: Timeout orphan storm!
     // Backend latency jumps to 160ms; 120 callers time out at 30ms, leaving orphaned packets
-    // in the server's queue, while 80 normal callers (2s budget) execute right behind them.
+    // awaiting replies, while 80 normal callers execute right behind them.
     delay_ms.store(160, Ordering::Relaxed);
     let mut short_wave = JoinSet::new();
     for i in 0..120 {
@@ -293,13 +442,13 @@ async fn archetype_a_per_connection_64_packet_cliff_and_orphan_timeout_storm() {
     }
     while let Some(res) = follow_up.join_next().await {
         res.expect("followup join")
-            .expect("followup exchange must succeed without 64-cliff reset");
+            .expect("followup exchange must succeed without a synthetic-limit reset");
     }
 
     assert_eq!(
-        cliff_resets.load(Ordering::SeqCst),
+        limit_resets.load(Ordering::SeqCst),
         0,
-        "orphan timeout storm must never push any socket past 64 packets"
+        "orphan timeout storm must respect the synthetic unanswered-request limit"
     );
     assert!(
         peak_per_conn.load(Ordering::SeqCst) <= 56,
@@ -1493,19 +1642,19 @@ async fn scale_out_sibling_preserves_primary_transport_origin_fencing_on_full_po
     backup_task.abort();
 }
 
-/// Regression test for >1s delayed orphan waves: orphaned routes must retain their wire credit
-/// for as long as the socket stays open so a second wave after 1.1s never exceeds the 64-packet
-/// server cliff, while graceful orphan rotation replaces the saturated socket cleanly.
+/// Orphaned routes retain client wire credits while the socket stays open.
+/// A second wave after 1.1s must respect the synthetic peer's unanswered-request
+/// limit, even though the original callers have timed out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn long_delayed_orphan_wave_never_recycles_open_socket_credits_past_cliff() {
-    const CLIFF: usize = 64;
+async fn long_delayed_orphan_wave_respects_synthetic_unanswered_limit() {
+    const SYNTHETIC_UNANSWERED_LIMIT: usize = 64;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let cliff_resets = Arc::new(AtomicUsize::new(0));
+    let limit_resets = Arc::new(AtomicUsize::new(0));
     let delay_ms = Arc::new(AtomicUsize::new(10));
 
-    let srv_resets = Arc::clone(&cliff_resets);
+    let srv_resets = Arc::clone(&limit_resets);
     let srv_delay = Arc::clone(&delay_ms);
     let server_task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -1536,7 +1685,7 @@ async fn long_delayed_orphan_wave_never_recycles_open_socket_credits_past_cliff(
                     let sc = first;
                     first = false;
                     let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                    if cur > CLIFF {
+                    if cur > SYNTHETIC_UNANSWERED_LIMIT {
                         resets.fetch_add(1, Ordering::SeqCst);
                         drop(tx);
                         if let Ok(w) = writer_job.await {
@@ -1569,7 +1718,8 @@ async fn long_delayed_orphan_wave_never_recycles_open_socket_credits_past_cliff(
     let client = Arc::new(TacacsClient::connect_prepared(endpoint).await.unwrap());
     client.execute(&accounting_exchange("warm")).await.unwrap();
 
-    // Server stalls for 1500ms (> 1000ms!); 48 callers time out at 40ms, leaving 48 orphans on socket 1.
+    // The peer delays replies for 1500ms; callers expire after 40ms.
+    // Only transmitted requests become orphans; others can expire before dispatch.
     delay_ms.store(1500, Ordering::Relaxed);
     let mut wave1 = JoinSet::new();
     for i in 0..48 {
@@ -1585,11 +1735,11 @@ async fn long_delayed_orphan_wave_never_recycles_open_socket_credits_past_cliff(
         res.unwrap();
     }
 
-    // Sleep 1100ms: past 1s orphan threshold while the 48 Wave 1 replies are STILL pending (400ms left)!
+    // Wait past the orphan-rotation delay while transmitted requests still await replies.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     delay_ms.store(15, Ordering::Relaxed);
 
-    // Wave 2: 48 normal-budget requests must succeed on a cleanly rotated socket with ZERO cliff resets!
+    // Wave 2 must succeed after rotation without exceeding the synthetic peer limit.
     let mut wave2 = JoinSet::new();
     for i in 0..48 {
         let client = Arc::clone(&client);
@@ -1605,9 +1755,9 @@ async fn long_delayed_orphan_wave_never_recycles_open_socket_credits_past_cliff(
         res.unwrap();
     }
     assert_eq!(
-        cliff_resets.load(Ordering::SeqCst),
+        limit_resets.load(Ordering::SeqCst),
         0,
-        "delayed >1s orphans must never recycle wire credits on an open socket past the 64-packet cliff"
+        "delayed orphans must retain credits until reply or closure under the synthetic limit"
     );
     server_task.abort();
 }

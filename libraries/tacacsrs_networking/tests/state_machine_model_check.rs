@@ -6,16 +6,18 @@
 //!    `OptimisticActive -> SetupOwner / Queued -> WireActive -> Released`, including
 //!    `queued_limit == 0` contention rejection, cold-setup owner exclusion from
 //!    `pending_wire` waiting rank (`queued_limit == 1`), and backup failover re-queueing.
-//! 2. [`CliffModel`]: Verifies hard per-connection server cliff conservation
-//!    (`server_unanswered <= CLIFF`), orphan credit retention past `1s`, graceful
+//! 2. [`WireCreditModel`]: Verifies the configured client request bound
+//!    (`server_unanswered <= MODEL_HARD_LIMIT`), orphan credit retention past `1s`, graceful
 //!    orphan-saturation rotation, and lockstep diagnostics fencing.
+//!    Reply delivery is atomic in this abstraction; server processing and output
+//!    queues are not modeled. Its bounds do not describe tac_plus-ng's reply queues.
 //! 3. [`PoolEpochModel`]: Verifies that scaling out sibling connections preserves
 //!    `TransportOrigin::with_current` failure attribution on surviving primary sockets,
 //!    isolates single-socket failures from routed generation detachment while healthy
 //!    siblings remain, and fences retired pool generations.
 //! 4. [`UnifiedSocketAndSessionModel`]: Verifies that one physical connection budget
-//!    bounds initial setup, declined single-connect dedicated fallback, scale-out, and
-//!    draining rotated sockets (`physical_open_sockets <= max_connections`), that
+//!    bounds initial setup, scale-out, and draining pool sockets; dedicated fallback
+//!    dispatches outside that pool budget. It also verifies that
 //!    scale-in never evicts a live `GETPASS` prompt session, and that express `ABORT`
 //!    never blocks behind a `hard_limit`-stalled `CONTINUE`.
 //!
@@ -406,10 +408,10 @@ fn stateright_proves_admission_queue_safety_liveness_and_catches_snapshot_and_se
 }
 
 // ============================================================================
-// Model 2: Server Cliff Conservation, Orphan Rotation & Lockstep Diagnostics
+// Model 2: Client Wire Credit Conservation, Orphan Rotation & Lockstep Diagnostics
 // ============================================================================
 
-const MODEL_CLIFF: u8 = 4;
+const MODEL_HARD_LIMIT: u8 = 4;
 const MODEL_WINDOW: u8 = 3;
 const MAX_DISPATCHES: u8 = 7;
 
@@ -465,7 +467,7 @@ impl SocketModel {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct CliffModelState {
+struct WireCreditState {
     sockets: [SocketModel; 2],
     pending_stale_diag: Option<(u8, u8, u8)>,
     dispatched_total: u8,
@@ -473,7 +475,7 @@ struct CliffModelState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum CliffAction {
+enum WireCreditAction {
     FlushStaleUnlockedDiag,
     DialReplacementSocket(usize),
     SendPacket(usize),
@@ -485,7 +487,7 @@ enum CliffAction {
     PeerDisconnect(usize),
 }
 
-struct CliffModel {
+struct WireCreditModel {
     buggy_expire_orphan_credits: bool,
     buggy_unlocked_diag: bool,
 }
@@ -501,12 +503,12 @@ fn sync_socket_diag(sock: &mut SocketModel, buggy_expire_orphan_credits: bool) {
     }
 }
 
-impl Model for CliffModel {
-    type State = CliffModelState;
-    type Action = CliffAction;
+impl Model for WireCreditModel {
+    type State = WireCreditState;
+    type Action = WireCreditAction;
 
     fn init_states(&self) -> Vec<Self::State> {
-        vec![CliffModelState {
+        vec![WireCreditState {
             sockets: [SocketModel::fresh_pooled(), SocketModel::empty_closed()],
             pending_stale_diag: None,
             dispatched_total: 0,
@@ -516,7 +518,7 @@ impl Model for CliffModel {
 
     fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
         if s.pending_stale_diag.is_some() {
-            actions.push(CliffAction::FlushStaleUnlockedDiag);
+            actions.push(WireCreditAction::FlushStaleUnlockedDiag);
         }
         for idx in 0..2 {
             let sock = s.sockets[idx];
@@ -524,47 +526,47 @@ impl Model for CliffModel {
                 && !s.sockets.iter().any(|peer| peer.in_pool && peer.open)
                 && s.dispatched_total < MAX_DISPATCHES
             {
-                actions.push(CliffAction::DialReplacementSocket(idx));
+                actions.push(WireCreditAction::DialReplacementSocket(idx));
             }
             if !sock.open {
                 continue;
             }
             let wif = sock.wire_in_flight(self.buggy_expire_orphan_credits);
             if sock.in_pool && wif < MODEL_WINDOW && s.dispatched_total < MAX_DISPATCHES {
-                actions.push(CliffAction::SendPacket(idx));
+                actions.push(WireCreditAction::SendPacket(idx));
             }
             if sock.active_routes > 0 {
-                actions.push(CliffAction::CallerTimeoutOrphansRoute(idx));
+                actions.push(WireCreditAction::CallerTimeoutOrphansRoute(idx));
             }
             if sock.orphaned_routes > sock.aged_orphans {
-                actions.push(CliffAction::AgeOrphanPast1s(idx));
+                actions.push(WireCreditAction::AgeOrphanPast1s(idx));
             }
             if !self.buggy_expire_orphan_credits && sock.in_pool && sock.aged_orphans >= 2 {
-                actions.push(CliffAction::RotateOrphanSaturatedSocket(idx));
+                actions.push(WireCreditAction::RotateOrphanSaturatedSocket(idx));
             }
             if sock.active_routes > 0 && sock.server_unanswered > 0 {
-                actions.push(CliffAction::DeliverActiveReply(idx));
+                actions.push(WireCreditAction::DeliverActiveReply(idx));
             }
             if sock.orphaned_routes > 0 && sock.server_unanswered > 0 {
-                actions.push(CliffAction::DiscardLateOrphanReply(idx));
+                actions.push(WireCreditAction::DiscardLateOrphanReply(idx));
             }
-            actions.push(CliffAction::PeerDisconnect(idx));
+            actions.push(WireCreditAction::PeerDisconnect(idx));
         }
     }
 
     fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = s.clone();
         match action {
-            CliffAction::FlushStaleUnlockedDiag => {
+            WireCreditAction::FlushStaleUnlockedDiag => {
                 let (idx, w, o) = next.pending_stale_diag.take()?;
                 let sock = &mut next.sockets[usize::from(idx)];
                 sock.diag_wire = w;
                 sock.diag_orphan = o;
             }
-            CliffAction::DialReplacementSocket(idx) => {
+            WireCreditAction::DialReplacementSocket(idx) => {
                 next.sockets[idx] = SocketModel::fresh_pooled();
             }
-            CliffAction::SendPacket(idx) => {
+            WireCreditAction::SendPacket(idx) => {
                 next.dispatched_total += 1;
                 let ns = &mut next.sockets[idx];
                 ns.active_routes += 1;
@@ -575,18 +577,18 @@ impl Model for CliffModel {
                         Some((u8::try_from(idx).unwrap(), ns.diag_wire, ns.diag_orphan));
                 }
             }
-            CliffAction::CallerTimeoutOrphansRoute(idx) => {
+            WireCreditAction::CallerTimeoutOrphansRoute(idx) => {
                 let ns = &mut next.sockets[idx];
                 ns.active_routes -= 1;
                 ns.orphaned_routes += 1;
                 sync_socket_diag(ns, self.buggy_expire_orphan_credits);
             }
-            CliffAction::AgeOrphanPast1s(idx) => {
+            WireCreditAction::AgeOrphanPast1s(idx) => {
                 let ns = &mut next.sockets[idx];
                 ns.aged_orphans += 1;
                 sync_socket_diag(ns, self.buggy_expire_orphan_credits);
             }
-            CliffAction::RotateOrphanSaturatedSocket(idx) => {
+            WireCreditAction::RotateOrphanSaturatedSocket(idx) => {
                 next.saw_rotation = true;
                 let ns = &mut next.sockets[idx];
                 ns.in_pool = false;
@@ -600,7 +602,7 @@ impl Model for CliffModel {
                     ns.diag_orphan = 0;
                 }
             }
-            CliffAction::DeliverActiveReply(idx) => {
+            WireCreditAction::DeliverActiveReply(idx) => {
                 let ns = &mut next.sockets[idx];
                 ns.active_routes -= 1;
                 ns.server_unanswered -= 1;
@@ -616,7 +618,7 @@ impl Model for CliffModel {
                     sync_socket_diag(ns, self.buggy_expire_orphan_credits);
                 }
             }
-            CliffAction::DiscardLateOrphanReply(idx) => {
+            WireCreditAction::DiscardLateOrphanReply(idx) => {
                 let ns = &mut next.sockets[idx];
                 if ns.aged_orphans > 0 {
                     ns.aged_orphans -= 1;
@@ -625,7 +627,7 @@ impl Model for CliffModel {
                 ns.server_unanswered -= 1;
                 sync_socket_diag(ns, self.buggy_expire_orphan_credits);
             }
-            CliffAction::PeerDisconnect(idx) => {
+            WireCreditAction::PeerDisconnect(idx) => {
                 let ns = &mut next.sockets[idx];
                 ns.in_pool = false;
                 ns.open = false;
@@ -643,10 +645,10 @@ impl Model for CliffModel {
 
     fn properties(&self) -> Vec<Property<Self>> {
         let mut props = vec![
-            Property::<Self>::always("upstream per-socket packet cliff never exceeded", |_, s| {
+            Property::<Self>::always("configured unanswered-request bound respected", |_, s| {
                 s.sockets
                     .iter()
-                    .all(|sock| sock.server_unanswered <= MODEL_CLIFF)
+                    .all(|sock| sock.server_unanswered <= MODEL_HARD_LIMIT)
             }),
             Property::<Self>::always(
                 "disconnected socket never resurrects diagnostics gauges",
@@ -687,8 +689,8 @@ impl Model for CliffModel {
 }
 
 #[test]
-fn stateright_proves_wire_cliff_safety_liveness_and_catches_orphan_and_diag_bugs() {
-    let checker = CliffModel {
+fn stateright_checks_wire_credit_conservation_and_catches_orphan_and_diag_bugs() {
+    let checker = WireCreditModel {
         buggy_expire_orphan_credits: false,
         buggy_unlocked_diag: false,
     }
@@ -698,18 +700,18 @@ fn stateright_proves_wire_cliff_safety_liveness_and_catches_orphan_and_diag_bugs
     checker.assert_properties();
     assert!(checker.unique_state_count() > 200);
 
-    // Negative mutation A: expiring orphan wire credits after 1s violates `MODEL_CLIFF`!
-    let buggy_orphan = CliffModel {
+    // Negative mutation A: recycling orphan credits violates the configured request bound.
+    let buggy_orphan = WireCreditModel {
         buggy_expire_orphan_credits: true,
         buggy_unlocked_diag: false,
     }
     .checker()
     .spawn_bfs()
     .join();
-    buggy_orphan.assert_any_discovery("upstream per-socket packet cliff never exceeded");
+    buggy_orphan.assert_any_discovery("configured unanswered-request bound respected");
 
     // Negative mutation B: post-unlock diagnostics publication resurrects gauges after disconnect!
-    let buggy_diag = CliffModel {
+    let buggy_diag = WireCreditModel {
         buggy_expire_orphan_credits: false,
         buggy_unlocked_diag: true,
     }

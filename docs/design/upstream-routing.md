@@ -259,6 +259,14 @@ The networking regression suite exercises these production transitions, includin
 
 When a lone pooled socket reaches the orphan-rotation threshold, new arrivals request a sibling even below the normal load threshold. The current socket retains prompt conversations and remaining wire headroom until that sibling is published. This avoids withdrawing the last usable member based only on a snapshot of unused connection permits. If the configured cap prevents a sibling, the remaining headroom stays usable; a completed conversation or exhausted orphan capacity can still make retirement eligible.
 
+### Client wire window and server queues
+
+`max-in-flight-per-connection` is a client policy for unanswered requests, including orphans. Its default of 56 reserves 48 new-session credits and 8 continuation credits. A delivered challenge releases its request credit, so a conversation waiting for downstream password input can remain open without consuming the wire window. The default is conservative and configurable; it is not a measured server capacity.
+
+In [tac_plus-ng revision `5f77f05`](https://github.com/MarcJHuber/event-driven-servers/blob/5f77f05eb38f92d163e8b45b656939105ff4de2e/tac_plus-ng/packet.c#L900-L951), `MAXIMUM_QUEUED_PACKETS = 64` limits each connection's output queue and delayed-reply queue separately. The output count decreases when a packet is written to the socket. It does not count all active authentication sessions or all requests still being processed. A burst larger than 64 can succeed when replies drain concurrently, and parked `GETPASS` conversations can coexist with further traffic. Successful bursts do not demonstrate that more than 64 replies occupied either server queue simultaneously.
+
+The unanswered-request-limit peers in `upstream_archetypes.rs` are deliberately synthetic fault-injection scenarios. They count work from request receipt through reply transmission, including simulated processing delays. `WireCreditModel` checks client credit conservation under an atomic-reply abstraction; it does not model tac_plus-ng's output buffering. Separate regression coverage keeps 80 prompt conversations open on one connection, sends accounting traffic, and resumes every conversation.
+
 ## Outcome classification
 
 Each attempt outcome has a defined effect on the request, the operation's route, and the endpoint's connection. The following table is the core of the routing policy. Reading the table row by row explains most routing behavior that operators observe.
