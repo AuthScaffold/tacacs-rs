@@ -1,0 +1,429 @@
+# Upstream scheduling and congestion control
+
+The upstream scheduler tries to complete client requests within their deadlines while keeping local waiting work, open pooled connections, and unanswered requests under control. It can use spare capacity, open another connection during a burst, prefer a faster connection, and reduce outstanding work when latency suggests congestion.
+
+This chapter explains those decisions from a request's point of view. You do not need prior knowledge of scheduling algorithms. If you are investigating an incident, start with [reading the diagnostics](#reading-the-diagnostics), then use the [troubleshooting table](#troubleshooting).
+
+The complete admission path described here belongs to `tacacsrs-agentd`: its Client API and raw TACACS+ proxy share operation budgets and packet rate limiters. The networking library supplies connection selection, wire scheduling, and congestion control. A direct library client or `tacon` in direct mode uses the networking layer without automatically receiving the agent's admission and rate policies.
+
+Authentication checks identity, authorization checks permission, and accounting records activity. These operations travel over a Transmission Control Protocol (TCP) connection, optionally protected by Transport Layer Security (TLS). References to the **wire** below mean this upstream transport, as distinct from work still waiting locally.
+
+## The mental model
+
+Think of three separate decisions: **may this request wait, which connection can serve it, and may its next packet be written now?** Different resources answer each question.
+
+| Term | Meaning | When the resource is released |
+| --- | --- | --- |
+| Admission queue slot | Room for a request waiting on rate pacing, setup, routing recovery, or upstream capacity | The request progresses, is rejected, expires, or is cancelled |
+| Rate token | Permission to pass a configured packet-rate limiter | Tokens replenish with time; a fast reply does not replenish them |
+| Pool connection permit | Permission to establish and retain one physical single-connect pool socket | The transport closes, including after draining |
+| Reply credit | Room for one request whose reply has not arrived | A valid matching reply arrives, or the socket closes |
+| Conversation | One TACACS+ session ID, possibly spanning several authentication packets | The conversation finishes or is abandoned |
+| Congestion window, or CWND | The current allowance for new-session outstanding work on one pooled connection | This is an adjustable limit, rather than a resource held by one caller |
+
+A conversation and an outstanding request are particularly easy to confuse. After the server sends `GETPASS`, the login conversation remains open while the user enters a password. The reply credit used by the preceding request has already been released. The next `CONTINUE` needs a new credit on the same connection.
+
+### A request's path
+
+The diagram shows the normal agent path. A request may wait at several stages, but those waits use the same operation admission budget rather than separate configured queue allowances at every stage.
+
+```mermaid
+flowchart TD
+    Client["Client API or raw proxy request"] --> Admit["Reserve operation admission"]
+    Admit --> Rates["Pass operation and aggregate rate limiters"]
+    Rates --> Route["Choose an eligible upstream server"]
+    Route --> Mode{"Server connection mode"}
+    Mode -- "Single-connect" --> Pool["Choose or establish a pooled connection"]
+    Mode -- "Dedicated" --> Dedicated["Establish a connection for this conversation"]
+    Pool --> Queues["Queue packet in the connection driver"]
+    Queues --> Writer["Writer claims a reply credit and writes"]
+    Dedicated --> Exchange["Send on dedicated connection"]
+    Writer --> Reply["Read and validate reply"]
+    Exchange --> Reply
+    Reply --> Result["Deliver result or authentication challenge"]
+    Rates -. "Must wait" .-> Wait["Charge the bounded operation queue"]
+    Route -. "Must wait" .-> Wait
+    Pool -. "Must wait" .-> Wait
+    Wait --> Stop["Reject if full; stop if deadline expires"]
+```
+
+The writer pulls a packet only when its lane is eligible. It does not write an unlimited backlog into TCP or TLS buffers and then discover that the server cannot keep up. A reply wakes eligible waiting work; tasks sleep on notifications or timers while nothing can progress.
+
+## Admission: keeping waiting work bounded
+
+Authentication, authorization, and accounting each have a `max-queued-requests` budget, shared by IPC and proxy traffic. The default is 256 per operation. This bounds requests waiting inside the agent; it does not reserve 256 requests of service capacity on the server.
+
+An initial reservation can optimistically proceed while capacity appears available. Before that request actually waits for a rate token or upstream capacity, it must enter the bounded queue. This transition prevents a burst of optimistic reservations from bypassing the queue limit. A caller actively establishing the shared upstream owner is distinguished from followers waiting for that setup.
+
+With `max-queued-requests = 0`, a request can proceed without a contention wait, including owning an initial setup. If it needs to queue behind another request, the agent rejects it locally. A full queue produces overload; it does not send the rejected request to another server to evade the local limit.
+
+Packet rate and concurrency are independent controls. A token bucket allows a burst of up to one second's configured rate, then paces further admissions. The default per-operation rates are 128 packets/s for authentication, 256 for authorization, and 512 for accounting; the shared upstream rate is 512 packets/s. Passing one limiter does not bypass the other. A wait can fail early if its estimated token availability is already beyond its deadline.
+
+These limiters pace agent request admissions and continuation turns. An admitted request can make an internal safe retry without a new admission, and connection setup can generate preflight traffic. Treat the configured rates as admission controls, not a strict count of every packet written during retries, handshakes, or probes.
+
+Increasing queue capacity can absorb a short burst. It cannot increase server throughput. Under sustained overload, a larger queue often means clients wait longer before failing.
+
+### Sharing turns fairly
+
+When callers contend for pooled connection or session capacity, the per-client scheduler uses **smooth weighted round-robin**. It chooses among authentication, authorization, and accounting queues using default weights `4:2:1`. Within each operation lane, callers wait in arrival order.
+
+If all three lanes remain busy, those weights aim to give authentication four selection opportunities for every two authorization opportunities and one accounting opportunity. The scheduler distributes the opportunities rather than sending four authentication requests as a mandatory batch. If only accounting has work, accounting can use all available opportunities: it is not restricted to one seventh of the capacity.
+
+Weights control selection opportunities, not guaranteed completion rates or response times. Different request costs, rate limits, connection readiness, and server behavior still affect completion. The next authentication packet in an existing conversation follows the separate continuation path described below.
+
+## Single-connect and dedicated mode
+
+With single-connect enabled, the first request on a connection negotiates whether multiple TACACS+ sessions may share it. Other callers wait for the initial capability decision. Every additional pooled socket negotiates its own first request and reply.
+
+The default `tacacsrs:max-connections = 4` bounds the single-connect pool. Establishing and draining pool sockets retain permits, so removing a socket from the selectable pool does not immediately make its permit reusable. The agent preserves the physical budget across overlapping client generations and reloads of the same logical server name.
+
+If single-connect is disabled or the server declines it, dedicated mode opens a connection for each conversation when the caller is ready. Dedicated requests do not wait behind the single-connect pool's four-connection cap. Agent rate limits, deadlines, local ingress limits, and operating-system resources still apply. A dedicated login waiting for a password retains its socket until that conversation finishes or expires.
+
+These are different resource profiles. A low pooled connection count is normal for single-connect; more than four dedicated sockets is also normal. Always check `configured-single-connect` and each connection's negotiated `single-connect` before diagnosing a connection-count problem.
+
+## Reply credits and authentication progress
+
+With the default per-connection hard limit of 56, ordinary new-session work has a maximum window of 48, leaving 8 credits of headroom for pinned authentication continuations. Adaptive control can reduce the ordinary window further. Other configured limits reserve a proportionally bounded continuation allowance.
+
+A continuation is **pinned** because its server-side conversation state belongs to the connection that carried the initial request.
+
+```mermaid
+flowchart LR
+    Start["New-session packet"] --> Initial["Initial lane"]
+    Continue["Pinned CONTINUE"] --> Express["Express lane"]
+    Abort["ABORT"] --> Express
+    Express -- "Examined first" --> Driver["Connection writer"]
+    Initial -- "When new-session window allows" --> Driver
+    Driver --> Socket["TCP or TLS socket"]
+```
+
+The express lane lets `CONTINUE` use the reserved headroom even while new requests are waiting. It still needs space below the total unanswered-request limit. An `ABORT` expects no reply and consumes no reply credit; the writer can find it behind a `CONTINUE` blocked by the hard limit. Express scheduling cannot interrupt a frame already being written or guarantee that a server will read the socket.
+
+Pinned continuation turns bypass the initial-request queue-cap check, but the agent still applies packet rate limits. The conversation stays on its original connection; it cannot move to another backend halfway through a login.
+
+### One login, multiple uses of a credit
+
+In this sequence, the prompt wait occupies neither an unanswered-request credit nor an active upstream turn.
+
+```mermaid
+sequenceDiagram
+    participant U as User or downstream client
+    participant A as Agent
+    participant S as Upstream server
+    U->>A: Authentication START
+    Note over A: Claim one reply credit
+    A->>S: START
+    S-->>A: GETPASS
+    Note over A: Release the reply credit
+    A-->>U: Password prompt
+    Note over U,A: Conversation stays open while input is awaited
+    U->>A: CONTINUE
+    Note over A: Pass rate limits and claim a continuation credit
+    A->>S: CONTINUE on the same connection
+    S-->>A: PASS or FAIL
+    Note over A: Release credit and complete conversation
+    A-->>U: Result
+```
+
+This is why 80 parked upstream login conversations can coexist with accounting traffic even when the wire window is smaller than 80. Separately, the agent's downstream proxy defaults to at most 64 sessions on each downstream connection through `max-proxy-sessions-per-connection`. That downstream admission policy is not an upstream server limit.
+
+### The client window is not a server queue measurement
+
+The client counts requests awaiting replies. A server can have separate work queues, delayed replies, output buffers, and conversations waiting for client input. The client cannot read those counts from ordinary TACACS+ replies.
+
+For example, the investigated tac_plus-ng revision limits queued output and delayed replies to 64 packets per queue. That does not imply a universal limit of 64 open sessions or client requests in flight. See [client wire windows and server queues](design/upstream-routing.md#client-wire-window-and-server-queues) for the source reference and the limits of the synthetic tests.
+
+## How the window adapts to latency
+
+A fixed window already provides useful behavior: claim a credit for a request and release the credit on its reply. The harder question is how large that window should be.
+
+For a steady workload, a useful approximation is:
+
+```text
+required outstanding requests = target requests/second × average request/reply time in seconds
+```
+
+For example, a target of 1,000 requests/s needs about 10 outstanding requests at 10 ms latency, but about 100 at 100 ms latency. Conversely, 48 new-session credits at 100 ms give an idealized ceiling near 480 requests/s on one connection. These examples assume the server can sustain that throughput; rate limits, processing limits, jitter, and failures can lower it.
+
+High latency by itself is not a reason to reduce concurrency. A longer network path may need more outstanding requests to keep throughput up. When the server is saturated, however, additional requests can increase waiting without increasing completions. The adaptive controller tries to distinguish these cases using observed response timing and completions.
+
+### What the controller measures
+
+**Round-trip time (RTT)** here is measured from the writer's request-dispatch timestamp until a matching reply is processed. It includes local write delay, network travel, upstream processing, and reply handling. It is not a measurement of network propagation alone.
+
+Each pooled connection tracks a **smoothed RTT**, an exponentially weighted moving average (EWMA), for connection ranking. Ordinary updates give the latest sample one eighth of the weight. Adaptive control also keeps a low-occupancy baseline estimate and groups replies into cohorts before changing the window. Validated late replies from orphaned requests still update the connection's latency ranking.
+
+The adaptive controller starts at the configured new-session ceiling, normally 48. It can grow toward that ceiling when the window is used without significant latency inflation. When response times grow relative to its baseline, it estimates useful concurrency from completion rate and baseline latency, then reduces the window gradually. The ordinary minimum is four credits, or the configured new-session ceiling if that ceiling is smaller.
+
+```mermaid
+flowchart TD
+    Reply["Matching reply arrives"] --> Sample["Update timing and completion observations"]
+    Sample --> Probe{"Baseline sampling needed?"}
+    Probe -- "Yes" --> Drain["Temporarily reduce new-session window"]
+    Drain --> Restore["Measure qualifying replies or reach probe deadline"]
+    Restore --> Window["Restore saved window"]
+    Probe -- "No" --> Cohort["Evaluate a cohort of replies"]
+    Cohort --> Trend{"Latency inflated above baseline?"}
+    Trend -- "No, and window is used" --> Grow["Grow toward configured ceiling"]
+    Trend -- "Yes" --> Reduce["Adjust toward estimated useful concurrency"]
+    Reduce --> Recheck["Recheck latency after reducing concurrency"]
+    Recheck --> Window
+    Grow --> Window
+```
+
+Latency thresholds are heuristics, not proof of server saturation. The controller tolerates small changes using both an absolute noise allowance and a relative comparison. It also checks whether latency remains elevated after a significant window reduction; a sufficiently uniform, persistent increase can justify updating the baseline instead of repeatedly shrinking the window.
+
+### Why the window sometimes falls to two
+
+Sustained load can prevent the client from observing a relatively uncongested response. After roughly 10 seconds without a qualifying low-occupancy sample, the controller can enter `ProbeRtt`: it temporarily limits new-session wire dispatch to two credits and seeks samples sent with at most two requests outstanding.
+
+The probe lasts up to three times the estimated baseline, bounded to 50–250 ms. It ends after enough qualifying samples or when the deadline expires; the writer can observe that deadline even without a new reply. The controller restores the saved window afterward, and also restores it if the connection becomes idle during a probe. Pool packing uses the saved window during this short interval so the probe alone does not look like a reason to open more sockets.
+
+This is **BBR-inspired application-level probing**, not a full implementation of BBR, the TCP congestion-control algorithm. TCP still has its own congestion control underneath the TACACS+ scheduler. A probe may fail to obtain useful low-occupancy samples, and increased RTT can have causes other than queueing on this socket.
+
+Probe timing and comparison factors are implementation details. They are not separate configuration fields that an operator needs to tune.
+
+### Fixed mode
+
+`tacacsrs:congestion-control = "fixed"` keeps the ordinary request window at its configured ceiling and disables adaptive window reductions and `ProbeRtt`. It retains reply-credit accounting, continuation headroom, connection pooling, latency-based connection selection, and failure handling.
+
+Fixed mode is useful as a controlled comparison when investigating whether adaptive tuning improves a workload. It is not an override for the configured hard limit, and it does not disable the agent's rate limits.
+
+## Choosing connections behind a VIP
+
+A configured upstream address may be a virtual IP address (VIP) for several backend servers. A new connection may reach a different backend, but the load balancer can also choose the same backend again. The scheduler ranks connections by observed behavior; it does not discover backend identities or assume one connection per node.
+
+A **sibling connection** is another pooled socket to the same configured upstream endpoint. Adding a sibling changes the connection pool; selecting a different configured endpoint is a routing or failover decision.
+
+After single-connect is available, the pool selects an eligible connection as follows:
+
+1. Give a newly opened, unused socket a real request so it can negotiate capability and obtain its first timing sample.
+2. Prefer low-latency sockets with room below their packing threshold.
+3. For overflow, compare `smoothed RTT × (current load + 1)` among sockets with available capacity. A lower score suggests a shorter wait.
+
+The **fast band** includes measured RTTs up to `1.25 × the lowest measured RTT + 2 ms`. The packing threshold is approximately 75% of the usable new-session window. Current load includes unanswered live requests and locally committed work; a prompt waiting for downstream input does not contribute new-request load.
+
+```mermaid
+flowchart LR
+    Requests["New requests"] --> Pool["One configured VIP pool"]
+    Pool -- "Prefer while capacity remains" --> Fast["Connection B: lower measured RTT"]
+    Pool -- "Use when its delay score is competitive" --> Slow["Connection A: higher measured RTT"]
+    Pool -- "Discover under pressure, within cap" --> New["New connection C"]
+    Slow -. "Retire when idle and safe" .-> Close["Close socket"]
+```
+
+The pool can request another socket when fast-band connections reach their packing threshold. A lone congestion-clamped socket under load, or a lone socket with substantial orphan pressure, can also trigger scale-out. One scale-out dial runs at a time per client; connection permits and cooldowns still restrict growth. A new connection uses real traffic for discovery, rather than sending a separate synthetic latency probe.
+
+During scale-in, a periodic check retains the fastest measured viable connection and retires slower or extra sockets that have been idle for at least 15 seconds. Checks run approximately every five seconds while the pruner is active, so closure is not promised at exactly 15 seconds. A live conversation, active write, or unanswered request prevents idle scale-in.
+
+Connection RTT reflects the work carried on that socket as well as the backend. Authentication dependencies and deliberate server delays can affect it. The implementation has selective outlier handling, but ranking remains an estimate; a slower sample is not proof that a particular backend is unhealthy.
+
+## Timeouts, cancellation, and orphaned requests
+
+Before transmission, cancellation can remove a queued packet without leaving work at the server. After the writer has started an exchange, the client may no longer know whether the server processed it. Dropping the caller cannot recall that request.
+
+An **orphan** is an unanswered transmitted request whose caller has gone away. The connection retains its reply credit and session ID until a matching late reply arrives or the connection closes. This prevents a second wave of requests from reusing credits still occupied by the first wave.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Queued
+    Queued --> Unsent: Cancel or expire before writer claims packet
+    Queued --> AwaitingReply: Writer claims credit
+    AwaitingReply --> Replied: Matching reply
+    AwaitingReply --> Orphan: Caller cancels or expires
+    Orphan --> Released: Late reply
+    Orphan --> Released: Socket closes
+    AwaitingReply --> Released: Socket closes; outcome may be unknown
+    Unsent --> [*]
+    Replied --> [*]
+    Released --> [*]
+```
+
+The claim happens before the asynchronous write, so an unknown outcome is conservative: it does not certify that the server received the request. It means the client lacks sufficient evidence to replay it safely.
+
+### Rotation and stalled transports
+
+Once orphans consume at least 75% of the configured new-session window and have aged for at least one second, the connection can become eligible for graceful rotation. Rotation removes it from new-session selection while allowing live conversations to drain.
+
+The last usable socket keeps its live conversations and remaining wire headroom until a sibling is actually published. New arrivals request a sibling under orphan pressure even below the normal packing threshold. Concurrent rotations recheck membership under the pool lock so they cannot each remove what they thought was a non-final usable socket.
+
+Silence with a small number of orphans does not by itself terminate a live password prompt. A separate orphan timeout becomes eligible when no live conversations remain or orphans exhaust new-session capacity. If that timeout expires, the connection closes and any remaining conversations fail. A write that cannot complete also has a bounded stall timeout.
+
+These timeout durations are derived from twice the prepared endpoint connection timeout, bounded to 2–30 seconds; when no connection timeout is supplied, the fallback is 15 seconds. They are implementation values, not an additional configurable prompt deadline.
+
+### What may be retried
+
+| Outcome | Meaning | Retry behavior |
+| --- | --- | --- |
+| Local queue full | The agent has no room for the required wait | Return overload; do not use upstream failover to bypass admission |
+| Proven `NotSent` | No request transmission occurred | A safe retry may use a healthy sibling or another endpoint, subject to the retry path and remaining deadline |
+| Valid server `ERROR` | The server reported that it could not complete the operation | The configured failover strategy decides whether to try another endpoint |
+| `OutcomeUnknown` or invalid upstream reply | The server may have acted on the request | Do not replay automatically |
+| Valid `FAIL` or another policy denial | The server made a policy decision | Return the denial; investigate policy rather than scheduler capacity |
+
+Do not manually replay accounting or authentication requests with unknown outcomes solely because the agent timed out. Check upstream audit or transaction evidence first; repetition can duplicate accounting records or affect authentication lockout state.
+
+## Connection failures and recovery
+
+Pool growth and endpoint recovery use different backoffs. A failed extra connection need not invalidate healthy siblings. Rejected scale-out dials, early failures of new sockets, and abrupt incumbent losses correlated with scale-out can reduce the effective scale-out connection allowance for about 30 seconds. This is a connection-cap heuristic, not proof that the server or VIP has a particular connection limit. Clean idle EOF alone does not trigger that clamp.
+
+If the usable transport generation fails, routed recovery controls replacement. A previously productive connection can receive an immediate replacement opportunity under the stability policy. Unproductive failures or repeated rapid failures back off from 250 ms exponentially, capped by the configured recovery interval. The one-second stability check uses established-transport age, so time spent in a slow handshake does not count as a stable connection.
+
+| Mechanism | What waits | What to inspect |
+| --- | --- | --- |
+| Rate pacing | Admission through a token bucket | Operation rates, aggregate rate, `queued`, `wait-expiries` |
+| Pool scale-out cooldown | Additional pooled connection attempts | `configured-max-connections`, `effective-max-connections`, recent connection losses |
+| Cold reconnect backoff | Replacement of a failed endpoint owner | `connection-policy.cold-reconnect-blocked-by`, `reconnect-eligible-in-milliseconds` |
+| Operation recovery trial | A real request testing an operation's held circuit | `routing[].on-hold`, `recovery-trial-in-progress` |
+| Prompt idle timeout | Downstream authentication input | `authentication/prompt-idle-timeout-seconds` |
+
+A valid request-level `ERROR` does not inherently close every connection. Operation-specific failures and aggregate endpoint evidence have separate rules. Read [failover behavior](agent.md#failover-behavior) and the [routing design](design/upstream-routing.md) before treating every scheduler timeout as a server-wide outage.
+
+## Configuration and reloads
+
+The following are the principal controls. Defaults apply when the relevant configuration field is omitted. Keep per-server settings in the server's configuration source and admission settings in runtime policy; not every source profile exposes every option through a command-line flag.
+
+| Setting | Default | Scope and purpose |
+| --- | --- | --- |
+| `tacacsrs:max-connections` | 4 | Per-server single-connect pool, including establishing and draining pool sockets |
+| `tacacsrs:max-in-flight-per-connection` | 56 | Hard unanswered-request limit per pooled socket; configurable from 1 through 255 |
+| `tacacsrs:congestion-control` | `adaptive` | Adaptive or fixed ordinary request window |
+| `weight` | Authentication 4, authorization 2, accounting 1 | Relative shares of contended selection opportunities |
+| `max-queued-requests` | 256 per operation | Shared waiting capacity across the agent's client-facing services |
+| `max-packets-per-second` | Authentication 128, authorization 256, accounting 512 | Per-operation packet pacing |
+| `max-upstream-packets-per-second` | 512 | Aggregate agent packet pacing |
+| `request-timeout-seconds` | 30 per operation | Captured active request budget, including admission and retries |
+| `authentication/prompt-idle-timeout-seconds` | 120 | Downstream wait for one authentication continuation |
+
+For a controlled fixed-window comparison, change the field within an existing RFC 7951 server entry:
+
+```json
+{
+  "tacacsrs:congestion-control": "fixed"
+}
+```
+
+This is an entry fragment, not a complete configuration document. Preserve the server's other fields and use the source's supported reload mechanism. The [configuration chapter](configuration.md#request-admission-and-rate-limits) covers the enclosing resources and source mappings.
+
+Runtime policy updates retain shared admission budgets, rate limiters, and weights. Reducing a queue limit preserves existing waiters and rejects additional queued work until occupancy falls. Physical pool permits remain attached to old draining sockets during replacement, so a new generation cannot assume those sockets are already closed. Reducing a committed pool cap can leave a temporary count above the new cap while old work drains; it does not retroactively remove live sockets.
+
+A retry or reload does not renew a request's deadline. A shorter server deadline can end one attempt while caller budget remains for safe failover. In the raw proxy, prompt idle time is bounded separately and pauses the captured active execution budget until the next continuation turn.
+
+## Reading the diagnostics
+
+Start with a read-only snapshot. Replace `primary` with the configured server name and adjust `--endpoint` if the Client API socket uses a different path.
+
+```bash
+tacacsrs-agent-health --endpoint /run/tacacs/tacacs.sock statistics --server primary
+tacacsrs-agent-health --endpoint /run/tacacs/tacacs.sock statistics --server primary --format json
+```
+
+These queries do not send upstream requests, start recovery trials, or extend timers. A server filter leaves the shared local-ingress admission rows visible. The [operational statistics guide](agent.md#operational-statistics) explains the optional statistics file and counter lifetimes.
+
+Read changes over time rather than one isolated counter value. Record the runtime generation, counter epoch or discontinuity time, and snapshot time with each sample. Endpoint replacement can reset per-endpoint counters while manager-lifetime admission totals remain.
+
+| Field or group | How to interpret it |
+| --- | --- |
+| `tacacsrs:local-ingress.admission[].queued` | Requests charged to the operation's waiting budget |
+| Admission `active` | Optimistic reservations and active work, including setup; it is not a count of packets at the server |
+| `queue-full-rejections` | Cumulative local queue-cap rejections; inspect its increase over an interval |
+| `wait-expiries` | Admission or wire waits that expired; a ticket records expiry once even across retry stages |
+| `connecting`, `connected` | Transport establishment and open-connection gauges |
+| `expected-replies` | Per-server unanswered-reply accounting; inspect connection rows for pooled socket detail |
+| `connection[].wire-in-flight` | Unanswered requests on that pooled socket, including orphans |
+| `connection[].orphaned-in-flight` | The orphan subset; do not add it to `wire-in-flight` again |
+| `connection[].effective-window` | The last published adaptive new-session window; orphan occupancy can reduce usable headroom further |
+| `configured-max-connections`, `effective-max-connections` | Configured pool cap and reported scale-out allowance |
+| `configured-max-in-flight-per-connection`, `configured-congestion-control` | Applied wire policy and adaptive/fixed mode |
+| `last-disconnect-reason`, timeout and I/O counters | Evidence of peer closure, malformed packets, silence, or transport errors |
+| `connection-policy`, `routing` | Generation, reconnect eligibility, retirement causes, operation preference and circuit recovery |
+
+Connection details are bounded; `connections-omitted` reports omitted rows. Admission, routing, and connection snapshots are not one globally atomic transaction. Brief apparent inconsistencies need another sample before they establish a defect.
+
+The RFC 7951 JSON format encodes 64-bit counters and gauges as strings. Convert those values to numbers when calculating rates or differences in a script.
+
+Smoothed RTT and the controller's full baseline/probe state are not currently exported in these statistics. Do not interpret missing values as zero latency. Measure client request/reply latency with a controlled workload and correlate it with server timing when investigating tuning. Server handler time alone excludes parts of the client's observed delay, while TCP connection lifetime can include many exchanges and idle waits.
+
+## Troubleshooting
+
+During an incident, first identify whether the request waited locally, reached a transport, or received a server decision. Preserve error delivery classification and recent snapshots before changing policy. Check process health and configuration validity before interpreting an old statistics file as current.
+
+```mermaid
+flowchart TD
+    Problem["Request slow or failed"] --> Reply{"Valid server reply?"}
+    Reply -- "FAIL or denial" --> Policy["Check server policy"]
+    Reply -- "ERROR" --> Server["Check server operation logs and retry policy"]
+    Reply -- "No" --> Local{"Local admission rejection?"}
+    Local -- "Yes" --> Budget["Inspect rates, queue growth, and deadlines"]
+    Local -- "No" --> Delivery{"Proven NotSent?"}
+    Delivery -- "Yes" --> Setup["Inspect setup, pool capacity, and reconnect eligibility"]
+    Delivery -- "No or unknown" --> Unknown["Do not replay blindly; inspect transport and upstream evidence"]
+```
+
+Use the symptom table to narrow the cause. A symptom can have more than one explanation; the confirmation step matters.
+
+| Symptom | Likely explanation and confirmation | Action |
+| --- | --- | --- |
+| Queue rejections rise during bursts | The operation's waiting budget is full; compare offered traffic, rates, queue occupancy and completions | Reduce burst sources or retry amplification. Increase queue capacity only if the added wait fits deadlines and memory limits |
+| Requests wait while wire occupancy is low | Rate pacing, shared setup, a recovery trial, or a draining connection can block progress before transmission | Check rates, `connecting`, mode, recovery-trial state and reconnect blockers before raising the wire limit |
+| Wire occupancy stays near the configured ceiling, throughput is flat, RTT is high | The window may be too small for the path, or the server may be saturated | Compare completion rate and total latency at controlled window sizes; retain increases only if useful throughput improves |
+| `effective-window` shrinks repeatedly | Adaptive control observes latency inflation | Compare server processing, network RTT and a fixed-mode baseline. Do not equate every shrink with a server failure |
+| A window briefly reaches two | A `ProbeRtt` interval can be normal | Observe whether the window recovers. Persistent low values under sustained demand need investigation, including orphan headroom and sample timing |
+| Many password prompts remain open but accounting succeeds | Parked conversations have released their reply credits | No corrective action is needed solely because the conversation count exceeds the wire window |
+| `orphaned-in-flight` rises | Callers expire or cancel after dispatch while replies remain outstanding | Check end-to-end timeout budgets, server dependencies and transport loss. Do not recycle credits or replay unknown outcomes to force progress |
+| The pool opens and closes extra sockets | Load-driven scale-out and idle scale-in may be normal | Correlate with workload. Frequent mid-flight losses around new dials require checking VIP policy and server connection limits |
+| Effective connection allowance falls below the configured cap | A scale-out failure or correlated socket loss triggered a cooldown | Check peer connection limits and reset timing; allow cooldown to expire rather than repeatedly increasing the configured cap |
+| No new connection appears after a failure | Cold reconnect backoff, refresh cooldown, or an active recovery trial may apply | Inspect the named blocker and remaining delay. Fix DNS, routing, TLS or server availability as indicated |
+| A login cannot continue after a connection reset | Authentication state was pinned to the lost connection | Return the failure and start a new login when appropriate; do not move the old `CONTINUE` to a different server |
+| Dedicated mode has more sockets than `max-connections` | Dedicated conversations bypass the pooled cap | Inspect rate limits, prompt lifetimes, ingress limits and host file-descriptor capacity |
+| One operation fails while others remain healthy | Operation-level policy, dependencies or circuit evidence can differ | Inspect the affected operation's counters and server logs before declaring the entire VIP unavailable |
+
+For a systemd deployment, inspect the existing service logs without enabling packet-level tracing first:
+
+```bash
+journalctl -u tacacsrs-agentd.service --since "10 minutes ago" -o cat
+```
+
+Other hosts should use their configured stderr log collector. Correlate structured `server`, `conn.id`, `event`, and `code` fields with statistics. Failure summaries aggregate repeated errors, so a low log-line count does not imply a low request-failure count. See [errors and debug](errors.md#structured-json-logging-and-verbosity) for log filtering and fault meanings. Do not include credentials or full authentication payloads in incident reports.
+
+## Tuning without hiding the problem
+
+Use a representative, isolated workload before changing production concurrency. More queued or outstanding work is useful only when it increases successful completions within the client's deadline.
+
+1. Record applied settings, connection mode, offered request rate, completed requests/s, total client latency percentiles, rejections, timeouts, orphans, and connection churn.
+2. Separate local queue time from upstream request/reply time where your test harness can measure both. Keep network RTT separate from server-handler delay in simulations.
+3. Compare adaptive and fixed mode with identical rate limits, hard windows, connection caps, request mixes, and deadlines. Include bursts and sustained load.
+4. Change one capacity control at a time. If a larger window improves throughput without unacceptable latency or failures, it may be useful. If throughput stays flat while waits and timeouts grow, retain the smaller allowance.
+5. Exercise failure recovery as well as healthy throughput: delayed replies, cancellation, stopped readers, connection rejection, resets, held prompts, and reloads with draining work.
+6. Verify the applied diagnostics after publishing a change. Keep the prior configuration available and restore it if client outcomes worsen.
+
+Production timing distributions are useful inputs, but percentile summaries do not uniquely reconstruct a latency distribution or its burst correlations. A server-side latency-versus-completed-throughput curve also does not measure reply-queue occupancy or prove a maximum sustainable offered load. Treat synthetic scenarios as explicit hypotheses and compare their results with actual client measurements.
+
+## Implementation and regression map
+
+These source areas own the decisions described in this guide. They are useful starting points for debugging or changing the scheduler; runtime code and tests remain the source of truth when this explanation becomes outdated.
+
+| Area | Implementation |
+| --- | --- |
+| Shared agent admission and rate pacing | [Agent admission](../libraries/tacacsrs_agent/src/upstream/admission.rs), [queue budgets and rate limiter](../libraries/tacacsrs_networking/src/admission.rs) |
+| Weighted turns and physical pool permits | [Scheduler](../libraries/tacacsrs_networking/src/scheduler.rs) |
+| Session and connection selection | [Client selection](../libraries/tacacsrs_networking/src/client/selection.rs), [pool cache](../libraries/tacacsrs_networking/src/single_connect/cache.rs) |
+| Wire credits, express traffic and orphan lifecycle | [Session manager](../libraries/tacacsrs_networking/src/session/manager.rs), [connection writer](../libraries/tacacsrs_networking/src/connection/multiplexed/write_loop.rs) |
+| Adaptive window and RTT observations | [Congestion controller](../libraries/tacacsrs_networking/src/congestion.rs) |
+| Routing evidence and reconnect backoff | [Outcome handling](../libraries/tacacsrs_networking/src/routed/outcome.rs), [endpoint health](../libraries/tacacsrs_networking/src/routed/health.rs) |
+
+The verification layers answer different questions. Stateright explores bounded state-machine abstractions, including negative mutations. Property tests exercise production state transitions and accounting invariants. Synthetic peers test specific server behaviors. None of these proves an actual server's queue capacity or guarantees that adaptive mode is optimal for a deployment.
+
+Run the focused networking suites during development:
+
+```bash
+cargo test -p tacacsrs-networking --test state_machine_model_check --test proptest_state_machines --test upstream_archetypes --all-features
+```
+
+The daemon also has an on-demand proving suite for mixed IPC/proxy traffic, reloads, delayed orphan waves, and transport faults:
+
+```bash
+cargo test -p tacacsrs-agentd --test proxy_traffic proving:: --all-features -- --ignored --nocapture
+```
+
+These commands run local test fixtures. They do not require exercising a live production TACACS+ server. See [development](development/index.md) for broader build and test instructions.

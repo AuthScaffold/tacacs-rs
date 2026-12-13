@@ -46,6 +46,7 @@ tacon -s tacacs-server:49 --shared-secret "$TACACS_SHARED_SECRET" \
 | Send a first request and run the agent | [Quick start](quickstart.md) |
 | Write a server configuration with TLS credentials | [Configuration](configuration.md) |
 | Deploy and operate the agent daemon | [Agent daemon](agent.md) |
+| Understand scheduling, self-tuning, and overload recovery | [Upstream scheduling and congestion control](scheduler.md) |
 | Move `pam_tacplus` or `audisp-tacplus` to TLS | [Legacy TACACS+ clients](legacy-clients.md) |
 | Run on a SONiC switch or in KubeSONiC | [SONiC](sonic.md) and [KubeSONiC](kubesonic.md) |
 | Diagnose a failed request or startup | [Errors and debug](errors.md) |
@@ -64,6 +65,7 @@ quickstart
 standards
 configuration
 agent
+scheduler
 tacon
 yang
 sonic

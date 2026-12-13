@@ -465,6 +465,8 @@ The separate `tacacsrs:runtime-policy` container under `ietf-system:system` conf
 
 ### Request admission and rate limits
 
+The [scheduler guide](scheduler.md) explains how these controls interact, how the connection window self-tunes, and how to distinguish local overload from upstream failure.
+
 `runtime-policy` bounds pending operation queues, work-conserving scheduling shares, and steady upstream packet rates across the Client API and the raw TACACS+ proxy:
 
 ```json

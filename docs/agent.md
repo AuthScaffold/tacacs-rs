@@ -2,6 +2,8 @@
 
 `tacacsrs-agentd` is a long-running daemon. It maintains persistent TACACS+ connections to one or more upstream servers and exposes a local IPC interface for clients like [tacon](tacon.md). It handles connection pooling, session multiplexing, and ordered failover automatically.
 
+For a step-by-step explanation of admission queues, reply credits, adaptive windows, and connection selection, read [upstream scheduling and congestion control](scheduler.md). That guide includes worked examples and scheduler-specific troubleshooting.
+
 ## Architecture
 
 This section describes the parts of the agent and how a request moves through them. It explains where configuration comes from, how the agent publishes it, how clients reach the agent, and how the agent reaches upstream servers. The later sections of this page describe each part in detail.
@@ -279,7 +281,7 @@ The `service-operation` list has six fixed rows covering `client-api` and `tacac
 
 Each completed request increments one exclusive outcome counter: `successes` (`PASS`, `PASS ADD`, `PASS REPL`, or `SUCCESS`), `policy-denials` (`FAIL`), `protocol-errors` (upstream `ERROR`), `unsupported-responses` (`FOLLOW` or `RESTART`), `execution-failures` (local or upstream failures, including failed downstream writes), or `cancelled` (abandoned or cancelled requests). Client API outcomes reflect the returned domain response. Proxy outcomes require a completed downstream reply write. On `tacacs-proxy` rows, `local-error-replies` counts locally synthesized `ERROR` packets written downstream, and `downstream-write-failures` counts failed downstream writes (including failed challenge writes); both fields are omitted on `client-api` rows.
 
-The `admission` list reports one shared pool per operation. `active` tracks reserved concurrency slots, including rate-limit waits while excluding authentication prompt idle time. `queued` tracks current FIFO concurrency waiters. `queue-full-rejections` counts requests rejected because the FIFO concurrency queue was full, and `wait-expiries` counts concurrency or rate-limit waits that expired before admission.
+The `admission` list reports one shared budget per operation. `active` tracks optimistic reservations and active work, including setup; it does not count packets at the server. `queued` tracks requests charged to the bounded waiting budget, including initial-request rate waits and upstream contention. Pinned continuation turns bypass the initial-request queue cap. `queue-full-rejections` counts queue-cap rejections, and `wait-expiries` counts rate or upstream-capacity wait expiries once per admission ticket. See [reading scheduler diagnostics](scheduler.md#reading-the-diagnostics) for the distinction between admission gauges and wire credits.
 
 #### Upstream server counters
 

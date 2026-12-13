@@ -2,6 +2,8 @@
 
 This chapter explains how TACACS-rs reports problems and how you find their cause. It covers log output and verbosity, the error facts that the local IPC API returns, the difference between a TACACS+ denial and a failure, the exit codes of the command-line tools, the health states of the agent, and the statistics that help you debug a server. The last section lists common symptoms with their likely causes and the checks that confirm them.
 
+For queue growth, window changes, orphaned requests, or connection-pool churn, use the [scheduler troubleshooting guide](scheduler.md#troubleshooting).
+
 ## Structured JSON logging and verbosity
 
 `tacacsrs-agentd`, `tacon`, `session-wrapper`, and `tacacsrs-agent-ipc-emulatord` write single-line compact JSON records (`v: 1` NDJSON) to standard error through [`tacacsrs-logging`](../libraries/tacacsrs_logging/README.md). Under systemd, the journal collects each JSON line, so `journalctl -u tacacsrs-agentd.service -o cat` yields newline-delimited JSON suitable for `jq`, Splunk, or Kusto ingestion across large switch fleets. The `-v` flag enables logging and sets the default filter level, and each additional `-v` raises it:
