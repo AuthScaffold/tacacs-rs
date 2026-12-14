@@ -349,6 +349,9 @@ impl std::error::Error for AdmissionError {}
 
 const TOKEN_COST: u128 = 1_000_000_000;
 
+mod operation_rates;
+pub use operation_rates::OperationRateLimiter;
+
 struct BucketState {
     rate: u128,
     used: u128,
@@ -369,15 +372,24 @@ impl BucketState {
     }
 
     fn try_take(&mut self, now: Instant) -> Result<(), Duration> {
+        let wait = self.token_wait(now);
+        if wait.is_zero() {
+            self.used += TOKEN_COST;
+            Ok(())
+        } else {
+            Err(wait)
+        }
+    }
+
+    fn token_wait(&mut self, now: Instant) -> Duration {
         self.drain(now);
         let max_used = self.max_used();
         if self.used + TOKEN_COST <= max_used {
-            self.used += TOKEN_COST;
-            return Ok(());
+            return Duration::ZERO;
         }
         let excess = (self.used + TOKEN_COST) - max_used;
         let wait_nanos = u64::try_from(excess.div_ceil(self.rate)).unwrap_or(u64::MAX);
-        Err(Duration::from_nanos(wait_nanos))
+        Duration::from_nanos(wait_nanos)
     }
 
     fn estimated_wait_for_new_arrival(&mut self, now: Instant) -> Duration {

@@ -1402,6 +1402,37 @@ async fn destination_budget_normalizes_dns_case_but_preserves_routing_context() 
 }
 
 #[tokio::test]
+async fn review_round5_binding_failure_policy_does_not_split_socket_capacity() {
+    let mut first = test_server("192.0.2.1:49");
+    first.name = "strict".into();
+    first.binding_policy = tacacsrs_config::tacacsrs::BindingPolicy::Strict;
+    let mut second = first.clone();
+    second.name = "best-effort".into();
+    second.binding_policy = tacacsrs_config::tacacsrs::BindingPolicy::BestEffort;
+    second.max_connections = 2;
+    let state = UpstreamManager::new(
+        vec![first, second],
+        Arc::new(FakeConnector::new(HashMap::new())),
+        Duration::from_secs(30),
+        test_health(),
+    );
+    let snapshot = state.active_snapshot.read().unwrap();
+    let caps = snapshot
+        .server_set
+        .servers
+        .iter()
+        .map(|server| {
+            server
+                .counters
+                .snapshot()
+                .diagnostics
+                .shared_max_connections
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(caps, [Some(2), Some(2)], "failure handling split identical routing constraints");
+}
+
+#[tokio::test]
 #[cfg_attr(miri, ignore)] // Miri does not support Tokio tasks or time.
 async fn reload_preserves_unchanged_cached_connection() {
     let first = Arc::new(FakeConnection {

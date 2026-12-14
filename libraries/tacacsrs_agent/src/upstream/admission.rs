@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tacacsrs_networking::admission::{
-    AdmissionError as PoolError, OperationQueueBudget, QueueTicket, RateLimiter,
+    AdmissionError as PoolError, OperationQueueBudget, OperationRateLimiter, QueueTicket,
 };
 use tacacsrs_networking::{RequestDeadline, SharedOperationWeights};
 use tacacsrs_protocol::failure::{DeliveryState, FailureCategory, FailureFacts, FailurePhase};
@@ -18,8 +18,7 @@ use super::OperationKind;
 /// Shared operation queue budgets, packet rate limiters, and live scheduler weights retained across routing generations.
 pub(crate) struct AdmissionRegistry {
     operations: [OperationQueueBudget; 3],
-    operation_rates: [RateLimiter; 3],
-    upstream_rate: RateLimiter,
+    rates: OperationRateLimiter,
     weights: Arc<SharedOperationWeights>,
 }
 
@@ -36,10 +35,7 @@ impl AdmissionRegistry {
         for operation in &self.operations {
             operation.close();
         }
-        for limiter in &self.operation_rates {
-            limiter.close();
-        }
-        self.upstream_rate.close();
+        self.rates.close();
     }
 
     pub(crate) fn new(policy: &RuntimePolicy) -> Self {
@@ -47,16 +43,14 @@ impl AdmissionRegistry {
             let limits = policy.limits(operation);
             OperationQueueBudget::new(limits.max_queued_requests())
         });
-        let operation_rates = OperationKind::ALL.map(|operation| {
-            let limits = policy.limits(operation);
-            RateLimiter::new(limits.max_packets_per_second())
-        });
-        let upstream_rate = RateLimiter::new(policy.max_upstream_packets_per_second());
+        let rates = OperationRateLimiter::new(
+            OperationKind::ALL.map(|operation| policy.limits(operation).max_packets_per_second()),
+            policy.max_upstream_packets_per_second(),
+        );
         let weights = Arc::new(SharedOperationWeights::new(policy.operation_weights()));
         Self {
             operations,
-            operation_rates,
-            upstream_rate,
+            rates,
             weights,
         }
     }
@@ -85,10 +79,11 @@ impl AdmissionRegistry {
         for operation in OperationKind::ALL {
             let limits = policy.limits(operation);
             self.operations[operation.index()].update(limits.max_queued_requests());
-            self.operation_rates[operation.index()].update(limits.max_packets_per_second());
         }
-        self.upstream_rate
-            .update(policy.max_upstream_packets_per_second());
+        self.rates.update(
+            OperationKind::ALL.map(|operation| policy.limits(operation).max_packets_per_second()),
+            policy.max_upstream_packets_per_second(),
+        );
         self.weights.update(policy.operation_weights());
     }
 
@@ -126,42 +121,20 @@ impl AdmissionRegistry {
         wait_timeout: Duration,
     ) -> Result<AdmissionPermit, AdmissionError> {
         let wait_deadline = deadline.capped(wait_timeout);
-        let index = operation.index();
-
-        let op_fast = self.operation_rates[index]
-            .try_acquire(wait_deadline)
+        let fast = self
+            .rates
+            .try_acquire(operation, wait_deadline)
             .map_err(|error| {
                 if matches!(error, PoolError::Expired) {
                     let _ = ticket.record_expiry();
                 }
                 map_wait_error(error, wait_timeout)
             })?;
-        if !op_fast {
+        if !fast {
             ticket
                 .enter_wait(wait_deadline)
                 .map_err(|error| map_wait_error(error, wait_timeout))?;
-            if let Err(error) = self.operation_rates[index].acquire(wait_deadline).await {
-                if matches!(error, PoolError::Expired) {
-                    let _ = ticket.record_expiry();
-                }
-                return Err(map_wait_error(error, wait_timeout));
-            }
-        }
-
-        let global_fast = self
-            .upstream_rate
-            .try_acquire(wait_deadline)
-            .map_err(|error| {
-                if matches!(error, PoolError::Expired) {
-                    let _ = ticket.record_expiry();
-                }
-                map_wait_error(error, wait_timeout)
-            })?;
-        if !global_fast {
-            ticket
-                .enter_wait(wait_deadline)
-                .map_err(|error| map_wait_error(error, wait_timeout))?;
-            if let Err(error) = self.upstream_rate.acquire(wait_deadline).await {
+            if let Err(error) = self.rates.acquire(operation, wait_deadline).await {
                 if matches!(error, PoolError::Expired) {
                     let _ = ticket.record_expiry();
                 }
@@ -187,13 +160,7 @@ impl AdmissionRegistry {
         let permit = self.operations[index]
             .acquire_continuation(wait_deadline)
             .map_err(|error| map_wait_error(error, wait_timeout))?;
-        if let Err(error) = self.operation_rates[index].acquire(wait_deadline).await {
-            if matches!(error, PoolError::Expired) {
-                permit.record_expiry();
-            }
-            return Err(map_wait_error(error, wait_timeout));
-        }
-        if let Err(error) = self.upstream_rate.acquire(wait_deadline).await {
+        if let Err(error) = self.rates.acquire(operation, wait_deadline).await {
             if matches!(error, PoolError::Expired) {
                 permit.record_expiry();
             }
@@ -616,27 +583,38 @@ mod tests {
                 FailoverStrategy::default(),
                 OperationPolicies::new(auth, accounting, accounting),
                 Duration::from_secs(30),
-            ).unwrap().with_max_upstream_packets_per_second(10).unwrap();
+            )
+            .unwrap()
+            .with_max_upstream_packets_per_second(10)
+            .unwrap();
             let registry = AdmissionRegistry::new(&policy);
             for _ in 0..10 {
-                drop(registry.acquire(OperationKind::Accounting, Duration::from_secs(1))
-                    .await.unwrap());
+                drop(
+                    registry
+                        .acquire(OperationKind::Accounting, Duration::from_secs(1))
+                        .await
+                        .unwrap(),
+                );
             }
-            let mut rejected = Box::pin(
-                registry.acquire(OperationKind::Authentication, Duration::from_secs(1))
-            );
+            let mut rejected =
+                Box::pin(registry.acquire(OperationKind::Authentication, Duration::from_secs(1)));
             if queued == 0 {
                 assert!(matches!(rejected.await, Err(AdmissionError::Full)));
             } else {
-                assert!(rejected.as_mut().poll(&mut std::task::Context::from_waker(
-                    std::task::Waker::noop()
-                )).is_pending());
+                assert!(rejected
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    .is_pending());
                 drop(rejected);
             }
             tokio::time::advance(Duration::from_millis(100)).await;
-            assert!(registry.acquire(
-                OperationKind::Authentication, Duration::from_millis(20)
-            ).await.is_ok(), "a rejected or cancelled aggregate wait consumed the operation token");
+            assert!(
+                registry
+                    .acquire(OperationKind::Authentication, Duration::from_millis(20))
+                    .await
+                    .is_ok(),
+                "a rejected or cancelled aggregate wait consumed the operation token"
+            );
         }
     }
 

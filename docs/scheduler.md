@@ -63,6 +63,8 @@ With `max-queued-requests = 0`, a request can proceed without a contention wait,
 
 Packet rate and concurrency are independent controls. A token bucket allows a burst of up to one second's configured rate, then paces further admissions. The default per-operation rates are 128 packets/s for authentication, 256 for authorization, and 512 for accounting; the shared upstream rate is 512 packets/s. Passing one limiter does not bypass the other. A wait can fail early if its estimated token availability is already beyond its deadline.
 
+Rate admission charges the operation and aggregate buckets together. A request rejected, cancelled, or expired while waiting for rate admission consumes neither token. An operation waiting for its own rate allowance does not reserve aggregate tokens or prevent another eligible operation from proceeding. After rate admission succeeds, later routing or transport failure does not refund the tokens.
+
 These limiters pace agent request admissions and continuation turns. An admitted request can make an internal safe retry without a new admission, and connection setup can generate preflight traffic. Treat the configured rates as admission controls, not a strict count of every packet written during retries, handshakes, or probes.
 
 Increasing queue capacity can absorb a short burst. It cannot increase server throughput. Under sustained overload, a larger queue often means clients wait longer before failing.
@@ -73,7 +75,7 @@ When callers contend for pooled connection or session capacity, the per-client s
 
 Waiter registration and capacity reservation share a synchronization boundary. A caller that saw an empty queue before waiting for the pool lock must check turn eligibility again when reserving a session. This prevents a fast-path caller from bypassing a turn selected while it was waiting.
 
-The turn queues belong to one client. Overlapping client generations share the physical socket budget, but they do not share a global FIFO or weighted turn queue. The shared budget prevents excess connections; it does not promise ordering between independent clients. A request that waits through several setup stages keeps its queue reservation until it acquires a session or becomes the active setup owner. If that owner later needs to wait again, admission checks the queue bound again.
+The turn queues belong to one client. Overlapping client generations share the physical socket budget, but they do not share a global FIFO or weighted turn queue. The shared budget prevents excess connections; it does not promise ordering between independent clients. A request that waits through several setup stages keeps its queue reservation until it acquires a session or obtains a socket permit for active setup. If that owner later needs to wait again, admission checks the queue bound again.
 
 Within a client, callers waiting for connection setup or first-reply negotiation retain their weighted turn and per-operation FIFO position when the pool becomes ready. A new arrival cannot bypass that registered backlog. Only the selected turn can become a setup owner when callers are already queued. If another generation holds all socket permits, the setup owner remains a queued waiter until a permit becomes available; cancelling that owner lets a follower take over.
 
