@@ -575,9 +575,9 @@ mod tests {
 
         let config = result.expect("distinct named policies may target the same destination");
         assert_eq!(config.server.len(), 2);
-        let json = serde_json::json!({ "ietf-system:system": {
+        let json = serde_json::json!({
             "ietf-system-tacacs-plus:tacacs-plus": config,
-        }});
+        });
         crate::parse_yang_json(&json.to_string())
             .expect("the same named entries must survive the production parser");
     }

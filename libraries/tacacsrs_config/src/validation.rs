@@ -162,13 +162,12 @@ pub(crate) fn validate_server_set<'a>(
     servers: impl IntoIterator<Item = &'a TacacsPlusServer>,
     options: &ValidationOptions,
 ) -> anyhow::Result<()> {
-    let mut seen_endpoints = HashSet::new();
     let mut seen_names = HashSet::new();
     for server in servers {
         if !seen_names.insert(&server.name) {
             anyhow::bail!("server list contains duplicate names");
         }
-        validate_server(server, &mut seen_endpoints, options)?;
+        validate_server(server, options)?;
         validate_server_key_formats(server)?;
     }
     Ok(())
@@ -176,7 +175,6 @@ pub(crate) fn validate_server_set<'a>(
 
 fn validate_server(
     server: &crate::generated::tacacs_plus::TacacsPlusServer,
-    seen_endpoints: &mut HashSet<(String, u16)>,
     options: &ValidationOptions,
 ) -> anyhow::Result<()> {
     prepare_local_binding(server)?;
@@ -191,10 +189,6 @@ fn validate_server(
         ],
     )?;
 
-    let key = (server.address.clone(), server.port);
-    if !seen_endpoints.insert(key) {
-        anyhow::bail!("duplicate server address+port: {}:{}", server.address, server.port);
-    }
 
     if server.sni_enabled == Some(true) && server.domain_name.is_none() {
         anyhow::bail!("server '{}': sni-enabled requires domain-name to be set", server.name);

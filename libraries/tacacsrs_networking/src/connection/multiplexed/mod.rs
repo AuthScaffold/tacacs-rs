@@ -768,7 +768,7 @@ impl MultiplexedConnection {
         self.session_manager.can_create_sessions()
     }
 
-    pub(crate) fn disable_new_sessions(self: &Arc<Self>) {
+    pub(crate) fn disable_new_sessions(&self) {
         self.session_manager.disable_new_sessions();
     }
 

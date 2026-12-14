@@ -46,20 +46,22 @@ pub(crate) struct SiblingDialGuard {
     cache: Arc<SharedConnectionCache>,
     repopulate_claimed: bool,
     failure_sequence: u64,
-    finished: bool,
+    origin: crate::TransportOrigin,
 }
 
 impl SiblingDialGuard {
     pub(crate) fn mark_repopulate_claimed(&mut self) {
         self.repopulate_claimed = true;
     }
+}
 
-    pub(crate) fn failed(mut self, origin: &crate::TransportOrigin) {
-        let _ = origin.with_current(|| {
+impl Drop for SiblingDialGuard {
+    fn drop(&mut self) {
+        let finalized = self.origin.with_current(|| {
             let mut meta = self.cache.lock_meta();
             meta.finish_sibling_dial(self.repopulate_claimed);
-            self.finished = true;
-            if meta.in_flight_sibling_dials == 0
+            if !meta.closed
+                && meta.in_flight_sibling_dials == 0
                 && meta.member_failure_sequence != self.failure_sequence
                 && !meta
                     .live_mirrors
@@ -67,15 +69,10 @@ impl SiblingDialGuard {
                     .filter_map(Weak::upgrade)
                     .any(|conn| PoolMeta::is_viable_member(&conn))
             {
-                self.cache.store_transport_failure(origin);
+                self.cache.store_transport_failure(&self.origin);
             }
         });
-    }
-}
-
-impl Drop for SiblingDialGuard {
-    fn drop(&mut self) {
-        if !self.finished {
+        if finalized.is_none() {
             self.cache
                 .lock_meta()
                 .finish_sibling_dial(self.repopulate_claimed);
@@ -174,14 +171,17 @@ impl SharedConnectionCache {
         ReplacementDialGuard(Arc::clone(self))
     }
 
-    pub(crate) fn begin_sibling_dial(self: &Arc<Self>) -> SiblingDialGuard {
+    pub(crate) fn begin_sibling_dial(
+        self: &Arc<Self>,
+        origin: &crate::TransportOrigin,
+    ) -> SiblingDialGuard {
         let mut meta = self.lock_meta();
         meta.in_flight_sibling_dials += 1;
         SiblingDialGuard {
             cache: Arc::clone(self),
             repopulate_claimed: false,
             failure_sequence: meta.member_failure_sequence,
-            finished: false,
+            origin: origin.clone(),
         }
     }
 
@@ -268,6 +268,7 @@ impl SharedConnectionCache {
         failed_conn: &MultiplexedConnection,
         origin: &crate::TransportOrigin,
     ) {
+        failed_conn.disable_new_sessions();
         let _ = origin.with_current(|| {
             let mut meta = self.lock_meta();
             meta.live_mirrors.retain(|weak| {
@@ -840,7 +841,10 @@ impl SharedConnectionCache {
                     return false;
                 }
                 let mut meta = self.lock_meta();
-                if meta.closed || expected_generation != meta.generation {
+                if meta.closed
+                    || expected_generation != meta.generation
+                    || !PoolMeta::is_viable_member(&connection)
+                {
                     return false;
                 }
                 slots.retain(|member| {
@@ -1006,7 +1010,7 @@ mod tests {
         );
         let sibling_origin = cache.begin_sibling_transport().unwrap();
         let (sibling, _sibling_peer) = live_member(&cache, sibling_origin);
-        let mut dial = cache.begin_sibling_dial();
+        let mut dial = cache.begin_sibling_dial(&sibling.transport_origin());
         cache.record_connection_failure(&primary, &origin);
         cache.evict_if_same(&primary, || {}).await;
         let budget = crate::PhysicalSocketBudget::new(4);
@@ -1045,7 +1049,7 @@ mod tests {
         );
         let sibling_origin = cache.begin_sibling_transport().unwrap();
         let (sibling, _sibling_peer) = live_member(&cache, sibling_origin.clone());
-        let mut dial = cache.begin_sibling_dial();
+        let mut dial = cache.begin_sibling_dial(&sibling_origin);
         assert!(
             cache
                 .publish_scale_out_if_current(
@@ -1104,7 +1108,7 @@ mod tests {
             })
             .await
             .unwrap();
-            let mut dial = cache.begin_sibling_dial();
+            let mut dial = cache.begin_sibling_dial(&origin);
             let candidate = Arc::new(MultiplexedConnection::new_scale_out(
                 None,
                 None,
@@ -1153,7 +1157,7 @@ mod tests {
         let cache = Arc::new(SharedConnectionCache::default());
         let origin = cache.begin_transport();
         let generation = cache.generation();
-        let mut dial = cache.begin_sibling_dial();
+        let mut dial = cache.begin_sibling_dial(&origin);
         let candidate = Arc::new(MultiplexedConnection::new_scale_out(
             None,
             None,
@@ -1340,7 +1344,7 @@ mod tests {
             None,
         ));
 
-        let mut sib_guard = cache.begin_sibling_dial();
+        let mut sib_guard = cache.begin_sibling_dial(&sibling.transport_origin());
         // 1. Empty pool rejects scale-out publication even when generation did not change!
         cache.evict_if_same(&primary, || {}).await;
         assert!(
@@ -1532,8 +1536,8 @@ mod tests {
             .await;
 
         // Begin sibling scale-out B; peer accepts B and immediately LRU-evicts incumbent A before B publishes!
-        let mut sibling_dial = cache.begin_sibling_dial();
         let sibling_origin = cache.begin_sibling_transport().unwrap();
+        let mut sibling_dial = cache.begin_sibling_dial(&sibling_origin);
         cache.record_connection_failure(&incumbent, &incumbent_origin);
         cache.evict_if_same(&incumbent, || {}).await;
         assert!(incumbent_origin.is_isolated_member_failure());

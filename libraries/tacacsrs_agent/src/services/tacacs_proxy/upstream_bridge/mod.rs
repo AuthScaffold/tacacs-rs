@@ -4027,6 +4027,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn authentication_continue_abort_completes_without_awaiting_reply() {
+        check_abort_without_reply(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_round6_abort_bypasses_continuation_admission_and_never_replies() {
+        check_abort_without_reply(true).await;
+    }
+
+    async fn check_abort_without_reply(block_continuation_admission: bool) {
         use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
         use tacacsrs_protocol::enumerations::TacacsAuthenticationContinueFlags;
         use tokio::io::AsyncReadExt;
@@ -4041,6 +4050,7 @@ mod tests {
             )],
         )
         .with_completion_counter(Arc::clone(&completions));
+        let received = session.received_packets_handle();
         let provider = Arc::new(FakeConversationProvider::new(vec![session]));
         let (proxy_stream, mut client_stream) = tokio::io::duplex(2048);
         let started = tokio::time::Instant::now();
@@ -4048,7 +4058,7 @@ mod tests {
             proxy_stream,
             Duration::from_secs(30),
             None,
-            provider,
+            Arc::clone(&provider),
         ));
 
         write_packet(
@@ -4067,6 +4077,9 @@ mod tests {
             AuthenticationReply::status_from_packet(&prompt),
             Some(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass as u8)
         );
+        if block_continuation_admission {
+            provider.admission.update(0, 0);
+        }
 
         let abort_body = AuthenticationContinue {
             user_msg: String::new(),
@@ -4091,6 +4104,7 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert_eq!(client_stream.read(&mut [0; 1]).await.unwrap(), 0);
         assert_eq!(completions.load(Ordering::Acquire), 1);
+        assert_eq!(received.lock().await.len(), 2, "the upstream did not receive the ABORT");
     }
 
     #[tokio::test(start_paused = true)]

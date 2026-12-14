@@ -1188,6 +1188,10 @@ impl QueueTicket {
             slot.release();
             return Err(AdmissionError::Closed);
         }
+        *slot
+            .active_wait_deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(ActivePermit { slot })
     }
 }

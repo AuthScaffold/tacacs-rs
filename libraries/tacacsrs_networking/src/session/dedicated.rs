@@ -173,11 +173,6 @@ impl DedicatedSession {
         if let Some(ref counters) = self.counters {
             counters.update_connection_wire_state(0, 0, None);
         }
-        if packet.header().seq_no == 2 {
-            if let Some(counters) = &self.counters {
-                counters.single_connect(false);
-            }
-        }
         Ok(packet)
     }
 

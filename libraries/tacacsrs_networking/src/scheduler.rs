@@ -78,6 +78,15 @@ struct SocketBudgetState {
 }
 
 impl SocketBudgetState {
+    fn clamp(&mut self, max_connections: usize, now: Instant) -> usize {
+        self.refresh_clamp(now);
+        self.dynamic_max = self
+            .dynamic_max
+            .min(max_connections.clamp(1, self.configured_max));
+        self.clamp_until = Some(now + DYNAMIC_CLAMP_COOLDOWN);
+        self.dynamic_max
+    }
+
     fn refresh_clamp(&mut self, now: Instant) {
         if self.clamp_until.is_some_and(|until| now >= until) {
             self.clamp_until = None;
@@ -187,19 +196,16 @@ impl PhysicalSocketBudget {
         state.clamp_until.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn clamp_dynamic_max(&self, max_connections: usize, now: Instant) -> usize {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.refresh_clamp(now);
-        let clamped = max_connections.clamp(1, state.configured_max);
-        state.dynamic_max = state.dynamic_max.min(clamped);
-        state.clamp_until = Some(now + DYNAMIC_CLAMP_COOLDOWN);
-        state.dynamic_max
+        state.clamp(max_connections, now)
     }
 
-    pub(crate) fn can_open_another_connection(&self) -> bool {
+    fn clamp_to_current_usage(&self) -> usize {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.refresh_clamp(Instant::now());
-        state.connections_in_use < state.dynamic_max
+        let in_use = state.connections_in_use;
+        state.clamp(in_use, Instant::now())
     }
 
     #[cfg(test)]
@@ -358,9 +364,14 @@ impl TurnScheduler {
     }
 
     /// Clamps dynamic connection capacity on the shared endpoint budget with a 30s cooldown.
+    #[cfg(test)]
     pub(crate) fn clamp_dynamic_max(&self, max_connections: usize) -> usize {
         self.budget
             .clamp_dynamic_max(max_connections, Instant::now())
+    }
+
+    pub(crate) fn clamp_after_capacity_failure(&self) -> usize {
+        self.budget.clamp_to_current_usage()
     }
 
     pub(crate) fn is_clamp_cooldown_active(&self, now: Instant) -> bool {
@@ -447,7 +458,10 @@ impl TurnScheduler {
         self.budget.try_claim_permit(true)
     }
 
-    /// Claims a physical connection slot for the currently selected SWRR turn holder, if capacity is free.
+    /// Reserves a socket for the selected turn without completing that turn.
+    ///
+    /// Setup keeps its place until it creates a session or is cancelled, including
+    /// when another connection restores the pool before the dial starts.
     pub(crate) fn try_claim_connection_for_turn(
         self: &Arc<Self>,
         operation: OperationKind,
@@ -469,16 +483,6 @@ impl TurnScheduler {
             return Ok(None);
         };
         crate::admission::notify_wire_slot_acquired();
-        Self::consume_turn_locked(&mut state, operation, ticket);
-        let next_notify = if self.budget.can_open_another_connection() {
-            ConnectionSlotPermit::select_and_clone_notify_locked(&mut state)
-        } else {
-            None
-        };
-        drop(state);
-        if let Some(notify) = next_notify {
-            notify.notify_one();
-        }
         Ok(Some(permit))
     }
 

@@ -295,7 +295,7 @@ impl TacacsClient {
         let Some(slot_permit) = self.turn_scheduler.try_acquire_scale_out_slot() else {
             return;
         };
-        let sibling_dial_guard = self.shared_connection.begin_sibling_dial();
+        let sibling_dial_guard = self.shared_connection.begin_sibling_dial(&origin);
         let socket_budget = self.endpoint.socket_budget();
 
         let endpoint = self.endpoint.clone();
@@ -357,8 +357,7 @@ impl TacacsClient {
                     let _ = published_at;
                     drop(task_dial_guard.take());
                     if shared_connection.take_lru_eviction_detected() {
-                        let surviving = shared_connection.live_pooled_count().max(1);
-                        turn_scheduler.clamp_dynamic_max(surviving);
+                        turn_scheduler.clamp_after_capacity_failure();
                     }
                     turn_scheduler.wake_selected_waiter();
 
@@ -397,8 +396,7 @@ impl TacacsClient {
                                     };
                                     if cache.take_lru_eviction_detected() {
                                         if let Some(sched) = pruner_sched.upgrade() {
-                                            let surviving = cache.live_pooled_count().max(1);
-                                            sched.clamp_dynamic_max(surviving);
+                                            sched.clamp_after_capacity_failure();
                                         }
                                     }
                                     let _remaining = cache
@@ -460,24 +458,23 @@ impl TacacsClient {
                                     let _ = cache.evict_if_same(&conn, || {}).await;
                                     let surviving = cache.live_pooled_count();
                                     if surviving > 0 {
-                                        turn_scheduler.clamp_dynamic_max(surviving.max(1));
+                                        turn_scheduler.clamp_after_capacity_failure();
                                     }
                                 }
                             }
                         }
                         if shared_connection.take_lru_eviction_detected() {
-                            let surviving = shared_connection.live_pooled_count().max(1);
-                            turn_scheduler.clamp_dynamic_max(surviving);
+                            turn_scheduler.clamp_after_capacity_failure();
                         }
                     } else {
                         let _ = conn.retire_for_scale_in();
                     }
                 }
                 Err(error) => {
-                    sibling_dial_guard.failed(&origin);
+                    drop(sibling_dial_guard);
                     let surviving = shared_connection.live_pooled_count();
                     let clamped =
-                        (surviving > 0).then(|| turn_scheduler.clamp_dynamic_max(surviving.max(1)));
+                        (surviving > 0).then(|| turn_scheduler.clamp_after_capacity_failure());
                     drop(task_dial_guard.take());
                     if let Some(clamped) = clamped {
                         tracing::debug!(
@@ -683,22 +680,19 @@ impl TacacsClient {
                             continue;
                         }
                         SingleConnectionState::Initial | SingleConnectionState::Supported => {
-                            let fast_permit = match &turn_ticket {
-                                Some(ticket) => self
-                                    .turn_scheduler
-                                    .try_claim_connection_for_turn(operation, ticket.id())?,
-                                None => self.turn_scheduler.try_acquire_connection_fast(),
-                            };
-                            if fast_permit.is_some() {
-                                drop(turn_ticket.take());
-                            } else {
+                            if turn_ticket.is_none() {
+                                turn_ticket = Some(self.turn_scheduler.enqueue(operation)?);
+                            }
+                            let ticket =
+                                turn_ticket.as_ref().expect("setup owns a registered turn");
+                            let fast_permit = self
+                                .turn_scheduler
+                                .try_claim_connection_for_turn(operation, ticket.id())?;
+                            if fast_permit.is_none() {
                                 crate::admission::WireWaitGuard::enter_or_resume(
                                     &mut session_wait_guard,
                                     deadline,
                                 )?;
-                                if turn_ticket.is_none() {
-                                    turn_ticket = Some(self.turn_scheduler.enqueue(operation)?);
-                                }
                             }
                             let eligible = match &turn_ticket {
                                 Some(ticket) => {
@@ -775,11 +769,17 @@ impl TacacsClient {
             if self.single_connection_state() == SingleConnectionState::Supported {
                 if let PooledAcquire::Acquired { session, .. } = self
                     .shared_connection
-                    .acquire_pooled_session(&self.turn_scheduler.pool_claim(None), |last| {
-                        self.update_state_after_shared_connection_rejection(last);
-                    })
+                    .acquire_pooled_session(
+                        &self.turn_scheduler.pool_claim(
+                            turn_ticket.as_ref().map(|ticket| (operation, ticket.id())),
+                        ),
+                        |last| self.update_state_after_shared_connection_rejection(last),
+                    )
                     .await
                 {
+                    if let Some(ticket) = &turn_ticket {
+                        self.turn_scheduler.finish_turn(ticket);
+                    }
                     return Ok(ClientSession::shared(session));
                 }
             }
@@ -818,7 +818,6 @@ impl TacacsClient {
                     }
                 }
             };
-            drop(turn_ticket.take());
 
             // A sibling may have restored the pool while this owner waited for a
             // physical permit. Release the unused permit before resuming selection.
@@ -864,6 +863,9 @@ impl TacacsClient {
                 origin,
                 Some(replacement_dial_guard),
             )?;
+            if let Some(ticket) = &turn_ticket {
+                self.turn_scheduler.finish_turn(ticket);
+            }
             return Ok(session);
         }
     }

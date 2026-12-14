@@ -153,13 +153,7 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
     ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
         let runtime = &self.runtime;
         let operation = self.operation;
-        let wait_timeout = runtime
-            .server_set
-            .client
-            .active_endpoint(operation)
-            .await
-            .and_then(|endpoint| endpoint.prepared().connection_timeout())
-            .unwrap_or(Duration::ZERO);
+        let wait_timeout = deadline.remaining();
         runtime
             .admission
             .admit_reserved(operation, reservation, deadline, wait_timeout)
@@ -190,13 +184,7 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         self.validate_body_length(body_length)?;
         let runtime = &self.runtime;
         let operation = self.operation;
-        let wait_timeout = runtime
-            .server_set
-            .client
-            .active_endpoint(operation)
-            .await
-            .and_then(|endpoint| endpoint.prepared().connection_timeout())
-            .unwrap_or(Duration::ZERO);
+        let wait_timeout = deadline.remaining();
         runtime
             .admission
             .admit_continuation(operation, deadline, wait_timeout)
