@@ -640,6 +640,12 @@ impl SharedConnectionCache {
     where
         OnAllRejected: FnOnce(&Arc<MultiplexedConnection>) + Send,
     {
+        {
+            let slots = self.slots.read().await;
+            if slots.len() == 1 && PoolMeta::is_viable_member(&slots[0]) {
+                return 1;
+            }
+        }
         let mut slots = self.slots.write().await;
         let mut last_dead_removed = None;
         let mut retired_now = Vec::new();
@@ -791,6 +797,7 @@ impl SharedConnectionCache {
             .unwrap_or(false);
         if !published {
             connection.disable_new_sessions();
+            self.lock_meta().retain_retiring(connection);
         }
         published
     }

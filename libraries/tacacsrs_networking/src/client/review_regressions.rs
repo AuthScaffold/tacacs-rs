@@ -78,6 +78,23 @@ async fn warm_client() -> (TacacsClient, JoinHandle<()>) {
     (client, server)
 }
 
+fn ready_sibling(
+    client: &TacacsClient,
+) -> (
+    std::sync::Arc<crate::connection::MultiplexedConnection>,
+    tokio::io::DuplexStream,
+    crate::scheduler::ConnectionSlotPermit,
+) {
+    let permit = client.turn_scheduler.try_acquire_scale_out_slot().unwrap();
+    let connection = std::sync::Arc::new(
+        crate::connection::MultiplexedConnection::new_single_connect_confirmed(None, None),
+    );
+    let (stream, peer) = tokio::io::duplex(64);
+    let (reader, writer) = tokio::io::split(stream);
+    connection.run_with_halves(reader, writer);
+    (connection, peer, permit)
+}
+
 #[tokio::test]
 async fn review_followup_lazy_endpoint_reports_shared_cap_before_connecting() {
     let (client, server) = warm_client().await;
@@ -156,6 +173,7 @@ async fn review_followup_idle_probe_expiry_publishes_restored_window() {
 async fn review_followup_repopulated_pool_releases_physical_slot_waiter() {
     let (client, server) = warm_client().await;
     let conn = client.shared_connection.current().await.unwrap();
+    let (replacement, _peer, _permit) = ready_sibling(&client);
     client.endpoint.socket_budget().set_configured_max(1);
     client.shared_connection.clear_if_same(&conn, || {}).await;
     let mut waiting = std::pin::pin!(client.create_session());
@@ -163,7 +181,7 @@ async fn review_followup_repopulated_pool_releases_physical_slot_waiter() {
     assert!(
         client
             .shared_connection
-            .publish_if_current(client.shared_connection.generation(), &conn, || Some(true),)
+            .publish_if_current(client.shared_connection.generation(), &replacement, || Some(true),)
             .await
     );
     client.turn_scheduler.wake_selected_waiter();
@@ -191,10 +209,14 @@ async fn review_followup_single_socket_maintenance_does_not_allocate() {
 #[tokio::test]
 async fn review_followup_promoted_follower_reenters_admission_after_repopulation() {
     let (client, server) = warm_client().await;
+    let (replacement, _peer, _permit) = ready_sibling(&client);
     client.turn_scheduler.clamp_dynamic_max(1);
     let conn = client.shared_connection.current().await.unwrap();
     let _occupied = (0..48)
         .map(|_| conn.create_session().unwrap())
+        .collect::<Vec<_>>();
+    let _replacement_occupied = (0..48)
+        .map(|_| replacement.create_session().unwrap())
         .collect::<Vec<_>>();
     let budget = OperationQueueBudget::new(1);
     let deadline = RequestDeadline::after(Duration::from_secs(2)).unwrap();
@@ -218,9 +240,14 @@ async fn review_followup_promoted_follower_reenters_admission_after_repopulation
                 .try_recv()
                 .expect("follower became setup owner");
             assert_eq!(budget.snapshot().active, 1);
-            assert!(client.shared_connection.publish_if_current(
-            client.shared_connection.generation(), &conn, || Some(true),
-        ).await);
+            assert!(
+                client
+                    .shared_connection
+                    .publish_if_current(client.shared_connection.generation(), &replacement, || {
+                        Some(true)
+                    },)
+                    .await
+            );
             resume.send(()).unwrap();
             assert!(futures::poll!(&mut waiting).is_pending());
             assert_eq!(

@@ -105,9 +105,6 @@ impl TacacsClient {
     /// Creates a client without opening a network connection.
     fn from_prepared(endpoint: PreparedEndpoint) -> Self {
         let single_connection_enabled = endpoint.single_connection();
-        endpoint
-            .counters()
-            .bind_socket_budget(&endpoint.socket_budget());
         let weights = endpoint.operation_weights().cloned().unwrap_or_default();
         let turn_scheduler = TurnScheduler::with_budget(endpoint.socket_budget(), weights);
         Self {

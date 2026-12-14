@@ -127,6 +127,8 @@ impl PreparedEndpoint {
 
         let max_conns = usize::from(options.pool_options().max_connections().get());
         let socket_budget = crate::PhysicalSocketBudget::new(max_conns);
+        let mut counters = crate::ServerCounters::default();
+        counters.bind_socket_budget(&socket_budget);
 
         Self {
             address,
@@ -139,7 +141,7 @@ impl PreparedEndpoint {
             revocation_verifier: None,
             operation_weights: None,
             socket_budget,
-            counters: crate::ServerCounters::default(),
+            counters,
             preparation_payload: crate::PreparationPayload::default(),
             log_identity: Arc::new(log_identity),
         }
@@ -214,6 +216,7 @@ impl PreparedEndpoint {
         self.options = self.options.with_pool_options(pool);
         self.socket_budget =
             crate::PhysicalSocketBudget::new(usize::from(pool.max_connections().get()));
+        self.counters.bind_socket_budget(&self.socket_budget);
         self
     }
 
@@ -221,6 +224,7 @@ impl PreparedEndpoint {
     #[must_use]
     pub fn with_shared_socket_budget(mut self, budget: Arc<crate::PhysicalSocketBudget>) -> Self {
         self.socket_budget = budget;
+        self.counters.bind_socket_budget(&self.socket_budget);
         self
     }
 

@@ -1070,11 +1070,26 @@ pub(crate) struct WireWaitGuard {
 }
 
 impl WireWaitGuard {
-    /// Completes a pre-session wait (such as `connect_lock` or recovery-trial wait) back into `Active`.
+    pub(crate) fn enter_or_resume(
+        guard: &mut Option<Self>,
+        deadline: Option<crate::ExchangeDeadline>,
+    ) -> anyhow::Result<()> {
+        if guard.is_some() {
+            Ok(())
+        } else {
+            *guard = Some(enter_wire_wait_guard(deadline)?);
+            Ok(())
+        }
+    }
+
+    /// Transfers a queued reservation to the next pre-session stage without releasing it.
     pub(crate) fn finish_pre_session_wait(mut self) {
         self.armed = false;
         if let Some(ref slot) = self.slot {
-            slot.mark_wire_active();
+            *slot
+                .active_wait_deadline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
     }
 }

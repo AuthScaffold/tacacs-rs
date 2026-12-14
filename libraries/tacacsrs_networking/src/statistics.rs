@@ -1,6 +1,6 @@
 //! Schema-free operational counters owned by one prepared endpoint identity.
 
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -41,7 +41,7 @@ pub struct StatisticsSnapshot {
 pub struct ServerCounters(
     Arc<Mutex<StatisticsSnapshot>>,
     Option<Arc<diagnostics::ConnectionScope>>,
-    Arc<OnceLock<Weak<crate::PhysicalSocketBudget>>>,
+    Option<Weak<crate::PhysicalSocketBudget>>,
 );
 
 impl Default for ServerCounters {
@@ -65,7 +65,7 @@ impl Default for ServerCounters {
                 diagnostics: DiagnosticsSnapshot::default(),
             })),
             None,
-            Arc::default(),
+            None,
         )
     }
 }
@@ -79,15 +79,15 @@ impl ServerCounters {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if let Some(budget) = self.2.get().and_then(Weak::upgrade) {
+        if let Some(budget) = self.2.as_ref().and_then(Weak::upgrade) {
             snapshot.diagnostics.effective_max_connections =
                 u16::try_from(budget.effective_max()).ok();
         }
         snapshot
     }
 
-    pub(crate) fn bind_socket_budget(&self, budget: &Arc<crate::PhysicalSocketBudget>) {
-        let _ = self.2.set(Arc::downgrade(budget));
+    pub(crate) fn bind_socket_budget(&mut self, budget: &Arc<crate::PhysicalSocketBudget>) {
+        self.2 = Some(Arc::downgrade(budget));
     }
 
     pub(crate) fn record(&self, event: CounterEvent) {

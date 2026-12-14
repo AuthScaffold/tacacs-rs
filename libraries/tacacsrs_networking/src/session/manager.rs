@@ -952,6 +952,9 @@ impl SessionManager {
             .effective_window_at(Instant::now())
             .min(physical_headroom);
         let window_recovered = state.congestion.effective_window() > previous_window;
+        if window_recovered {
+            self.publish_wire_state(state);
+        }
 
         // 1. Express lane: ABORTs always send (requiring zero reply credit) without reordering
         // blocked CONTINUEs; CONTINUEs send when wire_in_flight < hard_limit.
@@ -1257,7 +1260,11 @@ impl SessionManager {
                     *conn_state = SingleConnectionState::Negotiating;
                 }
                 SingleConnectionState::Supported => {
+                    let previous_window = state.congestion.effective_window();
                     let _ = state.congestion.effective_window_at(Instant::now());
+                    if state.congestion.effective_window() != previous_window {
+                        self.publish_wire_state(&state);
+                    }
                     let (committed, limit, _) = state.live_load_and_window();
                     if committed >= limit {
                         return Ok(None);

@@ -189,12 +189,9 @@ async fn execute_session_until<Exchange: FixedExchange>(
             session.record_timeout();
         }
     }
-    // Always allow a bounded clean shutdown (TLS close_notify) even if `deadline` expired.
-    let shutdown_budget = deadline
-        .deadline()
-        .remaining()
-        .max(crate::connection::CLEAN_WRITER_SHUTDOWN_TIMEOUT);
-    let _ = tokio::time::timeout(shutdown_budget, session.complete()).await;
+    // DedicatedSession's drop guard owns bounded shutdown; cleanup must not
+    // let an enclosing deadline replace an already classified exchange result.
+    drop(session);
     result
 }
 

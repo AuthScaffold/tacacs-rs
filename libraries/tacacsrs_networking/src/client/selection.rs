@@ -74,6 +74,12 @@ struct ConnectAttemptGuard<'client> {
     attempt: Arc<SetupProgress>,
 }
 
+enum ConnectionSlotAcquisition {
+    Permit(ConnectionSlotPermit),
+    Session(ClientSession),
+    Dedicated,
+}
+
 impl Drop for ConnectAttemptGuard<'_> {
     fn drop(&mut self) {
         self.attempt
@@ -162,20 +168,18 @@ impl TacacsClient {
         Ok(())
     }
 
-    /// Acquires a single-connect pool slot, returning `Ok(None)` if single-connect was
-    /// declined (`SingleConnectionState::NotSupported`) so the caller switches immediately
-    /// to fire-when-ready dedicated mode.
+    /// Acquires setup capacity or a session from a concurrently restored pool.
     async fn acquire_connection_slot(
         &self,
         operation: OperationKind,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
-    ) -> anyhow::Result<Option<ConnectionSlotPermit>> {
+    ) -> anyhow::Result<ConnectionSlotAcquisition> {
         if self.single_connection_state() == SingleConnectionState::NotSupported {
-            return Ok(None);
+            return Ok(ConnectionSlotAcquisition::Dedicated);
         }
         if let Some(permit) = self.turn_scheduler.try_acquire_connection_fast() {
-            return Ok(Some(permit));
+            return Ok(ConnectionSlotAcquisition::Permit(permit));
         }
         let _wait_guard = crate::admission::enter_wire_wait_guard(deadline)?;
         let ticket = self.turn_scheduler.enqueue(operation)?;
@@ -187,7 +191,7 @@ impl TacacsClient {
             self.check_recorded_transport_failure(observation)?;
             if self.single_connection_state() == SingleConnectionState::NotSupported {
                 self.turn_scheduler.finish_turn(&ticket);
-                return Ok(None);
+                return Ok(ConnectionSlotAcquisition::Dedicated);
             }
             if let Some(deadline) = deadline {
                 if let Err(elapsed) = deadline.check() {
@@ -198,7 +202,7 @@ impl TacacsClient {
                 .turn_scheduler
                 .try_claim_connection_for_turn(operation, ticket.id())?
             {
-                return Ok(Some(permit));
+                return Ok(ConnectionSlotAcquisition::Permit(permit));
             }
             match deadline {
                 Some(deadline) => {
@@ -510,10 +514,10 @@ impl TacacsClient {
                     if self.single_connection_state() == SingleConnectionState::Supported
                         && self.shared_connection.live_pooled_count() > 0
                     {
-                        if session_wait_guard.is_none() {
-                            session_wait_guard =
-                                Some(crate::admission::enter_wire_wait_guard(deadline)?);
-                        }
+                        crate::admission::WireWaitGuard::enter_or_resume(
+                            &mut session_wait_guard,
+                            deadline,
+                        )?;
                         let ticket = self.turn_scheduler.enqueue(operation)?;
                         let waited = loop {
                             let notified = ticket.notified();
@@ -595,10 +599,10 @@ impl TacacsClient {
                     if let Some(observation) = observation {
                         observation.transport(origin)?;
                     }
-                    if session_wait_guard.is_none() {
-                        session_wait_guard =
-                            Some(crate::admission::enter_wire_wait_guard(deadline)?);
-                    }
+                    crate::admission::WireWaitGuard::enter_or_resume(
+                        &mut session_wait_guard,
+                        deadline,
+                    )?;
                     self.single_connection_state
                         .wait_for_negotiation(id, || self.lifecycle.ensure_open(), deadline)
                         .await?;
@@ -636,9 +640,10 @@ impl TacacsClient {
             };
 
             if !owner {
-                if session_wait_guard.is_none() {
-                    session_wait_guard = Some(crate::admission::enter_wire_wait_guard(deadline)?);
-                }
+                crate::admission::WireWaitGuard::enter_or_resume(
+                    &mut session_wait_guard,
+                    deadline,
+                )?;
                 attempt
                     .wait(
                         || self.lifecycle.ensure_open().is_ok(),
@@ -695,17 +700,20 @@ impl TacacsClient {
             let slot_permit = match fast_permit {
                 Some(permit) => permit,
                 None => {
-                    let Some(permit) = self
+                    match self
                         .acquire_connection_slot(operation, deadline, observation)
                         .await?
-                    else {
-                        drop(_guard);
-                        let session = self
-                            .create_fresh_dedicated_session(deadline, observation)
-                            .await?;
-                        return Ok(ClientSession::dedicated(session));
-                    };
-                    permit
+                    {
+                        ConnectionSlotAcquisition::Permit(permit) => permit,
+                        ConnectionSlotAcquisition::Session(session) => return Ok(session),
+                        ConnectionSlotAcquisition::Dedicated => {
+                            drop(_guard);
+                            let session = self
+                                .create_fresh_dedicated_session(deadline, observation)
+                                .await?;
+                            return Ok(ClientSession::dedicated(session));
+                        }
+                    }
                 }
             };
 

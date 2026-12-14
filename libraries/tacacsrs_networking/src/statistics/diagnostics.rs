@@ -240,7 +240,7 @@ impl ServerCounters {
                 wire_in_flight: std::sync::atomic::AtomicU64::new(0),
                 orphaned_in_flight: std::sync::atomic::AtomicU64::new(0),
             })),
-            Arc::clone(&self.2),
+            self.2.clone(),
         )
     }
 
