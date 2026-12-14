@@ -324,6 +324,18 @@ where
 
                 let operation = crate::upstream::OperationKind::try_from(packet.packet.header().tacacs_type)
                     .expect("each packet type maps to an operation");
+                if packet.is_abort() {
+                    provider.record_local_rejection(
+                        operation,
+                        0,
+                        tacacsrs_logging::FaultCode::InvalidClientRequest,
+                        &"ABORT did not match a live TACACS+ proxy session",
+                    );
+                    if matches!(mode, DownstreamConnectionMode::Dedicated(_)) {
+                        break Ok(());
+                    }
+                    continue;
+                }
                 let ingress = provider.start_ingress(operation);
                 if session_turns.len() >= provider.max_sessions_per_connection() {
                     tracing::debug!("TACACS+ proxy connection reached its concurrent session limit");
@@ -4045,15 +4057,20 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn authentication_continue_abort_completes_without_awaiting_reply() {
-        check_abort_without_reply(false).await;
+        check_abort_without_reply(false, 3).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn review_round6_abort_bypasses_continuation_admission_and_never_replies() {
-        check_abort_without_reply(true).await;
+        check_abort_without_reply(true, 3).await;
     }
 
-    async fn check_abort_without_reply(block_continuation_admission: bool) {
+    #[tokio::test(start_paused = true)]
+    async fn rejected_abort_sequence_never_receives_a_local_error_reply() {
+        check_abort_without_reply(false, 5).await;
+    }
+
+    async fn check_abort_without_reply(block_continuation_admission: bool, sequence: u8) {
         use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
         use tacacsrs_protocol::enumerations::TacacsAuthenticationContinueFlags;
         use tokio::io::AsyncReadExt;
@@ -4111,7 +4128,7 @@ mod tests {
             &test_packet_with_sequence(
                 TacacsType::TacPlusAuthentication,
                 0x1111,
-                3,
+                sequence,
                 TacacsFlags::empty(),
                 abort_body,
             ),
@@ -4122,7 +4139,14 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert_eq!(client_stream.read(&mut [0; 1]).await.unwrap(), 0);
         assert_eq!(completions.load(Ordering::Acquire), 1);
-        assert_eq!(received.lock().await.len(), 2, "the upstream did not receive the ABORT");
+        assert_eq!(
+            received.lock().await.len(),
+            if sequence == 3 {
+                2
+            } else {
+                1
+            }
+        );
     }
 
     #[tokio::test(start_paused = true)]

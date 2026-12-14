@@ -190,12 +190,6 @@ impl PhysicalSocketBudget {
         current.in_use <= current.scale_out_max
     }
 
-    pub(crate) fn is_clamp_cooldown_active(&self, now: Instant) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.refresh_clamp(now);
-        state.clamp_until.is_some()
-    }
-
     #[cfg(test)]
     pub(crate) fn clamp_dynamic_max(&self, max_connections: usize, now: Instant) -> usize {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -206,6 +200,12 @@ impl PhysicalSocketBudget {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let in_use = state.connections_in_use;
         state.clamp(in_use, Instant::now())
+    }
+
+    pub(crate) fn has_scale_out_headroom(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.refresh_clamp(Instant::now());
+        state.clamp_until.is_none() && state.connections_in_use < state.dynamic_max
     }
 
     #[cfg(test)]
@@ -372,10 +372,6 @@ impl TurnScheduler {
 
     pub(crate) fn clamp_after_capacity_failure(&self) -> usize {
         self.budget.clamp_to_current_usage()
-    }
-
-    pub(crate) fn is_clamp_cooldown_active(&self, now: Instant) -> bool {
-        self.budget.is_clamp_cooldown_active(now)
     }
 
     #[cfg(test)]

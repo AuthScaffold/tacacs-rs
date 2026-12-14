@@ -43,6 +43,28 @@ pub(super) struct SessionPacket {
     pub(super) advertise_single_connect: bool,
 }
 
+impl SessionPacket {
+    pub(super) fn is_abort(&self) -> bool {
+        use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
+        use tacacsrs_protocol::enumerations::{TacacsAuthenticationContinueFlags, TacacsType};
+
+        let header = self.packet.header();
+        if header.tacacs_type != TacacsType::TacPlusAuthentication || header.seq_no < 3 {
+            return false;
+        }
+        self.packet
+            .body()
+            .get(..AuthenticationContinue::HEADER_LENGTH)
+            .and_then(|prefix| prefix.try_into().ok())
+            .and_then(|prefix| {
+                AuthenticationContinue::flags_from_prefix(prefix, header.length).ok()
+            })
+            .is_some_and(|flags| {
+                flags.contains(TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT)
+            })
+    }
+}
+
 enum PreparedReply {
     Forwarded(Packet, ReplyClassification),
     LocalError(&'static str),
@@ -107,6 +129,7 @@ struct PendingRequest {
     header: Header,
     obfuscation: packet_io::DownstreamObfuscation,
     advertise_single_connect: bool,
+    reply_expected: bool,
 }
 
 impl SessionChannel {
@@ -132,6 +155,7 @@ impl SessionChannel {
             header: packet.packet.header().clone(),
             obfuscation: packet.reply_obfuscation,
             advertise_single_connect: packet.advertise_single_connect,
+            reply_expected: !packet.is_abort(),
         });
     }
 
@@ -144,6 +168,11 @@ impl SessionChannel {
             .pending
             .as_ref()
             .expect("a reply has a pending client request");
+        if !pending.reply_expected {
+            self.pending = None;
+            self.turn.fail_ingress(false, false);
+            return Ok(false);
+        }
         let classification = match &reply {
             PreparedReply::Forwarded(_, classification) => Some(*classification),
             PreparedReply::LocalError(_) => None,
@@ -205,6 +234,10 @@ impl SessionChannel {
         let Some(pending) = self.pending.take() else {
             return Ok(());
         };
+        if !pending.reply_expected {
+            self.turn.fail_ingress(false, false);
+            return Ok(());
+        }
         let Some(packet) = build_local_error_reply(&pending.header, GENERIC_UPSTREAM_ERROR) else {
             self.turn.fail_ingress(false, false);
             return Ok(());

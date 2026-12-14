@@ -129,6 +129,8 @@ The express lane lets `CONTINUE` use the reserved headroom even while new reques
 
 Pinned continuation turns bypass the initial-request queue-cap check, but ordinary `CONTINUE` packets still pass packet rate limits. A validated `ABORT` bypasses rate admission so it can cancel upstream work promptly. Packet and body-size validation, session limits, and bounded writes still apply. The proxy never sends a reply to a validated `ABORT`, including when local validation rejects its body size or the upstream write fails. The conversation stays on its original connection; it cannot move to another backend halfway through a login.
 
+An ABORT for an unknown or already-expired session is discarded before new-request admission and does not create a second logical request. For an existing session, the pending-request record carries the no-reply rule through validation and fallback-error paths.
+
 Oversized frames are rejected before admission, routing, or upstream scheduling. For an authentication continuation, the proxy reads and, if necessary, deobfuscates only its five-byte fixed prefix to distinguish ABORT from an ordinary continuation. It sends ERROR for other oversized requests when session ownership permits a reply, but sends no reply for ABORT. The remaining body stays unread and the connection closes. Prefix inspection uses the existing frame-read deadline.
 
 ### One login, multiple uses of a credit
@@ -309,6 +311,8 @@ After a clamp expires, a later failure computes a new allowance from current evi
 
 The clamp samples held socket permits across the whole destination budget, including other entries and draining generations. It does not use one client's pool size as a destination-wide limit. Dial completion rechecks deferred failures even when TCP setup succeeds but publication is refused, or the candidate dies during publication. Failed members become unselectable before failure classification, so maintenance cannot restore them as evidence of a healthy sibling.
 
+At the connection cap, scale-out checks return without allocating a new transport origin or waking a capacity waiter. Releasing a setup lease wakes a deferred setup owner only when one registered that wait. Scale-out and maintenance tasks register under the same closed-state lock used by shutdown, and their handles remain owned until joins complete, including when a join is cancelled and retried.
+
 A connected sibling awaiting its discovery reply remains a candidate for the next request. A failure on another socket still fails that socket's affected requests and records their connection errors; it does not establish that every backend behind the VIP is unavailable. Pool isolation suppresses endpoint-wide failure action while such alternatives remain. If an unused sibling closes before carrying a request, subsequent real setup or request outcomes determine availability. This preserves failure identity without treating an untested alternative as proof of either success or failure.
 
 If the usable transport generation fails, routed recovery controls replacement. A previously productive connection can receive an immediate replacement opportunity under the stability policy. Unproductive failures or repeated rapid failures back off from 250 ms exponentially, capped by the configured recovery interval. The one-second stability check uses established-transport age, so time spent in a slow handshake does not count as a stable connection.
@@ -322,6 +326,8 @@ If the usable transport generation fails, routed recovery controls replacement. 
 | Prompt idle timeout | Downstream authentication input | `authentication/prompt-idle-timeout-seconds` |
 
 A valid request-level `ERROR` does not inherently close every connection. Operation-specific failures and aggregate endpoint evidence have separate rules. Read [failover behavior](agent.md#failover-behavior) and the [routing design](design/upstream-routing.md) before treating every scheduler timeout as a server-wide outage.
+
+An authoritative server deadline can expire while a request waits for a pool window or a setup turn, before a specific transport is assigned. That timeout opens only the affected operation's circuit and rearms a failed recovery trial. It does not record aggregate transport failure or retire healthy connections. Background scale-out has no caller deadline: its configured setup timeout is recorded as a server timeout.
 
 ## Configuration and reloads
 

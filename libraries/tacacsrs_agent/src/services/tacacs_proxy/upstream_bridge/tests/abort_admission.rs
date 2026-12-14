@@ -144,8 +144,13 @@ async fn review_round8_late_abort_after_native_cleanup_does_not_start_a_new_requ
         1,
         "the late ABORT entered initial-request admission"
     );
+    assert_eq!(
+        AccountingReply::from_packet(&reply).unwrap().status,
+        TacacsAccountingStatus::TacPlusAcctStatusSuccess
+    );
     client_stream.shutdown().await.unwrap();
     proxy_task.await.unwrap().unwrap();
+    assert_eq!(client_stream.read(&mut [0; 1]).await.unwrap(), 0);
     peer_task.abort();
 }
 

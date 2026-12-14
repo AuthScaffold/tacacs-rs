@@ -439,9 +439,18 @@ async fn review_round8_close_fences_scale_out_and_pruner_task_registration() {
         );
         if pruner {
             assert!(futures::poll!(&mut closing).is_pending());
-            assert!(client.pool_tasks.lock().unwrap().tasks.is_empty());
+            assert!(client.lifecycle.ensure_open().is_err());
+            drop(closing);
+            assert_eq!(
+                client.pool_tasks.lock().unwrap().tasks.len(),
+                1,
+                "a cancelled join discarded ownership of its running task"
+            );
             resume_registration.send(()).unwrap();
-            closing.await.unwrap();
+            client
+                .close_and_join(RequestDeadline::after(Duration::from_secs(1)).unwrap())
+                .await
+                .unwrap();
         } else {
             closing.await.unwrap();
             resume_registration.send(()).unwrap();

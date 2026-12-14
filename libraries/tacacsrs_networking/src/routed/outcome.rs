@@ -138,6 +138,33 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
         }
 
         let Some(observed) = self.attempt.observed_transport() else {
+            if matches!(outcome, ObservedOutcome::ServerDeadline(_)) {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(state) = state {
+                    let slot = &self.client.catalog.endpoints[self.index];
+                    slot.settle_failure(
+                        &self.client.runtime,
+                        self.operation,
+                        FailureReport {
+                            generation: self.generation,
+                            kind: FailureKind::SetupTimeout,
+                            revision: state.revision,
+                            fence: FailureFence::PreSession,
+                            policy: FailurePolicy::from_request(&self.request),
+                            require_published_retainer: false,
+                        },
+                        Some(OriginatingRequest {
+                            catalog: &self.client.catalog,
+                            state: &self.request,
+                        }),
+                    );
+                }
+                return;
+            }
             tracing::debug!("Ignoring routed outcome without an observed transport origin");
             return;
         };
@@ -351,6 +378,7 @@ struct FailureEffect<Connection: ?Sized> {
 
 enum FailureFence {
     Establishment,
+    PreSession,
     Cached(crate::TransportOrigin),
     Session(TransportOrigin),
 }
@@ -366,7 +394,7 @@ enum FailureKind {
     ProvisionalError,
     /// Another execution failure affects only the operation's route.
     Operation,
-    /// Transport setup finished in time, but the attempt expired before entering a session.
+    /// The attempt expired before entering a session, possibly before selecting any transport.
     SetupTimeout,
     /// Transport setup or an established connection failed during I/O.
     Transport,
@@ -698,6 +726,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 .with_current(|| apply(&mut state, Some(origin)))
                 .flatten(),
             FailureFence::Establishment if state.connection.is_none() => apply(&mut state, None),
+            FailureFence::PreSession => apply(&mut state, None),
             FailureFence::Cached(origin) => origin
                 .with_current(|| {
                     if state.connection.as_ref().is_some_and(|cached| {

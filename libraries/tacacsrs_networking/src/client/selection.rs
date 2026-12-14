@@ -25,7 +25,6 @@ use tacacsrs_logging::FaultClassified as _;
 
 use crate::ExchangeDeadline;
 use crate::connection::MultiplexedConnection;
-use crate::connection::task::DriverTask;
 use crate::exchange_error::PacketNotSent;
 use crate::routed::OperationKind;
 use crate::scheduler::{ConnectionSlotPermit, TurnTicket};
@@ -36,7 +35,7 @@ use crate::single_connect::{
 use crate::transport::{BoxedTransport, Transport};
 use crate::transport_observation::SetupProgress;
 
-use super::{PoolTasks, TacacsClient};
+use super::{PoolTaskKind, PoolTasks, TacacsClient};
 
 /// Idle duration after which non-primary (`index > 0`) spillover connections retire cleanly.
 const EXTRA_CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -51,12 +50,17 @@ impl PoolSetupGuard {
     fn try_acquire(
         state: &Arc<Mutex<PoolTasks>>,
         scheduler: &Arc<crate::scheduler::TurnScheduler>,
+        defer_setup: bool,
     ) -> Option<Self> {
         let mut tasks = state.lock().unwrap_or_else(PoisonError::into_inner);
-        tasks.tasks.retain(|task| !task.is_finished());
-        if tasks.dialling {
+        if tasks.closed {
             return None;
         }
+        if tasks.dialling {
+            tasks.deferred_setup |= defer_setup;
+            return None;
+        }
+        tasks.tasks.retain(|task| !task.is_finished());
         tasks.dialling = true;
         Some(Self {
             state: Some(Arc::clone(state)),
@@ -75,12 +79,15 @@ impl PoolSetupGuard {
 impl Drop for PoolSetupGuard {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
-            state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .dialling = false;
-            if let Some(scheduler) = self.scheduler.upgrade() {
-                scheduler.wake_selected_waiter();
+            let deferred = {
+                let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.dialling = false;
+                std::mem::take(&mut state.deferred_setup)
+            };
+            if deferred {
+                if let Some(scheduler) = self.scheduler.upgrade() {
+                    scheduler.wake_selected_waiter();
+                }
             }
         }
     }
@@ -278,12 +285,12 @@ impl TacacsClient {
         {
             return;
         }
-        let now = tokio::time::Instant::now();
-        if self.turn_scheduler.is_clamp_cooldown_active(now) {
+        if !self.endpoint.socket_budget().has_scale_out_headroom() {
             return;
         }
 
-        let Some(dial_guard) = PoolSetupGuard::try_acquire(&self.pool_tasks, &self.turn_scheduler)
+        let Some(dial_guard) =
+            PoolSetupGuard::try_acquire(&self.pool_tasks, &self.turn_scheduler, false)
         else {
             return;
         };
@@ -293,10 +300,10 @@ impl TacacsClient {
             return;
         }
         let expected_generation = self.shared_connection.generation();
-        let Some(origin) = self.shared_connection.begin_sibling_transport() else {
+        let Some(slot_permit) = self.turn_scheduler.try_acquire_scale_out_slot() else {
             return;
         };
-        let Some(slot_permit) = self.turn_scheduler.try_acquire_scale_out_slot() else {
+        let Some(origin) = self.shared_connection.begin_sibling_transport() else {
             return;
         };
         let sibling_dial_guard = self.shared_connection.begin_sibling_dial(&origin);
@@ -310,13 +317,13 @@ impl TacacsClient {
         let scale_out_arc = Arc::clone(&self.pool_tasks);
         let wedge_timeout = self.orphan_wedge_timeout();
 
-        let task = Arc::new(DriverTask::spawn(async move {
+        let _ = PoolTasks::spawn(&self.pool_tasks, PoolTaskKind::ScaleOut, async move {
             let mut task_dial_guard = dial_guard;
             let mut sibling_dial_guard = sibling_dial_guard;
             let setup_deadline = endpoint
                 .connection_timeout()
                 .and_then(|t| crate::RequestDeadline::after(t).ok())
-                .map(ExchangeDeadline::from);
+                .map(ExchangeDeadline::for_server);
             let setup = Arc::new(SetupProgress::sibling(origin.clone(), setup_deadline));
             let result = lifecycle
                 .establish(endpoint.clone(), setup, Some(slot_permit))
@@ -368,77 +375,76 @@ impl TacacsClient {
                     if published {
                         // 1. Spawn at most ONE sleeping periodic scale-in pruner per pool (never hot-spinning!).
                         let start_pruner = {
-                            let mut scale =
+                            let scale =
                                 scale_out_arc.lock().unwrap_or_else(PoisonError::into_inner);
-                            if scale.pruner_running {
-                                false
-                            } else {
-                                scale.pruner_running = true;
-                                true
-                            }
+                            !scale.closed && !scale.pruner_running
                         };
                         if start_pruner {
                             let pruner_cache = Arc::downgrade(&shared_connection);
                             let pruner_state = Arc::downgrade(&single_state);
                             let pruner_sched = Arc::downgrade(&turn_scheduler);
                             let pruner_scale = Arc::clone(&scale_out_arc);
-                            let pruner_task = Arc::new(DriverTask::spawn(async move {
-                                struct PrunerGuard(Arc<Mutex<PoolTasks>>);
-                                impl Drop for PrunerGuard {
-                                    fn drop(&mut self) {
-                                        self.0
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner)
-                                            .pruner_running = false;
-                                    }
-                                }
-                                let _pruner_guard = PrunerGuard(Arc::clone(&pruner_scale));
-                                loop {
-                                    tokio::time::sleep(EXTRA_CONNECTION_IDLE_TIMEOUT / 3).await;
-                                    let Some(cache) = pruner_cache.upgrade() else {
-                                        break;
-                                    };
-                                    if cache.take_lru_eviction_detected() {
-                                        if let Some(sched) = pruner_sched.upgrade() {
-                                            sched.clamp_after_capacity_failure();
+                            let _ = PoolTasks::spawn(
+                                &scale_out_arc,
+                                PoolTaskKind::Pruner,
+                                async move {
+                                    struct PrunerGuard(Arc<Mutex<PoolTasks>>);
+                                    impl Drop for PrunerGuard {
+                                        fn drop(&mut self) {
+                                            self.0
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner)
+                                                .pruner_running = false;
                                         }
                                     }
-                                    let _remaining = cache
-                                        .prune_idle_non_best_connections(
-                                            EXTRA_CONNECTION_IDLE_TIMEOUT,
-                                            |last| {
-                                                if let Some(st) = pruner_state.upgrade() {
-                                                    let next = match last.single_connection_state()
-                                                    {
-                                                        SingleConnectionState::NotSupported => {
-                                                            SingleConnectionState::NotSupported
-                                                        }
-                                                        _ => SingleConnectionState::Initial,
-                                                    };
-                                                    st.update(next);
-                                                }
-                                                if let Some(sched) = pruner_sched.upgrade() {
-                                                    sched.wake_all_waiters();
-                                                }
-                                            },
-                                        )
-                                        .await;
-                                    #[cfg(test)]
-                                    {
-                                        let pause = pruner_scale
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner)
-                                            .prune_pause
-                                            .take();
-                                        if let Some((observed, resume)) = pause {
-                                            let _ = observed.send(_remaining);
-                                            let _ = resume.await;
+                                    let _pruner_guard = PrunerGuard(Arc::clone(&pruner_scale));
+                                    loop {
+                                        tokio::time::sleep(EXTRA_CONNECTION_IDLE_TIMEOUT / 3).await;
+                                        let Some(cache) = pruner_cache.upgrade() else {
+                                            break;
+                                        };
+                                        if cache.take_lru_eviction_detected() {
+                                            if let Some(sched) = pruner_sched.upgrade() {
+                                                sched.clamp_after_capacity_failure();
+                                            }
+                                        }
+                                        let _remaining = cache
+                                            .prune_idle_non_best_connections(
+                                                EXTRA_CONNECTION_IDLE_TIMEOUT,
+                                                |last| {
+                                                    if let Some(st) = pruner_state.upgrade() {
+                                                        let next = match last
+                                                            .single_connection_state()
+                                                        {
+                                                            SingleConnectionState::NotSupported => {
+                                                                SingleConnectionState::NotSupported
+                                                            }
+                                                            _ => SingleConnectionState::Initial,
+                                                        };
+                                                        st.update(next);
+                                                    }
+                                                    if let Some(sched) = pruner_sched.upgrade() {
+                                                        sched.wake_all_waiters();
+                                                    }
+                                                },
+                                            )
+                                            .await;
+                                        #[cfg(test)]
+                                        {
+                                            let pause = pruner_scale
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner)
+                                                .prune_pause
+                                                .take();
+                                            if let Some((observed, resume)) = pause {
+                                                let _ = observed.send(_remaining);
+                                                let _ = resume.await;
+                                            }
                                         }
                                     }
-                                }
-                                Ok(())
-                            }));
-                            PoolTasks::register_task(&scale_out_arc, pruner_task);
+                                    Ok(())
+                                },
+                            );
                         }
 
                         // 2. One-shot <= 2s check for immediate zero-reply cap resets on this newly opened socket.
@@ -489,8 +495,7 @@ impl TacacsClient {
                 }
             }
             Ok(())
-        }));
-        PoolTasks::register_task(&self.pool_tasks, task);
+        });
     }
 
     async fn create_open_session(
@@ -682,7 +687,11 @@ impl TacacsClient {
                             let ticket =
                                 turn_ticket.as_ref().expect("setup owns a registered turn");
                             let setup = if self.turn_scheduler.is_turn(operation, ticket.id())? {
-                                PoolSetupGuard::try_acquire(&self.pool_tasks, &self.turn_scheduler)
+                                PoolSetupGuard::try_acquire(
+                                    &self.pool_tasks,
+                                    &self.turn_scheduler,
+                                    true,
+                                )
                             } else {
                                 None
                             };

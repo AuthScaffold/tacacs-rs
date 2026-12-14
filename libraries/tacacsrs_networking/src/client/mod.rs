@@ -58,7 +58,9 @@ use crate::transport_observation::PendingConnect;
 
 /// Serializes pooled setup and owns scale-out maintenance tasks.
 struct PoolTasks {
+    closed: bool,
     dialling: bool,
+    deferred_setup: bool,
     pruner_running: bool,
     tasks: Vec<Arc<DriverTask>>,
     #[cfg(test)]
@@ -73,8 +75,17 @@ struct PoolTasks {
     registration_pause: Option<Box<dyn FnOnce() + Send>>,
 }
 
+enum PoolTaskKind {
+    ScaleOut,
+    Pruner,
+}
+
 impl PoolTasks {
-    fn register_task(state: &Arc<Mutex<Self>>, task: Arc<DriverTask>) {
+    fn spawn(
+        state: &Arc<Mutex<Self>>,
+        kind: PoolTaskKind,
+        future: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) -> Option<Arc<DriverTask>> {
         #[cfg(test)]
         {
             let pause = state.lock().unwrap().registration_pause.take();
@@ -82,11 +93,19 @@ impl PoolTasks {
                 pause();
             }
         }
-        state
+        let mut tasks = state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tasks
-            .push(task);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tasks.closed || (matches!(kind, PoolTaskKind::Pruner) && tasks.pruner_running) {
+            drop(tasks);
+            return None;
+        }
+        if matches!(kind, PoolTaskKind::Pruner) {
+            tasks.pruner_running = true;
+        }
+        let task = Arc::new(DriverTask::spawn(future));
+        tasks.tasks.push(Arc::clone(&task));
+        Some(task)
     }
 }
 
@@ -144,7 +163,9 @@ impl TacacsClient {
             pending_connect: Arc::default(),
             turn_scheduler,
             pool_tasks: Arc::new(Mutex::new(PoolTasks {
+                closed: false,
                 dialling: false,
+                deferred_setup: false,
                 pruner_running: false,
                 tasks: Vec::new(),
                 #[cfg(test)]
@@ -228,10 +249,11 @@ impl TacacsClient {
         self.shared_connection.mark_closed();
         self.single_connection_state.wake_waiters();
         {
-            let state = self
+            let mut state = self
                 .pool_tasks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.closed = true;
             for task in &state.tasks {
                 task.abort();
             }
@@ -259,15 +281,20 @@ impl TacacsClient {
         self.close();
         self.stop_accepting_new_sessions().await;
         let scale_tasks = {
-            let mut state = self
+            let state = self
                 .pool_tasks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut state.tasks)
+            state.tasks.clone()
         };
         for task in scale_tasks {
             let _ = task.join_until(deadline).await;
         }
+        self.pool_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tasks
+            .retain(|task| !task.is_finished());
         let setup_result = self.lifecycle.join_setups(deadline).await;
         let _drained = deadline.run(self.lifecycle.wait_for_transports()).await;
         let driver_result = self.retire_shared_until(deadline).await;

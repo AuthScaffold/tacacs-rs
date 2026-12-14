@@ -1083,6 +1083,7 @@ fn stateright_proves_sibling_epoch_and_routed_isolation_invariants() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SingleConnectMode {
     Initial,
+    Negotiating,
     Supported,
     NotSupported,
 }
@@ -1106,9 +1107,10 @@ struct UnifiedPoolState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum UnifiedPoolAction {
-    DialInitialAndAcceptSingleConnect,
-    DialInitialAndDeclineSingleConnect,
-    CloseDeclinedInitialSocket,
+    BeginInitialDial,
+    AcceptSingleConnect,
+    DeclineSingleConnect,
+    CancelNegotiation,
     DialDedicatedSocket,
     CloseDedicatedSocket,
     ScaleOutSpillover,
@@ -1126,6 +1128,7 @@ struct UnifiedSocketAndSessionModel {
     buggy_uncounted_initial_or_draining: bool,
     buggy_scale_in_evicts_getpass: bool,
     buggy_continue_blocks_abort: bool,
+    buggy_decline_retains_permit: bool,
 }
 
 impl Model for UnifiedSocketAndSessionModel {
@@ -1160,14 +1163,15 @@ impl Model for UnifiedSocketAndSessionModel {
                     s.permits_held < self.max_connections
                 };
                 if can_dial && s.pooled_sockets == 0 && s.dedicated_sockets == 0 {
-                    actions.push(UnifiedPoolAction::DialInitialAndAcceptSingleConnect);
-                    actions.push(UnifiedPoolAction::DialInitialAndDeclineSingleConnect);
+                    actions.push(UnifiedPoolAction::BeginInitialDial);
                 }
             }
+            SingleConnectMode::Negotiating => {
+                actions.push(UnifiedPoolAction::AcceptSingleConnect);
+                actions.push(UnifiedPoolAction::DeclineSingleConnect);
+                actions.push(UnifiedPoolAction::CancelNegotiation);
+            }
             SingleConnectMode::NotSupported => {
-                if s.pooled_sockets > 0 {
-                    actions.push(UnifiedPoolAction::CloseDeclinedInitialSocket);
-                }
                 // Dedicated mode dispatches fire-when-ready (bounded at model horizon `<= 3` for finite BFS)
                 // without consuming `PhysicalSocketBudget` permits even while the declined initial probe drains!
                 if s.dedicated_sockets < 3 {
@@ -1215,22 +1219,27 @@ impl Model for UnifiedSocketAndSessionModel {
         let mut next = s.clone();
         next.steps += 1;
         match action {
-            UnifiedPoolAction::DialInitialAndAcceptSingleConnect => {
-                next.mode = SingleConnectMode::Supported;
+            UnifiedPoolAction::BeginInitialDial => {
+                next.mode = SingleConnectMode::Negotiating;
                 next.physical_sockets_open += 1;
                 next.pooled_sockets += 1;
-                next.permits_held += 1;
-            }
-            UnifiedPoolAction::DialInitialAndDeclineSingleConnect => {
-                next.mode = SingleConnectMode::NotSupported;
-                next.physical_sockets_open += 1;
-                next.pooled_sockets += 1;
-                // Pre-fix bug (Finding #5b): initial socket was not counted in `dedicated_in_use`!
                 if !self.buggy_uncounted_initial_or_draining {
                     next.permits_held += 1;
                 }
             }
-            UnifiedPoolAction::CloseDeclinedInitialSocket => {
+            UnifiedPoolAction::AcceptSingleConnect => {
+                next.mode = SingleConnectMode::Supported;
+            }
+            UnifiedPoolAction::DeclineSingleConnect => {
+                next.mode = SingleConnectMode::NotSupported;
+                next.pooled_sockets -= 1;
+                next.dedicated_sockets += 1;
+                if !self.buggy_uncounted_initial_or_draining && !self.buggy_decline_retains_permit {
+                    next.permits_held -= 1;
+                }
+            }
+            UnifiedPoolAction::CancelNegotiation => {
+                next.mode = SingleConnectMode::Initial;
                 next.physical_sockets_open -= 1;
                 next.pooled_sockets -= 1;
                 if !self.buggy_uncounted_initial_or_draining {
@@ -1306,6 +1315,14 @@ impl Model for UnifiedSocketAndSessionModel {
     fn properties(&self) -> Vec<Property<Self>> {
         let mut props = vec![
             Property::<Self>::always(
+                "permits cover only pooled setup and draining sockets",
+                |_, s| {
+                    s.permits_held == s.pooled_sockets + s.draining_sockets
+                        && s.physical_sockets_open
+                            == s.pooled_sockets + s.draining_sockets + s.dedicated_sockets
+                },
+            ),
+            Property::<Self>::always(
                 "single-connect pooled and draining sockets never exceed max-connections",
                 |model, s| (s.pooled_sockets + s.draining_sockets) <= model.max_connections,
             ),
@@ -1317,6 +1334,7 @@ impl Model for UnifiedSocketAndSessionModel {
         if !self.buggy_uncounted_initial_or_draining
             && !self.buggy_scale_in_evicts_getpass
             && !self.buggy_continue_blocks_abort
+            && !self.buggy_decline_retains_permit
         {
             props.push(Property::<Self>::sometimes(
                 "witness: dedicated mode dispatches fire-when-ready past max-connections",
@@ -1342,6 +1360,7 @@ fn stateright_proves_unified_socket_cap_getpass_scale_in_and_express_abort() {
             buggy_uncounted_initial_or_draining: false,
             buggy_scale_in_evicts_getpass: false,
             buggy_continue_blocks_abort: false,
+            buggy_decline_retains_permit: false,
         }
         .checker()
         .spawn_bfs()
@@ -1355,6 +1374,7 @@ fn stateright_proves_unified_socket_cap_getpass_scale_in_and_express_abort() {
         buggy_uncounted_initial_or_draining: true,
         buggy_scale_in_evicts_getpass: false,
         buggy_continue_blocks_abort: false,
+        buggy_decline_retains_permit: false,
     }
     .checker()
     .spawn_bfs()
@@ -1369,6 +1389,7 @@ fn stateright_proves_unified_socket_cap_getpass_scale_in_and_express_abort() {
         buggy_uncounted_initial_or_draining: false,
         buggy_scale_in_evicts_getpass: true,
         buggy_continue_blocks_abort: false,
+        buggy_decline_retains_permit: false,
     }
     .checker()
     .spawn_bfs()
@@ -1381,6 +1402,7 @@ fn stateright_proves_unified_socket_cap_getpass_scale_in_and_express_abort() {
         buggy_uncounted_initial_or_draining: false,
         buggy_scale_in_evicts_getpass: false,
         buggy_continue_blocks_abort: true,
+        buggy_decline_retains_permit: false,
     }
     .checker()
     .spawn_bfs()
@@ -1388,7 +1410,12 @@ fn stateright_proves_unified_socket_cap_getpass_scale_in_and_express_abort() {
     let s0 = &buggy_abort.model().init_states()[0];
     let s1 = buggy_abort
         .model()
-        .next_state(s0, UnifiedPoolAction::DialInitialAndAcceptSingleConnect)
+        .next_state(s0, UnifiedPoolAction::BeginInitialDial)
+        .and_then(|state| {
+            buggy_abort
+                .model()
+                .next_state(&state, UnifiedPoolAction::AcceptSingleConnect)
+        })
         .unwrap();
     let s2 = buggy_abort
         .model()
@@ -1399,6 +1426,17 @@ fn stateright_proves_unified_socket_cap_getpass_scale_in_and_express_abort() {
         .next_state(&s2, UnifiedPoolAction::PullExpressLaneAtHardLimit)
         .unwrap();
     assert!(!s3.abort_dispatched_at_hard_limit);
+    UnifiedSocketAndSessionModel {
+        max_connections: 1,
+        buggy_uncounted_initial_or_draining: false,
+        buggy_scale_in_evicts_getpass: false,
+        buggy_continue_blocks_abort: false,
+        buggy_decline_retains_permit: true,
+    }
+    .checker()
+    .spawn_bfs()
+    .join()
+    .assert_any_discovery("permits cover only pooled setup and draining sockets");
 }
 
 // ============================================================================
@@ -1417,7 +1455,13 @@ struct RotationModelState {
     primary_orphans_full: bool,
     replacement_dial_epoch: Option<u8>,
     inflight_scale_out_epoch: Option<u8>,
-    published_stale_or_empty_scale_out: bool,
+    scale_out_publication_done: bool,
+    scale_out_repopulate_token: bool,
+    deferred_setup: bool,
+    setup_waiter_notified: bool,
+    resumed_setup_waiter: bool,
+    recovered_empty_pool: bool,
+    invalid_scale_out_publication: bool,
     starved_behind_getpass_rotation: bool,
     lost_draining_getpass_outcome: bool,
     draining_wedge_poisoned_replacement: bool,
@@ -1435,6 +1479,11 @@ enum RotationModelAction {
     DrainingSocketWedgesDuringReplacementDial,
     FinishReplacementDialAfterRotation,
     PublishInFlightScaleOut,
+    FinishScaleOutGuard,
+    PeerClosesPrimaryDuringScaleOut,
+    AdvanceEmptyEpoch,
+    DeferSetup,
+    ResumeDeferredSetup,
     CompleteGetpassOnPrimary,
     CompleteDrainingGetpass,
 }
@@ -1445,6 +1494,7 @@ struct DrainingRotationAndScaleOutModel {
     buggy_replacement_advances_draining_epoch: bool,
     buggy_publish_scale_out_on_empty_or_stale: bool,
     buggy_draining_wedge_unisolated_during_dial: bool,
+    buggy_missing_setup_wake: bool,
 }
 
 impl Model for DrainingRotationAndScaleOutModel {
@@ -1463,7 +1513,13 @@ impl Model for DrainingRotationAndScaleOutModel {
             primary_orphans_full: false,
             replacement_dial_epoch: None,
             inflight_scale_out_epoch: None,
-            published_stale_or_empty_scale_out: false,
+            scale_out_publication_done: false,
+            scale_out_repopulate_token: false,
+            deferred_setup: false,
+            setup_waiter_notified: false,
+            resumed_setup_waiter: false,
+            recovered_empty_pool: false,
+            invalid_scale_out_publication: false,
             starved_behind_getpass_rotation: false,
             lost_draining_getpass_outcome: false,
             draining_wedge_poisoned_replacement: false,
@@ -1485,8 +1541,9 @@ impl Model for DrainingRotationAndScaleOutModel {
             actions.push(RotationModelAction::SaturateOrphansFully);
         }
         if s.pool_count >= 1
-            && s.pool_count < self.max_connections
+            && s.pool_count + u8::from(s.draining_epoch.is_some()) < self.max_connections
             && s.inflight_scale_out_epoch.is_none()
+            && s.replacement_dial_epoch.is_none()
         {
             actions.push(RotationModelAction::StartScaleOutDial);
         }
@@ -1501,11 +1558,17 @@ impl Model for DrainingRotationAndScaleOutModel {
             }
         }
         if s.pool_count == 0 && s.replacement_dial_epoch.is_none() {
-            let open_sockets = u8::from(s.draining_epoch.is_some())
-                + u8::from(s.inflight_scale_out_epoch.is_some());
-            if open_sockets < self.max_connections {
+            if s.inflight_scale_out_epoch.is_some() && !s.deferred_setup {
+                actions.push(RotationModelAction::DeferSetup);
+            } else if s.inflight_scale_out_epoch.is_none()
+                && !s.deferred_setup
+                && u8::from(s.draining_epoch.is_some()) < self.max_connections
+            {
                 actions.push(RotationModelAction::BeginReplacementDialAfterRotation);
             }
+        }
+        if s.deferred_setup && s.setup_waiter_notified {
+            actions.push(RotationModelAction::ResumeDeferredSetup);
         }
         if s.replacement_dial_epoch.is_some() && s.draining_epoch.is_some() {
             actions.push(RotationModelAction::DrainingSocketWedgesDuringReplacementDial);
@@ -1514,7 +1577,17 @@ impl Model for DrainingRotationAndScaleOutModel {
             actions.push(RotationModelAction::FinishReplacementDialAfterRotation);
         }
         if s.inflight_scale_out_epoch.is_some() {
-            actions.push(RotationModelAction::PublishInFlightScaleOut);
+            if s.scale_out_publication_done {
+                actions.push(RotationModelAction::FinishScaleOutGuard);
+            } else {
+                actions.push(RotationModelAction::PublishInFlightScaleOut);
+                if s.primary_epoch.is_some() {
+                    actions.push(RotationModelAction::PeerClosesPrimaryDuringScaleOut);
+                }
+                if s.pool_count == 0 && s.draining_epoch.is_none() && s.epoch == 1 {
+                    actions.push(RotationModelAction::AdvanceEmptyEpoch);
+                }
+            }
         }
         if s.primary_has_getpass {
             actions.push(RotationModelAction::CompleteGetpassOnPrimary);
@@ -1539,6 +1612,34 @@ impl Model for DrainingRotationAndScaleOutModel {
             }
             RotationModelAction::StartScaleOutDial => {
                 next.inflight_scale_out_epoch = Some(next.epoch);
+                next.scale_out_publication_done = false;
+            }
+            RotationModelAction::PeerClosesPrimaryDuringScaleOut => {
+                next.primary_epoch = None;
+                next.primary_has_getpass = false;
+                next.primary_orphans_75pct = false;
+                next.primary_orphans_full = false;
+                next.pool_count -= 1;
+                next.scale_out_repopulate_token = true;
+            }
+            RotationModelAction::AdvanceEmptyEpoch => {
+                next.epoch += 1;
+                next.scale_out_repopulate_token = false;
+            }
+            RotationModelAction::DeferSetup => {
+                next.deferred_setup = true;
+            }
+            RotationModelAction::ResumeDeferredSetup => {
+                next.deferred_setup = false;
+                next.setup_waiter_notified = false;
+                next.resumed_setup_waiter = true;
+            }
+            RotationModelAction::FinishScaleOutGuard => {
+                next.inflight_scale_out_epoch = None;
+                next.scale_out_repopulate_token = false;
+                if next.deferred_setup && !self.buggy_missing_setup_wake {
+                    next.setup_waiter_notified = true;
+                }
             }
             RotationModelAction::RotatePrimaryOnOrphans => {
                 let had_headroom = !next.primary_orphans_full;
@@ -1578,17 +1679,22 @@ impl Model for DrainingRotationAndScaleOutModel {
                 next.pool_count += 1;
             }
             RotationModelAction::PublishInFlightScaleOut => {
-                let dial_ep = next.inflight_scale_out_epoch.take()?;
+                let dial_ep = next.inflight_scale_out_epoch?;
+                next.scale_out_publication_done = true;
+                let justified = next.pool_count > 0 || next.scale_out_repopulate_token;
                 let accept = if self.buggy_publish_scale_out_on_empty_or_stale {
                     next.pool_count < self.max_connections
                 } else {
-                    dial_ep == next.epoch
-                        && next.pool_count > 0
-                        && next.pool_count < self.max_connections
+                    dial_ep == next.epoch && justified && next.pool_count < self.max_connections
                 };
                 if accept {
-                    if next.pool_count == 0 || dial_ep != next.epoch {
-                        next.published_stale_or_empty_scale_out = true;
+                    if !justified || dial_ep != next.epoch {
+                        next.invalid_scale_out_publication = true;
+                    }
+                    if next.pool_count == 0 {
+                        next.recovered_empty_pool = true;
+                        next.primary_epoch = Some(dial_ep);
+                        next.scale_out_repopulate_token = false;
                     }
                     next.pool_count += 1;
                 }
@@ -1608,7 +1714,14 @@ impl Model for DrainingRotationAndScaleOutModel {
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
-        vec![
+        let mut properties = vec![
+            Property::<Self>::always(
+                "initial replacement and scale-out setup are serialized",
+                |_, s| s.replacement_dial_epoch.is_none() || s.inflight_scale_out_epoch.is_none(),
+            ),
+            Property::<Self>::always("finished sibling setup wakes its deferred owner", |_, s| {
+                s.inflight_scale_out_epoch.is_some() || !s.deferred_setup || s.setup_waiter_notified
+            }),
             Property::<Self>::always(
                 "last socket with free wire headroom never starves behind GETPASS rotation",
                 |_, s| !s.starved_behind_getpass_rotation,
@@ -1618,14 +1731,21 @@ impl Model for DrainingRotationAndScaleOutModel {
                 |_, s| !s.lost_draining_getpass_outcome,
             ),
             Property::<Self>::always(
-                "scale-out never repopulates an empty pool or publishes an obsolete epoch",
-                |_, s| !s.published_stale_or_empty_scale_out,
+                "scale-out publication requires current identity and justified empty-pool recovery",
+                |_, s| !s.invalid_scale_out_publication,
             ),
             Property::<Self>::always(
                 "dying draining socket never poisons in-flight replacement dial",
                 |_, s| !s.draining_wedge_poisoned_replacement,
             ),
-        ]
+        ];
+        if self.max_connections >= 2 && !self.buggy_missing_setup_wake {
+            properties.push(Property::<Self>::sometimes(
+                "witness: deferred owner resumes after correlated empty-pool recovery",
+                |_, s| s.recovered_empty_pool && s.resumed_setup_waiter,
+            ));
+        }
+        properties
     }
 }
 
@@ -1638,6 +1758,7 @@ fn stateright_proves_rotation_getpass_deferral_draining_epoch_and_scale_out_fenc
             buggy_replacement_advances_draining_epoch: false,
             buggy_publish_scale_out_on_empty_or_stale: false,
             buggy_draining_wedge_unisolated_during_dial: false,
+            buggy_missing_setup_wake: false,
         }
         .checker()
         .spawn_bfs()
@@ -1652,6 +1773,7 @@ fn stateright_proves_rotation_getpass_deferral_draining_epoch_and_scale_out_fenc
         buggy_replacement_advances_draining_epoch: false,
         buggy_publish_scale_out_on_empty_or_stale: false,
         buggy_draining_wedge_unisolated_during_dial: false,
+        buggy_missing_setup_wake: false,
     }
     .checker()
     .spawn_bfs()
@@ -1667,6 +1789,7 @@ fn stateright_proves_rotation_getpass_deferral_draining_epoch_and_scale_out_fenc
         buggy_replacement_advances_draining_epoch: true,
         buggy_publish_scale_out_on_empty_or_stale: false,
         buggy_draining_wedge_unisolated_during_dial: false,
+        buggy_missing_setup_wake: false,
     }
     .checker()
     .spawn_bfs()
@@ -1675,19 +1798,20 @@ fn stateright_proves_rotation_getpass_deferral_draining_epoch_and_scale_out_fenc
         "draining GETPASS conversation retains valid epoch across replacement dial",
     );
 
-    // Negative mutation C (Round 3 Finding #9): slow scale-out publishes into empty pool or stale epoch.
+    // Negative mutation C: publication accepts an unjustified empty pool or a stale identity.
     let buggy_scale_out_pub = DrainingRotationAndScaleOutModel {
         max_connections: 2,
         buggy_rotate_last_socket_with_getpass: false,
         buggy_replacement_advances_draining_epoch: false,
         buggy_publish_scale_out_on_empty_or_stale: true,
         buggy_draining_wedge_unisolated_during_dial: false,
+        buggy_missing_setup_wake: false,
     }
     .checker()
     .spawn_bfs()
     .join();
     buggy_scale_out_pub.assert_any_discovery(
-        "scale-out never repopulates an empty pool or publishes an obsolete epoch",
+        "scale-out publication requires current identity and justified empty-pool recovery",
     );
 
     // Negative mutation D (Opus Finding #3): dying draining socket poisons in-flight replacement dial!
@@ -1697,12 +1821,25 @@ fn stateright_proves_rotation_getpass_deferral_draining_epoch_and_scale_out_fenc
         buggy_replacement_advances_draining_epoch: false,
         buggy_publish_scale_out_on_empty_or_stale: false,
         buggy_draining_wedge_unisolated_during_dial: true,
+        buggy_missing_setup_wake: false,
     }
     .checker()
     .spawn_bfs()
     .join();
     buggy_draining_wedge
         .assert_any_discovery("dying draining socket never poisons in-flight replacement dial");
+    DrainingRotationAndScaleOutModel {
+        max_connections: 2,
+        buggy_rotate_last_socket_with_getpass: false,
+        buggy_replacement_advances_draining_epoch: false,
+        buggy_publish_scale_out_on_empty_or_stale: false,
+        buggy_draining_wedge_unisolated_during_dial: false,
+        buggy_missing_setup_wake: true,
+    }
+    .checker()
+    .spawn_bfs()
+    .join()
+    .assert_any_discovery("finished sibling setup wakes its deferred owner");
 }
 
 // ============================================================================

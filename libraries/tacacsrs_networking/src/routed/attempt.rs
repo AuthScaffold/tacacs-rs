@@ -20,6 +20,10 @@ use crate::{ClientConversation, ExchangeDeadline, FixedExchangeError, ObservedTr
 /// whether setup published before or after the deadline. Expiry in
 /// [`crate::TransportPhase::Session`] is a session timeout that can contribute
 /// aggregate failure evidence.
+///
+/// A server deadline while no transport has been assigned opens only the
+/// operation's circuit. The cached client generation and circuit revision fence
+/// that capacity-wait outcome; it supplies no aggregate transport evidence.
 pub trait EndpointAttempt: Send + Sync + 'static {
     /// Returns the captured session, started attempt, or recorded transport-failure origin and its phase.
     fn observed_transport(&self) -> Option<ObservedTransport>;
