@@ -471,6 +471,7 @@ impl SessionManager {
             .congestion
             .on_reply(now, Duration::from_millis(10), 8, 8);
         assert_eq!(state.congestion.effective_window(), 2);
+        self.publish_wire_state(&state);
         drop(state);
         self.write_notify.notify_one();
     }

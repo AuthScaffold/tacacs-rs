@@ -657,6 +657,15 @@ impl TacacsClient {
                 attempt: Arc::clone(&attempt),
             };
 
+            #[cfg(test)]
+            {
+                let pause = self.scale_out.lock().unwrap().owner_recheck_pause.take();
+                if let Some((observed, resume)) = pause {
+                    let _ = observed.send(());
+                    let _ = resume.await;
+                }
+            }
+
             self.lifecycle.ensure_open()?;
             if let Some(deadline) = deadline {
                 deadline.check()?;

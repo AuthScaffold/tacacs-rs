@@ -62,6 +62,9 @@ struct ScaleOutState {
     tasks: Vec<Arc<DriverTask>>,
     #[cfg(test)]
     prune_pause: Option<(tokio::sync::oneshot::Sender<usize>, tokio::sync::oneshot::Receiver<()>)>,
+    #[cfg(test)]
+    owner_recheck_pause:
+        Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
 }
 
 /// A configured TACACS+ client that manages a bounded single-connection pool and fair scheduler.
@@ -126,6 +129,8 @@ impl TacacsClient {
                 tasks: Vec::new(),
                 #[cfg(test)]
                 prune_pause: None,
+                #[cfg(test)]
+                owner_recheck_pause: None,
             })),
             report_transport_failure: false,
         }

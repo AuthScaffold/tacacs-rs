@@ -173,20 +173,123 @@ impl TacacsClient {
             .await
             .map_err(FixedExchangeError::not_sent)?
             .map_err(FixedExchangeError::not_sent)?;
-        deadline.check().map_err(FixedExchangeError::not_sent)?;
-        let result = execute_on_session(&session, exchange, Some(deadline)).await;
-        if let Err(ref err) = result {
-            if err.is_timeout() && deadline.server_deadline().is_some() {
-                session.record_timeout();
-            }
+        execute_session_until(session, exchange, deadline).await
+    }
+}
+
+async fn execute_session_until<Exchange: FixedExchange>(
+    session: ClientSession,
+    exchange: &Exchange,
+    deadline: crate::ExchangeDeadline,
+) -> Result<Exchange::Reply, FixedExchangeError> {
+    deadline.check().map_err(FixedExchangeError::not_sent)?;
+    let result = execute_on_session(&session, exchange, Some(deadline)).await;
+    if let Err(ref err) = result {
+        if err.is_timeout() && deadline.server_deadline().is_some() {
+            session.record_timeout();
         }
-        // Always allow a bounded clean shutdown (TLS close_notify) even if `deadline` expired.
-        let shutdown_budget = deadline
-            .deadline()
-            .remaining()
-            .max(crate::connection::CLEAN_WRITER_SHUTDOWN_TIMEOUT);
-        let _ = tokio::time::timeout(shutdown_budget, session.complete()).await;
-        result
+    }
+    // Always allow a bounded clean shutdown (TLS close_notify) even if `deadline` expired.
+    let shutdown_budget = deadline
+        .deadline()
+        .remaining()
+        .max(crate::connection::CLEAN_WRITER_SHUTDOWN_TIMEOUT);
+    let _ = tokio::time::timeout(shutdown_budget, session.complete()).await;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncWrite, DuplexStream, ReadHalf, WriteHalf};
+    use tacacsrs_protocol::accounting::reply::AccountingReply;
+    use tacacsrs_protocol::body::TacacsBodyTrait;
+    use tacacsrs_protocol::enumerations::{TacacsAccountingStatus, TacacsFlags};
+    use tacacsrs_protocol::operations::AccountingOperation;
+    use tacacsrs_protocol::packet::{Packet, PacketTrait};
+
+    use super::execute_session_until;
+    use crate::session::{ClientSession, DedicatedSession};
+    use crate::transport::{BoxedTransport, Transport};
+    use crate::{PacketReadResult, PacketReader, PacketWriter, RequestDeadline};
+
+    struct PendingCloseTransport(DuplexStream);
+    struct PendingCloseWriter(WriteHalf<DuplexStream>);
+
+    impl Transport for PendingCloseTransport {
+        type ReadHalf = ReadHalf<DuplexStream>;
+        type WriteHalf = PendingCloseWriter;
+
+        fn split(self) -> (Self::ReadHalf, Self::WriteHalf) {
+            let (reader, writer) = tokio::io::split(self.0);
+            (reader, PendingCloseWriter(writer))
+        }
+    }
+
+    impl AsyncWrite for PendingCloseWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, bytes)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_followup_dedicated_shutdown_cannot_replace_completed_reply() {
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let session = ClientSession::dedicated(DedicatedSession::new(
+            BoxedTransport::new(PendingCloseTransport(stream)),
+            None,
+        ));
+        let server = tokio::spawn(async move {
+            let PacketReadResult::Success(request) =
+                PacketReader::new(None).read_packet(&mut peer).await
+            else {
+                panic!("expected accounting request");
+            };
+            let body = AccountingReply {
+                status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
+                server_msg: String::new(),
+                data: String::new(),
+            }
+            .to_bytes()
+            .unwrap();
+            let mut header = request.header().clone();
+            header.seq_no += 1;
+            header.flags = TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG;
+            header.length = u32::try_from(body.len()).unwrap();
+            PacketWriter::new(None)
+                .write_packet(&mut peer, Packet::new(header, body).unwrap())
+                .await;
+        });
+        let exchange = AccountingOperation {
+            user: "test".into(),
+            port: "tty0".into(),
+            remote_address: String::new(),
+            command: "show".into(),
+            command_arguments: Vec::new(),
+        }
+        .exchange()
+        .unwrap();
+        let deadline = RequestDeadline::after(Duration::from_millis(10)).unwrap();
+        let result = deadline
+            .run(execute_session_until(session, &exchange, deadline.into()))
+            .await;
+        assert!(matches!(result, Ok(Ok(_))), "cleanup replaced the completed reply: {result:?}");
+        server.await.unwrap();
+        tokio::time::advance(Duration::from_millis(251)).await;
+        tokio::task::yield_now().await;
     }
 }
 

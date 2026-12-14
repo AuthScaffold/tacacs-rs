@@ -78,6 +78,179 @@ async fn warm_client() -> (TacacsClient, JoinHandle<()>) {
     (client, server)
 }
 
+#[tokio::test]
+async fn review_followup_lazy_endpoint_reports_shared_cap_before_connecting() {
+    let (client, server) = warm_client().await;
+    client.turn_scheduler.clamp_dynamic_max(2);
+    let replacement = PreparedEndpoint::new(
+        client.endpoint.address().clone(),
+        PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default(),
+    )
+    .with_shared_socket_budget(client.endpoint.socket_budget());
+    assert_eq!(
+        replacement
+            .counters()
+            .snapshot()
+            .diagnostics
+            .effective_max_connections,
+        Some(2)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn review_followup_pool_options_rebind_only_the_modified_endpoint() {
+    let (client, server) = warm_client().await;
+    client.turn_scheduler.clamp_dynamic_max(2);
+    let changed = client
+        .endpoint
+        .clone()
+        .with_pool_options(crate::PoolOptions::default());
+    let changed_client = TacacsClient::from_prepared(changed);
+    assert_eq!(
+        changed_client
+            .endpoint
+            .counters()
+            .snapshot()
+            .diagnostics
+            .effective_max_connections,
+        Some(4)
+    );
+    assert_eq!(
+        client
+            .endpoint
+            .counters()
+            .snapshot()
+            .diagnostics
+            .effective_max_connections,
+        Some(2)
+    );
+    server.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_followup_idle_probe_expiry_publishes_restored_window() {
+    let (client, server) = warm_client().await;
+    let conn = client.shared_connection.current().await.unwrap();
+    conn.start_probe_for_test();
+    tokio::time::advance(Duration::from_millis(251)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(conn.pool_selection_metrics().window, 48);
+    assert_eq!(
+        client
+            .endpoint
+            .counters()
+            .snapshot()
+            .diagnostics
+            .connections[0]
+            .effective_window,
+        Some(48),
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn review_followup_repopulated_pool_releases_physical_slot_waiter() {
+    let (client, server) = warm_client().await;
+    let conn = client.shared_connection.current().await.unwrap();
+    client.endpoint.socket_budget().set_configured_max(1);
+    client.shared_connection.clear_if_same(&conn, || {}).await;
+    let mut waiting = std::pin::pin!(client.create_session());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(
+        client
+            .shared_connection
+            .publish_if_current(client.shared_connection.generation(), &conn, || Some(true),)
+            .await
+    );
+    client.turn_scheduler.wake_selected_waiter();
+    assert!(
+        matches!(futures::poll!(&mut waiting), Poll::Ready(Ok(_))),
+        "healthy repopulated pool must not wait for an unnecessary physical permit"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn review_followup_single_socket_maintenance_does_not_allocate() {
+    let (client, server) = warm_client().await;
+    let mut prune = std::pin::pin!(client
+        .shared_connection
+        .prune_idle_non_best_connections(Duration::from_secs(15), |_| {},));
+    let mut context = Context::from_waker(futures::task::noop_waker_ref());
+    let allocations = allocation_counter::measure(|| {
+        assert!(matches!(prune.as_mut().poll(&mut context), Poll::Ready(1)));
+    });
+    assert_eq!(allocations.count_total, 0, "one-socket maintenance must not rebuild pool metadata");
+    server.abort();
+}
+
+#[tokio::test]
+async fn review_followup_promoted_follower_reenters_admission_after_repopulation() {
+    let (client, server) = warm_client().await;
+    client.turn_scheduler.clamp_dynamic_max(1);
+    let conn = client.shared_connection.current().await.unwrap();
+    let _occupied = (0..48)
+        .map(|_| conn.create_session().unwrap())
+        .collect::<Vec<_>>();
+    let budget = OperationQueueBudget::new(1);
+    let deadline = RequestDeadline::after(Duration::from_secs(2)).unwrap();
+    let permit = budget
+        .reserve(deadline)
+        .unwrap()
+        .finish_rate_admission(deadline)
+        .unwrap();
+    permit
+        .scope_wire_activation(async {
+            let mut waiting = std::pin::pin!(client.create_session());
+            assert!(futures::poll!(&mut waiting).is_pending());
+            assert_eq!(budget.snapshot().queued, 1);
+            client.shared_connection.clear_if_same(&conn, || {}).await;
+            let (observed, mut owner_paused) = oneshot::channel();
+            let (resume, paused) = oneshot::channel();
+            client.scale_out.lock().unwrap().owner_recheck_pause = Some((observed, paused));
+            client.turn_scheduler.wake_selected_waiter();
+            assert!(futures::poll!(&mut waiting).is_pending());
+            owner_paused
+                .try_recv()
+                .expect("follower became setup owner");
+            assert_eq!(budget.snapshot().active, 1);
+            assert!(client.shared_connection.publish_if_current(
+            client.shared_connection.generation(), &conn, || Some(true),
+        ).await);
+            resume.send(()).unwrap();
+            assert!(futures::poll!(&mut waiting).is_pending());
+            assert_eq!(
+                budget.snapshot().queued,
+                1,
+                "reused guard must charge the second wait after owner promotion"
+            );
+            assert_eq!(budget.snapshot().active, 0);
+        })
+        .await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn unmeasured_sibling_accepts_only_one_discovery_session() {
+    let (client, server) = warm_client().await;
+    let primary = client.shared_connection.current().await.unwrap();
+    client.maybe_spawn_scale_out();
+    wait_for_pool(&client, 2).await;
+    let _discovery = client.create_session().await.unwrap();
+    assert_eq!(primary.pool_selection_metrics().load, 0);
+    let _next = client.create_session().await.unwrap();
+    assert_eq!(
+        primary.pool_selection_metrics().load,
+        1,
+        "the next caller must use the measured primary until discovery replies"
+    );
+    server.abort();
+}
+
 async fn wait_for_pool(client: &TacacsClient, size: usize) {
     tokio::time::timeout(Duration::from_secs(2), async {
         while client.shared_connection.live_pooled_count() != size {

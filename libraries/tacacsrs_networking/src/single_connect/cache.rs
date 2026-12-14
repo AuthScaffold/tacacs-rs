@@ -843,6 +843,60 @@ mod tests {
     use super::SharedConnectionCache;
 
     #[tokio::test]
+    async fn review_followup_rejected_sibling_is_retained_for_graceful_shutdown() {
+        use std::sync::{Arc, Weak};
+        use crate::connection::MultiplexedConnection;
+
+        let cache = Arc::new(SharedConnectionCache::default());
+        let origin = cache.begin_transport();
+        let generation = cache.generation();
+        let mut dial = cache.begin_sibling_dial();
+        let candidate = Arc::new(MultiplexedConnection::new_scale_out(
+            None,
+            None,
+            crate::PacketBodyLimit::default(),
+            None,
+            Arc::downgrade(&cache),
+            Weak::new(),
+            origin,
+            crate::PoolOptions::default(),
+            std::time::Duration::from_secs(5),
+            None,
+        ));
+        let (client, mut peer) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(client);
+        candidate.run_with_halves(reader, writer);
+        cache.stop_accepting_new_sessions().await;
+        assert!(
+            !cache
+                .publish_scale_out_if_current(
+                    generation,
+                    candidate.clone(),
+                    4,
+                    &mut dial,
+                    || panic!("obsolete candidate published"),
+                )
+                .await
+        );
+        candidate.retire_for_scale_in();
+        assert!(!cache.retiring_is_empty_for_test(), "rejected sibling lost its teardown owner");
+        drop(candidate);
+        cache
+            .retire_all_until(
+                crate::RequestDeadline::after(std::time::Duration::from_secs(1)).unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            tokio::io::AsyncReadExt::read(&mut peer, &mut byte)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn rejected_negotiation_is_fenced_and_retained_until_its_session_drains() {
         use std::sync::Arc;
         use crate::connection::MultiplexedConnection;

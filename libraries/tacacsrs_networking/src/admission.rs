@@ -1557,6 +1557,33 @@ mod tests {
         assert_eq!(closed_waiter.await.unwrap(), Err(AdmissionError::Closed));
     }
 
+    #[tokio::test]
+    async fn review_followup_pre_session_handoff_retains_queue_reservation() {
+        let budget = OperationQueueBudget::new(1);
+        let deadline = deadline();
+        let permit = budget
+            .reserve(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
+        permit
+            .scope_wire_activation(async {
+                enter_wire_wait_guard(Some(deadline.into()))
+                    .unwrap()
+                    .finish_pre_session_wait();
+                assert_eq!(
+                    budget.snapshot().queued,
+                    1,
+                    "finishing a pre-session wait must not release its queue reservation"
+                );
+                assert!(matches!(budget.reserve(deadline), Err(AdmissionError::Full)));
+                let _next_stage = enter_wire_wait_guard(Some(deadline.into())).unwrap();
+                notify_wire_slot_acquired();
+                assert_eq!(budget.snapshot().queued, 0);
+            })
+            .await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shorter_stage_wait_deadline_records_wait_expiry_without_shortening_caller_budget() {
         let budget = OperationQueueBudget::new(2);
@@ -1582,6 +1609,7 @@ mod tests {
                     assert_eq!(budget.snapshot().queued, 1);
                     tokio::time::advance(Duration::from_secs(6)).await;
                 }
+
                 assert_eq!(budget.snapshot().queued, 0);
                 assert_eq!(budget.snapshot().active, 1);
 
