@@ -302,15 +302,6 @@ impl ServerCounters {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_effective_max_connections(&self, effective_max: u16) {
-        let mut snapshot = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        snapshot.diagnostics.effective_max_connections = Some(effective_max);
-    }
-
     pub(crate) fn update_connection_wire_state(
         &self,
         wire_in_flight: u64,

@@ -17,11 +17,10 @@ use crate::session::random_nonzero_session_id;
 use crate::transport::{BoxedTransport, Transport};
 
 /// Cancellation-safe teardown guard that completes bounded TLS `close_notify`
-/// and retains the dedicated connection permit until the socket closes, even if
+/// and retains the dedicated connection until the socket closes, even if
 /// an enclosing exchange deadline cancels `complete().await` mid-poll.
 struct DedicatedTeardownGuard {
     conn: Option<BoxedDedicatedConnection>,
-    permit: Option<crate::scheduler::ConnectionSlotPermit>,
 }
 
 impl DedicatedTeardownGuard {
@@ -30,19 +29,16 @@ impl DedicatedTeardownGuard {
             conn.shutdown().await;
         }
         drop(self.conn.take());
-        drop(self.permit.take());
     }
 }
 
 impl Drop for DedicatedTeardownGuard {
     fn drop(&mut self) {
         if let Some(mut conn) = self.conn.take() {
-            let permit = self.permit.take();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     conn.shutdown().await;
                     drop(conn);
-                    drop(permit);
                 });
             }
         }
@@ -51,7 +47,6 @@ impl Drop for DedicatedTeardownGuard {
 
 pub(crate) struct DedicatedSession {
     connection: Mutex<Option<BoxedDedicatedConnection>>,
-    slot_permit: std::sync::Mutex<Option<crate::scheduler::ConnectionSlotPermit>>,
     session_id: u32,
     expected_response_sequence: Mutex<Option<u8>>,
     complete: AtomicBool,
@@ -79,20 +74,11 @@ impl DedicatedSession {
                 max_body_length,
                 endpoint_identity,
             ))),
-            slot_permit: std::sync::Mutex::new(None),
             session_id: random_nonzero_session_id(),
             expected_response_sequence: Mutex::new(None),
             complete: AtomicBool::new(false),
             malformed_discarded: AtomicBool::new(false),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn attach_permit(&self, permit: Option<crate::scheduler::ConnectionSlotPermit>) {
-        *self
-            .slot_permit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = permit;
     }
 
     pub(crate) const fn session_id(&self) -> u32 {
@@ -202,12 +188,6 @@ impl DedicatedSession {
             counters.update_connection_wire_state(0, 0, None);
         }
         self.connection.lock().await.take();
-        drop(
-            self.slot_permit
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take(),
-        );
     }
 
     fn record_malformed_response(&self) {
@@ -248,12 +228,7 @@ impl DedicatedSession {
         }
 
         let conn = self.connection.lock().await.take();
-        let permit = self
-            .slot_permit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        DedicatedTeardownGuard { conn, permit }.finish().await;
+        DedicatedTeardownGuard { conn }.finish().await;
     }
 
     pub(crate) fn record_timeout(&self) {
@@ -269,16 +244,11 @@ impl Drop for DedicatedSession {
             return;
         }
         let conn = self.connection.get_mut().take();
-        let permit = self
-            .slot_permit
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
         if conn.is_some() {
             if let Some(ref counters) = self.counters {
                 counters.update_connection_wire_state(0, 0, None);
             }
-            drop(DedicatedTeardownGuard { conn, permit });
+            drop(DedicatedTeardownGuard { conn });
         }
     }
 }
@@ -557,7 +527,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_complete_finishes_async_shutdown_and_releases_slot_after_close() {
+    async fn cancelled_complete_finishes_async_shutdown() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
         use tokio::sync::Notify;
@@ -624,15 +594,7 @@ mod tests {
             clean_finished: Arc::clone(&clean_finished),
             waker: Arc::clone(&waker),
         };
-        let weights = Arc::new(crate::SharedOperationWeights::default());
-        let scheduler = crate::scheduler::TurnScheduler::new(1, weights);
-        let permit = scheduler
-            .try_acquire_connection_fast()
-            .expect("initial single dedicated slot must be free");
-        assert!(scheduler.try_acquire_connection_fast().is_none());
-
         let session = DedicatedSession::new(BoxedTransport::new(transport), None);
-        session.attach_permit(Some(permit));
 
         {
             let mut complete_fut = Box::pin(session.complete());
@@ -641,25 +603,20 @@ mod tests {
         }
         drop(session);
 
-        // Background task must pick up the in-flight shutdown while holding the dedicated permit!
         second_poll_entered.notified().await;
-        assert!(
-            scheduler.try_acquire_connection_fast().is_none(),
-            "dedicated slot permit must remain held until background shutdown completes"
-        );
+        assert!(!clean_finished.load(Ordering::Acquire));
 
-        // Complete the TLS close_notify handshake and verify both clean finish and slot release!
         completed.store(true, Ordering::Release);
         if let Some(w) = waker.lock().unwrap().take() {
             w.wake();
         }
         tokio::time::timeout(Duration::from_secs(1), async {
-            while scheduler.try_acquire_connection_fast().is_none() {
+            while !clean_finished.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("background teardown must release dedicated slot once shutdown finishes");
+        .expect("background teardown must finish the clean shutdown");
         assert!(clean_finished.load(Ordering::Acquire));
     }
 }

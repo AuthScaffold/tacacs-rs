@@ -309,11 +309,16 @@ async fn review_regression_reprepared_cap_uses_shared_budget() {
 #[tokio::test(start_paused = true)]
 async fn review_regression_cap_refresh_survives_other_observer() {
     let (client, server) = warm_client().await;
-    let cap = client.turn_scheduler.clamp_dynamic_max(2);
-    client
-        .endpoint
-        .counters()
-        .set_effective_max_connections(u16::try_from(cap).unwrap());
+    client.turn_scheduler.clamp_dynamic_max(2);
+    assert_eq!(
+        client
+            .endpoint
+            .counters()
+            .snapshot()
+            .diagnostics
+            .effective_max_connections,
+        Some(2)
+    );
     tokio::time::advance(Duration::from_secs(31)).await;
     let _permit = client.turn_scheduler.try_acquire_connection_fast().unwrap();
     client.maybe_spawn_scale_out();

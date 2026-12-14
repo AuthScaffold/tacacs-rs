@@ -1075,7 +1075,7 @@ impl WireWaitGuard {
         deadline: Option<crate::ExchangeDeadline>,
     ) -> anyhow::Result<()> {
         if guard.is_some() {
-            Ok(())
+            enter_wire_wait_queue(deadline)
         } else {
             *guard = Some(enter_wire_wait_guard(deadline)?);
             Ok(())

@@ -602,6 +602,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn independent_clients_share_capacity_but_not_turn_order() {
+        let budget = PhysicalSocketBudget::new(1);
+        let first = TurnScheduler::with_budget(budget.clone(), Arc::default());
+        let second = TurnScheduler::with_budget(budget.clone(), Arc::default());
+        let held = first.try_acquire_connection_fast().unwrap();
+        let waiting = first.enqueue(OperationKind::Authentication).unwrap();
+        assert!(first
+            .try_claim_connection_for_turn(waiting.operation(), waiting.id())
+            .unwrap()
+            .is_none());
+        drop(held);
+        let other_client = second.try_acquire_connection_fast().unwrap();
+        assert_eq!(budget.connections_in_use(), 1);
+        assert!(first.is_turn(waiting.operation(), waiting.id()).unwrap());
+        assert!(first
+            .try_claim_connection_for_turn(waiting.operation(), waiting.id())
+            .unwrap()
+            .is_none());
+        drop(other_client);
+        let _resumed = first
+            .try_claim_connection_for_turn(waiting.operation(), waiting.id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.connections_in_use(), 1);
+    }
+
+    #[test]
     fn smooth_wrr_interleaves_4_2_1_and_resets_idle_lanes() {
         let mut wrr = SmoothWrr::default();
         let weights = OperationWeights::default();

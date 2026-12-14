@@ -559,7 +559,8 @@ pub mod tacacs_plus {
         #[serde(default = "default_tacacs_plus_server_binding_policy")]
         pub binding_policy: tacacsrs::BindingPolicy,
         /// Maximum concurrent active, establishing, and draining connections
-        /// to this server across multiplexed spillover and dedicated sessions.
+        /// in the single-connect pool for this server. Dedicated conversations
+        /// are outside this pool cap.
         /// Under normal load, multiplexed single-connect sessions pack onto one
         /// warm connection and open extra connections only during load spikes.
         #[serde(rename = "tacacsrs:max-connections")]
@@ -569,7 +570,8 @@ pub mod tacacs_plus {
         /// single connection to this server, including orphaned requests whose
         /// local caller timed out after wire transmission. When this limit
         /// exceeds one, a bounded share (up to 8 slots) is reserved as express
-        /// headroom for pinned authentication CONTINUE and ABORT packets.
+        /// headroom for pinned authentication CONTINUE packets. ABORT packets
+        /// expect no reply and consume no reply credit.
         #[serde(rename = "tacacsrs:max-in-flight-per-connection")]
         #[serde(default = "default_tacacs_plus_server_max_in_flight_per_connection")]
         pub max_in_flight_per_connection: u16,

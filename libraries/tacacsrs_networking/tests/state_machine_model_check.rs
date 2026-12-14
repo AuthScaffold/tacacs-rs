@@ -23,6 +23,11 @@
 //!
 //! Each suite also runs negative mutation checks asserting `stateright` discovers
 //! minimal counterexample paths when pre-fix concurrency bugs are reintroduced.
+//! Admission and WRR models cover one client's scheduling domain, not ordering
+//! between independent clients sharing a physical budget. [`HandoffModel`] adds
+//! separate pre-session completion, owner promotion, sibling publication, and
+//! re-wait transitions. Its finite traces assume an eventual release of busy
+//! reply capacity; they do not prove runtime scheduling fairness.
 
 use std::collections::BTreeSet;
 
@@ -1772,4 +1777,169 @@ fn stateright_proves_vip_latency_ranking_and_slowest_first_scale_in() {
     buggy.assert_any_discovery(
         "scale-in never retires the sole fast VIP node in favor of a slow node",
     );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum HandoffPhase {
+    FirstWait,
+    BetweenStages,
+    SetupOwner,
+    PhysicalWait,
+    PoolWait,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct HandoffState {
+    phase: HandoffPhase,
+    queued: bool,
+    owner_promoted: bool,
+    pool_published: bool,
+    pool_busy: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum HandoffAction {
+    FinishPreSessionWait,
+    BecomeSetupOwner,
+    PublishSibling,
+    ReleaseUnusedSetupPermit,
+    EnterNextWait,
+    ReleaseReplyCapacity,
+    ClaimPooledSession,
+}
+
+struct HandoffModel {
+    release_pre_session_reservation: bool,
+    skip_cached_guard_reentry: bool,
+    require_unused_physical_permit: bool,
+}
+
+impl Model for HandoffModel {
+    type State = HandoffState;
+    type Action = HandoffAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![
+            HandoffState {
+                phase: HandoffPhase::FirstWait,
+                queued: true,
+                owner_promoted: false,
+                pool_published: false,
+                pool_busy: true,
+            },
+            HandoffState {
+                phase: HandoffPhase::PhysicalWait,
+                queued: true,
+                owner_promoted: false,
+                pool_published: false,
+                pool_busy: false,
+            },
+        ]
+    }
+
+    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+        if !s.pool_published && s.phase != HandoffPhase::Done {
+            actions.push(HandoffAction::PublishSibling);
+        }
+        match s.phase {
+            HandoffPhase::FirstWait => {
+                actions.push(HandoffAction::FinishPreSessionWait);
+                actions.push(HandoffAction::BecomeSetupOwner);
+            }
+            HandoffPhase::BetweenStages => actions.push(HandoffAction::EnterNextWait),
+            HandoffPhase::SetupOwner if s.pool_published => {
+                actions.push(HandoffAction::ReleaseUnusedSetupPermit);
+            }
+            HandoffPhase::PhysicalWait
+                if s.pool_published && !self.require_unused_physical_permit =>
+            {
+                actions.push(HandoffAction::ClaimPooledSession);
+            }
+            HandoffPhase::PoolWait if s.pool_published => {
+                actions.push(if s.pool_busy {
+                    HandoffAction::ReleaseReplyCapacity
+                } else {
+                    HandoffAction::ClaimPooledSession
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = s.clone();
+        match action {
+            HandoffAction::FinishPreSessionWait => {
+                next.phase = HandoffPhase::BetweenStages;
+                next.queued = !self.release_pre_session_reservation;
+            }
+            HandoffAction::BecomeSetupOwner => {
+                next.phase = HandoffPhase::SetupOwner;
+                next.owner_promoted = true;
+                next.queued = false;
+            }
+            HandoffAction::PublishSibling => next.pool_published = true,
+            HandoffAction::ReleaseUnusedSetupPermit => next.phase = HandoffPhase::BetweenStages,
+            HandoffAction::EnterNextWait => {
+                next.phase = HandoffPhase::PoolWait;
+                if !self.skip_cached_guard_reentry {
+                    next.queued = true;
+                }
+            }
+            HandoffAction::ReleaseReplyCapacity => next.pool_busy = false,
+            HandoffAction::ClaimPooledSession => {
+                next.phase = HandoffPhase::Done;
+                next.queued = false;
+            }
+        }
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::<Self>::always(
+                "pre-session handoff retains the older reservation",
+                |_, s| s.phase != HandoffPhase::BetweenStages || s.owner_promoted || s.queued,
+            ),
+            Property::<Self>::always("every repeated pool wait consumes queue capacity", |_, s| {
+                s.phase != HandoffPhase::PoolWait || s.queued
+            }),
+            Property::<Self>::eventually(
+                "published pool can serve a physical-permit waiter",
+                |_, s| s.phase == HandoffPhase::Done,
+            ),
+            Property::<Self>::sometimes("promoted follower reenters a busy pool", |_, s| {
+                s.owner_promoted && s.phase == HandoffPhase::PoolWait && s.pool_busy
+            }),
+        ]
+    }
+}
+
+#[test]
+fn stateright_checks_multistage_admission_and_repopulated_pool_liveness() {
+    HandoffModel {
+        release_pre_session_reservation: false,
+        skip_cached_guard_reentry: false,
+        require_unused_physical_permit: false,
+    }
+    .checker()
+    .spawn_bfs()
+    .join()
+    .assert_properties();
+    for (release, skip, require, property) in [
+        (true, false, false, "pre-session handoff retains the older reservation"),
+        (false, true, false, "every repeated pool wait consumes queue capacity"),
+        (false, false, true, "published pool can serve a physical-permit waiter"),
+    ] {
+        HandoffModel {
+            release_pre_session_reservation: release,
+            skip_cached_guard_reentry: skip,
+            require_unused_physical_permit: require,
+        }
+        .checker()
+        .spawn_bfs()
+        .join()
+        .assert_any_discovery(property);
+    }
 }

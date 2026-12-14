@@ -12,7 +12,9 @@
 //! - `SharedConnectionCache::slots` (`tokio::sync::RwLock`) -> `TransportEpoch::current`
 //!   -> `SharedConnectionCache::transport_failure` / `ClientLifecycle::state` / `ScaleOutState` (leaf).
 //! - `SessionManager::state` -> `ServerCounters` (leaf) / `QueueBudgetInner::state` (leaf).
-//! - `PendingConnect` (`tokio::sync::Mutex`) -> `TurnScheduler::state` -> `QueueBudgetInner::state` (leaf).
+//! - `SharedConnectionCache::slots` -> `TurnScheduler::state` -> `SessionManager::state`.
+//! - `PendingConnect` (`std::sync::Mutex`) -> `TurnScheduler::state`
+//!   -> `PhysicalSocketBudget::state` / `QueueBudgetInner::state` (leaf).
 //! - `ScaleOutState` (`TacacsClient::scale_out`) is a strict leaf lock: never acquire
 //!   `TransportEpoch`, `TurnScheduler`, `ClientLifecycle`, or `ServerCounters` while holding it.
 
@@ -198,7 +200,36 @@ impl TacacsClient {
                     return Err(PacketNotSent::from_source(elapsed.fault_code(), elapsed).into());
                 }
             }
-            if let Some(permit) = self
+            if self.shared_connection.live_pooled_count() > 0 {
+                match self
+                    .shared_connection
+                    .acquire_pooled_session(
+                        &self
+                            .turn_scheduler
+                            .pool_claim(Some((operation, ticket.id()))),
+                        |last| self.update_state_after_shared_connection_rejection(last),
+                    )
+                    .await
+                {
+                    PooledAcquire::Acquired {
+                        session,
+                        should_scale_out,
+                    } => {
+                        if should_scale_out {
+                            self.maybe_spawn_scale_out();
+                        }
+                        return Ok(ConnectionSlotAcquisition::Session(ClientSession::shared(
+                            session,
+                        )));
+                    }
+                    PooledAcquire::Busy { should_scale_out } => {
+                        if should_scale_out {
+                            self.maybe_spawn_scale_out();
+                        }
+                    }
+                    PooledAcquire::Empty => continue,
+                }
+            } else if let Some(permit) = self
                 .turn_scheduler
                 .try_claim_connection_for_turn(operation, ticket.id())?
             {

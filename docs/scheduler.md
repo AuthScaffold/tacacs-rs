@@ -69,6 +69,8 @@ When callers contend for pooled connection or session capacity, the per-client s
 
 Waiter registration and capacity reservation share a synchronization boundary. A caller that saw an empty queue before waiting for the pool lock must check turn eligibility again when reserving a session. This prevents a fast-path caller from bypassing a turn selected while it was waiting.
 
+The turn queues belong to one client. Overlapping client generations share the physical socket budget, but they do not share a global FIFO or weighted turn queue. The shared budget prevents excess connections; it does not promise ordering between independent clients. A request that waits through several setup stages keeps its queue reservation until it acquires a session or becomes the active setup owner. If that owner later needs to wait again, admission checks the queue bound again.
+
 If all three lanes remain busy, those weights aim to give authentication four selection opportunities for every two authorization opportunities and one accounting opportunity. The scheduler distributes the opportunities rather than sending four authentication requests as a mandatory batch. If only accounting has work, accounting can use all available opportunities: it is not restricted to one seventh of the capacity.
 
 Weights control selection opportunities, not guaranteed completion rates or response times. Different request costs, rate limits, connection readiness, and server behavior still affect completion. The next authentication packet in an existing conversation follows the separate continuation path described below.
@@ -196,6 +198,8 @@ Fixed mode is useful as a controlled comparison when investigating whether adapt
 A configured upstream address may be a virtual IP address (VIP) for several backend servers. A new connection may reach a different backend, but the load balancer can also choose the same backend again. The scheduler ranks connections by observed behavior; it does not discover backend identities or assume one connection per node.
 
 A **sibling connection** is another pooled socket to the same configured upstream endpoint. Adding a sibling changes the connection pool; selecting a different configured endpoint is a routing or failover decision.
+
+An unmeasured sibling accepts one discovery session. While that session is negotiating single-connect, the socket cannot admit further sessions. A slow backend therefore cannot receive a batch of new sessions based on an assumed RTT before its first validated reply supplies a timing sample.
 
 After single-connect is available, the pool selects an eligible connection as follows:
 

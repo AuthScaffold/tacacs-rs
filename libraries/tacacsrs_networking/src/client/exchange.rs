@@ -77,7 +77,7 @@ impl TacacsClient {
             .await
             .map_err(FixedExchangeError::not_sent)?;
         let result = execute_on_session(&session, exchange, None).await;
-        session.complete().await;
+        drop(session);
         result
     }
 
@@ -195,6 +195,76 @@ async fn execute_session_until<Exchange: FixedExchange>(
     result
 }
 
+async fn execute_on_session<Exchange>(
+    session: &ClientSession,
+    exchange: &Exchange,
+    deadline: Option<crate::ExchangeDeadline>,
+) -> Result<Exchange::Reply, FixedExchangeError>
+where
+    Exchange: FixedExchange,
+{
+    const REQUEST_SEQUENCE_NUMBER: u8 = 1;
+    const RESPONSE_SEQUENCE_NUMBER: u8 = 2;
+
+    let session_id = session.session_id();
+    let packet_type = exchange.packet_type();
+    let minor_version = exchange.minor_version();
+    let body = exchange.request_body();
+    let length = body.wire_length();
+    let request = Packet::new(
+        Header {
+            major_version: TacacsMajorVersion::TacacsPlusMajor1,
+            minor_version,
+            tacacs_type: packet_type,
+            seq_no: REQUEST_SEQUENCE_NUMBER,
+            flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+            session_id,
+            length,
+        },
+        body.as_bytes().to_vec(),
+    )
+    .map_err(FixedExchangeError::not_sent)?;
+
+    session.record_request(&request);
+    let response = session
+        .round_trip_until(request, deadline)
+        .await
+        .map_err(FixedExchangeError::from_round_trip)?;
+    let header = response.header();
+
+    if header.session_id != session_id
+        || header.seq_no != RESPONSE_SEQUENCE_NUMBER
+        || header.tacacs_type != packet_type
+        || header.major_version != TacacsMajorVersion::TacacsPlusMajor1
+        || header.minor_version != minor_version
+    {
+        session.reject_reply_header().await;
+        return Err(FixedExchangeError::protocol_outcome_unknown(anyhow::anyhow!(
+            "unexpected fixed TACACS+ response header: session_id={:#x}, seq_no={}, type={}, version={:?}.{:?}; expected session_id={:#x}, seq_no={}, type={}, version={:?}.{:?}",
+            header.session_id,
+            header.seq_no,
+            header.tacacs_type,
+            header.major_version,
+            header.minor_version,
+            session_id,
+            RESPONSE_SEQUENCE_NUMBER,
+            packet_type,
+            TacacsMajorVersion::TacacsPlusMajor1,
+            minor_version,
+        )));
+    }
+
+    let reply = match exchange.decode_reply(response.body()) {
+        Ok(reply) => reply,
+        Err(error) => {
+            session.reject_reply(packet_type).await;
+            return Err(FixedExchangeError::invalid_reply(error));
+        }
+    };
+    session.record_terminal_reply(&response);
+    Ok(reply)
+}
+
 #[cfg(test)]
 mod tests {
     use std::pin::Pin;
@@ -288,74 +358,4 @@ mod tests {
         tokio::time::advance(Duration::from_millis(251)).await;
         tokio::task::yield_now().await;
     }
-}
-
-async fn execute_on_session<Exchange>(
-    session: &ClientSession,
-    exchange: &Exchange,
-    deadline: Option<crate::ExchangeDeadline>,
-) -> Result<Exchange::Reply, FixedExchangeError>
-where
-    Exchange: FixedExchange,
-{
-    const REQUEST_SEQUENCE_NUMBER: u8 = 1;
-    const RESPONSE_SEQUENCE_NUMBER: u8 = 2;
-
-    let session_id = session.session_id();
-    let packet_type = exchange.packet_type();
-    let minor_version = exchange.minor_version();
-    let body = exchange.request_body();
-    let length = body.wire_length();
-    let request = Packet::new(
-        Header {
-            major_version: TacacsMajorVersion::TacacsPlusMajor1,
-            minor_version,
-            tacacs_type: packet_type,
-            seq_no: REQUEST_SEQUENCE_NUMBER,
-            flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
-            session_id,
-            length,
-        },
-        body.as_bytes().to_vec(),
-    )
-    .map_err(FixedExchangeError::not_sent)?;
-
-    session.record_request(&request);
-    let response = session
-        .round_trip_until(request, deadline)
-        .await
-        .map_err(FixedExchangeError::from_round_trip)?;
-    let header = response.header();
-
-    if header.session_id != session_id
-        || header.seq_no != RESPONSE_SEQUENCE_NUMBER
-        || header.tacacs_type != packet_type
-        || header.major_version != TacacsMajorVersion::TacacsPlusMajor1
-        || header.minor_version != minor_version
-    {
-        session.reject_reply_header().await;
-        return Err(FixedExchangeError::protocol_outcome_unknown(anyhow::anyhow!(
-            "unexpected fixed TACACS+ response header: session_id={:#x}, seq_no={}, type={}, version={:?}.{:?}; expected session_id={:#x}, seq_no={}, type={}, version={:?}.{:?}",
-            header.session_id,
-            header.seq_no,
-            header.tacacs_type,
-            header.major_version,
-            header.minor_version,
-            session_id,
-            RESPONSE_SEQUENCE_NUMBER,
-            packet_type,
-            TacacsMajorVersion::TacacsPlusMajor1,
-            minor_version,
-        )));
-    }
-
-    let reply = match exchange.decode_reply(response.body()) {
-        Ok(reply) => reply,
-        Err(error) => {
-            session.reject_reply(packet_type).await;
-            return Err(FixedExchangeError::invalid_reply(error));
-        }
-    };
-    session.record_terminal_reply(&response);
-    Ok(reply)
 }
