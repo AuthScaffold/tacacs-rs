@@ -884,6 +884,46 @@ async fn shutdown_wakes_admission_and_rejects_reload_and_captured_routes() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn review_round6_rate_admission_uses_caller_budget_before_endpoint_selection() {
+    use crate::config::{PolicyService, RequestLimits};
+
+    for continuation in [false, true] {
+        let mut first = test_server("192.0.2.1:49");
+        first.timeout = 1;
+        let state = UpstreamManager::new(
+            vec![first],
+            Arc::new(FakeConnector::new(HashMap::new())),
+            Duration::from_secs(30),
+            test_health(),
+        );
+        let limits = RequestLimits::new(1024, 1)
+            .unwrap()
+            .with_max_packets_per_second(1)
+            .unwrap()
+            .with_request_timeout(Duration::from_secs(30))
+            .unwrap();
+        state.reload_runtime_policy(
+            RuntimePolicy::new(
+                FailoverStrategy::default(),
+                FailoverStrategy::default(),
+                OperationPolicies::new(limits, limits, limits),
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        let lease =
+            state.capture_request(PolicyService::TacacsProxy, OperationKind::Authentication);
+        drop(lease.admit(1).await.unwrap());
+        let result = if continuation {
+            lease.admit_continuation_at(1, lease.deadline()).await
+        } else {
+            lease.admit(1).await
+        };
+        assert!(result.is_ok(), "an unrelated endpoint timeout cut short local rate admission");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn deadline_cancels_connection_setup_and_releases_reconnect_lock() {
     use crate::config::RequestLimits;
 

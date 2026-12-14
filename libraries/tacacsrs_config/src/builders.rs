@@ -551,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn build_rejects_duplicate_endpoints() {
+    fn review_round6_named_entries_may_share_a_destination() {
         let result = TacacsPlusBuilder::new()
             .with_server_builder(
                 TacacsPlusServerBuilder::new(
@@ -573,11 +573,13 @@ mod tests {
             )
             .build();
 
-        let err = result.expect_err("duplicate endpoints must be rejected");
-        assert!(
-            err.to_string().contains("duplicate server address+port"),
-            "unexpected error: {err}",
-        );
+        let config = result.expect("distinct named policies may target the same destination");
+        assert_eq!(config.server.len(), 2);
+        let json = serde_json::json!({ "ietf-system:system": {
+            "ietf-system-tacacs-plus:tacacs-plus": config,
+        }});
+        crate::parse_yang_json(&json.to_string())
+            .expect("the same named entries must survive the production parser");
     }
 
     #[test]

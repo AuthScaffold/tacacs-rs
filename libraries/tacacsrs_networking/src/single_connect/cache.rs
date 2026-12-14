@@ -942,6 +942,131 @@ impl Drop for SharedConnectionCache {
 mod tests {
     use super::SharedConnectionCache;
 
+    fn live_member(
+        cache: &std::sync::Arc<SharedConnectionCache>,
+        origin: crate::TransportOrigin,
+    ) -> (std::sync::Arc<crate::connection::MultiplexedConnection>, tokio::io::DuplexStream) {
+        let connection =
+            std::sync::Arc::new(crate::connection::MultiplexedConnection::new_scale_out(
+                None,
+                None,
+                crate::PacketBodyLimit::default(),
+                None,
+                std::sync::Arc::downgrade(cache),
+                std::sync::Weak::new(),
+                origin,
+                crate::PoolOptions::default(),
+                std::time::Duration::from_secs(5),
+                None,
+            ));
+        let (stream, peer) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(stream);
+        connection.run_with_halves(reader, writer);
+        (connection, peer)
+    }
+
+    #[tokio::test]
+    async fn review_round6_pruning_cannot_resurrect_failed_member_evidence() {
+        let cache = std::sync::Arc::new(SharedConnectionCache::default());
+        let origin = cache.begin_transport();
+        let (primary, _peer) = live_member(&cache, origin.clone());
+        assert!(
+            cache
+                .publish_if_current(cache.generation(), &primary, || Some(true))
+                .await
+        );
+        let sibling_origin = cache.begin_sibling_transport().unwrap();
+        let (sibling, _sibling_peer) = live_member(&cache, sibling_origin.clone());
+        assert!(
+            cache
+                .publish_if_current(cache.generation(), &sibling, || Some(true))
+                .await
+        );
+        cache.record_connection_failure(&primary, &origin);
+        assert!(cache.current_transport_failure_origin().is_none());
+        cache
+            .prune_idle_non_best_connections(std::time::Duration::from_secs(15), |_| {})
+            .await;
+        cache.record_connection_failure(&sibling, &sibling_origin);
+        assert!(
+            cache.current_transport_failure_origin().is_some(),
+            "maintenance resurrected the failed primary as a viable sibling"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_round6_refused_publication_preserves_incumbent_failure() {
+        let cache = std::sync::Arc::new(SharedConnectionCache::default());
+        let origin = cache.begin_transport();
+        let (primary, _peer) = live_member(&cache, origin.clone());
+        assert!(
+            cache
+                .publish_if_current(cache.generation(), &primary, || Some(true))
+                .await
+        );
+        let sibling_origin = cache.begin_sibling_transport().unwrap();
+        let (sibling, _sibling_peer) = live_member(&cache, sibling_origin);
+        let mut dial = cache.begin_sibling_dial();
+        cache.record_connection_failure(&primary, &origin);
+        cache.evict_if_same(&primary, || {}).await;
+        let budget = crate::PhysicalSocketBudget::new(4);
+        let scheduler =
+            crate::scheduler::TurnScheduler::with_budget(budget.clone(), std::sync::Arc::default());
+        let _held = scheduler.try_acquire_connection_fast().unwrap();
+        let _candidate = scheduler.try_acquire_connection_fast().unwrap();
+        budget.set_configured_max(1);
+        assert!(
+            !cache
+                .publish_scale_out_if_current(
+                    cache.generation(),
+                    sibling,
+                    &budget,
+                    &mut dial,
+                    || {},
+                )
+                .await
+        );
+        drop(dial);
+        assert!(
+            cache.current_transport_failure_origin().is_some(),
+            "a successful dial with refused publication discarded the incumbent failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_round6_dial_completion_rechecks_members_that_failed_during_publication() {
+        let cache = std::sync::Arc::new(SharedConnectionCache::default());
+        let origin = cache.begin_transport();
+        let (primary, _peer) = live_member(&cache, origin.clone());
+        assert!(
+            cache
+                .publish_if_current(cache.generation(), &primary, || Some(true))
+                .await
+        );
+        let sibling_origin = cache.begin_sibling_transport().unwrap();
+        let (sibling, _sibling_peer) = live_member(&cache, sibling_origin.clone());
+        let mut dial = cache.begin_sibling_dial();
+        assert!(
+            cache
+                .publish_scale_out_if_current(
+                    cache.generation(),
+                    sibling.clone(),
+                    &crate::PhysicalSocketBudget::new(4),
+                    &mut dial,
+                    || {},
+                )
+                .await
+        );
+        cache.record_connection_failure(&primary, &origin);
+        cache.record_connection_failure(&sibling, &sibling_origin);
+        assert!(cache.current_transport_failure_origin().is_none());
+        drop(dial);
+        assert!(
+            cache.current_transport_failure_origin().is_some(),
+            "published members failed before the dial guard released its suppression"
+        );
+    }
+
     #[tokio::test]
     async fn review_round3_publication_checks_live_members_before_capacity_and_repopulation() {
         use std::sync::{Arc, Weak};

@@ -339,6 +339,132 @@ fn ready_sibling(
 }
 
 #[tokio::test]
+async fn review_round6_setup_owner_retains_fifo_when_a_sibling_repopulates() {
+    let (client, server) = warm_client().await;
+    let (replacement, _peer, _permit) = ready_sibling(&client);
+    client.turn_scheduler.clamp_dynamic_max(1);
+    let primary = client.shared_connection.current().await.unwrap();
+    let _occupied: Vec<_> = (0..48).map(|_| primary.create_session().unwrap()).collect();
+    let mut older = Box::pin(client.create_session());
+    let mut younger = Box::pin(client.create_session());
+    assert!(futures::poll!(&mut older).is_pending());
+    assert!(futures::poll!(&mut younger).is_pending());
+    client
+        .shared_connection
+        .clear_if_same(&primary, || {})
+        .await;
+    let (observed, mut reached) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    client.scale_out.lock().unwrap().owner_recheck_pause = Some((observed, resumed));
+    client.turn_scheduler.wake_selected_waiter();
+    assert!(futures::poll!(&mut older).is_pending());
+    reached
+        .try_recv()
+        .expect("the older waiter became setup owner");
+    assert!(
+        client
+            .shared_connection
+            .publish_if_current(client.shared_connection.generation(), &replacement, || Some(true),)
+            .await
+    );
+    resume.send(()).unwrap();
+    assert!(
+        matches!(futures::poll!(&mut older), Poll::Ready(Ok(_))),
+        "the setup owner lost its turn to a younger follower on pool repopulation"
+    );
+    drop(younger);
+    server.abort();
+}
+
+#[tokio::test]
+async fn review_round6_dedicated_socket_does_not_invent_a_negotiation_result() {
+    let (source, server) = cold_client(ConnectOptions::default(), false).await;
+    let client = TacacsClient::from_prepared(PreparedEndpoint::new(
+        source.endpoint.address().clone(),
+        PreparedTransport::Tcp,
+        false,
+        None,
+        ConnectOptions::default(),
+    ));
+    client
+        .execute(&operation().exchange().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .endpoint
+            .counters()
+            .snapshot()
+            .diagnostics
+            .last_connection
+            .unwrap()
+            .single_connect,
+        None,
+        "a dedicated socket did not negotiate single-connect"
+    );
+    server.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_round6_completed_rate_wait_does_not_expire_during_later_work() {
+    let budget = OperationQueueBudget::new(1);
+    let caller = RequestDeadline::after(Duration::from_secs(30)).unwrap();
+    let stage = RequestDeadline::after(Duration::from_secs(1)).unwrap();
+    let mut ticket = budget.reserve(caller).unwrap();
+    ticket.enter_wait(stage).unwrap();
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let permit = ticket.finish_rate_admission(stage).unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop(permit);
+    assert_eq!(
+        budget.snapshot().wait_expiries,
+        0,
+        "completed rate stage retained its old deadline"
+    );
+}
+
+#[tokio::test]
+async fn review_round6_scale_out_clamp_counts_other_destination_owners() {
+    struct RejectDial;
+    impl crate::ConnectionGuard for RejectDial {
+        fn check_destination(&self, _: std::net::SocketAddr) -> anyhow::Result<()> {
+            anyhow::bail!("injected cap refusal")
+        }
+        fn check_connected(
+            &self,
+            _: std::net::SocketAddr,
+            _: std::net::SocketAddr,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    let (mut client, server) = warm_client().await;
+    let other = TacacsClient::from_prepared(client.endpoint.clone());
+    let _other_first = other.turn_scheduler.try_acquire_connection_fast().unwrap();
+    let _other_second = other.turn_scheduler.try_acquire_connection_fast().unwrap();
+    client.endpoint = client.endpoint.clone().with_connection_guard(RejectDial);
+    client.maybe_spawn_scale_out();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while client.scale_out.lock().unwrap().dialling {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        client
+            .endpoint
+            .counters()
+            .snapshot()
+            .diagnostics
+            .scale_out_max_connections,
+        Some(3),
+        "one client's local pool count became a destination-wide clamp"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn review_round4_scale_out_publication_uses_the_current_shared_cap() {
     let mut observed = Vec::new();
     for (original, updated) in [(1, 2), (4, 1)] {
