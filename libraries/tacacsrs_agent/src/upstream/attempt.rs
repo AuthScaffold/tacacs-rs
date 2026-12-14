@@ -6,6 +6,22 @@ use tacacsrs_networking::{FixedExchangeError, TransmissionState};
 use tacacsrs_protocol::failure::{DeliveryState, FailureCategory, FailureFacts, FailurePhase};
 use tacacsrs_protocol::failure::ServiceError;
 
+pub(crate) fn classify_binding_failure(
+    error: &anyhow::Error,
+) -> (FailureCategory, tacacsrs_logging::FaultCode) {
+    use tacacsrs_logging::FaultCode;
+    if error
+        .chain()
+        .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
+    {
+        (FailureCategory::Overloaded, FaultCode::AdmissionQueueFull)
+    } else if error.is::<tacacsrs_networking::DeadlineElapsed>() {
+        (FailureCategory::Deadline, FaultCode::RequestDeadlineElapsed)
+    } else {
+        (FailureCategory::Unavailable, FaultCode::NoEligibleServer)
+    }
+}
+
 /// Conservative transmission state for one upstream request attempt.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum AttemptFailureKind {
@@ -194,6 +210,69 @@ impl std::error::Error for UpstreamRequestError {
 mod tests {
     use tacacsrs_protocol::failure::RetryAdvice;
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn review_round4_binding_caller_deadline_follows_error_sources() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+        use std::time::Duration;
+        use tacacsrs_networking::{
+            ConnectOptions, ConnectPreflight, PreparedEndpoint, PreparedTransport, RequestDeadline,
+        };
+        use tacacsrs_networking::routed::{Endpoint, OperationKind, RoutedClient};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = PreparedEndpoint::new(
+            listener.local_addr().unwrap().try_into().unwrap(),
+            PreparedTransport::Tcp,
+            true,
+            None,
+            ConnectOptions::default().with_preflight(ConnectPreflight::AccountingWatchdog),
+        );
+        let client =
+            RoutedClient::new(vec![Endpoint::new("preflight", endpoint, OperationKind::ALL)]);
+        let interval = Duration::from_secs(30);
+        let mut owner = std::pin::pin!(client.bind(OperationKind::Accounting, interval));
+        assert!(poll_fn(|cx| Poll::Ready(owner.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        let (mut peer, _) = listener.accept().await.unwrap();
+        assert!(matches!(
+            tacacsrs_networking::PacketReader::new(None)
+                .read_packet(&mut peer)
+                .await,
+            tacacsrs_networking::PacketReadResult::Success(_)
+        ));
+        let deadline = RequestDeadline::after(Duration::from_secs(1)).unwrap();
+        let budget = tacacsrs_networking::admission::OperationQueueBudget::new(1);
+        let permit = budget
+            .reserve(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let error = permit
+            .scope_wire_activation(client.bind(OperationKind::Accounting, interval))
+            .await
+            .err()
+            .unwrap();
+        assert!(error
+            .chain()
+            .any(|cause| cause.is::<tacacsrs_networking::PacketNotSent>()));
+        assert_eq!(
+            classify_binding_failure(&error),
+            (FailureCategory::Deadline, tacacsrs_logging::FaultCode::RequestDeadlineElapsed)
+        );
+    }
+
+    #[test]
+    fn review_round4_binding_preserves_server_timeout_code() {
+        let error = anyhow::Error::new(tacacsrs_networking::DeadlineElapsed::server());
+        assert_eq!(
+            classify_binding_failure(&error),
+            (FailureCategory::Deadline, tacacsrs_logging::FaultCode::ServerTimeout)
+        );
+    }
 
     #[test]
     fn invalid_replies_fail_the_operation_without_replay() {

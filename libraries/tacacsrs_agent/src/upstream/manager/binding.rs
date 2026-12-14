@@ -81,10 +81,8 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 })
             }
             Err(error) => {
-                let is_queue_full = error
-                    .chain()
-                    .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>());
-                if !error.is::<tacacsrs_networking::DeadlineElapsed>() && !is_queue_full {
+                let (category, _) = crate::upstream::classify_binding_failure(&error);
+                if category == tacacsrs_protocol::failure::FailureCategory::Unavailable {
                     self.publication.unavailable(observation);
                 }
                 Err(error)

@@ -114,10 +114,8 @@ where
             let bound_server = match self.routing.bind().await {
                 Ok(bound_server) => bound_server,
                 Err(error) => {
-                    let is_overload = error
-                        .chain()
-                        .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>());
-                    if is_overload {
+                    let (category, fault) = crate::upstream::classify_binding_failure(&error);
+                    if category == FailureCategory::Overloaded {
                         if self.purpose == RequestPurpose::Operation {
                             self.routing.record_local_rejection(
                                 tacacsrs_logging::FaultCode::AdmissionQueueFull,
@@ -135,17 +133,7 @@ where
                         .with_runtime_generation(self.routing.generation());
                         return Attempt::Aborted(service_error);
                     }
-                    let category = if error.is::<tacacsrs_networking::DeadlineElapsed>() {
-                        FailureCategory::Deadline
-                    } else {
-                        FailureCategory::Unavailable
-                    };
                     if self.purpose == RequestPurpose::Operation {
-                        let fault = if category == FailureCategory::Deadline {
-                            tacacsrs_logging::FaultCode::RequestDeadlineElapsed
-                        } else {
-                            tacacsrs_logging::FaultCode::NoEligibleServer
-                        };
                         self.routing
                             .record_local_rejection(fault, &format_args!("{error:#}"));
                     }

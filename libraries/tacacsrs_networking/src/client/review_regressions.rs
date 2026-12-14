@@ -33,13 +33,17 @@ fn operation() -> AccountingOperation {
 }
 
 async fn warm_client() -> (TacacsClient, JoinHandle<()>) {
+    warm_client_with_options(ConnectOptions::default()).await
+}
+
+async fn warm_client_with_options(options: ConnectOptions) -> (TacacsClient, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = PreparedEndpoint::new(
         listener.local_addr().unwrap().try_into().unwrap(),
         PreparedTransport::Tcp,
         true,
         None,
-        ConnectOptions::default(),
+        options,
     );
     let server = tokio::spawn(async move {
         let mut connections = JoinSet::new();
@@ -93,6 +97,47 @@ fn ready_sibling(
     let (reader, writer) = tokio::io::split(stream);
     connection.run_with_halves(reader, writer);
     (connection, peer, permit)
+}
+
+#[tokio::test]
+async fn review_round4_scale_out_publication_uses_the_current_shared_cap() {
+    let mut observed = Vec::new();
+    for (original, updated) in [(1, 2), (4, 1)] {
+        let options = ConnectOptions::default().with_pool_options(
+            crate::PoolOptions::new(original, 56, crate::CongestionControl::Adaptive).unwrap(),
+        );
+        let (client, server) = warm_client_with_options(options).await;
+        let lock = client.shared_connection.lock_for_test().await;
+        if updated > original {
+            client
+                .endpoint
+                .socket_budget()
+                .set_configured_max(usize::from(updated));
+        }
+        client.maybe_spawn_scale_out();
+        assert_eq!(client.endpoint.socket_budget().connections_in_use(), 2);
+        if updated < original {
+            client
+                .endpoint
+                .socket_budget()
+                .set_configured_max(usize::from(updated));
+        }
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.scale_out.lock().unwrap().dialling {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        observed.push(client.shared_connection.live_pooled_count());
+        server.abort();
+    }
+    assert_eq!(
+        observed,
+        [2, 1],
+        "publication used obsolete PoolOptions instead of the shared budget"
+    );
 }
 
 #[tokio::test]

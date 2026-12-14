@@ -1283,6 +1283,86 @@ async fn stale_failure_does_not_invalidate_a_recovered_connection() {
 }
 
 #[tokio::test]
+async fn review_round4_budget_identity_follows_destination_not_server_name() {
+    let mut original = test_server("192.0.2.1:49");
+    original.name = "original".into();
+    let state = UpstreamManager::new(
+        vec![original.clone()],
+        Arc::new(FakeConnector::new(HashMap::new())),
+        Duration::from_secs(30),
+        test_health(),
+    );
+    let first = state.active_snapshot.read().unwrap().server_set.servers[0]
+        .endpoint
+        .prepared()
+        .socket_budget();
+    let mut renamed = original;
+    renamed.name = "renamed".into();
+    state.reload_servers(vec![renamed.clone()]).await.unwrap();
+    let second = state.active_snapshot.read().unwrap().server_set.servers[0]
+        .endpoint
+        .prepared()
+        .socket_budget();
+    renamed.address = "192.0.2.2".into();
+    state.reload_servers(vec![renamed]).await.unwrap();
+    let third = state.active_snapshot.read().unwrap().server_set.servers[0]
+        .endpoint
+        .prepared()
+        .socket_budget();
+    second.set_configured_max(1);
+    let cap = state.active_snapshot.read().unwrap().server_set.servers[0]
+        .counters
+        .snapshot()
+        .diagnostics
+        .effective_max_connections;
+    assert_eq!(
+        (Arc::ptr_eq(&first, &second), !Arc::ptr_eq(&second, &third), cap),
+        (true, true, Some(4)),
+        "renaming must retain capacity; repointing must isolate it"
+    );
+}
+
+#[tokio::test]
+async fn review_round4_same_destination_entries_share_the_lowest_cap() {
+    let mut first = test_server("192.0.2.1:49");
+    first.name = "first".into();
+    let mut second = first.clone();
+    second.name = "second".into();
+    second.max_connections = 2;
+    let state = UpstreamManager::new(
+        vec![first.clone(), second],
+        Arc::new(FakeConnector::new(HashMap::new())),
+        Duration::from_secs(30),
+        test_health(),
+    );
+    let caps = state
+        .active_snapshot
+        .read()
+        .unwrap()
+        .server_set
+        .servers
+        .iter()
+        .map(|server| {
+            server
+                .counters
+                .snapshot()
+                .diagnostics
+                .effective_max_connections
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(caps, [Some(2), Some(2)], "aliases did not share the lowest configured cap");
+    state.reload_servers(vec![first]).await.unwrap();
+    assert_eq!(
+        state.active_snapshot.read().unwrap().server_set.servers[0]
+            .counters
+            .snapshot()
+            .diagnostics
+            .effective_max_connections,
+        Some(4)
+    );
+}
+
+#[tokio::test]
 #[cfg_attr(miri, ignore)] // Miri does not support Tokio tasks or time.
 async fn reload_preserves_unchanged_cached_connection() {
     let first = Arc::new(FakeConnection {

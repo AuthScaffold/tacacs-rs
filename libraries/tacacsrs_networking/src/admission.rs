@@ -1587,6 +1587,28 @@ mod tests {
         assert_eq!(closed_waiter.await.unwrap(), Err(AdmissionError::Closed));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn review_round4_rate_wait_cannot_overtake_an_older_wire_reservation() {
+        let budget = OperationQueueBudget::new(1);
+        let limiter = RateLimiter::new(NonZeroU32::new(1).unwrap());
+        let deadline = deadline();
+        let first = budget.reserve(deadline).unwrap();
+        assert!(limiter.try_acquire(deadline).unwrap());
+        let first = first.finish_rate_admission(deadline).unwrap();
+        let mut later = budget.reserve(deadline).unwrap();
+        assert!(!limiter.try_acquire(deadline).unwrap());
+        assert!(
+            matches!(later.enter_wait(deadline), Err(AdmissionError::Full)),
+            "a later rate waiter took the older request's wire waiting place"
+        );
+        first
+            .scope_wire_activation(async {
+                let _wire_wait = enter_wire_wait_guard(Some(deadline.into())).unwrap();
+                assert_eq!(budget.snapshot().queued, 1);
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn owned_setup_inherits_admission_without_resurrecting_a_cancelled_owner() {
         for cancelled in [false, true] {

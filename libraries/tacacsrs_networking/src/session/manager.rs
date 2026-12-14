@@ -231,6 +231,8 @@ impl Error for PacketDispatchError {
 
 #[derive(Debug)]
 struct ManagerState {
+    #[cfg(test)]
+    queued_removal_visits: usize,
     routes: HashMap<u32, SessionRoute>,
     express_queue: VecDeque<(u32, u64)>,
     abort_queue: VecDeque<(u32, u64)>,
@@ -309,6 +311,13 @@ impl ManagerState {
     }
 
     fn remove_queued_ticket(&mut self, lane: OutboundLane, session_id: u32, ticket: u64) {
+        #[cfg(test)]
+        {
+            self.queued_removal_visits += match lane {
+                OutboundLane::Initial => self.initial_queue.len(),
+                OutboundLane::Express => self.express_queue.len(),
+            };
+        }
         match lane {
             OutboundLane::Initial => {
                 self.initial_queue
@@ -420,6 +429,8 @@ impl SessionManager {
             #[cfg(test)]
             express_scan_visits: std::sync::atomic::AtomicUsize::new(0),
             state: Mutex::new(ManagerState {
+                #[cfg(test)]
+                queued_removal_visits: 0,
                 routes: HashMap::new(),
                 express_queue: VecDeque::new(),
                 abort_queue: VecDeque::new(),
@@ -2700,6 +2711,51 @@ mod tests {
             panic!("3rd START must pull once ProbeRtt max_duration elapses even without replies");
         };
         drop(g3);
+    }
+
+    #[tokio::test]
+    async fn review_round4_healthy_reader_does_not_scan_siblings_for_rotation() {
+        let manager = SessionManager::with_state(SingleConnectionState::Supported);
+        let sibling_checks = std::sync::atomic::AtomicUsize::new(0);
+        let mut waiting = std::pin::pin!(manager.wait_for_orphan_rotation(|| {
+            sibling_checks.fetch_add(1, Ordering::Relaxed);
+            false
+        }));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert_eq!(
+            sibling_checks.load(Ordering::Relaxed),
+            0,
+            "healthy reply processing queried the entire sibling pool"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_round4_cancellation_work_is_linear_in_queued_requests() {
+        let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
+        let mut sessions = Vec::new();
+        let mut receivers = Vec::new();
+        const QUEUED: usize = 128;
+        for _ in 0..QUEUED {
+            let session = manager.create_session().unwrap();
+            let (_, receiver) = manager
+                .enqueue_round_trip(
+                    session.session_id(),
+                    accounting_packet(session.session_id(), 3),
+                )
+                .unwrap();
+            sessions.push(session);
+            receivers.push(receiver);
+        }
+        for session in sessions {
+            drop(session);
+        }
+        let state = manager.lock_state();
+        assert!(
+            state.queued_removal_visits <= 3 * QUEUED,
+            "cancellation scanned {} queue entries",
+            state.queued_removal_visits
+        );
+        assert_eq!(state.express_queue.len(), 0);
     }
 
     #[tokio::test]
