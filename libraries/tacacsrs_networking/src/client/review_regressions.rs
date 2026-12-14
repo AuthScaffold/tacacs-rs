@@ -178,6 +178,78 @@ async fn review_round5_declined_socket_releases_pooled_capacity_before_close() {
     server.abort();
 }
 
+#[tokio::test]
+async fn cold_setup_owner_cancellation_preserves_followers_with_a_shared_full_budget() {
+    let options = ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),
+    );
+    let (client, server) = cold_client(options, true).await;
+    let old_generation = TacacsClient::from_prepared(client.endpoint.clone());
+    let held = old_generation
+        .turn_scheduler
+        .try_acquire_connection_fast()
+        .unwrap();
+    let mut owner = Box::pin(client.create_session());
+    assert!(futures::poll!(&mut owner).is_pending());
+    let mut follower = Box::pin(client.open_conversation());
+    assert!(futures::poll!(&mut follower).is_pending());
+    drop(owner);
+    assert!(futures::poll!(&mut follower).is_pending());
+    drop(held);
+    let mut next = tokio::time::timeout(Duration::from_secs(1), follower)
+        .await
+        .expect("the selected follower must take over setup after cancellation")
+        .unwrap();
+    next.round_trip(accounting_packet(next.session_id().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(client.endpoint.socket_budget().connections_in_use(), 1);
+    assert!(!client.turn_scheduler.has_waiters());
+    next.complete().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn cold_negotiation_backlog_obeys_weights_and_fifo_after_publication() {
+    let (client, server) = cold_client(ConnectOptions::default(), true).await;
+    let mut owner = client.open_conversation().await.unwrap();
+    let mut waiting = Vec::new();
+    for operation in OperationKind::ALL {
+        for index in 0..8 {
+            let mut future = Box::pin(client.create_session_for_kind(operation));
+            assert!(futures::poll!(&mut future).is_pending());
+            waiting.push((operation, index, Some(future)));
+        }
+    }
+    owner
+        .round_trip(accounting_packet(owner.session_id().unwrap()))
+        .await
+        .unwrap();
+    let mut counts = [0; 3];
+    let mut sessions = Vec::new();
+    for _ in 0..14 {
+        let mut served = false;
+        for (operation, index, future) in waiting.iter_mut().rev() {
+            if let Some(pending) = future {
+                if let Poll::Ready(session) = futures::poll!(pending) {
+                    assert_eq!(*index, counts[operation.index()], "operation FIFO was bypassed");
+                    counts[operation.index()] += 1;
+                    sessions.push(session.unwrap());
+                    *future = None;
+                    served = true;
+                    break;
+                }
+            }
+        }
+        assert!(served, "the selected turn cannot make progress in a ready pool");
+    }
+    assert_eq!(counts, [8, 4, 2]);
+    drop(waiting);
+    drop(sessions);
+    owner.complete().await;
+    server.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn review_round5_expired_clamp_is_not_resurrected_by_later_failure() {
     let (client, server) = warm_client().await;

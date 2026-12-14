@@ -2652,7 +2652,7 @@ async fn negotiation_waiter_becomes_the_replacement_probe() {
     let (_replacement_peer, _) = listener.accept().await.unwrap();
     let rebound = observation.observed().unwrap();
     assert!(!rebound.origin.same_source(&first_origin));
-    assert_eq!(rebound.phase, crate::TransportPhase::Connected);
+    assert_eq!(rebound.phase, crate::TransportPhase::Session);
 }
 
 #[tokio::test]

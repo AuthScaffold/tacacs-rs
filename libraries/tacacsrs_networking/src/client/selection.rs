@@ -474,11 +474,8 @@ impl TacacsClient {
                     }
                 }
                 Err(error) => {
-                    drop(sibling_dial_guard);
+                    sibling_dial_guard.failed(&origin);
                     let surviving = shared_connection.live_pooled_count();
-                    if surviving == 0 && shared_connection.take_lru_eviction_detected() {
-                        shared_connection.record_transport_failure(&origin);
-                    }
                     let clamped =
                         (surviving > 0).then(|| turn_scheduler.clamp_dynamic_max(surviving.max(1)));
                     drop(task_dial_guard.take());

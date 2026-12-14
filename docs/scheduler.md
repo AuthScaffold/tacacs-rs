@@ -75,6 +75,8 @@ Waiter registration and capacity reservation share a synchronization boundary. A
 
 The turn queues belong to one client. Overlapping client generations share the physical socket budget, but they do not share a global FIFO or weighted turn queue. The shared budget prevents excess connections; it does not promise ordering between independent clients. A request that waits through several setup stages keeps its queue reservation until it acquires a session or becomes the active setup owner. If that owner later needs to wait again, admission checks the queue bound again.
 
+Within a client, callers waiting for connection setup or first-reply negotiation retain their weighted turn and per-operation FIFO position when the pool becomes ready. A new arrival cannot bypass that registered backlog. Only the selected turn can become a setup owner when callers are already queued. If another generation holds all socket permits, the setup owner remains a queued waiter until a permit becomes available; cancelling that owner lets a follower take over.
+
 If all three lanes remain busy, those weights aim to give authentication four selection opportunities for every two authorization opportunities and one accounting opportunity. The scheduler distributes the opportunities rather than sending four authentication requests as a mandatory batch. If only accounting has work, accounting can use all available opportunities: it is not restricted to one seventh of the capacity.
 
 Weights control selection opportunities, not guaranteed completion rates or response times. Different request costs, rate limits, connection readiness, and server behavior still affect completion. The next authentication packet in an existing conversation follows the separate continuation path described below.
@@ -90,6 +92,8 @@ Establishing and draining pool sockets retain permits, so removing a socket from
 Sharing this socket budget does not merge connection owners, credentials, or their turn queues. Separate entries can compete for the same socket capacity. Use one entry for compatible operation types when separate connection policies are not needed.
 
 If single-connect is disabled or the server declines it, dedicated mode opens a connection for each conversation when the caller is ready. Dedicated requests do not wait behind the single-connect pool's four-connection cap. Agent rate limits, deadlines, local ingress limits, and operating-system resources still apply. A dedicated login waiting for a password retains its socket until that conversation finishes or expires.
+
+The first negotiating socket releases its pooled permit as soon as a validated reply declines single-connect. The socket stays open for its initiating conversation, but a new client generation can use the released pooled capacity to negotiate independently. Closing that dedicated socket later does not release the permit a second time.
 
 These are different resource profiles. A low pooled connection count is normal for single-connect; more than four dedicated sockets is also normal. Always check `configured-single-connect` and each connection's negotiated `single-connect` before diagnosing a connection-count problem.
 
@@ -230,6 +234,8 @@ flowchart LR
 
 The pool can request another socket when fast-band connections reach their packing threshold. A lone congestion-clamped socket under load, or a lone socket with substantial orphan pressure, can also trigger scale-out. One scale-out dial runs at a time per client; connection permits and cooldowns still restrict growth. A new connection uses real traffic for discovery, rather than sending a separate synthetic latency probe.
 
+A socket whose orphaned requests exhaust its usable window cannot count as spare capacity and prevent scale-out. A temporary latency probe is different: its reduced window can suppress unnecessary growth while the socket measures response time.
+
 During scale-in, a periodic check retains the fastest measured viable connection and retires slower or extra sockets that have been idle for at least 15 seconds. Once started by scale-out, the maintenance task remains active until client shutdown, including intervals when only one socket remains. This avoids losing maintenance when a new sibling appears during a pruning pass. Checks run approximately every five seconds, so closure is not promised at exactly 15 seconds. A live conversation, active write, or unanswered request prevents idle scale-in.
 
 Connection RTT reflects the work carried on that socket as well as the backend. Authentication dependencies and deliberate server delays can affect it. The implementation has selective outlier handling, but ranking remains an estimate; a slower sample is not proof that a particular backend is unhealthy.
@@ -282,6 +288,8 @@ Do not manually replay accounting or authentication requests with unknown outcom
 ## Connection failures and recovery
 
 Pool growth and endpoint recovery use different backoffs. A failed extra connection need not invalidate healthy siblings. Rejected scale-out dials, early failures of new sockets, and abrupt incumbent losses correlated with scale-out can reduce the effective scale-out connection allowance for about 30 seconds. This is a connection-cap heuristic, not proof that the server or VIP has a particular connection limit. Clean idle EOF alone does not trigger that clamp.
+
+After a clamp expires, a later failure computes a new allowance from current evidence instead of extending the expired lower limit. Failure attribution is also separate from clamp maintenance: if the last usable socket fails while a sibling dial is pending, a subsequent failure of that dial records an endpoint transport failure even if the maintenance task already processed the clamp signal.
 
 A connected sibling awaiting its discovery reply remains a candidate for the next request. A failure on another socket still fails that socket's affected requests and records their connection errors; it does not establish that every backend behind the VIP is unavailable. Pool isolation suppresses endpoint-wide failure action while such alternatives remain. If an unused sibling closes before carrying a request, subsequent real setup or request outcomes determine availability. This preserves failure identity without treating an untested alternative as proof of either success or failure.
 

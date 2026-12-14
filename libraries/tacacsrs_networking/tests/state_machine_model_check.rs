@@ -4,8 +4,10 @@
 //! 1. [`AdmissionModel`]: Verifies safety (`Property::always`), temporal liveness
 //!    (`Property::eventually`), and non-vacuity (`Property::sometimes`) across
 //!    `OptimisticActive -> SetupOwner / Queued -> WireActive -> Released`, including
-//!    `queued_limit == 0` contention rejection, cold-setup owner exclusion from
-//!    `pending_wire` waiting rank (`queued_limit == 1`), and backup failover re-queueing.
+//!    `queued_limit == 0` contention rejection, setup election separately from a
+//!    destination-shared socket claim, and backup failover re-queueing. An elected
+//!    owner leaves `pending_wire` only after obtaining a socket permit. An external
+//!    generation can hold that permit until a separate release transition.
 //! 2. [`WireCreditModel`]: Verifies the configured client request bound
 //!    (`server_unanswered <= MODEL_HARD_LIMIT`), orphan credit retention past `1s`, graceful
 //!    orphan-saturation rotation, and lockstep diagnostics fencing.
@@ -45,6 +47,7 @@ enum ReqPhase {
     BuggySnapshotImmediate,
     OptimisticActive,
     SetupOwner,
+    WaitingSetupPermit,
     Queued,
     WireActive,
     Released,
@@ -54,6 +57,8 @@ enum ReqPhase {
 struct AdmissionState {
     cold_transport: bool,
     setup_in_progress: bool,
+    external_socket_held: bool,
+    setup_has_permit: bool,
     wire_in_use: u8,
     active_gauge: u8,
     queued_gauge: u8,
@@ -70,6 +75,10 @@ struct AdmissionState {
 enum AdmissionAction {
     Arrive(usize),
     ClaimColdSetupOwner(usize),
+    AcquireSetupPermit(usize),
+    WaitForSetupPermit(usize),
+    CancelSetup(usize),
+    ReleaseExternalSocket,
     FinishColdSetup(usize),
     AcquireWireFast(usize),
     EnterContendedWait(usize),
@@ -92,23 +101,31 @@ impl Model for AdmissionModel {
     type Action = AdmissionAction;
 
     fn init_states(&self) -> Vec<Self::State> {
-        vec![AdmissionState {
-            cold_transport: true,
-            setup_in_progress: false,
-            wire_in_use: 0,
-            active_gauge: 0,
-            queued_gauge: 0,
-            parked_waiters: 0,
-            next_seq: 1,
-            pending_wire: BTreeSet::new(),
-            saw_contention_reject: false,
-            saw_queued_behind_setup: false,
-            req_seqs: [0; 3],
-            reqs: [ReqPhase::Idle; 3],
-        }]
+        [false, true]
+            .into_iter()
+            .map(|external_socket_held| AdmissionState {
+                cold_transport: true,
+                setup_in_progress: false,
+                external_socket_held,
+                setup_has_permit: false,
+                wire_in_use: 0,
+                active_gauge: 0,
+                queued_gauge: 0,
+                parked_waiters: 0,
+                next_seq: 1,
+                pending_wire: BTreeSet::new(),
+                saw_contention_reject: false,
+                saw_queued_behind_setup: false,
+                req_seqs: [0; 3],
+                reqs: [ReqPhase::Idle; 3],
+            })
+            .collect()
     }
 
     fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        if state.external_socket_held {
+            actions.push(AdmissionAction::ReleaseExternalSocket);
+        }
         for i in 0..state.reqs.len() {
             match state.reqs[i] {
                 ReqPhase::Idle => actions.push(AdmissionAction::Arrive(i)),
@@ -137,7 +154,20 @@ impl Model for AdmissionModel {
                     actions.push(AdmissionAction::DropOptimistic(i));
                 }
                 ReqPhase::SetupOwner => {
-                    actions.push(AdmissionAction::FinishColdSetup(i));
+                    if state.setup_has_permit {
+                        actions.push(AdmissionAction::FinishColdSetup(i));
+                    } else if !state.external_socket_held {
+                        actions.push(AdmissionAction::AcquireSetupPermit(i));
+                    } else {
+                        actions.push(AdmissionAction::WaitForSetupPermit(i));
+                    }
+                    actions.push(AdmissionAction::CancelSetup(i));
+                }
+                ReqPhase::WaitingSetupPermit => {
+                    if !state.external_socket_held {
+                        actions.push(AdmissionAction::AcquireSetupPermit(i));
+                    }
+                    actions.push(AdmissionAction::CancelSetup(i));
                 }
                 ReqPhase::Queued => {
                     if !state.cold_transport && state.wire_in_use < self.wire_capacity {
@@ -181,6 +211,7 @@ impl Model for AdmissionModel {
                     next.reqs[i] = ReqPhase::OptimisticActive;
                 } else if s.queued_gauge < self.queued_limit {
                     next.queued_gauge += 1;
+                    next.parked_waiters += 1;
                     next.pending_wire.insert(seq);
                     next.reqs[i] = ReqPhase::Queued;
                 } else {
@@ -189,13 +220,48 @@ impl Model for AdmissionModel {
             }
             AdmissionAction::ClaimColdSetupOwner(i) => {
                 next.setup_in_progress = true;
-                // Fixed behavior (Finding #6): setup owner immediately exits `pending_wire`
-                // while holding `pending_connect` lock so waiters behind it start at rank 1!
+                next.reqs[i] = ReqPhase::SetupOwner;
+            }
+            AdmissionAction::AcquireSetupPermit(i) => {
+                next.setup_has_permit = true;
                 if !self.buggy_setup_owner_in_pending_wire {
                     next.pending_wire.remove(&next.req_seqs[i]);
                 }
+                if s.reqs[i] == ReqPhase::WaitingSetupPermit {
+                    next.queued_gauge -= 1;
+                    next.parked_waiters -= 1;
+                    next.active_gauge += 1;
+                }
                 next.reqs[i] = ReqPhase::SetupOwner;
             }
+            AdmissionAction::WaitForSetupPermit(i) => {
+                let rank =
+                    u8::try_from(next.pending_wire.range(..=next.req_seqs[i]).count()).unwrap();
+                next.active_gauge -= 1;
+                if s.queued_gauge < self.queued_limit && rank <= self.queued_limit {
+                    next.queued_gauge += 1;
+                    next.parked_waiters += 1;
+                    next.reqs[i] = ReqPhase::WaitingSetupPermit;
+                } else {
+                    next.pending_wire.remove(&next.req_seqs[i]);
+                    next.setup_in_progress = false;
+                    next.saw_contention_reject = true;
+                    next.reqs[i] = ReqPhase::Released;
+                }
+            }
+            AdmissionAction::CancelSetup(i) => {
+                next.pending_wire.remove(&next.req_seqs[i]);
+                if s.reqs[i] == ReqPhase::WaitingSetupPermit {
+                    next.queued_gauge -= 1;
+                    next.parked_waiters -= 1;
+                } else {
+                    next.active_gauge -= 1;
+                }
+                next.setup_in_progress = false;
+                next.setup_has_permit = false;
+                next.reqs[i] = ReqPhase::Released;
+            }
+            AdmissionAction::ReleaseExternalSocket => next.external_socket_held = false,
             AdmissionAction::FinishColdSetup(i) => {
                 next.cold_transport = false;
                 next.setup_in_progress = false;
@@ -321,10 +387,29 @@ impl Model for AdmissionModel {
                             .count(),
                     )
                     .unwrap();
-                    let queued =
-                        u8::try_from(s.reqs.iter().filter(|&&p| p == ReqPhase::Queued).count())
-                            .unwrap();
+                    let queued = u8::try_from(
+                        s.reqs
+                            .iter()
+                            .filter(|&&p| {
+                                matches!(p, ReqPhase::Queued | ReqPhase::WaitingSetupPermit)
+                            })
+                            .count(),
+                    )
+                    .unwrap();
                     s.active_gauge == active && s.queued_gauge == queued
+                },
+            ));
+            props.push(Property::<Self>::always(
+                "setup cannot own a permit held by an external generation",
+                |_, s| !(s.external_socket_held && s.setup_has_permit),
+            ));
+            props.push(Property::<Self>::always(
+                "a setup waiter retains its arrival claim",
+                |_, s| {
+                    s.reqs.iter().enumerate().all(|(i, phase)| {
+                        *phase != ReqPhase::WaitingSetupPermit
+                            || s.pending_wire.contains(&s.req_seqs[i])
+                    })
                 },
             ));
             props.push(Property::<Self>::eventually(
@@ -341,6 +426,10 @@ impl Model for AdmissionModel {
                 |_, s| s.saw_contention_reject,
             ));
             if self.queued_limit >= 1 {
+                props.push(Property::<Self>::sometimes(
+                    "witness: elected owner waits for another generation's socket",
+                    |_, s| s.external_socket_held && s.reqs.contains(&ReqPhase::WaitingSetupPermit),
+                ));
                 props.push(Property::<Self>::sometimes(
                     "witness: waiter queues behind active cold-setup owner",
                     |_, s| s.saw_queued_behind_setup,
@@ -390,9 +479,9 @@ fn stateright_proves_admission_queue_safety_liveness_and_catches_snapshot_and_se
     .checker()
     .spawn_bfs()
     .join();
-    // Request 0 arrives (`seq=1`), Request 1 arrives (`seq=2`), Request 0 claims cold setup (`seq=1`
+    // Request 0 arrives (`seq=1`), Request 1 arrives (`seq=2`), Request 0 claims a setup permit (`seq=1`
     // kept in `pending_wire`!), then Request 1 tries to wait and gets rejected (`rank=2 > 1`)!
-    // Verify that in the fixed model, `[Arrive(0), Arrive(1), ClaimColdSetupOwner(0), EnterContendedWait(1)]`
+    // Verify that in the fixed model, `[Arrive(0), Arrive(1), ClaimColdSetupOwner(0), AcquireSetupPermit(0), EnterContendedWait(1)]`
     // results in `queued_gauge == 1`, whereas in `buggy_setup_owner_in_pending_wire` it rejects!
     let s0 = &buggy_setup_rank.model().init_states()[0];
     let s1 = buggy_setup_rank
@@ -409,7 +498,12 @@ fn stateright_proves_admission_queue_safety_liveness_and_catches_snapshot_and_se
         .unwrap();
     let s4_buggy = buggy_setup_rank
         .model()
-        .next_state(&s3, AdmissionAction::EnterContendedWait(1))
+        .next_state(&s3, AdmissionAction::AcquireSetupPermit(0))
+        .and_then(|state| {
+            buggy_setup_rank
+                .model()
+                .next_state(&state, AdmissionAction::EnterContendedWait(1))
+        })
         .unwrap();
     assert_eq!(s4_buggy.queued_gauge, 0, "buggy setup-owner rank falsely rejected waiter");
 }

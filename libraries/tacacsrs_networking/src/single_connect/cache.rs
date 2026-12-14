@@ -45,20 +45,40 @@ impl Drop for ReplacementDialGuard {
 pub(crate) struct SiblingDialGuard {
     cache: Arc<SharedConnectionCache>,
     repopulate_claimed: bool,
+    failure_sequence: u64,
+    finished: bool,
 }
 
 impl SiblingDialGuard {
     pub(crate) fn mark_repopulate_claimed(&mut self) {
         self.repopulate_claimed = true;
     }
+
+    pub(crate) fn failed(mut self, origin: &crate::TransportOrigin) {
+        let _ = origin.with_current(|| {
+            let mut meta = self.cache.lock_meta();
+            meta.finish_sibling_dial(self.repopulate_claimed);
+            self.finished = true;
+            if meta.in_flight_sibling_dials == 0
+                && meta.member_failure_sequence != self.failure_sequence
+                && !meta
+                    .live_mirrors
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .any(|conn| PoolMeta::is_viable_member(&conn))
+            {
+                self.cache.store_transport_failure(origin);
+            }
+        });
+    }
 }
 
 impl Drop for SiblingDialGuard {
     fn drop(&mut self) {
-        let mut meta = self.cache.lock_meta();
-        meta.in_flight_sibling_dials = meta.in_flight_sibling_dials.saturating_sub(1);
-        if !self.repopulate_claimed && meta.in_flight_sibling_dials == 0 {
-            meta.lru_repopulate_tokens = 0;
+        if !self.finished {
+            self.cache
+                .lock_meta()
+                .finish_sibling_dial(self.repopulate_claimed);
         }
     }
 }
@@ -90,10 +110,18 @@ struct PoolMeta {
     in_flight_sibling_dials: usize,
     lru_repopulate_tokens: usize,
     lru_clamp_pending: bool,
+    member_failure_sequence: u64,
     last_scale_out_published_at: Option<Instant>,
 }
 
 impl PoolMeta {
+    fn finish_sibling_dial(&mut self, repopulate_claimed: bool) {
+        self.in_flight_sibling_dials = self.in_flight_sibling_dials.saturating_sub(1);
+        if !repopulate_claimed && self.in_flight_sibling_dials == 0 {
+            self.lru_repopulate_tokens = 0;
+        }
+    }
+
     fn is_viable_member(conn: &Arc<MultiplexedConnection>) -> bool {
         !conn.driver_finished()
             && (conn.can_create_sessions()
@@ -147,10 +175,13 @@ impl SharedConnectionCache {
     }
 
     pub(crate) fn begin_sibling_dial(self: &Arc<Self>) -> SiblingDialGuard {
-        self.lock_meta().in_flight_sibling_dials += 1;
+        let mut meta = self.lock_meta();
+        meta.in_flight_sibling_dials += 1;
         SiblingDialGuard {
             cache: Arc::clone(self),
             repopulate_claimed: false,
+            failure_sequence: meta.member_failure_sequence,
+            finished: false,
         }
     }
 
@@ -258,6 +289,7 @@ impl SharedConnectionCache {
                 meta.lru_clamp_pending = true;
                 if sibling_dialling {
                     meta.lru_repopulate_tokens = meta.lru_repopulate_tokens.saturating_add(1);
+                    meta.member_failure_sequence = meta.member_failure_sequence.wrapping_add(1);
                 }
             }
             let replacement_dialling = meta.in_flight_replacement_dials > 0;
@@ -270,6 +302,7 @@ impl SharedConnectionCache {
     }
 
     /// Records that the transport identified by `origin` failed.
+    #[cfg(test)]
     pub(crate) fn record_transport_failure(&self, origin: &crate::TransportOrigin) {
         let _recorded = origin.with_current(|| self.store_transport_failure(origin));
     }

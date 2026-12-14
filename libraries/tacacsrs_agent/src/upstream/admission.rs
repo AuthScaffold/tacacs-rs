@@ -601,6 +601,46 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn review_round5_rejected_or_cancelled_rate_wait_preserves_operation_tokens() {
+        use std::future::Future as _;
+
+        for queued in [0, 4] {
+            let auth = RequestLimits::new(1024, 4)
+                .unwrap()
+                .with_max_queued_requests(queued)
+                .with_max_packets_per_second(1)
+                .unwrap();
+            let accounting = auth.with_max_packets_per_second(10).unwrap();
+            let policy = RuntimePolicy::new(
+                FailoverStrategy::default(),
+                FailoverStrategy::default(),
+                OperationPolicies::new(auth, accounting, accounting),
+                Duration::from_secs(30),
+            ).unwrap().with_max_upstream_packets_per_second(10).unwrap();
+            let registry = AdmissionRegistry::new(&policy);
+            for _ in 0..10 {
+                drop(registry.acquire(OperationKind::Accounting, Duration::from_secs(1))
+                    .await.unwrap());
+            }
+            let mut rejected = Box::pin(
+                registry.acquire(OperationKind::Authentication, Duration::from_secs(1))
+            );
+            if queued == 0 {
+                assert!(matches!(rejected.await, Err(AdmissionError::Full)));
+            } else {
+                assert!(rejected.as_mut().poll(&mut std::task::Context::from_waker(
+                    std::task::Waker::noop()
+                )).is_pending());
+                drop(rejected);
+            }
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert!(registry.acquire(
+                OperationKind::Authentication, Duration::from_millis(20)
+            ).await.is_ok(), "a rejected or cancelled aggregate wait consumed the operation token");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn continuation_rate_wait_expiry_increments_wait_expiries_and_releases_active() {
         let auth = RequestLimits::new(1024, 4)
             .unwrap()
