@@ -535,6 +535,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    mod abort_admission;
+
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;

@@ -2469,7 +2469,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orphaning_in_flight_session_wakes_initial_writer_when_cwnd_below_max_new() {
+    async fn review_round7_orphans_retain_adaptive_window_credit_until_reply() {
         // Adaptive mode with hard_limit = 16 -> express = 2, max_new = 14, min_window = 4.
         let options = PoolOptions::new(1, 16, crate::CongestionControl::Adaptive).unwrap();
         let manager = Arc::new(SessionManager::new_pooled(
@@ -2520,22 +2520,54 @@ mod tests {
             .unwrap();
         assert!(matches!(manager.poll_next_outbound(), OutboundPoll::Pending));
 
-        let write_notified = manager.write_notify.notified();
-        tokio::pin!(write_notified);
-        write_notified.as_mut().enable();
-
-        // Drop one in-flight handle (`InFlight -> Orphaned`): `live_in_flight` drops to `cwnd - 1`,
-        // while `max_new - orphaned == 3 >= cwnd`, opening `effective_live_window`!
-        drop(live_handles.pop().unwrap());
-
-        tokio::time::timeout(Duration::from_millis(50), write_notified)
-            .await
-            .expect("InFlight -> Orphaned must wake write_notify when live_window opens");
+        let orphan = live_handles.pop().unwrap();
+        let orphan_id = orphan.session_id();
+        drop(orphan);
+        assert!(
+            matches!(manager.poll_next_outbound(), OutboundPoll::Pending),
+            "cancellation recycled an unanswered adaptive-window credit"
+        );
+        manager
+            .send_message_to_session(accounting_packet(orphan_id, 2))
+            .unwrap();
         let OutboundPoll::Ready(pulled, g) = manager.poll_next_outbound() else {
-            panic!("queued START must now pull onto remaining physical wire headroom");
+            panic!("the late reply must release the adaptive-window credit");
         };
         assert_eq!(pulled.packet.header().session_id, waiting_id);
         drop(g);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_round7_probe_and_admission_count_orphan_occupancy() {
+        let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
+        for _ in 0..4 {
+            let session = manager.create_session().unwrap();
+            let id = session.session_id();
+            let (_ticket, _reply) = manager
+                .enqueue_round_trip(id, accounting_packet(id, 1))
+                .unwrap();
+            let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
+                panic!("initial window must accept the fixture");
+            };
+            drop(write);
+            drop(session);
+        }
+        manager.start_probe_for_test();
+        assert!(
+            manager
+                .try_create_session_within_window()
+                .unwrap()
+                .is_none(),
+            "orphaned requests were omitted from probe admission"
+        );
+        let waiting = manager.create_session().unwrap();
+        let (_ticket, _reply) = manager
+            .enqueue_round_trip(waiting.session_id(), accounting_packet(waiting.session_id(), 1))
+            .unwrap();
+        assert!(
+            matches!(manager.poll_next_outbound(), OutboundPoll::Pending),
+            "probe transmitted above its total occupancy target"
+        );
     }
 
     #[tokio::test(start_paused = true)]

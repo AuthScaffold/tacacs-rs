@@ -970,6 +970,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_round7_failed_setup_cannot_poison_a_restored_pool() {
+        let cache = std::sync::Arc::new(SharedConnectionCache::default());
+        let origin = cache.begin_transport();
+        let (primary, _peer) = live_member(&cache, origin);
+        assert!(
+            cache
+                .publish_if_current(cache.generation(), &primary, || Some(true))
+                .await
+        );
+        let redundant = cache.begin_sibling_transport().unwrap();
+        cache.record_setup_failure(&redundant);
+        assert!(
+            cache.current_transport_failure_origin().is_none(),
+            "a redundant setup failure poisoned a live sibling"
+        );
+        assert!(redundant.is_isolated_member_failure());
+    }
+
+    #[tokio::test]
     async fn review_round6_pruning_cannot_resurrect_failed_member_evidence() {
         let cache = std::sync::Arc::new(SharedConnectionCache::default());
         let origin = cache.begin_transport();

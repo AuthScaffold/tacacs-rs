@@ -377,6 +377,71 @@ async fn review_round6_setup_owner_retains_fifo_when_a_sibling_repopulates() {
 }
 
 #[tokio::test]
+async fn review_round7_replacement_waits_for_the_existing_sibling_setup() {
+    let (client, server) = warm_client().await;
+    let primary = client.shared_connection.current().await.unwrap();
+    let (observed, reached) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    client.scale_out.lock().unwrap().scale_out_result_pause = Some((observed, resumed));
+    client.maybe_spawn_scale_out();
+    reached.await.unwrap();
+    client
+        .shared_connection
+        .record_connection_failure(&primary, &primary.transport_origin());
+    client
+        .shared_connection
+        .evict_if_same(&primary, || {
+            client.update_single_connection_state(
+                crate::single_connect::SingleConnectionState::Initial,
+            );
+        })
+        .await;
+    let mut waiting = Box::pin(client.create_session());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(
+        client.pending_connect.lock().unwrap().is_none(),
+        "a redundant replacement owner started beside the existing sibling setup"
+    );
+    resume.send(()).unwrap();
+    let _session = tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(client
+        .shared_connection
+        .current_transport_failure_origin()
+        .is_none());
+    server.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_round7_watchdog_preflight_obeys_the_server_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = PreparedEndpoint::new(
+        listener.local_addr().unwrap().try_into().unwrap(),
+        PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default()
+            .with_timeout(Duration::from_secs(1))
+            .with_preflight(crate::ConnectPreflight::AccountingWatchdog),
+    );
+    let attempt = tokio::spawn(TacacsClient::connect_prepared(endpoint));
+    let (mut peer, _) = listener.accept().await.unwrap();
+    assert!(matches!(
+        PacketReader::new(None).read_packet(&mut peer).await,
+        PacketReadResult::Success(_)
+    ));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let result = tokio::time::timeout(Duration::from_millis(10), attempt)
+        .await
+        .expect("WATCHDOG reply wait ignored the configured server timeout")
+        .unwrap();
+    let error = result.err().expect("an unanswered preflight must fail");
+    assert_eq!(crate::classify_exchange_fault(&error), tacacsrs_logging::FaultCode::ServerTimeout);
+}
+
+#[tokio::test]
 async fn review_round6_dedicated_socket_does_not_invent_a_negotiation_result() {
     let (source, server) = cold_client(ConnectOptions::default(), false).await;
     let client = TacacsClient::from_prepared(PreparedEndpoint::new(
