@@ -216,7 +216,7 @@ where
                         ).expect("each packet type maps to an operation");
                         provider.record_local_rejection(
                             operation,
-                            0,
+                            provider.current_generation(),
                             tacacsrs_logging::FaultCode::AdmissionBodyTooLarge,
                             &oversized,
                         );
@@ -230,13 +230,11 @@ where
                                 }
                             }
                         } else {
-                            provider.start_ingress(operation)
+                            None
                         };
                         match downstream.oversized_is_abort(&oversized.header).await {
                             Ok(true) => {
-                                if let Some(ingress) = ingress {
-                                    ingress.fail(false, false);
-                                }
+                                drop(ingress);
                                 break Ok(());
                             }
                             Ok(false) => {}
@@ -247,6 +245,7 @@ where
                                 break Err(ProxyConnectionError::Downstream(error));
                             }
                         }
+                        let ingress = ingress.or_else(|| provider.start_ingress(operation));
                         let flags = oversized.header.flags;
                         let obfuscation = if flags.contains(
                             tacacsrs_protocol::enumerations::TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
@@ -327,7 +326,7 @@ where
                 if packet.is_abort() {
                     provider.record_local_rejection(
                         operation,
-                        0,
+                        provider.current_generation(),
                         tacacsrs_logging::FaultCode::InvalidClientRequest,
                         &"ABORT did not match a live TACACS+ proxy session",
                     );
@@ -1380,6 +1379,65 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(result, Err(ProxyConnectionError::Downstream(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_round9_failed_oversized_prefix_preserves_started_sibling_reply() {
+        let body = AccountingReply {
+            status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
+            server_msg: "x".repeat(1024),
+            data: String::new(),
+        }
+        .to_bytes()
+        .unwrap();
+        let provider = Arc::new(FakeConversationProvider::new(vec![FakeProxySession::new(
+            100,
+            vec![test_packet(TacacsType::TacPlusAccounting, 100, body)],
+        )]));
+        provider.max_packet_body_length.store(64, Ordering::Release);
+        let (mut peer, stream) = tokio::io::duplex(32);
+        let proxy = tokio::spawn(proxy_multiplexed_connection(
+            stream,
+            Duration::from_secs(30),
+            None,
+            provider.clone(),
+        ));
+        write_packet(
+            &mut peer,
+            &test_packet_with_sequence(
+                TacacsType::TacPlusAccounting,
+                1,
+                1,
+                TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                vec![1],
+            ),
+        )
+        .await;
+        let mut received = vec![peer.read_u8().await.unwrap()];
+        let mut oversized = test_packet_with_sequence(
+            TacacsType::TacPlusAuthentication,
+            2,
+            3,
+            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+            vec![],
+        )
+        .header()
+        .clone();
+        oversized.length = 100;
+        peer.write_all(&oversized.to_bytes()).await.unwrap();
+        peer.shutdown().await.unwrap();
+        peer.read_to_end(&mut received).await.unwrap();
+        assert!(proxy.await.unwrap().is_err());
+        let reply = Packet::from_bytes(&received).expect("the started sibling reply must finish");
+        assert_eq!(reply.header().session_id, 1);
+        assert_eq!(
+            AccountingReply::from_packet(&reply)
+                .unwrap()
+                .server_msg
+                .len(),
+            1024
+        );
+        assert_eq!(provider.ingress.snapshot().service_operations[5].successes, 1);
     }
 
     #[tokio::test(start_paused = true)]

@@ -199,6 +199,10 @@ where
         request.generation()
     }
 
+    fn current_generation(&self) -> u64 {
+        self.router.current_generation()
+    }
+
     fn record_local_rejection(
         &self,
         operation: OperationKind,

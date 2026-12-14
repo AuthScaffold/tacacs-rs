@@ -231,6 +231,7 @@ impl Error for PacketDispatchError {
 
 #[derive(Debug)]
 struct ManagerState {
+    window_confirmed: bool,
     #[cfg(test)]
     queued_removal_visits: usize,
     routes: HashMap<u32, SessionRoute>,
@@ -410,17 +411,21 @@ impl SessionManager {
         turn_scheduler: Option<Arc<crate::scheduler::TurnScheduler>>,
     ) -> Self {
         let congestion = CongestionController::new(pool_options);
+        let window_confirmed = initial_state == SingleConnectionState::Supported;
         if let Some(ref counters) = counters {
             counters.update_connection_wire_state(
                 0,
                 0,
-                u64::try_from(congestion.effective_window()).ok(),
+                window_confirmed
+                    .then(|| u64::try_from(congestion.effective_window()).ok())
+                    .flatten(),
             );
         }
         Self {
             #[cfg(test)]
             express_scan_visits: std::sync::atomic::AtomicUsize::new(0),
             state: Mutex::new(ManagerState {
+                window_confirmed,
                 #[cfg(test)]
                 queued_removal_visits: 0,
                 routes: HashMap::new(),
@@ -483,7 +488,10 @@ impl SessionManager {
             counters.update_connection_wire_state(
                 u64::try_from(state.wire_in_flight).unwrap_or(u64::MAX),
                 u64::try_from(state.orphaned_in_flight).unwrap_or(u64::MAX),
-                u64::try_from(state.congestion.effective_window()).ok(),
+                state
+                    .window_confirmed
+                    .then(|| u64::try_from(state.congestion.effective_window()).ok())
+                    .flatten(),
             );
         }
     }
@@ -1195,12 +1203,21 @@ impl SessionManager {
             if let Some(counters) = &self.counters {
                 counters.single_connect(server_supports_single_connection);
             }
+            {
+                let mut wire = self.lock_state();
+                wire.window_confirmed = server_supports_single_connection;
+                self.publish_wire_state(&wire);
+            }
             crate::telemetry::log_single_connect_negotiated(
                 self.endpoint_identity.as_deref(),
                 self.counters.as_ref(),
                 server_supports_single_connection,
             );
-            self.notify_capacity_all();
+            if server_supports_single_connection {
+                self.notify_capacity_one();
+            } else {
+                self.notify_capacity_all();
+            }
         }
     }
 

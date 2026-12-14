@@ -55,6 +55,8 @@ pub struct AuthenticationContinue {
 impl AuthenticationContinue {
     /// Length of the fixed `CONTINUE` header before its variable-length fields.
     pub const HEADER_LENGTH: usize = AUTHENTICATION_CONTINUE_MIN_LENGTH;
+    /// Largest body: five fixed bytes and two fields with 16-bit lengths.
+    pub const MAX_BODY_LENGTH: u32 = 5 + 2 * u16::MAX as u32;
 
     /// Reads flags from a fixed header whose lengths match the declared body.
     ///

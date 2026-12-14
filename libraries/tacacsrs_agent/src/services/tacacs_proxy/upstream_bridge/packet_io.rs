@@ -135,6 +135,7 @@ where
         if header.tacacs_type != TacacsType::TacPlusAuthentication
             || header.seq_no < 3
             || header.length < u32::try_from(AuthenticationContinue::HEADER_LENGTH)?
+            || header.length > AuthenticationContinue::MAX_BODY_LENGTH
         {
             return Ok(false);
         }

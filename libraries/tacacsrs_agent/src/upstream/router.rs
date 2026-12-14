@@ -147,6 +147,10 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
 }
 
 impl<Connector: EndpointConnector> OperationRouter<Connector> {
+    pub(crate) fn current_generation(&self) -> u64 {
+        self.manager.current_generation()
+    }
+
     /// Binds a service identity to the shared upstream manager.
     pub(crate) const fn new(
         manager: Arc<UpstreamManager<Connector>>,

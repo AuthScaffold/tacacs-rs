@@ -273,6 +273,13 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         )
     }
 
+    pub(crate) fn current_generation(&self) -> u64 {
+        self.active_snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
+
     pub(crate) fn candidate_limits(&self) -> crate::config::RuntimeCandidateLimits {
         self.current_runtime().runtime_policy.candidate_limits()
     }

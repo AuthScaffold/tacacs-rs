@@ -599,6 +599,7 @@ pub(super) async fn run_proxy_session<Provider>(
 where
     Provider: ProxyConversationProvider,
 {
+    let config_gen = provider.generation(&routing);
     let result = run_captured_proxy_session(
         downstream_session_id,
         provider,
@@ -626,7 +627,7 @@ where
         .unwrap_or(OperationKind::Authentication);
     provider.record_local_rejection(
         operation,
-        0,
+        config_gen,
         tacacsrs_logging::FaultCode::RequestDeadlineElapsed,
         &elapsed,
     );

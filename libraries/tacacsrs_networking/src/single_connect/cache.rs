@@ -103,6 +103,7 @@ struct PoolMeta {
     confirmed_epoch: u64,
     live_mirrors: Vec<Weak<MultiplexedConnection>>,
     retiring: Vec<Arc<MultiplexedConnection>>,
+    joined_failure: Option<anyhow::Error>,
     in_flight_replacement_dials: usize,
     in_flight_sibling_dials: usize,
     lru_repopulate_tokens: usize,
@@ -126,13 +127,33 @@ impl PoolMeta {
     }
 
     fn retain_retiring(&mut self, connection: Arc<MultiplexedConnection>) {
-        self.retiring.retain(|conn| !conn.driver_finished());
+        self.reap_finished();
         connection.disable_new_sessions();
-        self.retiring.push(connection);
+        if !self
+            .retiring
+            .iter()
+            .any(|retired| Arc::ptr_eq(retired, &connection))
+        {
+            self.retiring.push(connection);
+        }
+    }
+
+    fn reap_finished(&mut self) {
+        let failure = &mut self.joined_failure;
+        self.retiring
+            .retain(|connection| match connection.try_join_finished() {
+                Some(result) => {
+                    if let Err(error) = result {
+                        record_failure(failure, error);
+                    }
+                    false
+                }
+                None => true,
+            });
     }
 
     fn preserve_epoch_on_dial(&mut self) -> bool {
-        self.retiring.retain(|conn| !conn.driver_finished());
+        self.reap_finished();
         (self.in_flight_sibling_dials > 0 && self.lru_repopulate_tokens > 0)
             || self
                 .live_mirrors
@@ -706,11 +727,11 @@ impl SharedConnectionCache {
                     meta.confirmed_epoch = 0;
                 }
                 meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+                meta.retain_retiring(removed);
             }
             if became_empty {
                 rejected();
             }
-            removed.disable_new_sessions();
         }
     }
 
@@ -908,16 +929,14 @@ impl SharedConnectionCache {
     /// Joins every retiring connection until `deadline`, keeping only the live ones.
     pub(crate) async fn retire_all_until(&self, deadline: RequestDeadline) -> anyhow::Result<()> {
         let retiring = self.lock_meta().retiring.clone();
-        let mut failure = None;
         for connection in retiring {
             if let Err(error) = connection.close_and_join(deadline).await {
-                record_failure(&mut failure, error);
+                record_failure(&mut self.lock_meta().joined_failure, error);
             }
         }
-        self.lock_meta()
-            .retiring
-            .retain(|connection| !connection.driver_finished());
-        failure.map_or(Ok(()), Err)
+        let mut meta = self.lock_meta();
+        meta.reap_finished();
+        meta.joined_failure.take().map_or(Ok(()), Err)
     }
 
     #[cfg(test)]

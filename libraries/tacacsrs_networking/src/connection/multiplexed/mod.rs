@@ -433,6 +433,12 @@ impl MultiplexedConnection {
             || self.driver.get().is_none_or(DriverTask::is_finished)
     }
 
+    pub(crate) fn try_join_finished(&self) -> Option<anyhow::Result<()>> {
+        self.driver
+            .get()
+            .map_or(Some(Ok(())), DriverTask::try_join_finished)
+    }
+
     #[cfg(test)]
     async fn handle_connection_with_halves<R, W>(&self, reader: R, writer: W) -> anyhow::Result<()>
     where

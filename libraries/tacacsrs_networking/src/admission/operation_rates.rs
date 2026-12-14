@@ -208,6 +208,111 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn rejected_and_cancelled_local_waits_preserve_aggregate_capacity() {
+        for cancel in [false, true] {
+            let four = NonZeroU32::new(4).unwrap();
+            let limiter =
+                OperationRateLimiter::new([NonZeroU32::new(1).unwrap(), four, four], four);
+            let deadline = RequestDeadline::after(std::time::Duration::from_secs(10)).unwrap();
+            assert!(limiter
+                .try_acquire(OperationKind::Authentication, deadline)
+                .unwrap());
+            if cancel {
+                let mut waiting =
+                    Box::pin(limiter.acquire(OperationKind::Authentication, deadline));
+                assert!(futures::poll!(&mut waiting).is_pending());
+                drop(waiting);
+            } else {
+                assert_eq!(
+                    limiter
+                        .acquire(
+                            OperationKind::Authentication,
+                            RequestDeadline::after(Duration::from_millis(100)).unwrap()
+                        )
+                        .await,
+                    Err(AdmissionError::Expired)
+                );
+            }
+            for _ in 0..3 {
+                assert!(
+                    limiter
+                        .try_acquire(OperationKind::Accounting, deadline)
+                        .unwrap(),
+                    "a rejected local wait spent an aggregate token"
+                );
+            }
+            assert!(!limiter
+                .try_acquire(OperationKind::Authorization, deadline)
+                .unwrap());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiration_during_a_wait_spends_neither_replenished_bucket() {
+        let four = NonZeroU32::new(4).unwrap();
+        let limiter = OperationRateLimiter::new([NonZeroU32::new(1).unwrap(), four, four], four);
+        let deadline = RequestDeadline::after(Duration::from_secs(2)).unwrap();
+        assert!(limiter
+            .try_acquire(OperationKind::Authentication, deadline)
+            .unwrap());
+        let mut waiting = Box::pin(limiter.acquire(OperationKind::Authentication, deadline));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        for _ in 0..3 {
+            assert!(limiter
+                .try_acquire(OperationKind::Accounting, deadline)
+                .unwrap());
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(waiting.await, Err(AdmissionError::Expired));
+        let probe = RequestDeadline::after(Duration::from_secs(10)).unwrap();
+        assert!(limiter
+            .try_acquire(OperationKind::Authentication, probe)
+            .unwrap());
+        for _ in 0..3 {
+            assert!(
+                limiter
+                    .try_acquire(OperationKind::Accounting, probe)
+                    .unwrap(),
+                "expiry charged the replenished aggregate bucket"
+            );
+        }
+        assert!(!limiter
+            .try_acquire(OperationKind::Authorization, probe)
+            .unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_an_aggregate_wait_preserves_operation_capacity() {
+        let four = NonZeroU32::new(4).unwrap();
+        let rates = [NonZeroU32::new(1).unwrap(), four, four];
+        let limiter = OperationRateLimiter::new(rates, four);
+        let deadline = RequestDeadline::after(Duration::from_secs(10)).unwrap();
+        for _ in 0..4 {
+            assert!(limiter
+                .try_acquire(OperationKind::Accounting, deadline)
+                .unwrap());
+        }
+        let mut waiting = Box::pin(limiter.acquire(OperationKind::Authentication, deadline));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        drop(waiting);
+        limiter.update(rates, NonZeroU32::new(8).unwrap());
+        assert!(
+            limiter
+                .try_acquire(OperationKind::Authentication, deadline)
+                .unwrap(),
+            "the cancelled aggregate wait spent the operation token"
+        );
+        for _ in 0..3 {
+            assert!(limiter
+                .try_acquire(OperationKind::Authorization, deadline)
+                .unwrap());
+        }
+        assert!(!limiter
+            .try_acquire(OperationKind::Authorization, deadline)
+            .unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn lowering_an_operation_rate_releases_its_aggregate_turn() {
         let four = NonZeroU32::new(4).unwrap();
         let limiter = OperationRateLimiter::new([four; 3], four);

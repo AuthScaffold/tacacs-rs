@@ -40,6 +40,9 @@
 //! across two clients sharing a socket budget. Proxy ABORT admission and
 //! configuration acceptance are covered by their production-boundary regressions,
 //! not by the abstract writer-lane or socket-count models.
+//! Atomic operation/aggregate rate admission is outside these state spaces.
+//! Paused-clock tests in `admission/operation_rates.rs` exercise its production
+//! cancellation, expiry, closure, and rate-update boundaries.
 
 use std::collections::BTreeSet;
 
