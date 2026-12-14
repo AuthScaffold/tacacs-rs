@@ -126,7 +126,7 @@ async fn late_abort_after_cleanup(oversized: bool) {
         }
     }
     assert!(removed, "native cleanup did not release the connection's session slot");
-    let before = manager.ingress.snapshot().service_operations[3].clone();
+    let before = manager.ingress.snapshot().service_operations[3];
     let abort = AuthenticationContinue {
         user_msg: String::new(),
         data: vec![
@@ -156,7 +156,7 @@ async fn late_abort_after_cleanup(oversized: bool) {
         proxy_task.await.unwrap().unwrap();
         assert_eq!(client_stream.read(&mut [0; 1]).await.unwrap(), 0);
         peer_task.abort();
-        let after = manager.ingress.snapshot().service_operations[3].clone();
+        let after = manager.ingress.snapshot().service_operations[3];
         assert_eq!(
             (after.requests, after.execution_failures, after.cancelled),
             (before.requests, before.execution_failures, before.cancelled),
@@ -422,6 +422,6 @@ async fn native_continuation(
         )
         .await
         .unwrap();
-    let row = manager.ingress.snapshot().service_operations[3].clone();
+    let row = manager.ingress.snapshot().service_operations[3];
     (row.requests, row.execution_failures, row.cancelled)
 }

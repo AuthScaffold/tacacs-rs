@@ -411,8 +411,12 @@ where
     session_tasks.shutdown().await;
     drop(session_turns);
     drop(reply_sender);
-    if result.is_ok() && !writer_finished {
-        result = writer_task.await;
+    if !writer_finished {
+        // A failed read must not truncate a sibling reply already being written.
+        let write_result = writer_task.await;
+        if result.is_ok() {
+            result = write_result;
+        }
     }
     result
 }

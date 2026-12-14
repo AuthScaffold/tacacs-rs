@@ -131,7 +131,9 @@ Pinned continuation turns bypass the initial-request queue-cap check, but ordina
 
 An ABORT for an unknown or already-expired session is discarded before new-request admission and does not create a second logical request. For an existing session, the pending-request record carries the no-reply rule through validation and fallback-error paths.
 
-Oversized frames are rejected before admission, routing, or upstream scheduling. For an authentication continuation, the proxy reads and, if necessary, deobfuscates only its five-byte fixed prefix to distinguish ABORT from an ordinary continuation. It sends ERROR for other oversized requests when session ownership permits a reply, but sends no reply for ABORT. The remaining body stays unread and the connection closes. Prefix inspection uses the existing frame-read deadline.
+Oversized frames are rejected before admission, routing, or upstream scheduling. For an authentication continuation, the proxy reads and, if necessary, deobfuscates only its five-byte fixed prefix to distinguish ABORT from an ordinary continuation. A declared body longer than 131,075 bytes cannot be a valid continuation because its two variable-length fields each have a 16-bit length; the proxy rejects that header without waiting for a prefix. It sends ERROR for other oversized requests when session ownership permits a reply, but sends no reply for ABORT. The remaining body stays unread and the connection closes. Prefix inspection uses the existing frame-read deadline.
+
+An incomplete prefix or a framing error also closes the downstream connection. Before closing, the proxy lets a sibling reply already claimed by the writer finish within that reply's existing deadline. Other active sessions are cancelled, so their unclaimed replies are discarded. A claimed reply counts as successfully delivered only after its complete frame has been written.
 
 ### One login, multiple uses of a credit
 

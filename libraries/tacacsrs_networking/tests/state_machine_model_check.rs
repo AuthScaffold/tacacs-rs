@@ -43,6 +43,9 @@
 //! Atomic operation/aggregate rate admission is outside these state spaces.
 //! Paused-clock tests in `admission/operation_rates.rs` exercise its production
 //! cancellation, expiry, closure, and rate-update boundaries.
+//! Driver task ownership and result collection are also outside these models:
+//! `review_round9_*` cache regressions and `connection/task.rs` cancellation
+//! tests exercise eviction, pruning, and joining actual runtime tasks.
 
 use std::collections::BTreeSet;
 
