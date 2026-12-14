@@ -65,6 +65,9 @@ struct ScaleOutState {
     #[cfg(test)]
     owner_recheck_pause:
         Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
+    #[cfg(test)]
+    scale_out_result_pause:
+        Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
 }
 
 /// A configured TACACS+ client that manages a bounded single-connection pool and fair scheduler.
@@ -128,6 +131,8 @@ impl TacacsClient {
                 prune_pause: None,
                 #[cfg(test)]
                 owner_recheck_pause: None,
+                #[cfg(test)]
+                scale_out_result_pause: None,
             })),
             report_transport_failure: false,
         }

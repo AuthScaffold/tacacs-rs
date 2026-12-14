@@ -370,6 +370,7 @@ impl SharedConnectionCache {
                 soft_pack: usize,
                 srtt_ns: Option<u64>,
                 clamped: bool,
+                orphan_saturated: bool,
             }
             let mut storage = [None; CAPACITY];
             #[cfg(test)]
@@ -417,6 +418,7 @@ impl SharedConnectionCache {
                     soft_pack,
                     srtt_ns,
                     clamped,
+                    orphan_saturated,
                 };
                 if let Some(entry) = storage.get_mut(count) {
                     *entry = Some(candidate);
@@ -440,13 +442,16 @@ impl SharedConnectionCache {
             if !any_negotiating && !candidates.is_empty() {
                 let any_unclamped_fast_headroom = candidates.iter().flatten().any(|c| {
                     in_fast_band(c.srtt_ns)
+                        && !c.orphan_saturated
                         && !c.clamped
                         && (c.load < c.soft_pack || c.window < c.soft_pack)
                 });
                 let single_clamped_under_load =
                     viable_count == 1 && candidates[0].is_some_and(|c| c.clamped && c.load >= 2);
                 let all_fast_at_soft_pack = !candidates.iter().flatten().any(|c| {
-                    in_fast_band(c.srtt_ns) && (c.load < c.soft_pack || c.window < c.soft_pack)
+                    in_fast_band(c.srtt_ns)
+                        && !c.orphan_saturated
+                        && (c.load < c.soft_pack || c.window < c.soft_pack)
                 });
                 // Establish a replacement before withdrawing the last prompt-bearing
                 // socket; unused permit snapshots alone do not guarantee a replacement.

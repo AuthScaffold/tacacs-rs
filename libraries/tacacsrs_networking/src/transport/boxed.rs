@@ -33,6 +33,7 @@ pub(crate) struct BoxedTransport {
     connection_record: Option<std::sync::Arc<crate::statistics::ConnectionRecord>>,
     tls_details: Option<crate::TlsDetails>,
     handshake_telemetry: Option<crate::telemetry::HandshakeTelemetry>,
+    control: Option<std::sync::Weak<super::managed::TransportControl>>,
 }
 
 impl BoxedTransport {
@@ -45,6 +46,7 @@ impl BoxedTransport {
             connection_record: None,
             tls_details: None,
             handshake_telemetry: None,
+            control: None,
         }
     }
 
@@ -53,6 +55,18 @@ impl BoxedTransport {
             Some(std::sync::Arc::new(crate::statistics::ConnectionRecord::new(counters.clone())));
         self.counters = Some(counters);
         self
+    }
+
+    pub(crate) fn with_control(
+        mut self,
+        control: std::sync::Weak<super::managed::TransportControl>,
+    ) -> Self {
+        self.control = Some(control);
+        self
+    }
+
+    pub(crate) fn control(&self) -> Option<std::sync::Weak<super::managed::TransportControl>> {
+        self.control.clone()
     }
 
     pub(crate) fn connection_record(

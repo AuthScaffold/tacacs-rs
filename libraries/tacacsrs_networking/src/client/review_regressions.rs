@@ -159,13 +159,11 @@ async fn review_round5_declined_socket_releases_pooled_capacity_before_close() {
         )
         .with_shared_socket_budget(client.endpoint.socket_budget()),
     );
-    let mut replacement = tokio::time::timeout(
-        Duration::from_secs(1),
-        refreshed.open_conversation(),
-    )
-    .await
-    .expect("a new owner must negotiate while the dedicated socket drains")
-    .unwrap();
+    let mut replacement =
+        tokio::time::timeout(Duration::from_secs(1), refreshed.open_conversation())
+            .await
+            .expect("a new owner must negotiate while the dedicated socket drains")
+            .unwrap();
     conversation.complete().await;
     assert_eq!(
         client.endpoint.socket_budget().connections_in_use(),
@@ -186,7 +184,12 @@ async fn review_round5_expired_clamp_is_not_resurrected_by_later_failure() {
     client.turn_scheduler.clamp_dynamic_max(1);
     tokio::time::advance(Duration::from_secs(31)).await;
     assert_eq!(
-        client.endpoint.counters().snapshot().diagnostics.scale_out_max_connections,
+        client
+            .endpoint
+            .counters()
+            .snapshot()
+            .diagnostics
+            .scale_out_max_connections,
         Some(4)
     );
     assert_eq!(
@@ -206,14 +209,17 @@ async fn review_round5_orphan_exhausted_sibling_cannot_veto_scale_out() {
     let primary = client.shared_connection.current().await.unwrap();
     let sessions: Vec<_> = (0..48).map(|_| primary.create_session().unwrap()).collect();
     let (sibling, mut peer, _permit) = ready_sibling(&client);
-    client.shared_connection
+    client
+        .shared_connection
         .publish_if_current(client.shared_connection.generation(), &sibling, || Some(true))
         .await;
     let mut requests = JoinSet::new();
     for _ in 0..48 {
         let session = sibling.create_session().unwrap();
         requests.spawn(async move {
-            session.round_trip(accounting_packet(session.session_id())).await
+            session
+                .round_trip(accounting_packet(session.session_id()))
+                .await
         });
     }
     for _ in 0..48 {
@@ -227,10 +233,18 @@ async fn review_round5_orphan_exhausted_sibling_cannot_veto_scale_out() {
     let metrics = sibling.pool_selection_metrics();
     assert_eq!((metrics.load, metrics.window), (0, 0));
     let claim = client.turn_scheduler.pool_claim(None);
-    assert!(matches!(
-        client.shared_connection.acquire_pooled_session(&claim, |_| {}).await,
-        PooledAcquire::Busy { should_scale_out: true }
-    ), "an unusable orphan-exhausted socket vetoed spare pooled capacity");
+    assert!(
+        matches!(
+            client
+                .shared_connection
+                .acquire_pooled_session(&claim, |_| {})
+                .await,
+            PooledAcquire::Busy {
+                should_scale_out: true
+            }
+        ),
+        "an unusable orphan-exhausted socket vetoed spare pooled capacity"
+    );
     drop(sessions);
     server.abort();
 }
@@ -290,6 +304,56 @@ async fn review_round4_scale_out_publication_uses_the_current_shared_cap() {
         observed,
         [2, 1],
         "publication used obsolete PoolOptions instead of the shared budget"
+    );
+}
+
+#[tokio::test]
+async fn review_round5_pruner_cannot_consume_a_failed_dials_failure_evidence() {
+    struct RejectDial;
+    impl crate::ConnectionGuard for RejectDial {
+        fn check_destination(&self, _: std::net::SocketAddr) -> anyhow::Result<()> {
+            anyhow::bail!("injected sibling setup failure")
+        }
+        fn check_connected(
+            &self,
+            _: std::net::SocketAddr,
+            _: std::net::SocketAddr,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    let (mut client, server) = warm_client().await;
+    let primary = client.shared_connection.current().await.unwrap();
+    let _active = client.create_session().await.unwrap();
+    client.endpoint = client.endpoint.clone().with_connection_guard(RejectDial);
+    let (observed, reached) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    client.scale_out.lock().unwrap().scale_out_result_pause = Some((observed, resumed));
+    client.maybe_spawn_scale_out();
+    reached.await.unwrap();
+    server.abort();
+    let _ = server.await;
+    primary.wait_driver_exited().await;
+    assert!(primary.transport_origin().is_isolated_member_failure());
+    assert!(client
+        .shared_connection
+        .current_transport_failure_origin()
+        .is_none());
+    assert!(client.shared_connection.take_lru_eviction_detected());
+    resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while client.scale_out.lock().unwrap().dialling {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        client
+            .shared_connection
+            .current_transport_failure_origin()
+            .is_some(),
+        "the pruner consumed the evidence needed to attribute a failed recovery dial"
     );
 }
 

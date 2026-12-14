@@ -1900,7 +1900,7 @@ async fn weight_swap_declined_single_connect_and_routed_sibling_drop_preserve_in
     use tacacsrs_networking::OperationWeights;
     use tacacsrs_networking::routed::classify_anyhow_exchange_error;
 
-    // Part A: `with_operation_weights` + declined single-connect under `max_connections = 1`.
+    // A declined socket drains outside the pooled cap, including after a weight update.
     let ded_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ded_addr = ded_listener.local_addr().unwrap();
     let ded_open = Arc::new(AtomicUsize::new(0));
@@ -1953,7 +1953,47 @@ async fn weight_swap_declined_single_connect_and_routed_sibling_drop_preserve_in
     let mut conv1 = client.open_conversation().await.unwrap();
     first_accepted.notified().await;
 
-    // Rebind operation weights while `conv1`'s physical socket permit is active!
+    let body = AuthenticationStart {
+        action: TacacsAuthenticationAction::TacPlusAuthenLogin,
+        priv_lvl: PrivilegeLevel::USER,
+        authen_type: TacacsAuthenticationType::TacPlusAuthenTypeAscii,
+        authen_service: TacacsAuthenticationService::TacPlusAuthenSvcLogin,
+        user: "parked".into(),
+        port: "tty0".into(),
+        rem_address: String::new(),
+        data: Vec::new(),
+    }
+    .to_bytes()
+    .unwrap();
+    let reply = conv1
+        .round_trip(
+            Packet::new(
+                Header {
+                    major_version: TacacsMajorVersion::TacacsPlusMajor1,
+                    minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    tacacs_type: TacacsType::TacPlusAuthentication,
+                    seq_no: 1,
+                    flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                    session_id: conv1.session_id().unwrap(),
+                    length: u32::try_from(body.len()).unwrap(),
+                },
+                body,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        AuthenticationReply::from_bytes(reply.body())
+            .unwrap()
+            .status,
+        TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass
+    );
+    assert!(!reply
+        .header()
+        .flags
+        .contains(TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG));
+
     let client = Arc::new(client.with_operation_weights(Arc::new(SharedOperationWeights::new(
         OperationWeights::new(6, 3, 1).unwrap(),
     ))));
@@ -1961,16 +2001,18 @@ async fn weight_swap_declined_single_connect_and_routed_sibling_drop_preserve_in
     let c2 = Arc::clone(&client);
     let second =
         tokio::spawn(async move { c2.execute(&accounting_exchange("after-decline")).await });
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::timeout(Duration::from_secs(1), second)
+        .await
+        .expect("dedicated fallback must dispatch while the GETPASS conversation is parked")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         ded_peak.load(Ordering::SeqCst),
-        1,
-        "declined initial socket + weight swap must still enforce max_connections=1"
+        2,
+        "dedicated fallback must not be limited by the pooled cap"
     );
     hold_first.notify_one();
     conv1.complete().await;
-    second.await.unwrap().unwrap();
-    assert_eq!(ded_peak.load(Ordering::SeqCst), 1);
     ded_srv.abort();
 
     // Part B: Routed sibling socket failure does NOT detach healthy primary pool!

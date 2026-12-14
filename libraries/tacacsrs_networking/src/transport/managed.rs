@@ -111,11 +111,24 @@ impl TransportControl {
             record,
             slot_permit: Mutex::new(slot_permit),
         });
-        (BoxedTransport::new(ManagedTransport(control.clone())), control)
+        (
+            BoxedTransport::new(ManagedTransport(control.clone()))
+                .with_control(Arc::downgrade(&control)),
+            control,
+        )
     }
 
     pub(crate) fn close(&self) {
         self.finish(false);
+    }
+
+    pub(crate) fn release_pooled_permit(&self) {
+        let permit = self
+            .slot_permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(permit);
     }
 
     fn finish(&self, graceful: bool) {
@@ -125,12 +138,7 @@ impl TransportControl {
             if let Some(record) = &self.record {
                 record.close(graceful);
             }
-            let permit = self
-                .slot_permit
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            drop(permit);
+            self.release_pooled_permit();
             self.activity.active.fetch_sub(1, Ordering::AcqRel);
             self.activity.changed.notify_waiters();
         }

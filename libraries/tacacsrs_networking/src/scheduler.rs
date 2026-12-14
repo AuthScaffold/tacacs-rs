@@ -189,6 +189,7 @@ impl PhysicalSocketBudget {
 
     pub(crate) fn clamp_dynamic_max(&self, max_connections: usize, now: Instant) -> usize {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.refresh_clamp(now);
         let clamped = max_connections.clamp(1, state.configured_max);
         state.dynamic_max = state.dynamic_max.min(clamped);
         state.clamp_until = Some(now + DYNAMIC_CLAMP_COOLDOWN);

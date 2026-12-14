@@ -28,7 +28,7 @@ use crate::connection::MultiplexedConnection;
 use crate::connection::task::DriverTask;
 use crate::exchange_error::PacketNotSent;
 use crate::routed::OperationKind;
-use crate::scheduler::ConnectionSlotPermit;
+use crate::scheduler::{ConnectionSlotPermit, TurnTicket};
 use crate::session::{ClientConversation, ClientSession, DedicatedSession};
 use crate::single_connect::{
     FirstReplyPublication, PooledAcquire, ReplacementDialGuard, SingleConnectionState,
@@ -171,20 +171,29 @@ impl TacacsClient {
     }
 
     /// Acquires setup capacity or a session from a concurrently restored pool.
-    async fn acquire_connection_slot(
-        &self,
+    async fn acquire_connection_slot<'client>(
+        &'client self,
         operation: OperationKind,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
+        turn: &mut Option<TurnTicket<'client>>,
+        wait_guard: &mut Option<crate::admission::WireWaitGuard>,
     ) -> anyhow::Result<ConnectionSlotAcquisition> {
         if self.single_connection_state() == SingleConnectionState::NotSupported {
             return Ok(ConnectionSlotAcquisition::Dedicated);
         }
-        if let Some(permit) = self.turn_scheduler.try_acquire_connection_fast() {
-            return Ok(ConnectionSlotAcquisition::Permit(permit));
+        if turn.is_none() {
+            if let Some(permit) = self.turn_scheduler.try_acquire_connection_fast() {
+                return Ok(ConnectionSlotAcquisition::Permit(permit));
+            }
         }
-        let _wait_guard = crate::admission::enter_wire_wait_guard(deadline)?;
-        let ticket = self.turn_scheduler.enqueue(operation)?;
+        crate::admission::WireWaitGuard::enter_or_resume(wait_guard, deadline)?;
+        if turn.is_none() {
+            *turn = Some(self.turn_scheduler.enqueue(operation)?);
+        }
+        let ticket = turn
+            .as_ref()
+            .expect("a contended setup has a registered turn");
         loop {
             let notified = ticket.notified();
             tokio::pin!(notified);
@@ -192,7 +201,7 @@ impl TacacsClient {
             self.lifecycle.ensure_open()?;
             self.check_recorded_transport_failure(observation)?;
             if self.single_connection_state() == SingleConnectionState::NotSupported {
-                self.turn_scheduler.finish_turn(&ticket);
+                self.turn_scheduler.finish_turn(ticket);
                 return Ok(ConnectionSlotAcquisition::Dedicated);
             }
             if let Some(deadline) = deadline {
@@ -215,6 +224,7 @@ impl TacacsClient {
                         session,
                         should_scale_out,
                     } => {
+                        self.turn_scheduler.finish_turn(ticket);
                         if should_scale_out {
                             self.maybe_spawn_scale_out();
                         }
@@ -308,6 +318,15 @@ impl TacacsClient {
                 .establish(endpoint.clone(), setup, Some(slot_permit))
                 .await;
 
+            #[cfg(test)]
+            {
+                let pause = scale_out_arc.lock().unwrap().scale_out_result_pause.take();
+                if let Some((observed, resume)) = pause {
+                    let _ = observed.send(());
+                    let _ = resume.await;
+                }
+            }
+
             match result {
                 Ok(transport) => {
                     let counters = transport.counters();
@@ -323,8 +342,7 @@ impl TacacsClient {
                         wedge_timeout,
                         Some(Arc::clone(&turn_scheduler)),
                     ));
-                    let (reader, writer) = transport.split();
-                    conn.run_with_halves(reader, writer);
+                    conn.run(transport);
                     let published = shared_connection
                         .publish_scale_out_if_current(
                             expected_generation,
@@ -500,6 +518,7 @@ impl TacacsClient {
         }
 
         let mut session_wait_guard: Option<crate::admission::WireWaitGuard> = None;
+        let mut turn_ticket: Option<TurnTicket<'_>> = None;
 
         loop {
             self.lifecycle.ensure_open()?;
@@ -516,18 +535,24 @@ impl TacacsClient {
                     return Ok(ClientSession::dedicated(session));
                 }
                 SingleConnectionState::Supported => {
-                    if !self.turn_scheduler.has_waiters() {
+                    if turn_ticket.is_some() || !self.turn_scheduler.has_waiters() {
                         match self
                             .shared_connection
-                            .acquire_pooled_session(&self.turn_scheduler.pool_claim(None), |last| {
-                                self.update_state_after_shared_connection_rejection(last);
-                            })
+                            .acquire_pooled_session(
+                                &self.turn_scheduler.pool_claim(
+                                    turn_ticket.as_ref().map(|ticket| (operation, ticket.id())),
+                                ),
+                                |last| self.update_state_after_shared_connection_rejection(last),
+                            )
                             .await
                         {
                             PooledAcquire::Acquired {
                                 session,
                                 should_scale_out,
                             } => {
+                                if let Some(ticket) = &turn_ticket {
+                                    self.turn_scheduler.finish_turn(ticket);
+                                }
                                 if should_scale_out {
                                     self.maybe_spawn_scale_out();
                                 }
@@ -549,7 +574,10 @@ impl TacacsClient {
                             &mut session_wait_guard,
                             deadline,
                         )?;
-                        let ticket = self.turn_scheduler.enqueue(operation)?;
+                        if turn_ticket.is_none() {
+                            turn_ticket = Some(self.turn_scheduler.enqueue(operation)?);
+                        }
+                        let ticket = turn_ticket.as_ref().expect("a pool waiter has a turn");
                         let waited = loop {
                             let notified = ticket.notified();
                             tokio::pin!(notified);
@@ -557,7 +585,6 @@ impl TacacsClient {
                             self.lifecycle.ensure_open()?;
                             self.check_recorded_transport_failure(observation)?;
                             if self.single_connection_state() != SingleConnectionState::Supported {
-                                self.turn_scheduler.finish_turn(&ticket);
                                 break None;
                             }
                             if self
@@ -582,7 +609,7 @@ impl TacacsClient {
                                         session,
                                         should_scale_out,
                                     } => {
-                                        self.turn_scheduler.finish_turn(&ticket);
+                                        self.turn_scheduler.finish_turn(ticket);
                                         if should_scale_out {
                                             self.maybe_spawn_scale_out();
                                         }
@@ -594,7 +621,6 @@ impl TacacsClient {
                                         }
                                     }
                                     PooledAcquire::Empty => {
-                                        self.turn_scheduler.finish_turn(&ticket);
                                         break None;
                                     }
                                 }
@@ -634,6 +660,9 @@ impl TacacsClient {
                         &mut session_wait_guard,
                         deadline,
                     )?;
+                    if turn_ticket.is_none() {
+                        turn_ticket = Some(self.turn_scheduler.enqueue(operation)?);
+                    }
                     self.single_connection_state
                         .wait_for_negotiation(id, || self.lifecycle.ensure_open(), deadline)
                         .await?;
@@ -642,13 +671,13 @@ impl TacacsClient {
                 SingleConnectionState::Initial => {}
             }
 
-            let (attempt, owner, fast_permit) = {
+            let acquisition = {
                 let mut pending = self
                     .pending_connect
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(attempt) = pending.as_ref() {
-                    (Arc::clone(attempt), false, None)
+                    Some((Arc::clone(attempt), false, None))
                 } else {
                     match self.single_connection_state() {
                         SingleConnectionState::NotSupported
@@ -657,17 +686,53 @@ impl TacacsClient {
                             continue;
                         }
                         SingleConnectionState::Initial | SingleConnectionState::Supported => {
-                            let attempt = Arc::new(SetupProgress::shared(
-                                &self.shared_connection,
-                                &self.pending_connect,
-                                deadline,
-                            ));
-                            let fast_permit = self.turn_scheduler.try_acquire_connection_fast();
-                            *pending = Some(Arc::clone(&attempt));
-                            (attempt, true, fast_permit)
+                            let fast_permit = match &turn_ticket {
+                                Some(ticket) => self
+                                    .turn_scheduler
+                                    .try_claim_connection_for_turn(operation, ticket.id())?,
+                                None => self.turn_scheduler.try_acquire_connection_fast(),
+                            };
+                            if fast_permit.is_some() {
+                                drop(turn_ticket.take());
+                            } else {
+                                crate::admission::WireWaitGuard::enter_or_resume(
+                                    &mut session_wait_guard,
+                                    deadline,
+                                )?;
+                                if turn_ticket.is_none() {
+                                    turn_ticket = Some(self.turn_scheduler.enqueue(operation)?);
+                                }
+                            }
+                            let eligible = match &turn_ticket {
+                                Some(ticket) => {
+                                    self.turn_scheduler.is_turn(operation, ticket.id())?
+                                }
+                                None => true,
+                            };
+                            if eligible {
+                                let attempt = Arc::new(SetupProgress::shared(
+                                    &self.shared_connection,
+                                    &self.pending_connect,
+                                    deadline,
+                                ));
+                                *pending = Some(Arc::clone(&attempt));
+                                Some((attempt, true, fast_permit))
+                            } else {
+                                None
+                            }
                         }
                     }
                 }
+            };
+            let Some((attempt, owner, fast_permit)) = acquisition else {
+                let ticket = turn_ticket
+                    .as_ref()
+                    .expect("a deferred setup owner has a turn");
+                match deadline {
+                    Some(deadline) => deadline.run(ticket.notified()).await?,
+                    None => ticket.notified().await,
+                }
+                continue;
             };
 
             if !owner {
@@ -675,6 +740,9 @@ impl TacacsClient {
                     &mut session_wait_guard,
                     deadline,
                 )?;
+                if turn_ticket.is_none() {
+                    turn_ticket = Some(self.turn_scheduler.enqueue(operation)?);
+                }
                 attempt
                     .wait(
                         || self.lifecycle.ensure_open().is_ok(),
@@ -732,7 +800,13 @@ impl TacacsClient {
                 Some(permit) => permit,
                 None => {
                     match self
-                        .acquire_connection_slot(operation, deadline, observation)
+                        .acquire_connection_slot(
+                            operation,
+                            deadline,
+                            observation,
+                            &mut turn_ticket,
+                            &mut session_wait_guard,
+                        )
                         .await?
                     {
                         ConnectionSlotAcquisition::Permit(permit) => permit,
@@ -747,6 +821,7 @@ impl TacacsClient {
                     }
                 }
             };
+            drop(turn_ticket.take());
 
             // A sibling may have restored the pool while this owner waited for a
             // physical permit. Release the unused permit before resuming selection.
@@ -883,8 +958,7 @@ impl TacacsClient {
             Some(Arc::clone(&self.turn_scheduler)),
         ));
         let session = connection.create_session().map(ClientSession::shared)?;
-        let (reader, writer) = transport.split();
-        connection.run_with_halves(reader, writer);
+        connection.run(transport);
         Ok(session)
     }
 
@@ -953,6 +1027,9 @@ impl TacacsClient {
         &self,
         transport: BoxedTransport,
     ) -> DedicatedSession {
+        if let Some(control) = transport.control().and_then(|control| control.upgrade()) {
+            control.release_pooled_permit();
+        }
         let obfuscation_key = self
             .endpoint
             .obfuscation_key

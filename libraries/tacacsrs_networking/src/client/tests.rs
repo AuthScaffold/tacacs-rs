@@ -2625,7 +2625,7 @@ async fn definitive_dedicated_setup_failure_survives_caller_cancellation() {
 }
 
 #[tokio::test]
-async fn negotiation_waiter_rebinds_to_the_replacement_probe() {
+async fn negotiation_waiter_becomes_the_replacement_probe() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut endpoint = server_template();
     endpoint.address = listener.local_addr().unwrap().try_into().unwrap();
@@ -2645,14 +2645,13 @@ async fn negotiation_waiter_rebinds_to_the_replacement_probe() {
         .same_source(&first_origin));
 
     drop(first);
-    let replacement = client.create_session().await.unwrap();
-    let replacement_origin = replacement.transport_origin();
+    let _replacement = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("the oldest negotiation waiter must become the replacement owner")
+        .unwrap();
     let (_replacement_peer, _) = listener.accept().await.unwrap();
-    assert!(!replacement_origin.same_source(&first_origin));
-
-    assert!(futures::poll!(&mut waiter).is_pending());
     let rebound = observation.observed().unwrap();
-    assert!(rebound.origin.same_source(&replacement_origin));
+    assert!(!rebound.origin.same_source(&first_origin));
     assert_eq!(rebound.phase, crate::TransportPhase::Connected);
 }
 

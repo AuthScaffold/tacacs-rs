@@ -36,6 +36,7 @@ mod write_loop;
 
 use crate::single_connect::{SingleConnectFlag, SingleConnectionState};
 use crate::session::{PacketDispatchError, SessionManager, SharedSession};
+use crate::transport::{BoxedTransport, Transport};
 
 pub(crate) use self::write_loop::CLEAN_WRITER_SHUTDOWN_TIMEOUT;
 use self::write_loop::run_write_loop;
@@ -72,6 +73,7 @@ struct ConnectionRuntime {
     negotiate_single_connect: bool,
     abrupt_close: AtomicBool,
     endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+    transport_control: OnceLock<Weak<crate::transport::managed::TransportControl>>,
 }
 
 struct DriverQueue {
@@ -313,6 +315,7 @@ impl MultiplexedConnection {
                 negotiate_single_connect,
                 abrupt_close: AtomicBool::new(false),
                 endpoint_identity,
+                transport_control: OnceLock::new(),
             }),
             session_manager,
             created_at: tokio::time::Instant::now(),
@@ -322,6 +325,14 @@ impl MultiplexedConnection {
             transport_origin: crate::TransportOrigin::fixed(None),
             cache_eviction,
         }
+    }
+
+    pub(crate) fn run(self: &Arc<Self>, transport: BoxedTransport) {
+        if let Some(control) = transport.control() {
+            let _ = self.runtime.transport_control.set(control);
+        }
+        let (reader, writer) = transport.split();
+        self.run_with_halves(reader, writer);
     }
 
     pub(crate) fn run_with_halves<R, W>(self: &Arc<Self>, reader: R, writer: W)
@@ -689,6 +700,15 @@ impl ConnectionRuntime {
 
             match self.session_manager.prepare_dispatch(packet) {
                 Ok(dispatch) => {
+                    if !flag.is_set()
+                        && self.session_manager.single_connection_state()
+                            == SingleConnectionState::Negotiating
+                    {
+                        if let Some(control) = self.transport_control.get().and_then(Weak::upgrade)
+                        {
+                            control.release_pooled_permit();
+                        }
+                    }
                     self.session_manager
                         .set_single_connection_state(flag.is_set());
                     if flag.is_set() {
