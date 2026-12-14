@@ -32,10 +32,21 @@
 //! reply capacity; they do not prove runtime scheduling fairness.
 //! [`StoredPoolModel`] separates scale-out eligibility checks, peer closure,
 //! stale slot retention, maintenance pruning, and sibling publication.
+//! [`pool_failure`] adds separate I/O failure observation, failure recording,
+//! mirror rebuilding, publication acceptance/refusal, and dial-guard completion.
+//! The epoch model below assumes settled membership; it does not cover those
+//! transient steps. The single-request handoff model does not prove FIFO order:
+//! randomized tests in `scheduler.rs` exercise the production turn scheduler
+//! across two clients sharing a socket budget. Proxy ABORT admission and
+//! configuration acceptance are covered by their production-boundary regressions,
+//! not by the abstract writer-lane or socket-count models.
 
 use std::collections::BTreeSet;
 
 use stateright::{Checker, Model, Property};
+
+#[path = "state_machine_model_check/pool_failure.rs"]
+mod pool_failure;
 
 // ============================================================================
 // Model 1: RequestAdmissionSlot + Cold-Setup Owner Rank + Wire Contention

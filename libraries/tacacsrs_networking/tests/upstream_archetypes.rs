@@ -1481,14 +1481,13 @@ async fn scale_out_sibling_preserves_primary_transport_origin_fencing_on_full_po
     let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backup_addr = backup_listener.local_addr().unwrap();
 
-    let kill_primary = Arc::new(Notify::new());
+    let (kill_primary, kill_srv) = tokio::sync::watch::channel(false);
     let primary_conns = Arc::new(AtomicUsize::new(0));
-    let kill_srv = Arc::clone(&kill_primary);
     let conns_srv = Arc::clone(&primary_conns);
     let primary_task = tokio::spawn(async move {
         while let Ok((stream, _)) = primary_listener.accept().await {
             conns_srv.fetch_add(1, Ordering::SeqCst);
-            let kill = Arc::clone(&kill_srv);
+            let mut kill = kill_srv.clone();
             tokio::spawn(async move {
                 let (mut r, mut w) = stream.into_split();
                 let reader = PacketReader::new(None);
@@ -1496,7 +1495,7 @@ async fn scale_out_sibling_preserves_primary_transport_origin_fencing_on_full_po
                 let mut first = true;
                 loop {
                     tokio::select! {
-                        () = kill.notified() => {
+                        _ = kill.changed() => {
                             if let Ok(reunited) = r.reunite(w) {
                                 send_rst_and_drop(reunited);
                             }
@@ -1599,29 +1598,47 @@ async fn scale_out_sibling_preserves_primary_transport_origin_fencing_on_full_po
     // 2. Kill primary listener + RST both sockets simultaneously; primary's TransportFailure
     // must still be recorded (not lost due to scale-out advancing TransportEpoch!).
     primary_task.abort();
-    kill_primary.notify_waiters();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = primary_task.await;
+    kill_primary.send(true).unwrap();
 
     // Trigger retirement/failover via routed request.
-    for _ in 0..2 {
-        if let Ok(bound) = routed.bind(OperationKind::Accounting, hold).await {
-            if bound
-                .attempt()
-                .execute_classified_until(
-                    &accounting_exchange("post-drop"),
-                    RequestDeadline::after(Duration::from_millis(500)).unwrap(),
-                )
-                .await
-                .is_ok()
-            {
-                bound.note_success().await;
-            } else {
-                bound
-                    .observe_failure(RequestDeadline::after(Duration::from_millis(500)).unwrap())
-                    .fail();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(bound) = routed.bind(OperationKind::Accounting, hold).await {
+                if bound
+                    .attempt()
+                    .execute_classified_until(
+                        &accounting_exchange("post-drop"),
+                        RequestDeadline::after(Duration::from_millis(500)).unwrap(),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    bound.note_success().await;
+                } else {
+                    bound
+                        .observe_failure(
+                            RequestDeadline::after(Duration::from_millis(500)).unwrap(),
+                        )
+                        .fail();
+                }
             }
+            if routed
+                .endpoint_diagnostics(hold)
+                .next()
+                .unwrap()
+                .last_retirement
+                .is_some_and(|retirement| {
+                    retirement.reason == ConnectionRetirementReason::TransportFailure
+                })
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
         }
-    }
+    })
+    .await
+    .expect("observed pool failure must retire the primary");
     let primary_diag = routed.endpoint_diagnostics(hold).next().unwrap();
     assert_eq!(
         primary_diag.last_retirement.map(|r| r.reason),

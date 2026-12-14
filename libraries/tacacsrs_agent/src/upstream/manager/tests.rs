@@ -1366,10 +1366,16 @@ async fn review_round4_budget_identity_follows_destination_not_server_name() {
 #[tokio::test]
 async fn review_round4_same_destination_entries_share_the_lowest_cap() {
     let mut first = test_server("192.0.2.1:49");
+    first.shared_secret = Some(tacacsrs_secrets::SecretString::new("fixture-key".into()));
     first.name = "first".into();
     let mut second = first.clone();
     second.name = "second".into();
     second.max_connections = 2;
+    tacacsrs_config::prepare::validate_materialized_servers(
+        [&first, &second],
+        &tacacsrs_config::ValidationOptions::default(),
+    )
+    .unwrap();
     let state = UpstreamManager::new(
         vec![first.clone(), second],
         Arc::new(FakeConnector::new(HashMap::new())),
@@ -1406,17 +1412,25 @@ async fn review_round4_same_destination_entries_share_the_lowest_cap() {
 #[tokio::test]
 async fn destination_budget_normalizes_dns_case_but_preserves_routing_context() {
     let mut first = test_server("AAA.EXAMPLE.:49");
+    first.shared_secret = Some(tacacsrs_secrets::SecretString::new("fixture-key".into()));
     first.name = "first".into();
     let mut second = test_server("aaa.example.:49");
+    second.shared_secret = first.shared_secret.clone();
     second.name = "second".into();
     second.max_connections = 2;
     let mut relative = test_server("aaa.example:49");
+    relative.shared_secret = first.shared_secret.clone();
     relative.name = "relative".into();
     relative.max_connections = 3;
     let mut routed = second.clone();
     routed.name = "different-route".into();
     routed.source_ip = Some("192.0.2.10".into());
     routed.max_connections = 1;
+    tacacsrs_config::prepare::validate_materialized_servers(
+        [&first, &second, &relative, &routed],
+        &tacacsrs_config::ValidationOptions::default(),
+    )
+    .unwrap();
     let state = UpstreamManager::new(
         vec![first, second, relative, routed],
         Arc::new(FakeConnector::new(HashMap::new())),
@@ -1444,12 +1458,18 @@ async fn destination_budget_normalizes_dns_case_but_preserves_routing_context() 
 #[tokio::test]
 async fn review_round5_binding_failure_policy_does_not_split_socket_capacity() {
     let mut first = test_server("192.0.2.1:49");
+    first.shared_secret = Some(tacacsrs_secrets::SecretString::new("fixture-key".into()));
     first.name = "strict".into();
     first.binding_policy = tacacsrs_config::tacacsrs::BindingPolicy::Strict;
     let mut second = first.clone();
     second.name = "best-effort".into();
     second.binding_policy = tacacsrs_config::tacacsrs::BindingPolicy::BestEffort;
     second.max_connections = 2;
+    tacacsrs_config::prepare::validate_materialized_servers(
+        [&first, &second],
+        &tacacsrs_config::ValidationOptions::default(),
+    )
+    .unwrap();
     let state = UpstreamManager::new(
         vec![first, second],
         Arc::new(FakeConnector::new(HashMap::new())),

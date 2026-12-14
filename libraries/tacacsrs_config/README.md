@@ -191,10 +191,7 @@ Pass this endpoint to `TacacsClient::connect_prepared`.
 With preflight disabled, construction does not open a connection. Native material errors still fail during preparation.
 The old networking `connect` and `connect_shared` constructors are removed.
 
-Before publishing a complete materialized server set, call `prepare::validate_materialized_servers` with the source's validation options.
-This shared check rejects invalid choices, duplicate names or endpoints, unresolved credentials, and unsupported runtime fields.
-An empty runtime set is permitted so a service can wait for configuration. Parsed YANG documents still require a nonempty server list.
-Each changed endpoint must also finish native context construction before the generation becomes active.
+Before publishing a complete materialized server set, call `prepare::validate_materialized_servers` with the source's validation options. This shared check rejects invalid choices, duplicate names, unresolved credentials, and unsupported runtime fields. Distinct named entries may share a destination. An empty runtime set is permitted so a service can wait for configuration; parsed YANG documents still require a nonempty server list. Each changed endpoint must also finish native context construction before the generation becomes active.
 
 Linux runtime connections support `source-ip`, `source-interface`, and `vrf-instance`.
 `source-interface` derives a source address. It does not force egress.
@@ -425,7 +422,7 @@ These are the recommended entry points for application code:
 - `enumerate_servers(&TacacsPlus) -> anyhow::Result<Vec<TacacsPlusServer>>`
 - `enumerate_server(&TacacsPlus, &str) -> anyhow::Result<TacacsPlusServer>`
 
-`parse_yang_json()` deserializes the JSON and validates YANG constraints. These constraints include server presence, unique addresses, SNI requirements, and key formats.
+`parse_yang_json()` deserializes the JSON and validates YANG constraints. These constraints include server presence, unique names, SNI requirements, and key formats.
 
 The function returns the configuration **without mutations**. Credential references remain intact for round trips.
 

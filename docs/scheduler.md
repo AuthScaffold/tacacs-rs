@@ -65,6 +65,8 @@ Packet rate and concurrency are independent controls. A token bucket allows a bu
 
 Rate admission charges the operation and aggregate buckets together. A request rejected, cancelled, or expired while waiting for rate admission consumes neither token. An operation waiting for its own rate allowance does not reserve aggregate tokens or prevent another eligible operation from proceeding. After rate admission succeeds, later routing or transport failure does not refund the tokens.
 
+Local rate pacing uses the captured caller deadline. It does not use the preferred server's connection timeout: an initial request has not selected a server yet, and an interactive continuation may be pinned to another server. Once rate pacing completes, its stage deadline no longer contributes to wait-expiry diagnostics.
+
 These limiters pace agent request admissions and continuation turns. An admitted request can make an internal safe retry without a new admission, and connection setup can generate preflight traffic. Treat the configured rates as admission controls, not a strict count of every packet written during retries, handshakes, or probes.
 
 Increasing queue capacity can absorb a short burst. It cannot increase server throughput. Under sustained overload, a larger queue often means clients wait longer before failing.
@@ -79,6 +81,8 @@ The turn queues belong to one client. Overlapping client generations share the p
 
 Within a client, callers waiting for connection setup or first-reply negotiation retain their weighted turn and per-operation FIFO position when the pool becomes ready. A new arrival cannot bypass that registered backlog. Only the selected turn can become a setup owner when callers are already queued. If another generation holds all socket permits, the setup owner remains a queued waiter until a permit becomes available; cancelling that owner lets a follower take over.
 
+Reserving a setup socket does not complete the owner's scheduling turn. If a sibling restores the pool before that owner starts its dial, the owner can use the restored capacity without moving behind its followers. The turn ends when the owner obtains a session or is cancelled.
+
 If all three lanes remain busy, those weights aim to give authentication four selection opportunities for every two authorization opportunities and one accounting opportunity. The scheduler distributes the opportunities rather than sending four authentication requests as a mandatory batch. If only accounting has work, accounting can use all available opportunities: it is not restricted to one seventh of the capacity.
 
 Weights control selection opportunities, not guaranteed completion rates or response times. Different request costs, rate limits, connection readiness, and server behavior still affect completion. The next authentication packet in an existing conversation follows the separate continuation path described below.
@@ -91,6 +95,8 @@ The default `tacacsrs:max-connections = 4` bounds pooled sockets. The agent shar
 
 The routing context consists of the requested source address or interface, egress interface, and VRF. Strict and best-effort failure policies share a budget when those constraints match. A best-effort connection that relaxes an unavailable constraint retains its original configured budget; the agent does not infer a new destination identity from the fallback route.
 
+Configuration entries must have unique names, but they may share an address and port. Entries for the same address through different routing constraints have separate budgets.
+
 Establishing and draining pool sockets retain permits, so removing a socket from the selectable pool does not immediately make its permit reusable. This accounting continues across reloads and overlapping generations. Each connection still has its own in-flight window and latency controller. Two connections with 48 ordinary request credits each provide up to 96 ordinary credits in total; throughput still depends on latency, upstream capacity, and the agent's shared rate limits.
 
 Sharing this socket budget does not merge connection owners, credentials, or their turn queues. Separate entries can compete for the same socket capacity. Use one entry for compatible operation types when separate connection policies are not needed.
@@ -98,6 +104,8 @@ Sharing this socket budget does not merge connection owners, credentials, or the
 If single-connect is disabled or the server declines it, dedicated mode opens a connection for each conversation when the caller is ready. Dedicated requests do not wait behind the single-connect pool's four-connection cap. Agent rate limits, deadlines, local ingress limits, and operating-system resources still apply. A dedicated login waiting for a password retains its socket until that conversation finishes or expires.
 
 The first negotiating socket releases its pooled permit as soon as a validated reply declines single-connect. The socket stays open for its initiating conversation, but a new client generation can use the released pooled capacity to negotiate independently. Closing that dedicated socket later does not release the permit a second time.
+
+A socket opened directly in dedicated mode does not negotiate single-connect. Its negotiated `single-connect` diagnostic remains absent, rather than reporting that the server declined a capability the client never requested.
 
 These are different resource profiles. A low pooled connection count is normal for single-connect; more than four dedicated sockets is also normal. Always check `configured-single-connect` and each connection's negotiated `single-connect` before diagnosing a connection-count problem.
 
@@ -119,7 +127,7 @@ flowchart LR
 
 The express lane lets `CONTINUE` use the reserved headroom even while new requests are waiting. It still needs space below the total unanswered-request limit. An `ABORT` expects no reply and consumes no reply credit. Separate internal queues let the writer select an eligible `ABORT` without scanning the blocked continuation backlog on each wakeup. Eligible express packets retain their arrival order, and blocked continuations keep their order when capacity returns. Express scheduling cannot interrupt a frame already being written or guarantee that a server will read the socket.
 
-Pinned continuation turns bypass the initial-request queue-cap check, but the agent still applies packet rate limits. The conversation stays on its original connection; it cannot move to another backend halfway through a login.
+Pinned continuation turns bypass the initial-request queue-cap check, but ordinary `CONTINUE` packets still pass packet rate limits. A validated `ABORT` bypasses rate admission so it can cancel upstream work promptly. Packet and body-size validation, session limits, and bounded writes still apply. The proxy never sends a reply to a validated `ABORT`, including when local validation rejects its body size or the upstream write fails. The conversation stays on its original connection; it cannot move to another backend halfway through a login.
 
 ### One login, multiple uses of a credit
 
@@ -294,6 +302,8 @@ Do not manually replay accounting or authentication requests with unknown outcom
 Pool growth and endpoint recovery use different backoffs. A failed extra connection need not invalidate healthy siblings. Rejected scale-out dials, early failures of new sockets, and abrupt incumbent losses correlated with scale-out can reduce the effective scale-out connection allowance for about 30 seconds. This is a connection-cap heuristic, not proof that the server or VIP has a particular connection limit. Clean idle EOF alone does not trigger that clamp.
 
 After a clamp expires, a later failure computes a new allowance from current evidence instead of extending the expired lower limit. Failure attribution is also separate from clamp maintenance: if the last usable socket fails while a sibling dial is pending, a subsequent failure of that dial records an endpoint transport failure even if the maintenance task already processed the clamp signal.
+
+The clamp samples held socket permits across the whole destination budget, including other entries and draining generations. It does not use one client's pool size as a destination-wide limit. Dial completion rechecks deferred failures even when TCP setup succeeds but publication is refused, or the candidate dies during publication. Failed members become unselectable before failure classification, so maintenance cannot restore them as evidence of a healthy sibling.
 
 A connected sibling awaiting its discovery reply remains a candidate for the next request. A failure on another socket still fails that socket's affected requests and records their connection errors; it does not establish that every backend behind the VIP is unavailable. Pool isolation suppresses endpoint-wide failure action while such alternatives remain. If an unused sibling closes before carrying a request, subsequent real setup or request outcomes determine availability. This preserves failure identity without treating an untested alternative as proof of either success or failure.
 

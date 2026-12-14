@@ -8,7 +8,7 @@ This chapter is the developer companion to the [Configuration](configuration.md)
 
 - Generated Rust types that mirror the expanded TACACS+ YANG tree.
 - RFC 7951 JSON parsing into the generated TACACS+ model.
-- Validation for required server data, unique addresses, TLS choice constraints, SNI requirements, key format identities, base64-encoded key material, and configuration-local credential references.
+- Validation for required server data, unique names, TLS choice constraints, SNI requirements, key format identities, base64-encoded key material, and configuration-local credential references.
 - Bundle enumeration helpers that inline local `client-credentials` and `server-credentials` references onto server entries.
 - Secret-free inspection of central keystore and truststore references.
 - A `TacacsPlusServerBuilder` for constructing valid server definitions in Rust.

@@ -625,6 +625,90 @@ impl Drop for TurnTicket<'_> {
 mod tests {
     use super::*;
 
+    proptest::proptest! {
+        #[test]
+        fn production_setup_turns_and_shared_permits_follow_fifo(
+            actions in proptest::collection::vec((0_u8..7, 0_usize..64), 1..128)
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            runtime.block_on(async {
+                tokio::time::pause();
+                let budget = PhysicalSocketBudget::new(4);
+                let schedulers = [
+                    TurnScheduler::with_budget(budget.clone(), Arc::default()),
+                    TurnScheduler::with_budget(budget.clone(), Arc::default()),
+                ];
+                let mut tickets = Vec::new();
+                let mut permits = Vec::new();
+                let mut cap = 4;
+                for (action, value) in actions {
+                    let domain = value % 2;
+                    let index = value % tickets.len().max(1);
+                    let first = tickets.iter().position(|(owner, ticket): &(usize, Option<TurnTicket<'_>>)| {
+                        *owner == domain && ticket.is_some()
+                    });
+                    match action {
+                        0 if tickets.len() < 32 => {
+                            tickets.push((domain, Some(schedulers[domain].enqueue(OperationKind::Authentication).unwrap())));
+                            permits.push(None);
+                        }
+                        1 if first.is_some() => {
+                            let index = first.unwrap();
+                            if permits[index].is_none() {
+                                let ticket = tickets[index].1.as_ref().unwrap();
+                                let available = permits.iter().flatten().count() < cap;
+                                let permit = schedulers[domain].try_claim_connection_for_turn(
+                                    ticket.operation(), ticket.id(),
+                                ).unwrap();
+                                assert_eq!(permit.is_some(), available);
+                                permits[index] = permit;
+                            }
+                        }
+                        2 | 3 if !tickets.is_empty() => {
+                            if let Some(ticket) = tickets[index].1.take() {
+                                if action == 2 {
+                                    let scheduler = &schedulers[tickets[index].0];
+                                    let selected = scheduler.is_turn(ticket.operation(), ticket.id()).unwrap();
+                                    let claimed = scheduler.pool_claim(Some((ticket.operation(), ticket.id())))
+                                        .reserve(|| Ok(Some(()))).unwrap().is_some();
+                                    assert_eq!(claimed, selected);
+                                    scheduler.finish_turn(&ticket);
+                                }
+                            }
+                            drop(permits[index].take());
+                        }
+                        4 if !permits.is_empty() => {
+                            // A restored pool can make the setup socket unnecessary.
+                            drop(permits[index].take());
+                        }
+                        5 => {
+                            cap = value % 4 + 1;
+                            budget.set_configured_max(cap);
+                        }
+                        6 => {
+                            let expected = budget.snapshot().scale_out_max
+                                .min(permits.iter().flatten().count().max(1));
+                            assert_eq!(schedulers[domain].clamp_after_capacity_failure(), expected);
+                        }
+                        _ => {}
+                    }
+                    assert_eq!(budget.connections_in_use(), permits.iter().flatten().count());
+                    for (domain, scheduler) in schedulers.iter().enumerate() {
+                        let first = tickets.iter().position(|(owner, ticket)| *owner == domain && ticket.is_some());
+                        for (index, (owner, ticket)) in tickets.iter().enumerate() {
+                            if *owner == domain {
+                                if let Some(ticket) = ticket {
+                                    assert_eq!(scheduler.is_turn(ticket.operation(), ticket.id()).unwrap(), first == Some(index));
+                                }
+                            }
+                        }
+                        assert_eq!(scheduler.pool_claim(None).reserve(|| Ok(Some(()))).unwrap().is_some(), first.is_none());
+                    }
+                }
+            });
+        }
+    }
+
     #[test]
     fn independent_clients_share_capacity_but_not_turn_order() {
         let budget = PhysicalSocketBudget::new(1);

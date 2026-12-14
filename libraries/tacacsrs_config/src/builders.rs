@@ -575,6 +575,11 @@ mod tests {
 
         let config = result.expect("distinct named policies may target the same destination");
         assert_eq!(config.server.len(), 2);
+        crate::prepare::validate_materialized_servers(
+            &config.server,
+            &crate::ValidationOptions::default(),
+        )
+        .expect("materialized runtime validation must accept the same entries");
         let json = serde_json::json!({
             "ietf-system-tacacs-plus:tacacs-plus": config,
         });

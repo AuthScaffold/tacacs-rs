@@ -809,10 +809,17 @@ where
         };
 
         let request_packet = request.packet;
-        let continuation_permit = match provider
-            .admit_continuation(routing, request_packet.body().len(), deadline)
-            .await
-        {
+        let admission = if continuation.is_abort {
+            channel.pending = None;
+            provider
+                .validate_abort(routing, request_packet.body().len())
+                .map(|()| None)
+        } else {
+            provider
+                .admit_continuation(routing, request_packet.body().len(), deadline)
+                .await
+        };
+        let continuation_permit = match admission {
             Ok(permit) => permit,
             Err(error) => {
                 provider.record_local_rejection(
@@ -821,6 +828,12 @@ where
                     crate::upstream::telemetry::classify_admission_fault(&error),
                     &error,
                 );
+                if continuation.is_abort {
+                    let paused_at = Instant::now();
+                    budget.finish_turn_at(turn, paused_at);
+                    server_budget.finish_turn_at(server_turn, paused_at);
+                    return Ok(());
+                }
                 if deadline.check().is_err() {
                     budget.exhaust();
                     server_budget.exhaust();
@@ -841,7 +854,6 @@ where
             .run(async {
                 let upstream_packet = prepare_upstream_packet(request_packet, upstream_session_id);
                 if continuation.is_abort {
-                    channel.pending = None;
                     if let Err(error) = conversation.send_abort(upstream_packet).await {
                         conversation.record_server_failure(
                             config_gen,

@@ -25,6 +25,44 @@ use tacacsrs_networking::admission::{
 use tacacsrs_networking::routed::OperationKind;
 use tacacsrs_networking::{OperationWeights, RequestDeadline, SharedOperationWeights, SmoothWrr};
 
+proptest! {
+    #[test]
+    fn completed_rate_stage_deadlines_do_not_leak_into_later_waits(
+        rate_window_ms in 2_u64..1000,
+        idle_ms in 0_u64..3000,
+        wire_wait in any::<bool>(),
+        wire_active in any::<bool>(),
+        final_wait_ms in 0_u64..2000,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            tokio::time::pause();
+            let budget = OperationQueueBudget::new(1);
+            let caller = RequestDeadline::after(Duration::from_secs(10)).unwrap();
+            let stage = RequestDeadline::after(Duration::from_millis(rate_window_ms)).unwrap();
+            let mut ticket = budget.reserve(caller).unwrap();
+            ticket.enter_wait(stage).unwrap();
+            tokio::time::advance(Duration::from_millis(rate_window_ms / 2)).await;
+            let permit = ticket.finish_rate_admission(stage).unwrap();
+            tokio::time::advance(Duration::from_millis(idle_ms)).await;
+            if wire_wait {
+                permit.enter_wire_wait(RequestDeadline::after(Duration::from_secs(1)).unwrap()).unwrap();
+            }
+            if wire_active {
+                permit.mark_wire_active();
+            }
+            tokio::time::advance(Duration::from_millis(final_wait_ms)).await;
+            drop(permit);
+            assert_eq!(budget.snapshot().active, 0);
+            assert_eq!(budget.snapshot().queued, 0);
+            assert_eq!(
+                budget.snapshot().wait_expiries,
+                u64::from(wire_wait && !wire_active && final_wait_ms >= 1000)
+            );
+        });
+    }
+}
+
 // ============================================================================
 // Suite 1: OperationQueueBudget + QueueTicket + ActivePermit Reference Machine
 // ============================================================================

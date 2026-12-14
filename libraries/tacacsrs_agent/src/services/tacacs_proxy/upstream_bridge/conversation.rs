@@ -117,6 +117,20 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
         body_length: usize,
         deadline: RequestDeadline,
     ) -> Result<Option<Self::Permit>, AdmissionError>;
+    fn validate_abort(
+        &self,
+        _request: &Self::Request,
+        body_length: usize,
+    ) -> Result<(), AdmissionError> {
+        let maximum = self.max_packet_body_length().get() as usize;
+        if body_length > maximum {
+            return Err(AdmissionError::BodyTooLarge {
+                actual: body_length,
+                maximum,
+            });
+        }
+        Ok(())
+    }
     fn failover_plan(&self, request: &Self::Request) -> FailoverPlan;
     fn can_retry(&self, _request: &Self::Request) -> bool {
         true
@@ -357,6 +371,14 @@ where
             .admit_continuation_at(body_length, deadline)
             .await
             .map(Some)
+    }
+
+    fn validate_abort(
+        &self,
+        request: &Self::Request,
+        body_length: usize,
+    ) -> Result<(), AdmissionError> {
+        request.validate_body_length(body_length)
     }
 
     fn failover_plan(&self, request: &Self::Request) -> FailoverPlan {

@@ -140,6 +140,10 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
             .admit_continuation_at(body_length, deadline)
             .await
     }
+
+    pub(crate) fn validate_body_length(&self, body_length: usize) -> Result<(), AdmissionError> {
+        self.lease.validate_body_length(body_length)
+    }
 }
 
 impl<Connector: EndpointConnector> OperationRouter<Connector> {

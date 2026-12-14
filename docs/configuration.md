@@ -159,7 +159,7 @@ The host supplies devices, VRFs, addresses, and routes. The client never install
 
 Native Linux Docker deployments can use `--network host`. The application does not require `--privileged` or `CAP_NET_ADMIN`. Recent Linux kernels permit the initial device binding without `CAP_NET_RAW`. Older kernels and capability or seccomp restrictions can reject device binding. These errors follow the selected binding policy. Strict deployments need the required host permission.
 
-DNS resolution still uses the process resolver. VRF-aware DNS and scoped destination addresses are not supported. Address-plus-port uniqueness remains unchanged. Overlapping server addresses in different VRFs are not supported.
+DNS resolution still uses the process resolver. VRF-aware DNS and scoped destination addresses are not supported. Distinct named server entries may use the same address and port, including through different VRFs or source bindings. Entries with matching destination and routing constraints share pooled socket capacity; different routing constraints have separate budgets. See [scheduler connection modes](scheduler.md#single-connect-and-dedicated-mode).
 
 The reproducible Linux lab uses disposable user and network namespaces:
 
@@ -548,7 +548,7 @@ This section explains which checks a configuration candidate must pass, what hap
 
 A candidate passes three stages before the agent publishes it. First, schema validation in `tacacsrs-config` checks the parsed model. Second, runtime readiness checks that the agent can use every server. Third, native preparation resolves credentials and builds the runtime endpoints. Schema validation enforces these rules, among others:
 
-- Server names are unique, and no two servers use the same address and port.
+- Server names are unique. Different names may share an address and port.
 - Each server selects either `source-ip` or `source-interface` for local binding, and the source and destination address families match. See [local TCP binding](#local-tcp-binding).
 - `sni-enabled` requires `domain-name`.
 - Each server selects TLS or `shared-secret`, not both and not neither. `tacon --validation-relaxation` can relax this rule for migration and testing; the agent cannot.
