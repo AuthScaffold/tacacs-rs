@@ -22,6 +22,14 @@ Checked-in documentation (including `docs/`, READMEs, design and spec pages, com
 - Serialize editor edits and terminal rewrites of each file. Verify saves before formatting and editor refresh afterward.
 - If editor and disk content differ, compare them before recovery. Never discard all unsaved buffers automatically.
 
+## Processing Review Feedback
+
+When implementing, responding to, or resolving existing GitHub PR review feedback, load `.github/skills/process-review-feedback/SKILL.md` and follow its evidence contract. Map findings to stable invariants; reproduce confirmed code/performance defects before fixing them, and test the production boundary rather than only the changed helper. Repeated findings reopen the underlying design decision.
+
+Freeze the reviewed commit and obtain independent final integration reviews using neutral inputs. Do not supply the author's conclusions, other reviewers' findings, or passing-test claims to fresh reviewers. Include observability and performance; do not narrow final review to the latest patch or only blocking issues.
+
+Resolve threads only through the skill's `review_gate.py resolve --apply` after evidence validation. Do not bypass a refusal with direct GitHub API calls. Model agreement and passing existing tests alone do not establish a fix. Disproved findings require a trace-specific rebuttal and accurate documentation; accepted limitations require explicit user approval. Keep logs, reports, and the evidence manifest outside the checkout and distinguish bounded verification from proof of the whole implementation.
+
 ## Build, Test, and Lint
 
 Before considering Rust changes complete, run the relevant local checks that
