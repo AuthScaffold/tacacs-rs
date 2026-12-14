@@ -378,6 +378,212 @@ async fn review_round6_setup_owner_retains_fifo_when_a_sibling_repopulates() {
 }
 
 #[tokio::test]
+async fn review_round8_full_pool_scale_out_checks_neither_allocate_nor_wake_waiters() {
+    let (client, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),
+    ))
+    .await;
+    let primary = client.shared_connection.current().await.unwrap();
+    let _sessions: Vec<_> = (0..48).map(|_| primary.create_session().unwrap()).collect();
+    let ticket = client
+        .turn_scheduler
+        .enqueue(OperationKind::Authentication)
+        .unwrap();
+    ticket.notified().await;
+    let allocations = allocation_counter::measure(|| {
+        for _ in 0..100 {
+            client.maybe_spawn_scale_out();
+        }
+    });
+    let mut notified = Box::pin(ticket.notified());
+    let woke = futures::poll!(&mut notified).is_ready();
+    assert_eq!(
+        (allocations.count_total, woke),
+        (0, false),
+        "a full pool allocated origins or woke its own capacity waiter"
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_round8_close_fences_scale_out_and_pruner_task_registration() {
+    for pruner in [false, true] {
+        let (client, server) = warm_client().await;
+        let client = std::sync::Arc::new(client);
+        let (setup_ready, setup_reached) = oneshot::channel();
+        let (resume_setup, paused_setup) = oneshot::channel();
+        client.pool_tasks.lock().unwrap().scale_out_result_pause =
+            Some((setup_ready, paused_setup));
+        let (at_registration, registration_reached) = oneshot::channel();
+        let (resume_registration, paused_registration) = std::sync::mpsc::channel();
+        let pause: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = at_registration.send(());
+            paused_registration
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        });
+        let publisher = if pruner {
+            client.maybe_spawn_scale_out();
+            setup_reached.await.unwrap();
+            client.pool_tasks.lock().unwrap().registration_pause = Some(pause);
+            resume_setup.send(()).unwrap();
+            None
+        } else {
+            client.pool_tasks.lock().unwrap().registration_pause = Some(pause);
+            let owner = client.clone();
+            Some((tokio::task::spawn_blocking(move || owner.maybe_spawn_scale_out()), resume_setup))
+        };
+        registration_reached.await.unwrap();
+        let mut closing = Box::pin(
+            client.close_and_join(RequestDeadline::after(Duration::from_secs(1)).unwrap()),
+        );
+        if pruner {
+            assert!(futures::poll!(&mut closing).is_pending());
+            assert!(client.pool_tasks.lock().unwrap().tasks.is_empty());
+            resume_registration.send(()).unwrap();
+            closing.await.unwrap();
+        } else {
+            closing.await.unwrap();
+            resume_registration.send(()).unwrap();
+        }
+        if let Some((publisher, _resume_setup)) = publisher {
+            publisher.await.unwrap();
+        }
+        let late_tasks = client.pool_tasks.lock().unwrap().tasks.len();
+        client
+            .close_and_join(RequestDeadline::after(Duration::from_secs(1)).unwrap())
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(late_tasks, 0, "a task registered after close-and-join drained its owners");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_round8_background_setup_timeout_is_server_authoritative() {
+    struct ExpireDuringPoll;
+    impl crate::ConnectionGuard for ExpireDuringPoll {
+        fn check_destination(&self, _: std::net::SocketAddr) -> anyhow::Result<()> {
+            let mut advance = std::pin::pin!(tokio::time::advance(Duration::from_secs(6)));
+            let mut context = Context::from_waker(futures::task::noop_waker_ref());
+            assert!(advance.as_mut().poll(&mut context).is_pending());
+            anyhow::bail!("fixture transport poll ended after its deadline")
+        }
+        fn check_connected(
+            &self,
+            _: std::net::SocketAddr,
+            _: std::net::SocketAddr,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    let (mut client, server) =
+        warm_client_with_options(ConnectOptions::default().with_timeout(Duration::from_secs(5)))
+            .await;
+    client.endpoint = client
+        .endpoint
+        .clone()
+        .with_connection_guard(ExpireDuringPoll);
+    client.maybe_spawn_scale_out();
+    while client.pool_tasks.lock().unwrap().dialling {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        client.endpoint.counters().snapshot().connection_timeouts,
+        1,
+        "a background server timeout was recorded as caller cancellation"
+    );
+    assert!(client
+        .shared_connection
+        .current_transport_failure_origin()
+        .is_none());
+    server.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_round8_unbound_capacity_timeout_opens_and_rearms_only_its_operation() {
+    use crate::routed::{Endpoint, EndpointAttempt, RoutedClient, classify_anyhow_exchange_error};
+
+    let options = ConnectOptions::default()
+        .with_pool_options(crate::PoolOptions::new(1, 2, crate::CongestionControl::Fixed).unwrap());
+    let (primary, primary_server) = cold_client(options, true).await;
+    let (backup, backup_server) = cold_client(ConnectOptions::default(), true).await;
+    let budget = primary.endpoint.socket_budget();
+    let routed = RoutedClient::new(vec![
+        Endpoint::new("primary", primary.endpoint.clone(), OperationKind::ALL),
+        Endpoint::new("backup", backup.endpoint.clone(), OperationKind::ALL),
+    ]);
+    let interval = Duration::from_secs(30);
+    let warm = routed
+        .bind(OperationKind::Accounting, interval)
+        .await
+        .unwrap();
+    warm.attempt()
+        .execute_classified_until(
+            &operation().exchange().unwrap(),
+            RequestDeadline::after(interval).unwrap(),
+        )
+        .await
+        .unwrap();
+    warm.note_success().await;
+    let holder = routed
+        .bind(OperationKind::Accounting, interval)
+        .await
+        .unwrap();
+    let mut held = holder
+        .attempt()
+        .open_conversation_for(
+            OperationKind::Accounting,
+            RequestDeadline::after(interval).unwrap().into(),
+        )
+        .await
+        .unwrap();
+    for recovery in [false, true] {
+        if recovery {
+            tokio::time::advance(interval + Duration::from_secs(1)).await;
+        }
+        budget.clamp_dynamic_max(1, tokio::time::Instant::now());
+        let waiting = routed
+            .bind(OperationKind::Accounting, interval)
+            .await
+            .unwrap();
+        assert_eq!(waiting.endpoint().name(), "primary");
+        let result = waiting
+            .run_exchange_deadlines(
+                RequestDeadline::after(interval).unwrap(),
+                RequestDeadline::after(Duration::from_secs(1)).unwrap(),
+                classify_anyhow_exchange_error,
+                |deadline| {
+                    waiting
+                        .attempt()
+                        .open_conversation_for(OperationKind::Accounting, deadline)
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(_) | Ok(Err(_))));
+        assert!(waiting.attempt().observed_transport().is_none());
+        let state = routed.endpoint_diagnostics(interval).next().unwrap();
+        assert!(
+            state.operations[OperationKind::Accounting.index()].on_hold,
+            "authoritative capacity timeout was discarded without a transport origin"
+        );
+        assert!(state.operations[OperationKind::Accounting.index()]
+            .recovery_eligible_in
+            .is_some_and(|remaining| remaining > Duration::ZERO));
+        assert!(!state.operations[OperationKind::Authentication.index()].on_hold);
+        assert!(state.last_retirement.is_none());
+        let next = routed
+            .bind(OperationKind::Accounting, interval)
+            .await
+            .unwrap();
+        assert_eq!(next.endpoint().name(), "backup");
+    }
+    held.complete().await;
+    primary_server.abort();
+    backup_server.abort();
+}
+
+#[tokio::test]
 async fn review_round7_replacement_waits_for_the_existing_sibling_setup() {
     let (client, server) = warm_client().await;
     let primary = client.shared_connection.current().await.unwrap();

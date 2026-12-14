@@ -7,6 +7,148 @@ use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
 use crate::upstream::NetworkUpstreamConnector;
 use crate::EnabledServices;
 
+#[tokio::test(start_paused = true)]
+async fn review_round8_late_abort_after_native_cleanup_does_not_start_a_new_request() {
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut server = native_server(&upstream);
+    server.single_connection = true;
+    let manager = Arc::new(UpstreamManager::new(
+        vec![server],
+        NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
+        Duration::from_secs(30),
+        RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+    ));
+    manager.reload_runtime_policy(
+        RuntimePolicy::default()
+            .with_authentication_prompt_idle_timeout(Duration::from_secs(1))
+            .unwrap()
+            .with_max_proxy_sessions_per_connection(1)
+            .unwrap(),
+    );
+    let provider = Arc::new(UpstreamConversationProvider::new(OperationRouter::new(
+        manager.clone(),
+        PolicyService::TacacsProxy,
+    )));
+    let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
+    let proxy_task = tokio::spawn(proxy_multiplexed_connection(
+        proxy_stream,
+        Duration::from_secs(30),
+        None,
+        provider,
+    ));
+    write_packet(
+        &mut client_stream,
+        &test_packet_with_sequence(
+            TacacsType::TacPlusAuthentication,
+            1,
+            1,
+            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+            b"start".to_vec(),
+        ),
+    )
+    .await;
+    let (mut peer, _) = upstream.accept().await.unwrap();
+    let start = read_packet(&mut peer).await;
+    write_packet(
+        &mut peer,
+        &test_packet_with_sequence(
+            TacacsType::TacPlusAuthentication,
+            start.header().session_id,
+            2,
+            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+            authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass),
+        ),
+    )
+    .await;
+    read_packet(&mut client_stream).await;
+    let peer_task = tokio::spawn(async move {
+        loop {
+            let request = read_packet(&mut peer).await;
+            assert_eq!(request.header().tacacs_type, TacacsType::TacPlusAccounting);
+            write_packet(
+                &mut peer,
+                &test_packet(
+                    TacacsType::TacPlusAccounting,
+                    request.header().session_id,
+                    accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusSuccess),
+                ),
+            )
+            .await;
+        }
+    });
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for _ in 0..100 {
+        if manager.ingress.snapshot().service_operations[3].in_flight == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(manager.ingress.snapshot().service_operations[3].in_flight, 0);
+
+    // A successful barrier under a one-session cap proves that the old entry was removed.
+    let mut removed = false;
+    for id in 2..=3 {
+        write_packet(
+            &mut client_stream,
+            &test_packet_with_sequence(
+                TacacsType::TacPlusAccounting,
+                id,
+                1,
+                TacacsFlags::empty(),
+                b"barrier".to_vec(),
+            ),
+        )
+        .await;
+        let reply = read_packet(&mut client_stream).await;
+        if AccountingReply::from_packet(&reply).unwrap().status
+            == TacacsAccountingStatus::TacPlusAcctStatusSuccess
+        {
+            removed = true;
+            break;
+        }
+    }
+    assert!(removed, "native cleanup did not release the connection's session slot");
+    let abort = AuthenticationContinue {
+        user_msg: String::new(),
+        data: b"cancel".to_vec(),
+        flags: TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT,
+    }
+    .to_bytes()
+    .unwrap();
+    write_packet(
+        &mut client_stream,
+        &test_packet_with_sequence(
+            TacacsType::TacPlusAuthentication,
+            1,
+            3,
+            TacacsFlags::empty(),
+            abort,
+        ),
+    )
+    .await;
+    write_packet(
+        &mut client_stream,
+        &test_packet_with_sequence(
+            TacacsType::TacPlusAccounting,
+            10,
+            1,
+            TacacsFlags::empty(),
+            b"after-abort".to_vec(),
+        ),
+    )
+    .await;
+    let reply = read_packet(&mut client_stream).await;
+    assert_eq!(reply.header().session_id, 10, "the expired ABORT received an ERROR reply");
+    assert_eq!(
+        manager.ingress.snapshot().service_operations[3].requests,
+        1,
+        "the late ABORT entered initial-request admission"
+    );
+    client_stream.shutdown().await.unwrap();
+    proxy_task.await.unwrap().unwrap();
+    peer_task.abort();
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Continuation {
     Normal,

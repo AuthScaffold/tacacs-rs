@@ -438,11 +438,7 @@ impl TacacsClient {
                                 }
                                 Ok(())
                             }));
-                            scale_out_arc
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .tasks
-                                .push(pruner_task);
+                            PoolTasks::register_task(&scale_out_arc, pruner_task);
                         }
 
                         // 2. One-shot <= 2s check for immediate zero-reply cap resets on this newly opened socket.
@@ -494,11 +490,7 @@ impl TacacsClient {
             }
             Ok(())
         }));
-        self.pool_tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .tasks
-            .push(task);
+        PoolTasks::register_task(&self.pool_tasks, task);
     }
 
     async fn create_open_session(

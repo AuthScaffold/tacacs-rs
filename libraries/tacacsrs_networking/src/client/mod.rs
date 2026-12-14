@@ -69,6 +69,25 @@ struct PoolTasks {
     #[cfg(test)]
     scale_out_result_pause:
         Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
+    #[cfg(test)]
+    registration_pause: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl PoolTasks {
+    fn register_task(state: &Arc<Mutex<Self>>, task: Arc<DriverTask>) {
+        #[cfg(test)]
+        {
+            let pause = state.lock().unwrap().registration_pause.take();
+            if let Some(pause) = pause {
+                pause();
+            }
+        }
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tasks
+            .push(task);
+    }
 }
 
 /// A configured TACACS+ client that manages a bounded single-connection pool and fair scheduler.
@@ -134,6 +153,8 @@ impl TacacsClient {
                 owner_recheck_pause: None,
                 #[cfg(test)]
                 scale_out_result_pause: None,
+                #[cfg(test)]
+                registration_pause: None,
             })),
             report_transport_failure: false,
         }
