@@ -638,6 +638,87 @@ mod tests {
         drop(owner);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn review_round3_server_lock_expiry_remains_a_deadline_without_a_backup() {
+        for scoped in [true, false] {
+            let endpoint = PreparedEndpoint::new(
+                crate::ServerAddress::parse("127.0.0.1:49", 49).unwrap(),
+                crate::PreparedTransport::Tcp,
+                false,
+                None,
+                ConnectOptions::default().with_timeout(Duration::from_secs(1)),
+            );
+            let client = RoutedClient::with_connector(
+                vec![Endpoint::new("primary", endpoint, OperationKind::ALL)],
+                ControlledConnector {
+                    block_first: true,
+                    ..Default::default()
+                },
+            );
+            let mut owner = std::pin::pin!(client.bind(OperationKind::Accounting, HOLD));
+            assert!(futures::poll!(&mut owner).is_pending());
+            let deadline = crate::RequestDeadline::after(Duration::from_secs(30)).unwrap();
+            let budget = crate::admission::OperationQueueBudget::new(1);
+            let permit = budget
+                .reserve(deadline)
+                .unwrap()
+                .finish_rate_admission(deadline)
+                .unwrap();
+            let error = if scoped {
+                permit
+                    .scope_wire_activation(client.bind(OperationKind::Accounting, HOLD))
+                    .await
+                    .err()
+                    .unwrap()
+            } else {
+                client
+                    .bind(OperationKind::Accounting, HOLD)
+                    .await
+                    .err()
+                    .unwrap()
+            };
+            assert!(
+                error.is::<crate::DeadlineElapsed>(),
+                "server-stage lock expiry became unavailability (scoped={scoped}): {error:#}"
+            );
+            assert!(deadline.check().is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn review_round3_lazy_binding_preserves_an_existing_queue_reservation() {
+        let endpoint = PreparedEndpoint::new(
+            crate::ServerAddress::parse("127.0.0.1:49", 49).unwrap(),
+            crate::PreparedTransport::Tcp,
+            true,
+            None,
+            ConnectOptions::default(),
+        );
+        let counters = endpoint.counters();
+        let client = RoutedClient::new(vec![Endpoint::new("lazy", endpoint, OperationKind::ALL)]);
+        let deadline = crate::RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let budget = crate::admission::OperationQueueBudget::new(1);
+        let permit = budget
+            .reserve_queued(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
+        permit
+            .scope_wire_activation(async {
+                let _binding = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
+                assert_eq!(counters.snapshot().connection_opens, 0);
+                assert_eq!(
+                    budget.snapshot().queued,
+                    1,
+                    "constructing a lazy client must not consume a wire reservation"
+                );
+                assert!(budget.reserve(deadline).is_err());
+                crate::admission::notify_wire_slot_acquired();
+                assert_eq!(budget.snapshot().queued, 0);
+            })
+            .await;
+    }
+
     #[derive(Default)]
     struct ControlledConnector {
         attempts: AtomicUsize,

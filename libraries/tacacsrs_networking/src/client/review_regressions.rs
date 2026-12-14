@@ -207,6 +207,17 @@ async fn review_followup_single_socket_maintenance_does_not_allocate() {
 }
 
 #[tokio::test]
+async fn review_round3_warm_ranking_uses_small_scratch_storage() {
+    let (client, server) = warm_client().await;
+    let _session = client.create_session().await.unwrap();
+    assert!(
+        client.shared_connection.ranking_scratch_slots_for_test() <= 4,
+        "one warm socket initialized scratch space for the maximum 256-socket pool"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn review_followup_promoted_follower_reenters_admission_after_repopulation() {
     let (client, server) = warm_client().await;
     let (replacement, _peer, _permit) = ready_sibling(&client);

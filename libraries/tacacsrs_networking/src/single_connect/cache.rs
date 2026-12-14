@@ -127,6 +127,8 @@ pub(crate) struct SharedConnectionCache {
     meta: Mutex<PoolMeta>,
     transport_failure: Mutex<Option<crate::TransportOrigin>>,
     transport_epoch: crate::TransportEpoch,
+    #[cfg(test)]
+    ranking_scratch_slots: std::sync::atomic::AtomicUsize,
 }
 
 impl SharedConnectionCache {
@@ -367,6 +369,9 @@ impl SharedConnectionCache {
                 clamped: bool,
             }
             let mut storage = [None; crate::MAX_CONNECTIONS_PER_SERVER_LIMIT as usize];
+            #[cfg(test)]
+            self.ranking_scratch_slots
+                .store(storage.len(), std::sync::atomic::Ordering::Relaxed);
             let mut count = 0;
 
             for (index, conn) in slots.iter().enumerate() {
@@ -823,6 +828,12 @@ impl SharedConnectionCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn ranking_scratch_slots_for_test(&self) -> usize {
+        self.ranking_scratch_slots
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn store_for_test(&self, connection: Arc<MultiplexedConnection>) {
         let mut slots = self.slots.write().await;
         slots.clear();
@@ -848,6 +859,84 @@ impl Drop for SharedConnectionCache {
 #[cfg(test)]
 mod tests {
     use super::SharedConnectionCache;
+
+    #[tokio::test]
+    async fn review_round3_publication_checks_live_members_before_capacity_and_repopulation() {
+        use std::sync::{Arc, Weak};
+        use std::time::Duration;
+        use crate::connection::MultiplexedConnection;
+
+        let mut outcomes = Vec::new();
+        for surviving in [true, false] {
+            let cache = Arc::new(SharedConnectionCache::default());
+            let origin = cache.begin_transport();
+            let mut peers = Vec::new();
+            if surviving {
+                let primary =
+                    Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
+                let (stream, peer) = tokio::io::duplex(64);
+                let (reader, writer) = tokio::io::split(stream);
+                primary.run_with_halves(reader, writer);
+                cache.store_for_test(primary).await;
+                peers.push(peer);
+            }
+            let dead = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
+            let (stream, peer) = tokio::io::duplex(64);
+            let (reader, writer) = tokio::io::split(stream);
+            dead.run_with_halves(reader, writer);
+            assert!(
+                cache
+                    .publish_if_current(cache.generation(), &dead, || Some(true))
+                    .await
+            );
+            drop(peer);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !dead.driver_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let mut dial = cache.begin_sibling_dial();
+            let candidate = Arc::new(MultiplexedConnection::new_scale_out(
+                None,
+                None,
+                crate::PacketBodyLimit::default(),
+                None,
+                Arc::downgrade(&cache),
+                Weak::new(),
+                origin,
+                crate::PoolOptions::default(),
+                Duration::from_secs(5),
+                None,
+            ));
+            let (stream, peer) = tokio::io::duplex(64);
+            let (reader, writer) = tokio::io::split(stream);
+            candidate.run_with_halves(reader, writer);
+            peers.push(peer);
+            outcomes.push(
+                cache
+                    .publish_scale_out_if_current(
+                        cache.generation(),
+                        candidate,
+                        2,
+                        &mut dial,
+                        || {},
+                    )
+                    .await,
+            );
+            cache.stop_accepting_new_sessions().await;
+            cache
+                .retire_all_until(crate::RequestDeadline::after(Duration::from_secs(1)).unwrap())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            outcomes,
+            [true, false],
+            "dead entries must neither consume pool capacity nor bypass the empty-pool fence"
+        );
+    }
 
     #[tokio::test]
     async fn review_followup_rejected_sibling_is_retained_for_graceful_shutdown() {

@@ -2287,6 +2287,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_round3_orphaned_wire_request_is_not_idle_on_peer_eof() {
+        let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
+        let session = manager.create_session().unwrap();
+        let id = session.session_id();
+        let (_ticket, _reply) = manager
+            .enqueue_round_trip(id, accounting_packet(id, 1))
+            .unwrap();
+        let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
+            panic!("request must be pulled before cancellation");
+        };
+        drop(write);
+        drop(session);
+        assert_eq!(manager.orphaned_in_flight(), 1);
+        assert!(!manager.retire_if_idle(), "peer EOF with a pending orphan is a mid-flight close");
+        assert_eq!(manager.close_session_counts().1, 1);
+    }
+
+    #[tokio::test]
     async fn timed_out_in_flight_session_retains_orphan_slot_and_session_id_until_late_reply() {
         let options = PoolOptions::new(1, 2, crate::CongestionControl::Fixed).unwrap();
         // hard_limit = 2, express = 1, new_session_limit = 1.

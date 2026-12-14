@@ -308,6 +308,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_round3_wire_updates_do_not_wait_for_the_server_statistics_lock() {
+        let counters = ServerCounters::default();
+        let connection = counters.for_connection(None, None);
+        let root_lock = counters.0.lock().unwrap();
+        let (started, entered) = std::sync::mpsc::channel();
+        let (done, completed) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            connection.update_connection_wire_state(1, 0, Some(48));
+            done.send(()).unwrap();
+        });
+        entered.recv().unwrap();
+        let progressed = completed.recv_timeout(std::time::Duration::from_secs(1));
+        drop(root_lock);
+        worker.join().unwrap();
+        assert!(progressed.is_ok(), "wire telemetry waited for the unrelated server snapshot lock");
+    }
+
+    #[test]
     fn connection_attempt_results_are_terminal() {
         let counters = ServerCounters::default();
         let mut successful = ConnectionAttempt::new(counters.clone());
