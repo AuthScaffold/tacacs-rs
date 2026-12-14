@@ -89,6 +89,8 @@ With single-connect enabled, the first request on a connection negotiates whethe
 
 The default `tacacsrs:max-connections = 4` bounds pooled sockets. The agent shares one budget across entries with the same configured host, port, and local binding constraints, using the lowest configured limit among those entries. Renaming an entry preserves that budget; changing its destination or routing context selects a different budget. DNS case differences are ignored, while absolute and search-relative names remain distinct. DNS aliases are not resolved to discover whether they reach the same server.
 
+The routing context consists of the requested source address or interface, egress interface, and VRF. Strict and best-effort failure policies share a budget when those constraints match. A best-effort connection that relaxes an unavailable constraint retains its original configured budget; the agent does not infer a new destination identity from the fallback route.
+
 Establishing and draining pool sockets retain permits, so removing a socket from the selectable pool does not immediately make its permit reusable. This accounting continues across reloads and overlapping generations. Each connection still has its own in-flight window and latency controller. Two connections with 48 ordinary request credits each provide up to 96 ordinary credits in total; throughput still depends on latency, upstream capacity, and the agent's shared rate limits.
 
 Sharing this socket budget does not merge connection owners, credentials, or their turn queues. Separate entries can compete for the same socket capacity. Use one entry for compatible operation types when separate connection policies are not needed.

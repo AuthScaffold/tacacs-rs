@@ -12,7 +12,9 @@ use tacacsrs_networking::routed::{Endpoint, OperationKind};
 pub(super) struct SocketBudgetKey {
     host: String,
     port: u16,
-    binding: tacacsrs_networking::LocalBinding,
+    source: Option<tacacsrs_networking::SourceBinding>,
+    egress_interface: Option<String>,
+    vrf: Option<String>,
 }
 
 impl From<&tacacsrs_networking::PreparedEndpoint> for SocketBudgetKey {
@@ -24,7 +26,12 @@ impl From<&tacacsrs_networking::PreparedEndpoint> for SocketBudgetKey {
         Self {
             host,
             port: endpoint.address().port(),
-            binding: endpoint.local_binding().clone(),
+            source: endpoint.local_binding().source().cloned(),
+            egress_interface: endpoint
+                .local_binding()
+                .egress_interface()
+                .map(str::to_owned),
+            vrf: endpoint.local_binding().vrf().map(str::to_owned),
         }
     }
 }
