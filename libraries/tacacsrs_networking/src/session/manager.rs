@@ -322,6 +322,8 @@ impl ManagerState {
 
 #[derive(Debug)]
 pub(crate) struct SessionManager {
+    #[cfg(test)]
+    express_scan_visits: std::sync::atomic::AtomicUsize,
     state: Mutex<ManagerState>,
     session_id_allocator: Arc<SessionIdAllocator>,
     can_accept_new_sessions: AtomicBool,
@@ -413,6 +415,8 @@ impl SessionManager {
             );
         }
         Self {
+            #[cfg(test)]
+            express_scan_visits: std::sync::atomic::AtomicUsize::new(0),
             state: Mutex::new(ManagerState {
                 routes: HashMap::new(),
                 express_queue: VecDeque::new(),
@@ -450,6 +454,19 @@ impl SessionManager {
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, ManagerState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_probe_for_test(&self) {
+        let now = Instant::now();
+        let mut state = self.lock_state();
+        state
+            .congestion
+            .on_reply(now - Duration::from_secs(11), Duration::from_millis(10), 1, 1);
+        state
+            .congestion
+            .on_reply(now, Duration::from_millis(10), 8, 8);
+        assert_eq!(state.congestion.effective_window(), 2);
     }
 
     fn publish_wire_state(&self, state: &ManagerState) {
@@ -934,6 +951,8 @@ impl SessionManager {
         let mut express_is_abort = false;
         let mut idx = 0_usize;
         while idx < state.express_queue.len() {
+            #[cfg(test)]
+            self.express_scan_visits.fetch_add(1, Ordering::Relaxed);
             let (session_id, ticket) = state.express_queue[idx];
             enum ExpressCandidate {
                 Pull,
@@ -2646,6 +2665,60 @@ mod tests {
             panic!("3rd START must pull once ProbeRtt max_duration elapses even without replies");
         };
         drop(g3);
+    }
+
+    #[tokio::test]
+    async fn review_regression_blocked_continuation_work_is_linear() {
+        let manager = Arc::new(SessionManager::new_pooled(
+            SingleConnectionState::Supported,
+            None,
+            None,
+            PoolOptions::new(1, 2, crate::CongestionControl::Fixed).unwrap(),
+            Duration::from_secs(10),
+            None,
+        ));
+        let mut sessions = Vec::new();
+        let mut receivers = Vec::new();
+        for _ in 0..2 {
+            let session = manager.create_session().unwrap();
+            let (_, receiver) = manager
+                .enqueue_round_trip(
+                    session.session_id(),
+                    accounting_packet(session.session_id(), 3),
+                )
+                .unwrap();
+            let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
+                panic!("fill hard window");
+            };
+            drop(write);
+            sessions.push(session);
+            receivers.push(receiver);
+        }
+        manager.express_scan_visits.store(0, Ordering::Relaxed);
+        const WAITERS: usize = 128;
+        for _ in 0..WAITERS {
+            let session = manager.create_session().unwrap();
+            let (_, receiver) = manager
+                .enqueue_round_trip(
+                    session.session_id(),
+                    accounting_packet(session.session_id(), 3),
+                )
+                .unwrap();
+            sessions.push(session);
+            receivers.push(receiver);
+            assert!(matches!(manager.poll_next_outbound(), OutboundPoll::Pending));
+        }
+        let abort = manager.create_session().unwrap();
+        let _written = manager
+            .enqueue_abort(abort.session_id(), accounting_packet(abort.session_id(), 3))
+            .unwrap();
+        let OutboundPoll::Ready(packet, write) = manager.poll_next_outbound() else {
+            panic!("ABORT must bypass blocked continuations");
+        };
+        assert_eq!(packet.packet.header().session_id, abort.session_id());
+        drop(write);
+        let visits = manager.express_scan_visits.load(Ordering::Relaxed);
+        assert!(visits <= WAITERS + 2, "blocked continuation burst rescanned {visits} entries");
     }
 
     mod proptest_session_manager {

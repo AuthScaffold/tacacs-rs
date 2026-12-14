@@ -213,7 +213,7 @@ impl TacacsClient {
         }
     }
 
-    fn maybe_spawn_scale_out(&self) {
+    pub(super) fn maybe_spawn_scale_out(&self) {
         if self.lifecycle.ensure_open().is_err() || self.shared_connection.live_pooled_count() == 0
         {
             return;
@@ -382,6 +382,18 @@ impl TacacsClient {
                                             },
                                         )
                                         .await;
+                                    #[cfg(test)]
+                                    {
+                                        let pause = pruner_scale
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .prune_pause
+                                            .take();
+                                        if let Some((observed, resume)) = pause {
+                                            let _ = observed.send(remaining);
+                                            let _ = resume.await;
+                                        }
+                                    }
                                     if remaining <= 1 {
                                         break;
                                     }

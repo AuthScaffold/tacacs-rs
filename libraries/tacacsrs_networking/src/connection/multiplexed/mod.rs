@@ -180,6 +180,11 @@ impl Drop for DriverQueue {
 
 impl MultiplexedConnection {
     #[cfg(test)]
+    pub(crate) fn start_probe_for_test(&self) {
+        self.session_manager.start_probe_for_test();
+    }
+
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new(obfuscation_key: Option<&[u8]>) -> Self {
         Self::with_manager(

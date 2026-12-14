@@ -607,6 +607,34 @@ mod tests {
             .into()
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn review_regression_connect_lock_preserves_caller_deadline() {
+        let client = controlled_client(ControlledConnector {
+            block_first: true,
+            ..Default::default()
+        });
+        let mut owner = Box::pin(client.bind(OperationKind::Accounting, HOLD));
+        assert!(futures::poll!(&mut owner).is_pending());
+        let deadline = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+        let budget = crate::admission::OperationQueueBudget::new(1);
+        let permit = budget
+            .reserve(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
+        let mut follower =
+            Box::pin(permit.scope_wire_activation(client.bind(OperationKind::Accounting, HOLD)));
+        assert!(futures::poll!(&mut follower).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let error = follower.await.err().unwrap();
+        assert!(
+            error.is::<crate::DeadlineElapsed>(),
+            "caller expiry was incorrectly changed to upstream unavailability: {error:#}"
+        );
+        assert_eq!(budget.snapshot().wait_expiries, 1);
+        drop(owner);
+    }
+
     #[derive(Default)]
     struct ControlledConnector {
         attempts: AtomicUsize,

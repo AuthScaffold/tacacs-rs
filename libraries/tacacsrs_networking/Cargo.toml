@@ -29,6 +29,7 @@ futures-util = "0.3"
 libc = "0.2"
 
 [dev-dependencies]
+allocation-counter = "0.8.1"
 futures = "0.3"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 proptest-state-machine = "0.9"

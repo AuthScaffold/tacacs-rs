@@ -50,6 +50,9 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod review_regressions;
+
 use lifecycle::ClientLifecycle;
 use crate::transport_observation::PendingConnect;
 
@@ -57,6 +60,8 @@ struct ScaleOutState {
     dialling: bool,
     pruner_running: bool,
     tasks: Vec<Arc<DriverTask>>,
+    #[cfg(test)]
+    prune_pause: Option<(tokio::sync::oneshot::Sender<usize>, tokio::sync::oneshot::Receiver<()>)>,
 }
 
 /// A configured TACACS+ client that manages a bounded single-connection pool and fair scheduler.
@@ -119,6 +124,8 @@ impl TacacsClient {
                 dialling: false,
                 pruner_running: false,
                 tasks: Vec::new(),
+                #[cfg(test)]
+                prune_pause: None,
             })),
             report_transport_failure: false,
         }
