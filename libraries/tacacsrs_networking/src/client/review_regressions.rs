@@ -9,6 +9,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tacacsrs_protocol::accounting::reply::AccountingReply;
 use tacacsrs_protocol::body::TacacsBodyTrait;
 use tacacsrs_protocol::enumerations::{TacacsAccountingStatus, TacacsFlags};
+use tacacsrs_protocol::exchange::FixedExchange;
+use tacacsrs_protocol::header::Header;
 use tacacsrs_protocol::operations::AccountingOperation;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
@@ -37,6 +39,18 @@ async fn warm_client() -> (TacacsClient, JoinHandle<()>) {
 }
 
 async fn warm_client_with_options(options: ConnectOptions) -> (TacacsClient, JoinHandle<()>) {
+    let (client, server) = cold_client(options, true).await;
+    client
+        .execute(&operation().exchange().unwrap())
+        .await
+        .unwrap();
+    (client, server)
+}
+
+async fn cold_client(
+    options: ConnectOptions,
+    single_connect: bool,
+) -> (TacacsClient, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = PreparedEndpoint::new(
         listener.local_addr().unwrap().try_into().unwrap(),
@@ -61,8 +75,10 @@ async fn warm_client_with_options(options: ConnectOptions) -> (TacacsClient, Joi
                             }.to_bytes().unwrap();
                             let mut header = request.header().clone();
                             header.seq_no += 1;
-                            header.flags = TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
-                                | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG;
+                            header.flags = TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG;
+                            if single_connect {
+                                header.flags |= TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG;
+                            }
                             header.length = u32::try_from(body.len()).unwrap();
                             let _ = PacketWriter::new(None).write_packet(
                                 &mut stream, Packet::new(header, body).unwrap(),
@@ -75,11 +91,148 @@ async fn warm_client_with_options(options: ConnectOptions) -> (TacacsClient, Joi
         }
     });
     let client = TacacsClient::connect_prepared(endpoint).await.unwrap();
-    client
-        .execute(&operation().exchange().unwrap())
+    (client, server)
+}
+
+fn accounting_packet(session_id: u32) -> Packet {
+    let exchange = operation().exchange().unwrap();
+    let body = exchange.request_body();
+    Packet::new(
+        Header {
+            major_version: tacacsrs_protocol::enumerations::TacacsMajorVersion::TacacsPlusMajor1,
+            minor_version: exchange.minor_version(),
+            tacacs_type: exchange.packet_type(),
+            seq_no: 1,
+            flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+            session_id,
+            length: body.wire_length(),
+        },
+        body.as_bytes().to_vec(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn review_round5_negotiation_followers_keep_fifo_before_new_arrivals() {
+    let (client, server) = cold_client(ConnectOptions::default(), true).await;
+    let mut owner = client.open_conversation().await.unwrap();
+    let mut older = Box::pin(client.create_session());
+    assert!(futures::poll!(&mut older).is_pending());
+    owner
+        .round_trip(accounting_packet(owner.session_id().unwrap()))
         .await
         .unwrap();
-    (client, server)
+    let mut newer = Box::pin(client.create_session());
+    assert!(
+        futures::poll!(&mut newer).is_pending(),
+        "a new arrival bypassed an older negotiation follower"
+    );
+    let _older = older.await.unwrap();
+    let _newer = newer.await.unwrap();
+    owner.complete().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn review_round5_declined_socket_releases_pooled_capacity_before_close() {
+    let options = ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),
+    );
+    let (client, server) = cold_client(options.clone(), false).await;
+    let mut conversation = client.open_conversation().await.unwrap();
+    conversation
+        .round_trip(accounting_packet(conversation.session_id().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(
+        client.endpoint.socket_budget().connections_in_use(),
+        0,
+        "a declined single-connect socket must stop consuming pooled capacity"
+    );
+    let refreshed = TacacsClient::from_prepared(
+        PreparedEndpoint::new(
+            client.endpoint.address().clone(),
+            PreparedTransport::Tcp,
+            true,
+            None,
+            options,
+        )
+        .with_shared_socket_budget(client.endpoint.socket_budget()),
+    );
+    let mut replacement = tokio::time::timeout(
+        Duration::from_secs(1),
+        refreshed.open_conversation(),
+    )
+    .await
+    .expect("a new owner must negotiate while the dedicated socket drains")
+    .unwrap();
+    conversation.complete().await;
+    assert_eq!(
+        client.endpoint.socket_budget().connections_in_use(),
+        1,
+        "closing the old dedicated socket must not release the new owner's permit"
+    );
+    replacement
+        .round_trip(accounting_packet(replacement.session_id().unwrap()))
+        .await
+        .unwrap();
+    replacement.complete().await;
+    server.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_round5_expired_clamp_is_not_resurrected_by_later_failure() {
+    let (client, server) = warm_client().await;
+    client.turn_scheduler.clamp_dynamic_max(1);
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert_eq!(
+        client.endpoint.counters().snapshot().diagnostics.scale_out_max_connections,
+        Some(4)
+    );
+    assert_eq!(
+        client.turn_scheduler.clamp_dynamic_max(3),
+        3,
+        "the new failure reused an expired lower clamp"
+    );
+    server.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_round5_orphan_exhausted_sibling_cannot_veto_scale_out() {
+    let options = ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(4, 56, crate::CongestionControl::Fixed).unwrap(),
+    );
+    let (client, server) = warm_client_with_options(options).await;
+    let primary = client.shared_connection.current().await.unwrap();
+    let sessions: Vec<_> = (0..48).map(|_| primary.create_session().unwrap()).collect();
+    let (sibling, mut peer, _permit) = ready_sibling(&client);
+    client.shared_connection
+        .publish_if_current(client.shared_connection.generation(), &sibling, || Some(true))
+        .await;
+    let mut requests = JoinSet::new();
+    for _ in 0..48 {
+        let session = sibling.create_session().unwrap();
+        requests.spawn(async move {
+            session.round_trip(accounting_packet(session.session_id())).await
+        });
+    }
+    for _ in 0..48 {
+        assert!(matches!(
+            PacketReader::new(None).read_packet(&mut peer).await,
+            PacketReadResult::Success(_)
+        ));
+    }
+    requests.abort_all();
+    while requests.join_next().await.is_some() {}
+    let metrics = sibling.pool_selection_metrics();
+    assert_eq!((metrics.load, metrics.window), (0, 0));
+    let claim = client.turn_scheduler.pool_claim(None);
+    assert!(matches!(
+        client.shared_connection.acquire_pooled_session(&claim, |_| {}).await,
+        PooledAcquire::Busy { should_scale_out: true }
+    ), "an unusable orphan-exhausted socket vetoed spare pooled capacity");
+    drop(sessions);
+    server.abort();
 }
 
 fn ready_sibling(
