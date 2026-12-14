@@ -129,6 +129,8 @@ The express lane lets `CONTINUE` use the reserved headroom even while new reques
 
 Pinned continuation turns bypass the initial-request queue-cap check, but ordinary `CONTINUE` packets still pass packet rate limits. A validated `ABORT` bypasses rate admission so it can cancel upstream work promptly. Packet and body-size validation, session limits, and bounded writes still apply. The proxy never sends a reply to a validated `ABORT`, including when local validation rejects its body size or the upstream write fails. The conversation stays on its original connection; it cannot move to another backend halfway through a login.
 
+Oversized frames are rejected before admission, routing, or upstream scheduling. For an authentication continuation, the proxy reads and, if necessary, deobfuscates only its five-byte fixed prefix to distinguish ABORT from an ordinary continuation. It sends ERROR for other oversized requests when session ownership permits a reply, but sends no reply for ABORT. The remaining body stays unread and the connection closes. Prefix inspection uses the existing frame-read deadline.
+
 ### One login, multiple uses of a credit
 
 In this sequence, the prompt wait occupies neither an unanswered-request credit nor an active upstream turn.
@@ -244,7 +246,7 @@ flowchart LR
     Slow -. "Retire when idle and safe" .-> Close["Close socket"]
 ```
 
-The pool can request another socket when fast-band connections reach their packing threshold. A lone congestion-clamped socket under load, or a lone socket with substantial orphan pressure, can also trigger scale-out. One scale-out dial runs at a time per client; connection permits and cooldowns still restrict growth. A new connection uses real traffic for discovery, rather than sending a separate synthetic latency probe.
+The pool can request another socket when fast-band connections reach their packing threshold. A lone congestion-clamped socket under load, or a lone socket with substantial orphan pressure, can also trigger scale-out. One pooled setup runs at a time per client, shared by initial, replacement, and scale-out attempts. If the old socket fails while a sibling is being prepared, callers wait for that existing attempt instead of starting a competing replacement. Connection permits and cooldowns still restrict growth. A new connection uses real traffic for discovery, rather than sending a separate synthetic latency probe.
 
 A socket whose orphaned requests exhaust its usable window cannot count as spare capacity and prevent scale-out. A temporary latency probe is different: its reduced window can suppress unnecessary growth while the socket measures response time.
 
@@ -257,6 +259,8 @@ Connection RTT reflects the work carried on that socket as well as the backend. 
 Before transmission, cancellation can remove a queued packet without leaving work at the server. After the writer has started an exchange, the client may no longer know whether the server processed it. Dropping the caller cannot recall that request.
 
 An **orphan** is an unanswered transmitted request whose caller has gone away. The connection retains its reply credit and session ID until a matching late reply arrives or the connection closes. This prevents a second wave of requests from reusing credits still occupied by the first wave.
+
+Orphans count against the adaptive window and connection-ranking load as well as the configured hard limit. For example, if the adaptive window is eight and all eight requests become orphans, cancellation does not admit eight more requests. New initial packets wait for replies or another usable connection. The same accounting applies during the two-request latency probe; a smaller target does not cancel requests that are already on the wire.
 
 ```mermaid
 stateDiagram-v2

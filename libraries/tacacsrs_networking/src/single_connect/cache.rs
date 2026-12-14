@@ -310,7 +310,19 @@ impl SharedConnectionCache {
 
     /// Publishes a failure from a native setup.
     pub(crate) fn record_setup_failure(&self, origin: &crate::TransportOrigin) {
-        self.store_transport_failure(origin);
+        let _ = origin.with_current(|| {
+            let meta = self.lock_meta();
+            if meta
+                .live_mirrors
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|connection| PoolMeta::is_viable_member(&connection))
+            {
+                origin.mark_isolated_member_failure();
+            } else if !meta.closed {
+                self.store_transport_failure(origin);
+            }
+        });
     }
 
     fn store_transport_failure(&self, origin: &crate::TransportOrigin) {
@@ -986,6 +998,17 @@ mod tests {
             "a redundant setup failure poisoned a live sibling"
         );
         assert!(redundant.is_isolated_member_failure());
+        cache.stop_accepting_new_sessions().await;
+        let replacement = cache.begin_transport();
+        cache.record_setup_failure(&replacement);
+        cache.record_setup_failure(&redundant);
+        assert!(
+            cache
+                .current_transport_failure_origin()
+                .unwrap()
+                .same_source(&replacement),
+            "stale setup completion replaced the current failure"
+        );
     }
 
     #[tokio::test]

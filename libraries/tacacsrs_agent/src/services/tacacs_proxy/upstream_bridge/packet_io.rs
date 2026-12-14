@@ -11,8 +11,11 @@ use tacacsrs_networking::{DecodedFrame, FrameDecoder, FramePolicy};
 #[cfg(test)]
 use tacacsrs_networking::{PacketWriteResult, PacketWriter};
 use tacacsrs_protocol::packet::Packet;
+use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
+use tacacsrs_protocol::enumerations::{TacacsAuthenticationContinueFlags, TacacsType};
+use tacacsrs_protocol::header::Header;
 use tacacsrs_secrets::SecretBytes;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 #[cfg(test)]
 use tokio::io::AsyncWrite;
 use tokio::time::Instant;
@@ -41,6 +44,7 @@ pub(super) struct DownstreamReader<Stream> {
     decoder: FrameDecoder,
     timeout: Duration,
     deadline: Option<Instant>,
+    rejection_key: Option<SecretBytes>,
 }
 
 impl<Stream> DownstreamReader<Stream>
@@ -54,9 +58,12 @@ where
     ) -> Self {
         Self {
             stream: BufReader::new(stream),
-            decoder: FrameDecoder::for_client_requests(FramePolicy::strict(obfuscation_key)),
+            decoder: FrameDecoder::for_client_requests(FramePolicy::strict(
+                obfuscation_key.clone(),
+            )),
             timeout,
             deadline: None,
+            rejection_key: obfuscation_key,
         }
     }
 
@@ -77,7 +84,9 @@ where
         max_body_length: impl Fn() -> NonZeroU32,
     ) -> Result<Option<DownstreamPacket>, ProxyConnectionError> {
         if let Some(result) = self.poll_read_frame_once(&max_body_length) {
-            self.deadline = None;
+            if result.is_ok() {
+                self.deadline = None;
+            }
             return result
                 .map(|frame| frame.map(Self::into_packet))
                 .map_err(ProxyConnectionError::Downstream);
@@ -117,6 +126,32 @@ where
                 "No downstream TACACS+ packet arrived within {timeout:?}"
             ))),
         }
+    }
+
+    /// Inspects only the fixed prefix of a size-rejected authentication continuation.
+    ///
+    /// The caller must close the connection afterward; the remaining body is unread.
+    pub(super) async fn oversized_is_abort(&mut self, header: &Header) -> anyhow::Result<bool> {
+        if header.tacacs_type != TacacsType::TacPlusAuthentication
+            || header.seq_no < 3
+            || header.length < u32::try_from(AuthenticationContinue::HEADER_LENGTH)?
+        {
+            return Ok(false);
+        }
+        let mut prefix = [0; AuthenticationContinue::HEADER_LENGTH];
+        let deadline = *self
+            .deadline
+            .get_or_insert_with(|| Instant::now() + self.timeout);
+        tokio::time::timeout_at(deadline, self.stream.read_exact(&mut prefix))
+            .await
+            .context("Timed out reading the rejected authentication continuation prefix")?
+            .context("Failed to read the rejected authentication continuation prefix")?;
+        if let Some(key) = &self.rejection_key {
+            Packet::deobfuscate_prefix(header, &mut prefix, key.expose_secret())?;
+        }
+        Ok(AuthenticationContinue::flags_from_prefix(&prefix, header.length).is_ok_and(|flags| {
+            flags.contains(TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT)
+        }))
     }
 
     fn poll_read_frame_once(
@@ -172,6 +207,36 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_continuation_prefix_keeps_the_original_frame_deadline() {
+        let (mut peer, stream) = tokio::io::duplex(64);
+        let mut reader = DownstreamReader::new(stream, Duration::from_secs(1), None);
+        let header = Header {
+            major_version: TacacsMajorVersion::TacacsPlusMajor1,
+            minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+            tacacs_type: TacacsType::TacPlusAuthentication,
+            seq_no: 3,
+            flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+            session_id: 1,
+            length: 10,
+        };
+        let started = Instant::now();
+        peer.write_all(&header.to_bytes()[..1]).await.unwrap();
+        let mut frame = Box::pin(reader.next_packet(false, || NonZeroU32::new(8).unwrap()));
+        std::future::poll_fn(|context| {
+            assert!(frame.as_mut().poll(context).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        tokio::time::advance(Duration::from_millis(900)).await;
+        peer.write_all(&header.to_bytes()[1..]).await.unwrap();
+        assert!(matches!(frame.await,
+            Err(ProxyConnectionError::Downstream(error))
+                if error.is::<tacacsrs_networking::FrameBodyLengthExceeded>()));
+        assert!(reader.oversized_is_abort(&header).await.is_err());
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn invalid_client_sequence_is_rejected_without_reading_the_body() {

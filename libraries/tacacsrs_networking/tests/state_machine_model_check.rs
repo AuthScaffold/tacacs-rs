@@ -538,6 +538,8 @@ struct SocketModel {
     diag_disconnected: bool,
     diag_wire: u8,
     diag_orphan: u8,
+    window: u8,
+    window_changed: bool,
 }
 
 impl SocketModel {
@@ -552,6 +554,8 @@ impl SocketModel {
             diag_disconnected: false,
             diag_wire: 0,
             diag_orphan: 0,
+            window: MODEL_WINDOW,
+            window_changed: false,
         }
     }
 
@@ -566,6 +570,8 @@ impl SocketModel {
             diag_disconnected: false,
             diag_wire: 0,
             diag_orphan: 0,
+            window: MODEL_WINDOW,
+            window_changed: false,
         }
     }
 
@@ -584,6 +590,7 @@ struct WireCreditState {
     pending_stale_diag: Option<(u8, u8, u8)>,
     dispatched_total: u8,
     saw_rotation: bool,
+    sent_above_window: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -597,11 +604,13 @@ enum WireCreditAction {
     DeliverActiveReply(usize),
     DiscardLateOrphanReply(usize),
     PeerDisconnect(usize),
+    ReduceWindow(usize, u8),
 }
 
 struct WireCreditModel {
     buggy_expire_orphan_credits: bool,
     buggy_unlocked_diag: bool,
+    buggy_recycle_adaptive_orphans: bool,
 }
 
 fn sync_socket_diag(sock: &mut SocketModel, buggy_expire_orphan_credits: bool) {
@@ -625,6 +634,7 @@ impl Model for WireCreditModel {
             pending_stale_diag: None,
             dispatched_total: 0,
             saw_rotation: false,
+            sent_above_window: false,
         }]
     }
 
@@ -644,8 +654,17 @@ impl Model for WireCreditModel {
                 continue;
             }
             let wif = sock.wire_in_flight(self.buggy_expire_orphan_credits);
-            if sock.in_pool && wif < MODEL_WINDOW && s.dispatched_total < MAX_DISPATCHES {
+            let window_ready = if self.buggy_recycle_adaptive_orphans {
+                sock.active_routes < sock.window && wif < MODEL_WINDOW
+            } else {
+                wif < sock.window
+            };
+            if sock.in_pool && window_ready && s.dispatched_total < MAX_DISPATCHES {
                 actions.push(WireCreditAction::SendPacket(idx));
+            }
+            if !sock.window_changed {
+                actions.push(WireCreditAction::ReduceWindow(idx, 1));
+                actions.push(WireCreditAction::ReduceWindow(idx, 2));
             }
             if sock.active_routes > 0 {
                 actions.push(WireCreditAction::CallerTimeoutOrphansRoute(idx));
@@ -669,6 +688,10 @@ impl Model for WireCreditModel {
     fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = s.clone();
         match action {
+            WireCreditAction::ReduceWindow(idx, window) => {
+                next.sockets[idx].window = window;
+                next.sockets[idx].window_changed = true;
+            }
             WireCreditAction::FlushStaleUnlockedDiag => {
                 let (idx, w, o) = next.pending_stale_diag.take()?;
                 let sock = &mut next.sockets[usize::from(idx)];
@@ -683,6 +706,7 @@ impl Model for WireCreditModel {
                 let ns = &mut next.sockets[idx];
                 ns.active_routes += 1;
                 ns.server_unanswered += 1;
+                next.sent_above_window |= ns.server_unanswered > ns.window;
                 sync_socket_diag(ns, self.buggy_expire_orphan_credits);
                 if self.buggy_unlocked_diag && next.pending_stale_diag.is_none() {
                     next.pending_stale_diag =
@@ -757,6 +781,9 @@ impl Model for WireCreditModel {
 
     fn properties(&self) -> Vec<Property<Self>> {
         let mut props = vec![
+            Property::<Self>::always("new sends respect the current adaptive window", |_, s| {
+                !s.sent_above_window
+            }),
             Property::<Self>::always("configured unanswered-request bound respected", |_, s| {
                 s.sockets
                     .iter()
@@ -805,6 +832,7 @@ fn stateright_checks_wire_credit_conservation_and_catches_orphan_and_diag_bugs()
     let checker = WireCreditModel {
         buggy_expire_orphan_credits: false,
         buggy_unlocked_diag: false,
+        buggy_recycle_adaptive_orphans: false,
     }
     .checker()
     .spawn_bfs()
@@ -816,6 +844,7 @@ fn stateright_checks_wire_credit_conservation_and_catches_orphan_and_diag_bugs()
     let buggy_orphan = WireCreditModel {
         buggy_expire_orphan_credits: true,
         buggy_unlocked_diag: false,
+        buggy_recycle_adaptive_orphans: false,
     }
     .checker()
     .spawn_bfs()
@@ -826,11 +855,21 @@ fn stateright_checks_wire_credit_conservation_and_catches_orphan_and_diag_bugs()
     let buggy_diag = WireCreditModel {
         buggy_expire_orphan_credits: false,
         buggy_unlocked_diag: true,
+        buggy_recycle_adaptive_orphans: false,
     }
     .checker()
     .spawn_bfs()
     .join();
     buggy_diag.assert_any_discovery("disconnected socket never resurrects diagnostics gauges");
+    let buggy_adaptive = WireCreditModel {
+        buggy_expire_orphan_credits: false,
+        buggy_unlocked_diag: false,
+        buggy_recycle_adaptive_orphans: true,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    buggy_adaptive.assert_any_discovery("new sends respect the current adaptive window");
 }
 
 // ============================================================================

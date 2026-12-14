@@ -232,6 +232,21 @@ where
                         } else {
                             provider.start_ingress(operation)
                         };
+                        match downstream.oversized_is_abort(&oversized.header).await {
+                            Ok(true) => {
+                                if let Some(ingress) = ingress {
+                                    ingress.fail(false, false);
+                                }
+                                break Ok(());
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                if let Some(ingress) = ingress {
+                                    ingress.fail(false, false);
+                                }
+                                break Err(ProxyConnectionError::Downstream(error));
+                            }
+                        }
                         let flags = oversized.header.flags;
                         let obfuscation = if flags.contains(
                             tacacsrs_protocol::enumerations::TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
@@ -2940,6 +2955,7 @@ mod tests {
             peer.write_all(&header.to_bytes()).await.unwrap();
             let should_reply = !foreign_session && !expired;
             if should_reply {
+                peer.write_all(&[0, 0, 3, 252, 0]).await.unwrap();
                 let error = read_packet(&mut peer).await;
                 assert_eq!(error.header().session_id, 1);
                 assert_eq!(error.header().seq_no, 4);

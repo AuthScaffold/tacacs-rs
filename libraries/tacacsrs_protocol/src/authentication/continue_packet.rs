@@ -53,6 +53,32 @@ pub struct AuthenticationContinue {
 }
 
 impl AuthenticationContinue {
+    /// Length of the fixed `CONTINUE` header before its variable-length fields.
+    pub const HEADER_LENGTH: usize = AUTHENTICATION_CONTINUE_MIN_LENGTH;
+
+    /// Reads flags from a fixed header whose lengths match the declared body.
+    ///
+    /// This does not validate the unread message or data fields. It lets a
+    /// receiver identify ABORT before rejecting an oversized body.
+    ///
+    /// # Errors
+    /// Returns an error for unknown flags or inconsistent declared lengths.
+    pub fn flags_from_prefix(
+        prefix: &[u8; Self::HEADER_LENGTH],
+        body_length: u32,
+    ) -> anyhow::Result<TacacsAuthenticationContinueFlags> {
+        let mut reader = WireReader::new(prefix);
+        let user_length = u32::from(reader.read_u16("user message length")?);
+        let data_length = u32::from(reader.read_u16("data length")?);
+        let flags = TacacsAuthenticationContinueFlags::from_bits(reader.read_u8("continue flags")?)
+            .context("invalid authentication continue flags")?;
+        anyhow::ensure!(
+            body_length == u32::try_from(Self::HEADER_LENGTH)? + user_length + data_length,
+            "authentication continue lengths do not match the declared body"
+        );
+        Ok(flags)
+    }
+
     /// Validates and borrows a complete authentication `CONTINUE` body without heap allocation.
     ///
     /// # Errors
@@ -139,6 +165,18 @@ mod tests {
     use super::*;
     use crate::enumerations::{TacacsFlags, TacacsMajorVersion, TacacsMinorVersion, TacacsType};
     use crate::header::Header;
+
+    #[test]
+    fn prefix_inspection_requires_consistent_lengths_and_known_flags() {
+        let abort = TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT;
+        assert_eq!(AuthenticationContinue::flags_from_prefix(&[0, 2, 0, 3, 1], 10).unwrap(), abort);
+        assert_eq!(
+            AuthenticationContinue::flags_from_prefix(&[255, 255, 255, 255, 0], 131_075).unwrap(),
+            TacacsAuthenticationContinueFlags::empty()
+        );
+        assert!(AuthenticationContinue::flags_from_prefix(&[0, 2, 0, 3, 1], 9).is_err());
+        assert!(AuthenticationContinue::flags_from_prefix(&[0, 2, 0, 3, 2], 10).is_err());
+    }
 
     #[test]
     fn authentication_continue_round_trips() {

@@ -285,21 +285,19 @@ impl ManagerState {
         earliest.checked_add(ORPHAN_ROTATION_DELAY)
     }
 
-    fn live_load_and_window(&self) -> (usize, usize, usize) {
+    fn load_and_window(&self) -> (usize, usize, usize) {
         let max_new = self
             .congestion
             .max_new_session_window()
             .min(self.pool_options.hard_in_flight_limit());
-        let physical_headroom = max_new.saturating_sub(self.orphaned_in_flight);
-        let live_in_flight = self.wire_in_flight.saturating_sub(self.orphaned_in_flight);
-        let load = live_in_flight
+        let load = self
+            .wire_in_flight
             .saturating_add(self.queued_initial_live)
             .saturating_add(self.unstarted_sessions);
-        let effective_live_window = self.congestion.effective_window().min(physical_headroom);
-        let soft_pack = PoolOptions::soft_pack_limit(
-            self.congestion.scheduling_window().min(physical_headroom),
-        );
-        (load, effective_live_window, soft_pack)
+        let effective_window = self.congestion.effective_window().min(max_new);
+        let soft_pack =
+            PoolOptions::soft_pack_limit(self.congestion.scheduling_window().min(max_new));
+        (load, effective_window, soft_pack)
     }
 
     fn remove_route(&mut self, session_id: u32) -> Option<SessionRoute> {
@@ -540,13 +538,13 @@ impl SessionManager {
     /// Current `(load, effective_window, soft_pack_limit)` for pooled bin-packing.
     #[cfg(test)]
     pub(crate) fn load_window_and_soft_pack(&self) -> (usize, usize, usize) {
-        self.lock_state().live_load_and_window()
+        self.lock_state().load_and_window()
     }
 
     /// Samples load, latency, and orphan pressure under one lock for pool selection.
     pub(crate) fn pool_selection_metrics(&self) -> PoolSelectionMetrics {
         let state = self.lock_state();
-        let (load, window, soft_pack) = state.live_load_and_window();
+        let (load, window, soft_pack) = state.load_and_window();
         PoolSelectionMetrics {
             load,
             window,
@@ -840,7 +838,7 @@ impl SessionManager {
                     }
                     state.orphaned_in_flight += 1;
                     state.orphan_order.insert((orphaned_at, session_id));
-                    let (load, live_win, _) = state.live_load_and_window();
+                    let (load, live_win, _) = state.load_and_window();
                     if load < live_win {
                         notify_cap = true;
                     }
@@ -946,15 +944,11 @@ impl SessionManager {
         }
         let hard_limit = state.pool_options.hard_in_flight_limit();
         let max_new = state.congestion.max_new_session_window().min(hard_limit);
-        let physical_headroom = max_new.saturating_sub(state.orphaned_in_flight);
-        let live_in_flight = state
-            .wire_in_flight
-            .saturating_sub(state.orphaned_in_flight);
         let previous_window = state.congestion.effective_window();
         let effective_wire_limit = state
             .congestion
             .effective_window_at(Instant::now())
-            .min(physical_headroom);
+            .min(max_new);
         let window_recovered = state.congestion.effective_window() > previous_window;
         if window_recovered {
             self.publish_wire_state(state);
@@ -1058,7 +1052,7 @@ impl SessionManager {
             // 2. Initial lane: enforce the adaptive window and configured request-credit limit.
             let mut initial_found = None;
             let mut initial_sid = 0_u32;
-            if live_in_flight < effective_wire_limit && state.wire_in_flight < max_new {
+            if state.wire_in_flight < effective_wire_limit {
                 while let Some((session_id, ticket)) = state.initial_queue.pop_front() {
                     let matches_ticket = matches!(
                         state.routes.get(&session_id).map(|r| &r.phase),
@@ -1269,7 +1263,7 @@ impl SessionManager {
                     if state.congestion.effective_window() != previous_window {
                         self.publish_wire_state(&state);
                     }
-                    let (committed, limit, _) = state.live_load_and_window();
+                    let (committed, limit, _) = state.load_and_window();
                     if committed >= limit {
                         return Ok(None);
                     }
@@ -1359,7 +1353,7 @@ impl SessionManager {
                     }
                     state.orphaned_in_flight += 1;
                     state.orphan_order.insert((orphaned_at, session_id));
-                    let (load, live_win, _) = state.live_load_and_window();
+                    let (load, live_win, _) = state.load_and_window();
                     if load < live_win {
                         notify_cap = true;
                     }
@@ -2512,7 +2506,7 @@ mod tests {
             live_handles.push(s);
         }
 
-        // Next initial START blocks on `live_in_flight == cwnd`.
+        // The next START waits until a reply releases an outstanding request credit.
         let waiting = manager.create_session().unwrap();
         let waiting_id = waiting.session_id();
         let (_tw, _rxw) = manager
@@ -2527,9 +2521,10 @@ mod tests {
             matches!(manager.poll_next_outbound(), OutboundPoll::Pending),
             "cancellation recycled an unanswered adaptive-window credit"
         );
-        manager
-            .send_message_to_session(accounting_packet(orphan_id, 2))
-            .unwrap();
+        assert!(matches!(
+            manager.send_message_to_session(accounting_packet(orphan_id, 2)),
+            Err(PacketDispatchError::SessionClosed(id)) if id == orphan_id
+        ));
         let OutboundPoll::Ready(pulled, g) = manager.poll_next_outbound() else {
             panic!("the late reply must release the adaptive-window credit");
         };

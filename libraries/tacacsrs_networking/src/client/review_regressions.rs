@@ -303,7 +303,8 @@ async fn review_round5_orphan_exhausted_sibling_cannot_veto_scale_out() {
     requests.abort_all();
     while requests.join_next().await.is_some() {}
     let metrics = sibling.pool_selection_metrics();
-    assert_eq!((metrics.load, metrics.window), (0, 0));
+    assert!(metrics.orphan_saturated);
+    assert_eq!(sibling.wire_in_flight(), 48);
     let claim = client.turn_scheduler.pool_claim(None);
     assert!(
         matches!(
@@ -355,7 +356,7 @@ async fn review_round6_setup_owner_retains_fifo_when_a_sibling_repopulates() {
         .await;
     let (observed, mut reached) = oneshot::channel();
     let (resume, resumed) = oneshot::channel();
-    client.scale_out.lock().unwrap().owner_recheck_pause = Some((observed, resumed));
+    client.pool_tasks.lock().unwrap().owner_recheck_pause = Some((observed, resumed));
     client.turn_scheduler.wake_selected_waiter();
     assert!(futures::poll!(&mut older).is_pending());
     reached
@@ -382,7 +383,7 @@ async fn review_round7_replacement_waits_for_the_existing_sibling_setup() {
     let primary = client.shared_connection.current().await.unwrap();
     let (observed, reached) = oneshot::channel();
     let (resume, resumed) = oneshot::channel();
-    client.scale_out.lock().unwrap().scale_out_result_pause = Some((observed, resumed));
+    client.pool_tasks.lock().unwrap().scale_out_result_pause = Some((observed, resumed));
     client.maybe_spawn_scale_out();
     reached.await.unwrap();
     client
@@ -439,6 +440,53 @@ async fn review_round7_watchdog_preflight_obeys_the_server_deadline() {
         .unwrap();
     let error = result.err().expect("an unanswered preflight must fail");
     assert_eq!(crate::classify_exchange_fault(&error), tacacsrs_logging::FaultCode::ServerTimeout);
+}
+
+#[tokio::test(start_paused = true)]
+async fn watchdog_preflight_timeout_fails_over_and_records_reconnect_backoff() {
+    use crate::routed::{Endpoint, RoutedClient};
+
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (backup, server) = cold_client(ConnectOptions::default(), true).await;
+    let options = ConnectOptions::default()
+        .with_timeout(Duration::from_secs(1))
+        .with_preflight(crate::ConnectPreflight::AccountingWatchdog);
+    let endpoints = [
+        ("primary", primary.local_addr().unwrap().try_into().unwrap()),
+        ("backup", backup.endpoint.address().clone()),
+    ]
+    .map(|(name, address)| {
+        Endpoint::new(
+            name,
+            PreparedEndpoint::new(address, PreparedTransport::Tcp, true, None, options.clone()),
+            OperationKind::ALL,
+        )
+    });
+    let routed = std::sync::Arc::new(RoutedClient::new(Vec::from(endpoints)));
+    let request_client = routed.clone();
+    let bind = tokio::spawn(async move {
+        request_client
+            .bind(OperationKind::Authentication, Duration::from_secs(30))
+            .await
+    });
+    let (mut peer, _) = primary.accept().await.unwrap();
+    assert!(matches!(
+        PacketReader::new(None).read_packet(&mut peer).await,
+        PacketReadResult::Success(_)
+    ));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let bound = tokio::time::timeout(Duration::from_secs(1), bind)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.endpoint().name(), "backup");
+    let primary = routed
+        .endpoint_diagnostics(Duration::from_secs(30))
+        .next()
+        .unwrap();
+    assert_eq!(primary.reconnect.consecutive_connect_failures, 1);
+    server.abort();
 }
 
 #[tokio::test]
@@ -510,7 +558,7 @@ async fn review_round6_scale_out_clamp_counts_other_destination_owners() {
     client.endpoint = client.endpoint.clone().with_connection_guard(RejectDial);
     client.maybe_spawn_scale_out();
     tokio::time::timeout(Duration::from_secs(1), async {
-        while client.scale_out.lock().unwrap().dialling {
+        while client.pool_tasks.lock().unwrap().dialling {
             tokio::task::yield_now().await;
         }
     })
@@ -554,7 +602,7 @@ async fn review_round4_scale_out_publication_uses_the_current_shared_cap() {
         }
         drop(lock);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while client.scale_out.lock().unwrap().dialling {
+            while client.pool_tasks.lock().unwrap().dialling {
                 tokio::task::yield_now().await;
             }
         })
@@ -591,7 +639,7 @@ async fn review_round5_pruner_cannot_consume_a_failed_dials_failure_evidence() {
     client.endpoint = client.endpoint.clone().with_connection_guard(RejectDial);
     let (observed, reached) = oneshot::channel();
     let (resume, resumed) = oneshot::channel();
-    client.scale_out.lock().unwrap().scale_out_result_pause = Some((observed, resumed));
+    client.pool_tasks.lock().unwrap().scale_out_result_pause = Some((observed, resumed));
     client.maybe_spawn_scale_out();
     reached.await.unwrap();
     server.abort();
@@ -605,7 +653,7 @@ async fn review_round5_pruner_cannot_consume_a_failed_dials_failure_evidence() {
     assert!(client.shared_connection.take_lru_eviction_detected());
     resume.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
-        while client.scale_out.lock().unwrap().dialling {
+        while client.pool_tasks.lock().unwrap().dialling {
             tokio::task::yield_now().await;
         }
     })
@@ -812,7 +860,7 @@ async fn review_followup_promoted_follower_reenters_admission_after_repopulation
             client.shared_connection.clear_if_same(&conn, || {}).await;
             let (observed, mut owner_paused) = oneshot::channel();
             let (resume, paused) = oneshot::channel();
-            client.scale_out.lock().unwrap().owner_recheck_pause = Some((observed, paused));
+            client.pool_tasks.lock().unwrap().owner_recheck_pause = Some((observed, paused));
             client.turn_scheduler.wake_selected_waiter();
             assert!(futures::poll!(&mut waiting).is_pending());
             owner_paused
@@ -1034,16 +1082,16 @@ async fn review_regression_publication_cannot_lose_pruner_ownership() {
     wait_for_pool(&client, 2).await;
     let (observed, first_tick) = oneshot::channel();
     let (resume, paused) = oneshot::channel();
-    client.scale_out.lock().unwrap().prune_pause = Some((observed, paused));
+    client.pool_tasks.lock().unwrap().prune_pause = Some((observed, paused));
     tokio::time::advance(Duration::from_secs(20)).await;
     assert_eq!(first_tick.await.unwrap(), 1);
-    assert!(client.scale_out.lock().unwrap().pruner_running);
+    assert!(client.pool_tasks.lock().unwrap().pruner_running);
 
     client.maybe_spawn_scale_out();
     wait_for_pool(&client, 2).await;
     let (observed, next_tick) = oneshot::channel();
     let (finish, paused) = oneshot::channel();
-    client.scale_out.lock().unwrap().prune_pause = Some((observed, paused));
+    client.pool_tasks.lock().unwrap().prune_pause = Some((observed, paused));
     resume.send(()).unwrap();
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(20)).await;

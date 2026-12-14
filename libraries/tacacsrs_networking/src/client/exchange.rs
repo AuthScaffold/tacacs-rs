@@ -115,7 +115,7 @@ impl TacacsClient {
             .await
     }
 
-    async fn execute_classified_until_inner<Exchange>(
+    pub(super) async fn execute_classified_until_inner<Exchange>(
         &self,
         exchange: &Exchange,
         deadline: crate::ExchangeDeadline,

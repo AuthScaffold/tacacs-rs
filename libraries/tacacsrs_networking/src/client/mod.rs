@@ -56,7 +56,8 @@ mod review_regressions;
 use lifecycle::ClientLifecycle;
 use crate::transport_observation::PendingConnect;
 
-struct ScaleOutState {
+/// Serializes pooled setup and owns scale-out maintenance tasks.
+struct PoolTasks {
     dialling: bool,
     pruner_running: bool,
     tasks: Vec<Arc<DriverTask>>,
@@ -93,7 +94,7 @@ pub struct TacacsClient {
     /// Coalesces concurrent initial transport establishment attempts before negotiation begins.
     pending_connect: Arc<PendingConnect>,
     turn_scheduler: Arc<TurnScheduler>,
-    scale_out: Arc<Mutex<ScaleOutState>>,
+    pool_tasks: Arc<Mutex<PoolTasks>>,
     report_transport_failure: bool,
 }
 
@@ -123,7 +124,7 @@ impl TacacsClient {
             )),
             pending_connect: Arc::default(),
             turn_scheduler,
-            scale_out: Arc::new(Mutex::new(ScaleOutState {
+            pool_tasks: Arc::new(Mutex::new(PoolTasks {
                 dialling: false,
                 pruner_running: false,
                 tasks: Vec::new(),
@@ -207,7 +208,7 @@ impl TacacsClient {
         self.single_connection_state.wake_waiters();
         {
             let state = self
-                .scale_out
+                .pool_tasks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for task in &state.tasks {
@@ -238,7 +239,7 @@ impl TacacsClient {
         self.stop_accepting_new_sessions().await;
         let scale_tasks = {
             let mut state = self
-                .scale_out
+                .pool_tasks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut state.tasks)

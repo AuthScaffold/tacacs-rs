@@ -10,15 +10,15 @@
 //!
 //! Synchronous mutexes across `tacacsrs-networking` obey a strict DAG without cycles:
 //! - `SharedConnectionCache::slots` (`tokio::sync::RwLock`) -> `TransportEpoch::current`
-//!   -> `SharedConnectionCache::transport_failure` / `ClientLifecycle::state` / `ScaleOutState` (leaf).
+//!   -> `SharedConnectionCache::transport_failure` / `ClientLifecycle::state` / `PoolTasks` (leaf).
 //! - `SessionManager::state` -> `ServerCounters` (leaf) / `QueueBudgetInner::state` (leaf).
 //! - `SharedConnectionCache::slots` -> `TurnScheduler::state` -> `SessionManager::state`.
 //! - `PendingConnect` (`std::sync::Mutex`) -> `TurnScheduler::state`
 //!   -> `PhysicalSocketBudget::state` / `QueueBudgetInner::state` (leaf).
-//! - `ScaleOutState` (`TacacsClient::scale_out`) is a strict leaf lock: never acquire
+//! - `PoolTasks` (`TacacsClient::pool_tasks`) is a strict leaf lock: never acquire
 //!   `TransportEpoch`, `TurnScheduler`, `ClientLifecycle`, or `ServerCounters` while holding it.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tacacsrs_logging::FaultClassified as _;
@@ -36,37 +36,52 @@ use crate::single_connect::{
 use crate::transport::{BoxedTransport, Transport};
 use crate::transport_observation::SetupProgress;
 
-use super::{ScaleOutState, TacacsClient};
+use super::{PoolTasks, TacacsClient};
 
 /// Idle duration after which non-primary (`index > 0`) spillover connections retire cleanly.
 const EXTRA_CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// RAII guard that resets `ScaleOutState::dialling` if scale-out setup returns early or is aborted.
-struct ScaleOutDialGuard(Option<Arc<Mutex<ScaleOutState>>>);
+/// One pooled setup owner, shared by initial/replacement and scale-out dials.
+struct PoolSetupGuard {
+    state: Option<Arc<Mutex<PoolTasks>>>,
+    scheduler: Weak<crate::scheduler::TurnScheduler>,
+}
 
-impl ScaleOutDialGuard {
-    const fn new(state: Arc<Mutex<ScaleOutState>>) -> Self {
-        Self(Some(state))
-    }
-
-    fn disarm_into_arc(&mut self) -> Arc<Mutex<ScaleOutState>> {
-        self.0
-            .take()
-            .expect("ScaleOutDialGuard must only be disarmed once")
+impl PoolSetupGuard {
+    fn try_acquire(
+        state: &Arc<Mutex<PoolTasks>>,
+        scheduler: &Arc<crate::scheduler::TurnScheduler>,
+    ) -> Option<Self> {
+        let mut tasks = state.lock().unwrap_or_else(PoisonError::into_inner);
+        tasks.tasks.retain(|task| !task.is_finished());
+        if tasks.dialling {
+            return None;
+        }
+        tasks.dialling = true;
+        Some(Self {
+            state: Some(Arc::clone(state)),
+            scheduler: Arc::downgrade(scheduler),
+        })
     }
 
     fn take(&mut self) -> Self {
-        Self(self.0.take())
+        Self {
+            state: self.state.take(),
+            scheduler: self.scheduler.clone(),
+        }
     }
 }
 
-impl Drop for ScaleOutDialGuard {
+impl Drop for PoolSetupGuard {
     fn drop(&mut self) {
-        if let Some(state) = self.0.take() {
+        if let Some(state) = self.state.take() {
             state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .dialling = false;
+            if let Some(scheduler) = self.scheduler.upgrade() {
+                scheduler.wake_selected_waiter();
+            }
         }
     }
 }
@@ -268,21 +283,10 @@ impl TacacsClient {
             return;
         }
 
-        // Keep `scale_out` as a strict leaf lock: never acquire `TransportEpoch`,
-        // `TurnScheduler`, or `ServerCounters` while holding `scale_out`.
-        {
-            let mut scale = self
-                .scale_out
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            scale.tasks.retain(|task| !task.is_finished());
-            if scale.dialling {
-                return;
-            }
-            scale.dialling = true;
-        }
-
-        let mut dial_guard = ScaleOutDialGuard::new(Arc::clone(&self.scale_out));
+        let Some(dial_guard) = PoolSetupGuard::try_acquire(&self.pool_tasks, &self.turn_scheduler)
+        else {
+            return;
+        };
 
         if self.lifecycle.ensure_open().is_err() || self.shared_connection.live_pooled_count() == 0
         {
@@ -303,11 +307,11 @@ impl TacacsClient {
         let shared_connection = Arc::clone(&self.shared_connection);
         let single_state = Arc::clone(&self.single_connection_state);
         let turn_scheduler = Arc::clone(&self.turn_scheduler);
-        let scale_out_arc = dial_guard.disarm_into_arc();
+        let scale_out_arc = Arc::clone(&self.pool_tasks);
         let wedge_timeout = self.orphan_wedge_timeout();
 
         let task = Arc::new(DriverTask::spawn(async move {
-            let mut task_dial_guard = ScaleOutDialGuard::new(Arc::clone(&scale_out_arc));
+            let mut task_dial_guard = dial_guard;
             let mut sibling_dial_guard = sibling_dial_guard;
             let setup_deadline = endpoint
                 .connection_timeout()
@@ -379,7 +383,7 @@ impl TacacsClient {
                             let pruner_sched = Arc::downgrade(&turn_scheduler);
                             let pruner_scale = Arc::clone(&scale_out_arc);
                             let pruner_task = Arc::new(DriverTask::spawn(async move {
-                                struct PrunerGuard(Arc<Mutex<ScaleOutState>>);
+                                struct PrunerGuard(Arc<Mutex<PoolTasks>>);
                                 impl Drop for PrunerGuard {
                                     fn drop(&mut self) {
                                         self.0
@@ -490,7 +494,7 @@ impl TacacsClient {
             }
             Ok(())
         }));
-        self.scale_out
+        self.pool_tasks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .tasks
@@ -671,7 +675,7 @@ impl TacacsClient {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(attempt) = pending.as_ref() {
-                    Some((Arc::clone(attempt), false, None))
+                    Some((Arc::clone(attempt), false, None, None))
                 } else {
                     match self.single_connection_state() {
                         SingleConnectionState::NotSupported
@@ -685,37 +689,40 @@ impl TacacsClient {
                             }
                             let ticket =
                                 turn_ticket.as_ref().expect("setup owns a registered turn");
-                            let fast_permit = self
-                                .turn_scheduler
-                                .try_claim_connection_for_turn(operation, ticket.id())?;
-                            if fast_permit.is_none() {
-                                crate::admission::WireWaitGuard::enter_or_resume(
-                                    &mut session_wait_guard,
-                                    deadline,
-                                )?;
-                            }
-                            let eligible = match &turn_ticket {
-                                Some(ticket) => {
-                                    self.turn_scheduler.is_turn(operation, ticket.id())?
-                                }
-                                None => true,
+                            let setup = if self.turn_scheduler.is_turn(operation, ticket.id())? {
+                                PoolSetupGuard::try_acquire(&self.pool_tasks, &self.turn_scheduler)
+                            } else {
+                                None
                             };
-                            if eligible {
+                            if let Some(setup) = setup {
+                                let fast_permit = self
+                                    .turn_scheduler
+                                    .try_claim_connection_for_turn(operation, ticket.id())?;
+                                if fast_permit.is_none() {
+                                    crate::admission::WireWaitGuard::enter_or_resume(
+                                        &mut session_wait_guard,
+                                        deadline,
+                                    )?;
+                                }
                                 let attempt = Arc::new(SetupProgress::shared(
                                     &self.shared_connection,
                                     &self.pending_connect,
                                     deadline,
                                 ));
                                 *pending = Some(Arc::clone(&attempt));
-                                Some((attempt, true, fast_permit))
+                                Some((attempt, true, fast_permit, Some(setup)))
                             } else {
+                                crate::admission::WireWaitGuard::enter_or_resume(
+                                    &mut session_wait_guard,
+                                    deadline,
+                                )?;
                                 None
                             }
                         }
                     }
                 }
             };
-            let Some((attempt, owner, fast_permit)) = acquisition else {
+            let Some((attempt, owner, fast_permit, _setup_guard)) = acquisition else {
                 let ticket = turn_ticket
                     .as_ref()
                     .expect("a deferred setup owner has a turn");
@@ -754,7 +761,7 @@ impl TacacsClient {
 
             #[cfg(test)]
             {
-                let pause = self.scale_out.lock().unwrap().owner_recheck_pause.take();
+                let pause = self.pool_tasks.lock().unwrap().owner_recheck_pause.take();
                 if let Some((observed, resume)) = pause {
                     let _ = observed.send(());
                     let _ = resume.await;
