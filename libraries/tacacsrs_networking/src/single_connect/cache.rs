@@ -74,6 +74,11 @@ pub(crate) enum PooledAcquire {
     Empty,
 }
 
+enum PoolSelection {
+    Ready(PooledAcquire),
+    Prune { should_scale_out: bool },
+}
+
 #[derive(Default)]
 struct PoolMeta {
     closed: bool,
@@ -331,26 +336,24 @@ impl SharedConnectionCache {
 
     /// Acquires a session from the pool using VIP-aware EWMA-RTT fast-band packing
     /// and Shortest-Expected-Delay (`srtt * (load + 1)`) spillover across backend nodes.
-    pub(crate) async fn acquire_pooled_session<OnAllRejected>(
+    // Keep each scratch tier out of the caller's stack frame.
+    #[inline(never)]
+    fn rank_pool<const CAPACITY: usize>(
         &self,
+        slots: &[Arc<MultiplexedConnection>],
         claim: &crate::scheduler::PoolClaim<'_>,
-        on_all_rejected: OnAllRejected,
-    ) -> PooledAcquire
-    where
-        OnAllRejected: FnOnce(&Arc<MultiplexedConnection>) + Send,
-    {
+    ) -> PoolSelection {
         /// Jitter tolerance (`2ms`) within which two same-AZ VIP nodes are treated as equal-speed.
         const FAST_BAND_JITTER_NS: u64 = 2_000_000;
 
         if self.lock_meta().closed {
-            return PooledAcquire::Empty;
+            return PoolSelection::Ready(PooledAcquire::Empty);
         }
         let mut dead_found = false;
         let mut should_scale_out = false;
         {
-            let slots = self.slots.read().await;
             if slots.is_empty() {
-                return PooledAcquire::Empty;
+                return PoolSelection::Ready(PooledAcquire::Empty);
             }
             let mut any_alive_or_negotiating = false;
             let mut any_negotiating = false;
@@ -368,7 +371,7 @@ impl SharedConnectionCache {
                 srtt_ns: Option<u64>,
                 clamped: bool,
             }
-            let mut storage = [None; crate::MAX_CONNECTIONS_PER_SERVER_LIMIT as usize];
+            let mut storage = [None; CAPACITY];
             #[cfg(test)]
             self.ranking_scratch_slots
                 .store(storage.len(), std::sync::atomic::Ordering::Relaxed);
@@ -475,10 +478,10 @@ impl SharedConnectionCache {
             for chosen in candidates.iter().flatten().filter(|c| c.load < c.window) {
                 match claim.reserve(|| chosen.conn.try_create_session_within_window()) {
                     Ok(Some(session)) => {
-                        return PooledAcquire::Acquired {
+                        return PoolSelection::Ready(PooledAcquire::Acquired {
                             session,
                             should_scale_out,
-                        };
+                        });
                     }
                     Ok(None) => {}
                     Err(_) => {
@@ -488,9 +491,36 @@ impl SharedConnectionCache {
             }
 
             if any_alive_or_negotiating && !dead_found {
-                return PooledAcquire::Busy { should_scale_out };
+                return PoolSelection::Ready(PooledAcquire::Busy { should_scale_out });
             }
         }
+        PoolSelection::Prune { should_scale_out }
+    }
+
+    /// Claims a ranked session, pruning rejected members when no session was acquired.
+    pub(crate) async fn acquire_pooled_session<OnAllRejected>(
+        &self,
+        claim: &crate::scheduler::PoolClaim<'_>,
+        on_all_rejected: OnAllRejected,
+    ) -> PooledAcquire
+    where
+        OnAllRejected: FnOnce(&Arc<MultiplexedConnection>) + Send,
+    {
+        let selection = {
+            let slots = self.slots.read().await;
+            match slots.len() {
+                0..=4 => self.rank_pool::<4>(&slots, claim),
+                5..=16 => self.rank_pool::<16>(&slots, claim),
+                17..=64 => self.rank_pool::<64>(&slots, claim),
+                _ => self.rank_pool::<{ crate::MAX_CONNECTIONS_PER_SERVER_LIMIT as usize }>(
+                    &slots, claim,
+                ),
+            }
+        };
+        let should_scale_out = match selection {
+            PoolSelection::Ready(result) => return result,
+            PoolSelection::Prune { should_scale_out } => should_scale_out,
+        };
 
         // Prune dead/rejected connections under the write lock.
         let mut slots = self.slots.write().await;
@@ -768,13 +798,27 @@ impl SharedConnectionCache {
                 if self
                     .transport_failure_origin()
                     .is_some_and(|failed| failed.raw_epoch() == origin.raw_epoch())
-                    || slots.len() >= max_connections
                 {
                     return false;
                 }
-                let was_empty = slots.is_empty();
                 let mut meta = self.lock_meta();
                 if meta.closed || expected_generation != meta.generation {
+                    return false;
+                }
+                slots.retain(|member| {
+                    if PoolMeta::is_viable_member(member) {
+                        true
+                    } else {
+                        meta.retain_retiring(Arc::clone(member));
+                        false
+                    }
+                });
+                meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+                let was_empty = slots.is_empty();
+                if was_empty {
+                    meta.confirmed_epoch = 0;
+                }
+                if slots.len() >= max_connections {
                     return false;
                 }
                 if was_empty {

@@ -106,8 +106,7 @@ struct SessionRoute {
 
 impl SessionRoute {
     const fn is_retireable_when_idle(&self) -> bool {
-        (matches!(self.phase, RoutePhase::Idle) && (self.answered || self.session_closed))
-            || matches!(self.phase, RoutePhase::Orphaned { .. })
+        matches!(self.phase, RoutePhase::Idle) && (self.answered || self.session_closed)
     }
 
     const fn is_live_session(&self) -> bool {

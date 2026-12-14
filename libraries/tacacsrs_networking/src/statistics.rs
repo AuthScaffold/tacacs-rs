@@ -42,6 +42,7 @@ pub struct ServerCounters(
     Arc<Mutex<StatisticsSnapshot>>,
     Option<Arc<diagnostics::ConnectionScope>>,
     Option<Weak<crate::PhysicalSocketBudget>>,
+    Arc<Mutex<Vec<Arc<diagnostics::ConnectionScope>>>>,
 );
 
 impl Default for ServerCounters {
@@ -66,19 +67,26 @@ impl Default for ServerCounters {
             })),
             None,
             None,
+            Arc::default(),
         )
     }
 }
 
 impl ServerCounters {
-    /// Reads counters, then samples effective capacity from its authoritative budget.
+    /// Reads counters and samples per-connection gauges and the authoritative socket budget.
+    ///
+    /// Gauge pairs are coherent for each connection; different connections can
+    /// advance between samples. Aggregation does not block packet updates on
+    /// the server-wide counter mutex.
     #[must_use]
     pub fn snapshot(&self) -> StatisticsSnapshot {
-        let mut snapshot = self
+        let state = self
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut snapshot = state.clone();
+        self.sample_wire_state(&mut snapshot.diagnostics);
+        drop(state);
         if let Some(budget) = self.2.as_ref().and_then(Weak::upgrade) {
             snapshot.diagnostics.effective_max_connections =
                 u16::try_from(budget.effective_max()).ok();

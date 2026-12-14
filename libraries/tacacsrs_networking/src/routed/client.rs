@@ -459,6 +459,10 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                             if let Some(caller) = crate::admission::current_slot_deadline() {
                                 caller.check()?;
                             }
+                            request
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .setup_wait_error = Some(error.source);
                             continue;
                         }
                         let pass_label = match pass {
@@ -681,6 +685,10 @@ mod tests {
                 error.is::<crate::DeadlineElapsed>(),
                 "server-stage lock expiry became unavailability (scoped={scoped}): {error:#}"
             );
+            assert!(error
+                .downcast_ref::<crate::DeadlineElapsed>()
+                .unwrap()
+                .is_server_authoritative());
             assert!(deadline.check().is_ok());
         }
     }
@@ -717,6 +725,53 @@ mod tests {
                 assert_eq!(budget.snapshot().queued, 0);
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn preflight_physical_wait_obeys_zero_queue_without_marking_upstream_failed() {
+        let endpoint = PreparedEndpoint::new(
+            crate::ServerAddress::parse("127.0.0.1:49", 49).unwrap(),
+            crate::PreparedTransport::Tcp,
+            true,
+            None,
+            ConnectOptions::default()
+                .with_preflight(crate::ConnectPreflight::AccountingWatchdog)
+                .with_pool_options(
+                    crate::PoolOptions::new(1, 56, crate::CongestionControl::Adaptive).unwrap(),
+                ),
+        );
+        let counters = endpoint.counters();
+        let draining =
+            crate::scheduler::TurnScheduler::with_budget(endpoint.socket_budget(), Arc::default());
+        let _occupied = draining.try_acquire_connection_fast().unwrap();
+        let client =
+            RoutedClient::new(vec![Endpoint::new("preflight", endpoint, OperationKind::ALL)]);
+        let deadline = crate::RequestDeadline::after(Duration::from_secs(2)).unwrap();
+        let budget = crate::admission::OperationQueueBudget::new(0);
+        let permit = budget
+            .reserve(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
+        let error = deadline
+            .run(permit.scope_wire_activation(client.bind(OperationKind::Accounting, HOLD)))
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert!(error
+            .chain()
+            .any(|cause| cause.is::<crate::admission::QueueFullError>()));
+        assert_eq!(budget.snapshot().queue_full_rejections, 1);
+        assert_eq!(counters.snapshot().connection_opens, 0);
+        assert!(
+            client
+                .endpoint_diagnostics(HOLD)
+                .next()
+                .unwrap()
+                .reconnect
+                .allowed
+        );
     }
 
     #[derive(Default)]

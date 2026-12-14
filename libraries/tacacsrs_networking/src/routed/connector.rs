@@ -25,6 +25,11 @@ pub trait EndpointConnector: Send + Sync + 'static {
     ///
     /// `operation` names the operation whose binding started this attempt.
     /// Use it for diagnostics only. The connection serves every operation.
+    /// Native clients account for transport activation themselves. A custom
+    /// transport factory should call [`crate::admission::notify_wire_slot_acquired`]
+    /// when it acquires actual setup capacity; creating a lazy owner is not
+    /// transport activation. The owned setup task retains the initiating caller's
+    /// admission context, and its setup guard cancels it when that caller stops waiting.
     ///
     /// # Errors
     /// Returns an error if connection establishment fails.

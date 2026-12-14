@@ -655,6 +655,9 @@ impl OperationQueueBudget {
     /// upstream wire contention atomically enforces `queued < queued_limit` via
     /// [`QueueTicket::enter_wait`] or internal wire-wait admission before suspending.
     /// When `queued > 0` (or `force_queued` is `true`), enters `queued` immediately.
+    /// Later wait admission also preserves the rank of older optimistic reservations.
+    /// A later ticket can therefore be rejected even while the queued gauge is below
+    /// its limit; the remaining place has not yet been relinquished by an earlier ticket.
     ///
     /// # Errors
     /// Returns [`AdmissionError::Closed`], [`AdmissionError::Full`], or [`AdmissionError::Expired`].
@@ -1018,6 +1021,17 @@ tokio::task_local! {
     static CURRENT_ADMISSION_SLOT: Arc<RequestAdmissionSlot>;
 }
 
+/// Carries admission through a factory task owned and cancelled by its initiating caller.
+pub(crate) fn with_setup_admission<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    let owner = CURRENT_ADMISSION_SLOT.try_with(Arc::clone).ok();
+    async move {
+        match owner {
+            Some(owner) => CURRENT_ADMISSION_SLOT.scope(owner, future).await,
+            None => future.await,
+        }
+    }
+}
+
 /// Enters the current task's operation wait queue before suspending on upstream contention.
 ///
 /// # Errors
@@ -1138,7 +1152,8 @@ impl QueueTicket {
     /// Transitions an optimistic ticket into `queued` state before awaiting rate or wire capacity.
     ///
     /// # Errors
-    /// Returns [`AdmissionError::Full`] if `queued >= queued_limit`, [`AdmissionError::Closed`]
+    /// Returns [`AdmissionError::Full`] if waiting capacity is full or reserved by
+    /// earlier tickets, [`AdmissionError::Closed`]
     /// if closed, or [`AdmissionError::Expired`] if `deadline` elapsed.
     pub fn enter_wait(&mut self, deadline: RequestDeadline) -> Result<(), AdmissionError> {
         self.slot.enter_wait(Some(deadline), false)
@@ -1570,6 +1585,43 @@ mod tests {
         tokio::task::yield_now().await;
         limiter.close();
         assert_eq!(closed_waiter.await.unwrap(), Err(AdmissionError::Closed));
+    }
+
+    #[tokio::test]
+    async fn owned_setup_inherits_admission_without_resurrecting_a_cancelled_owner() {
+        for cancelled in [false, true] {
+            let budget = OperationQueueBudget::new(1);
+            let deadline = deadline();
+            let permit = budget
+                .reserve_queued(deadline)
+                .unwrap()
+                .finish_rate_admission(deadline)
+                .unwrap();
+            let (resume, resumed) = tokio::sync::oneshot::channel();
+            let mut task = None;
+            permit
+                .scope_wire_activation(async {
+                    task = Some(tokio::spawn(with_setup_admission(async move {
+                        resumed.await.unwrap();
+                        assert_eq!(
+                            current_slot_deadline().unwrap().expires_at(),
+                            deadline.expires_at()
+                        );
+                        notify_wire_slot_acquired();
+                    })));
+                })
+                .await;
+            let mut permit = Some(permit);
+            if cancelled {
+                drop(permit.take());
+            }
+            resume.send(()).unwrap();
+            task.unwrap().await.unwrap();
+            assert_eq!(budget.snapshot().queued, 0);
+            assert_eq!(budget.snapshot().active, u64::from(!cancelled));
+            drop(permit);
+            assert_eq!(budget.snapshot().active, 0);
+        }
     }
 
     #[tokio::test]

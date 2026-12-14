@@ -132,16 +132,21 @@ pub struct ExchangeDeadline {
 }
 
 impl ExchangeDeadline {
+    /// Bounds setup by a server timeout when no caller deadline is available.
+    pub(crate) const fn for_server(deadline: RequestDeadline) -> Self {
+        Self {
+            deadline,
+            server: true,
+        }
+    }
+
     /// Caps upstream work at the earlier deadline. Equal deadlines use the server budget.
     #[must_use]
     pub fn earliest(caller: RequestDeadline, server: RequestDeadline) -> Self {
         if caller.expires_at() < server.expires_at() {
             caller.into()
         } else {
-            Self {
-                deadline: server,
-                server: true,
-            }
+            Self::for_server(server)
         }
     }
 

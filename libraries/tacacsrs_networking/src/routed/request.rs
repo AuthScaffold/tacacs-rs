@@ -21,6 +21,7 @@ pub(super) struct AttemptState {
     pub(super) rejected: Vec<RejectedEndpoint>,
     pub(super) recovery_interval: Duration,
     pub(super) operation_health: bool,
+    pub(super) setup_wait_error: Option<anyhow::Error>,
 }
 
 /// One operation request, including all its safe retry attempts.
@@ -46,6 +47,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
                 rejected: Vec::new(),
                 recovery_interval: Duration::ZERO,
                 operation_health: true,
+                setup_wait_error: None,
             })),
             binding: tokio::sync::Mutex::new(()),
         }
@@ -55,6 +57,8 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
     ///
     /// # Errors
     /// Returns an error when no eligible, untried endpoint can be used.
+    /// If setup-lock waits expired, preserves their last deadline error after
+    /// trying alternatives rather than reporting endpoint unavailability.
     pub async fn bind(
         &self,
         recovery_interval: Duration,
@@ -160,7 +164,13 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
                 break;
             }
         }
-        Err(self.unavailable_error(recovery_interval))
+        let setup_wait_error = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .setup_wait_error
+            .take();
+        Err(setup_wait_error.unwrap_or_else(|| self.unavailable_error(recovery_interval)))
     }
 
     fn unavailable_error(&self, recovery_interval: Duration) -> anyhow::Error {

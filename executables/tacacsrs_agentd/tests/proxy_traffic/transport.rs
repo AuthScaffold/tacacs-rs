@@ -89,7 +89,7 @@ async fn native_delayed_session_outcomes_cannot_mutate_a_reconnected_transport()
     let address = peer.address();
     peer.set_plan(Arc::new(|request| match request.user.as_str() {
         "old-error" => Fault::Error,
-        "old-timeout" => Fault::Hang,
+        "old-timeout" => Fault::Delay(Duration::from_secs(1)),
         _ => Fault::None,
     }));
     let client = native_routed_client(address);
@@ -152,6 +152,17 @@ async fn native_delayed_session_outcomes_cannot_mutate_a_reconnected_transport()
             .shared_epoch(),
         Some(old_epoch)
     );
+    wait_until("late orphan reply before idle EOF", || {
+        old_error
+            .endpoint()
+            .prepared()
+            .counters()
+            .snapshot()
+            .diagnostics
+            .expected_replies
+            == 0
+    })
+    .await;
     drop(peer);
     wait_until("native idle EOF", || {
         old_error

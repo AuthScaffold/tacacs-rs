@@ -142,32 +142,34 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
             state.runtime = Some(tokio::runtime::Handle::current());
             let owner = Arc::downgrade(self);
             let connector = Arc::clone(&self.connector);
-            let task = Arc::new(DriverTask::spawn(async move {
-                let result = connector
-                    .connect(endpoint, operation)
-                    .await
-                    .and_then(|connection| {
-                        let Some(owner) = owner.upgrade() else {
-                            connector.close(&connection);
-                            anyhow::bail!("The TACACS+ endpoint owner was dropped");
-                        };
-                        let mut state = owner
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        state.connections.push(connection.clone());
-                        drop(state);
-                        let pending = PendingConnection {
-                            owner,
-                            connection,
-                            adopted: false,
-                        };
-                        pending.owner.ensure_open()?;
-                        Ok(pending)
-                    });
-                let _delivered = sender.send(result);
-                Ok(())
-            }));
+            let task =
+                Arc::new(DriverTask::spawn(crate::admission::with_setup_admission(async move {
+                    let result =
+                        connector
+                            .connect(endpoint, operation)
+                            .await
+                            .and_then(|connection| {
+                                let Some(owner) = owner.upgrade() else {
+                                    connector.close(&connection);
+                                    anyhow::bail!("The TACACS+ endpoint owner was dropped");
+                                };
+                                let mut state = owner
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                state.connections.push(connection.clone());
+                                drop(state);
+                                let pending = PendingConnection {
+                                    owner,
+                                    connection,
+                                    adopted: false,
+                                };
+                                pending.owner.ensure_open()?;
+                                Ok(pending)
+                            });
+                    let _delivered = sender.send(result);
+                    Ok(())
+                })));
             state.setups.push(task.clone());
             task
         };

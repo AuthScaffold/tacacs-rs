@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use tacacsrs_logging::{FaultClassified as _, FaultCode};
+
 use super::{ConnectionRetirementReason, Endpoint, EndpointConnector, OperationKind};
 use super::catalog::Catalog;
 use super::circuit::OperationCircuit;
@@ -310,7 +312,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 let stage_dl = match (caller_dl, server_dl) {
                     (Some(c), Some(s)) => Some(crate::ExchangeDeadline::earliest(c, s)),
                     (Some(c), None) => Some(crate::ExchangeDeadline::from(c)),
-                    (None, Some(s)) => Some(crate::ExchangeDeadline::from(s)),
+                    (None, Some(s)) => Some(crate::ExchangeDeadline::for_server(s)),
                     (None, None) => None,
                 };
                 let wait_guard =
@@ -359,20 +361,47 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             };
             generation
         };
-        // The connector runs in an owned task without this task's admission scope.
-        // Claim setup in the parent so followers rank only behind other waiters.
-        crate::admission::notify_wire_slot_acquired();
         let result = self
             .lifecycle
             .connect(self.endpoint.prepared().clone(), operation)
             .await;
         let mut state = self.state();
-        state.completed_connect_attempts = state.completed_connect_attempts.wrapping_add(1);
         let pending = match result {
             Ok(pending) => pending,
             Err(source) => {
+                let caller_expiry = source.chain().find_map(|cause| {
+                    cause
+                        .downcast_ref::<crate::DeadlineElapsed>()
+                        .copied()
+                        .filter(|elapsed| !elapsed.is_server_authoritative())
+                });
+                if let Some(elapsed) = caller_expiry {
+                    return Err(AcquireFailure {
+                        generation,
+                        source: elapsed.into(),
+                        kind: AcquireFailureKind::AdmissionRejected,
+                    });
+                }
+                let admission_closed = source.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<crate::PacketNotSent>()
+                        .is_some_and(|error| error.fault_code() == FaultCode::ServiceClosed)
+                });
+                if admission_closed
+                    || matches!(
+                        super::binding::classify_anyhow_exchange_error(&source),
+                        super::binding::ExchangeFailure::LocalRejection
+                    )
+                {
+                    return Err(AcquireFailure {
+                        generation,
+                        source,
+                        kind: AcquireFailureKind::AdmissionRejected,
+                    });
+                }
                 // Arm generation-idempotent backoff before releasing `connect_lock` so a
                 // concurrent fresh arrival cannot overtake this failure and dial immediately.
+                state.completed_connect_attempts = state.completed_connect_attempts.wrapping_add(1);
                 let _ = state
                     .health
                     .transport_failure(generation, recovery_interval);
@@ -383,6 +412,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 });
             }
         };
+        state.completed_connect_attempts = state.completed_connect_attempts.wrapping_add(1);
         self.lifecycle
             .ensure_open()
             .map_err(|source| AcquireFailure {

@@ -28,6 +28,8 @@
 //! separate pre-session completion, owner promotion, sibling publication, and
 //! re-wait transitions. Its finite traces assume an eventual release of busy
 //! reply capacity; they do not prove runtime scheduling fairness.
+//! [`StoredPoolModel`] separates scale-out eligibility checks, peer closure,
+//! stale slot retention, maintenance pruning, and sibling publication.
 
 use std::collections::BTreeSet;
 
@@ -1781,8 +1783,10 @@ fn stateright_proves_vip_latency_ranking_and_slowest_first_scale_in() {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum HandoffPhase {
+    LazyFactory,
     FirstWait,
     BetweenStages,
+    SetupPermitHeld,
     SetupOwner,
     PhysicalWait,
     PoolWait,
@@ -1800,7 +1804,9 @@ struct HandoffState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum HandoffAction {
+    ConstructLazyClient,
     FinishPreSessionWait,
+    AcquireSetupPermit,
     BecomeSetupOwner,
     PublishSibling,
     ReleaseUnusedSetupPermit,
@@ -1810,6 +1816,7 @@ enum HandoffAction {
 }
 
 struct HandoffModel {
+    activate_lazy_factory: bool,
     release_pre_session_reservation: bool,
     skip_cached_guard_reentry: bool,
     require_unused_physical_permit: bool,
@@ -1821,6 +1828,13 @@ impl Model for HandoffModel {
 
     fn init_states(&self) -> Vec<Self::State> {
         vec![
+            HandoffState {
+                phase: HandoffPhase::LazyFactory,
+                queued: true,
+                owner_promoted: false,
+                pool_published: false,
+                pool_busy: true,
+            },
             HandoffState {
                 phase: HandoffPhase::FirstWait,
                 queued: true,
@@ -1843,11 +1857,18 @@ impl Model for HandoffModel {
             actions.push(HandoffAction::PublishSibling);
         }
         match s.phase {
+            HandoffPhase::LazyFactory => actions.push(HandoffAction::ConstructLazyClient),
             HandoffPhase::FirstWait => {
                 actions.push(HandoffAction::FinishPreSessionWait);
-                actions.push(HandoffAction::BecomeSetupOwner);
+                actions.push(HandoffAction::AcquireSetupPermit);
             }
-            HandoffPhase::BetweenStages => actions.push(HandoffAction::EnterNextWait),
+            HandoffPhase::BetweenStages => {
+                actions.push(HandoffAction::EnterNextWait);
+                if !s.owner_promoted {
+                    actions.push(HandoffAction::AcquireSetupPermit);
+                }
+            }
+            HandoffPhase::SetupPermitHeld => actions.push(HandoffAction::BecomeSetupOwner),
             HandoffPhase::SetupOwner if s.pool_published => {
                 actions.push(HandoffAction::ReleaseUnusedSetupPermit);
             }
@@ -1870,6 +1891,10 @@ impl Model for HandoffModel {
     fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = s.clone();
         match action {
+            HandoffAction::ConstructLazyClient => {
+                next.phase = HandoffPhase::BetweenStages;
+                next.queued = !self.activate_lazy_factory;
+            }
             HandoffAction::FinishPreSessionWait => {
                 next.phase = HandoffPhase::BetweenStages;
                 next.queued = !self.release_pre_session_reservation;
@@ -1879,6 +1904,7 @@ impl Model for HandoffModel {
                 next.owner_promoted = true;
                 next.queued = false;
             }
+            HandoffAction::AcquireSetupPermit => next.phase = HandoffPhase::SetupPermitHeld,
             HandoffAction::PublishSibling => next.pool_published = true,
             HandoffAction::ReleaseUnusedSetupPermit => next.phase = HandoffPhase::BetweenStages,
             HandoffAction::EnterNextWait => {
@@ -1919,6 +1945,7 @@ impl Model for HandoffModel {
 #[test]
 fn stateright_checks_multistage_admission_and_repopulated_pool_liveness() {
     HandoffModel {
+        activate_lazy_factory: false,
         release_pre_session_reservation: false,
         skip_cached_guard_reentry: false,
         require_unused_physical_permit: false,
@@ -1933,6 +1960,7 @@ fn stateright_checks_multistage_admission_and_repopulated_pool_liveness() {
         (false, false, true, "published pool can serve a physical-permit waiter"),
     ] {
         HandoffModel {
+            activate_lazy_factory: false,
             release_pre_session_reservation: release,
             skip_cached_guard_reentry: skip,
             require_unused_physical_permit: require,
@@ -1942,4 +1970,152 @@ fn stateright_checks_multistage_admission_and_repopulated_pool_liveness() {
         .join()
         .assert_any_discovery(property);
     }
+    HandoffModel {
+        activate_lazy_factory: true,
+        release_pre_session_reservation: false,
+        skip_cached_guard_reentry: false,
+        require_unused_physical_permit: false,
+    }
+    .checker()
+    .spawn_bfs()
+    .join()
+    .assert_any_discovery("pre-session handoff retains the older reservation");
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StoredPoolState {
+    live: u8,
+    dead: u8,
+    checked: bool,
+    dialing: bool,
+    repopulation_token: bool,
+    published: Option<bool>,
+    rejected_eligible: bool,
+    unfenced_repopulation: bool,
+    dead_at_publication: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoredPoolAction {
+    CheckScaleOut,
+    FinishPeerClose,
+    BeginDial,
+    Prune,
+    Publish,
+}
+
+struct StoredPoolModel {
+    count_dead_members: bool,
+}
+
+impl Model for StoredPoolModel {
+    type State = StoredPoolState;
+    type Action = StoredPoolAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        [1, 2]
+            .into_iter()
+            .map(|live| StoredPoolState {
+                live,
+                dead: 0,
+                checked: false,
+                dialing: false,
+                repopulation_token: false,
+                published: None,
+                rejected_eligible: false,
+                unfenced_repopulation: false,
+                dead_at_publication: false,
+            })
+            .collect()
+    }
+
+    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+        if s.published.is_some() {
+            return;
+        }
+        if s.live > 0 {
+            actions.push(StoredPoolAction::FinishPeerClose);
+            if !s.checked {
+                actions.push(StoredPoolAction::CheckScaleOut);
+            }
+        }
+        if s.checked && !s.dialing && s.live < 2 {
+            actions.push(StoredPoolAction::BeginDial);
+        }
+        if s.dead > 0 {
+            actions.push(StoredPoolAction::Prune);
+        }
+        if s.dialing {
+            actions.push(StoredPoolAction::Publish);
+        }
+    }
+
+    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = s.clone();
+        match action {
+            StoredPoolAction::CheckScaleOut => next.checked = true,
+            StoredPoolAction::FinishPeerClose => {
+                next.live -= 1;
+                next.dead += 1;
+                next.repopulation_token |= next.dialing;
+            }
+            StoredPoolAction::BeginDial => next.dialing = true,
+            StoredPoolAction::Prune => next.dead = 0,
+            StoredPoolAction::Publish => {
+                next.dead_at_publication = next.dead > 0;
+                if !self.count_dead_members {
+                    next.dead = 0;
+                }
+                let eligible = next.live < 2 && (next.live > 0 || next.repopulation_token);
+                let counted = if self.count_dead_members {
+                    next.live + next.dead
+                } else {
+                    next.live
+                };
+                let accepted = counted < 2 && (counted > 0 || next.repopulation_token);
+                next.rejected_eligible = eligible && !accepted;
+                next.unfenced_repopulation = accepted && next.live == 0 && !next.repopulation_token;
+                next.published = Some(accepted);
+                next.dialing = false;
+                if accepted {
+                    next.live += 1;
+                }
+            }
+        }
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::<Self>::always("dead slots cannot reject an eligible sibling", |_, s| {
+                !s.rejected_eligible
+            }),
+            Property::<Self>::always("dead slots cannot bypass the repopulation fence", |_, s| {
+                !s.unfenced_repopulation
+            }),
+            Property::<Self>::sometimes(
+                "publication observes unpruned peer-close entries",
+                |_, s| s.dead_at_publication && s.published == Some(true),
+            ),
+        ]
+    }
+}
+
+#[test]
+fn stateright_checks_peer_close_pruning_and_sibling_publication_as_separate_steps() {
+    StoredPoolModel {
+        count_dead_members: false,
+    }
+    .checker()
+    .spawn_bfs()
+    .join()
+    .assert_properties();
+    let broken = StoredPoolModel {
+        count_dead_members: true,
+    }
+    .checker()
+    .spawn_bfs()
+    .join();
+    broken.assert_any_discovery("dead slots cannot reject an eligible sibling");
+    broken.assert_any_discovery("dead slots cannot bypass the repopulation fence");
 }

@@ -1,8 +1,14 @@
 //! Read-only connection and operation telemetry. No packet contents are retained.
+//!
+//! Wire updates lock only their connection's gauge record. Snapshot, registration,
+//! and disconnect paths lock server counters, then the scope registry, then a
+//! connection's gauges. A gauge writer never acquires the server lock. Snapshot
+//! aggregation samples each connection once; disconnect removes its scope and
+//! fences late updates before releasing the server lock.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use tacacsrs_protocol::enumerations::{
@@ -181,12 +187,42 @@ pub struct DiagnosticsSnapshot {
 pub(super) struct ConnectionScope {
     details: ConnectionDetails,
     reason: AtomicU8,
-    disconnected: std::sync::atomic::AtomicBool,
-    wire_in_flight: std::sync::atomic::AtomicU64,
-    orphaned_in_flight: std::sync::atomic::AtomicU64,
+    wire: Mutex<ConnectionWireState>,
+}
+
+#[derive(Debug, Default)]
+struct ConnectionWireState {
+    disconnected: bool,
+    in_flight: u64,
+    orphaned: u64,
+    window: Option<u64>,
 }
 
 impl ServerCounters {
+    pub(super) fn sample_wire_state(&self, diagnostics: &mut DiagnosticsSnapshot) {
+        let scopes = self.3.lock().unwrap_or_else(PoisonError::into_inner);
+        diagnostics.expected_replies = 0;
+        diagnostics.orphaned_in_flight = 0;
+        for scope in scopes.iter() {
+            let wire = scope.wire.lock().unwrap_or_else(PoisonError::into_inner);
+            diagnostics.expected_replies =
+                diagnostics.expected_replies.saturating_add(wire.in_flight);
+            diagnostics.orphaned_in_flight =
+                diagnostics.orphaned_in_flight.saturating_add(wire.orphaned);
+            for connection in diagnostics
+                .connections
+                .iter_mut()
+                .chain(diagnostics.last_connection.iter_mut())
+            {
+                if connection.id == scope.details.id {
+                    connection.wire_in_flight = wire.in_flight;
+                    connection.orphaned_in_flight = wire.orphaned;
+                    connection.effective_window = wire.window;
+                }
+            }
+        }
+    }
+
     pub(crate) fn connection_details(&self) -> Option<&ConnectionDetails> {
         self.1.as_ref().map(|scope| &scope.details)
     }
@@ -231,17 +267,16 @@ impl ServerCounters {
         } else {
             diagnostics.connections_omitted += 1;
         }
-        Self(
-            Arc::clone(&self.0),
-            Some(Arc::new(ConnectionScope {
-                details,
-                reason: AtomicU8::new(0),
-                disconnected: std::sync::atomic::AtomicBool::new(false),
-                wire_in_flight: std::sync::atomic::AtomicU64::new(0),
-                orphaned_in_flight: std::sync::atomic::AtomicU64::new(0),
-            })),
-            self.2.clone(),
-        )
+        let scope = Arc::new(ConnectionScope {
+            details,
+            reason: AtomicU8::new(0),
+            wire: Mutex::default(),
+        });
+        self.3
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&scope));
+        Self(Arc::clone(&self.0), Some(scope), self.2.clone(), Arc::clone(&self.3))
     }
 
     pub(crate) fn disconnect_reason(&self, reason: DisconnectReason) {
@@ -267,16 +302,25 @@ impl ServerCounters {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if scope.disconnected.swap(true, Ordering::AcqRel) {
+        let mut scopes = self.3.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut wire = scope.wire.lock().unwrap_or_else(PoisonError::into_inner);
+        if wire.disconnected {
             return;
         }
+        wire.disconnected = true;
+        wire.in_flight = 0;
+        wire.orphaned = 0;
+        scopes.retain(|registered| registered.details.id != scope.details.id);
         let diagnostics = &mut snapshot.diagnostics;
-        let lingering_wire = scope.wire_in_flight.swap(0, Ordering::AcqRel);
-        let lingering_orphan = scope.orphaned_in_flight.swap(0, Ordering::AcqRel);
-        diagnostics.expected_replies = diagnostics.expected_replies.saturating_sub(lingering_wire);
-        diagnostics.orphaned_in_flight = diagnostics
-            .orphaned_in_flight
-            .saturating_sub(lingering_orphan);
+        if let Some(last) = &mut diagnostics.last_connection {
+            if last.id == scope.details.id {
+                last.wire_in_flight = 0;
+                last.orphaned_in_flight = 0;
+                last.effective_window = wire.window;
+            }
+        }
+        drop(wire);
+        drop(scopes);
         diagnostics.connected = diagnostics.connected.saturating_sub(1);
         let length = diagnostics.connections.len();
         diagnostics
@@ -308,41 +352,14 @@ impl ServerCounters {
         orphaned_in_flight: u64,
         effective_window: Option<u64>,
     ) {
-        let mut snapshot = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let diagnostics = &mut snapshot.diagnostics;
         if let Some(scope) = &self.1 {
-            if scope.disconnected.load(Ordering::Acquire) {
+            let mut wire = scope.wire.lock().unwrap_or_else(PoisonError::into_inner);
+            if wire.disconnected {
                 return;
             }
-            let prev_wire = scope.wire_in_flight.swap(wire_in_flight, Ordering::AcqRel);
-            let prev_orphan = scope
-                .orphaned_in_flight
-                .swap(orphaned_in_flight, Ordering::AcqRel);
-            diagnostics.expected_replies = diagnostics
-                .expected_replies
-                .saturating_sub(prev_wire)
-                .saturating_add(wire_in_flight);
-            diagnostics.orphaned_in_flight = diagnostics
-                .orphaned_in_flight
-                .saturating_sub(prev_orphan)
-                .saturating_add(orphaned_in_flight);
-            for connection in &mut diagnostics.connections {
-                if connection.id == scope.details.id {
-                    connection.wire_in_flight = wire_in_flight;
-                    connection.orphaned_in_flight = orphaned_in_flight;
-                    connection.effective_window = effective_window;
-                }
-            }
-            if let Some(connection) = &mut diagnostics.last_connection {
-                if connection.id == scope.details.id {
-                    connection.wire_in_flight = wire_in_flight;
-                    connection.orphaned_in_flight = orphaned_in_flight;
-                    connection.effective_window = effective_window;
-                }
-            }
+            wire.in_flight = wire_in_flight;
+            wire.orphaned = orphaned_in_flight;
+            wire.window = effective_window;
         }
     }
 
