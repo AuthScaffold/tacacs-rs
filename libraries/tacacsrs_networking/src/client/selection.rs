@@ -286,7 +286,7 @@ impl TacacsClient {
             return;
         };
         let sibling_dial_guard = self.shared_connection.begin_sibling_dial();
-        let max_connections = usize::from(self.endpoint.pool_options().max_connections().get());
+        let socket_budget = self.endpoint.socket_budget();
 
         let endpoint = self.endpoint.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
@@ -329,7 +329,7 @@ impl TacacsClient {
                         .publish_scale_out_if_current(
                             expected_generation,
                             Arc::clone(&conn),
-                            max_connections,
+                            &socket_budget,
                             &mut sibling_dial_guard,
                             || single_state.update(SingleConnectionState::Supported),
                         )

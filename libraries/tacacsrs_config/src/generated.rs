@@ -561,6 +561,9 @@ pub mod tacacs_plus {
         /// Maximum concurrent active, establishing, and draining connections
         /// in the single-connect pool for this server. Dedicated conversations
         /// are outside this pool cap.
+        /// Entries with the same configured destination and local binding
+        /// constraints share the lowest configured limit. Each connection
+        /// retains its own in-flight window.
         /// Under normal load, multiplexed single-connect sessions pack onto one
         /// warm connection and open extra connections only during load spikes.
         #[serde(rename = "tacacsrs:max-connections")]

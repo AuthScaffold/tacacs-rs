@@ -141,6 +141,49 @@ async fn review_round4_scale_out_publication_uses_the_current_shared_cap() {
 }
 
 #[tokio::test]
+async fn pooled_sockets_keep_independent_request_windows() {
+    let options = ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(2, 56, crate::CongestionControl::Fixed).unwrap(),
+    );
+    let (client, server) = warm_client_with_options(options).await;
+    client.maybe_spawn_scale_out();
+    wait_for_pool(&client, 2).await;
+    client
+        .execute(&operation().exchange().unwrap())
+        .await
+        .unwrap();
+    let sessions = tokio::time::timeout(Duration::from_secs(1), async {
+        let mut sessions = Vec::new();
+        for _ in 0..96 {
+            sessions.push(client.create_session().await.unwrap());
+        }
+        sessions
+    })
+    .await
+    .expect("two 48-credit sockets must admit 96 reservations");
+    let mut extra = Box::pin(client.create_session());
+    assert!(futures::poll!(&mut extra).is_pending(), "both individual windows are full");
+    assert_eq!(client.endpoint.socket_budget().connections_in_use(), 2);
+    drop(extra);
+    drop(sessions);
+    server.abort();
+}
+
+#[tokio::test]
+async fn diagnostics_distinguish_scale_out_clamp_from_replacement_capacity() {
+    let (client, server) = warm_client().await;
+    client.turn_scheduler.clamp_dynamic_max(1);
+    let _first_replacement = client.turn_scheduler.try_acquire_connection_fast().unwrap();
+    let _second_replacement = client.turn_scheduler.try_acquire_connection_fast().unwrap();
+    assert!(client.turn_scheduler.try_acquire_scale_out_slot().is_none());
+    let diagnostics = client.endpoint.counters().snapshot().diagnostics;
+    assert_eq!(diagnostics.shared_max_connections, Some(4));
+    assert_eq!(diagnostics.scale_out_max_connections, Some(1));
+    assert_eq!(diagnostics.pooled_connections_in_use, Some(3));
+    server.abort();
+}
+
+#[tokio::test]
 async fn review_followup_lazy_endpoint_reports_shared_cap_before_connecting() {
     let (client, server) = warm_client().await;
     client.turn_scheduler.clamp_dynamic_max(2);
@@ -157,7 +200,7 @@ async fn review_followup_lazy_endpoint_reports_shared_cap_before_connecting() {
             .counters()
             .snapshot()
             .diagnostics
-            .effective_max_connections,
+            .scale_out_max_connections,
         Some(2)
     );
     server.abort();
@@ -178,7 +221,7 @@ async fn review_followup_pool_options_rebind_only_the_modified_endpoint() {
             .counters()
             .snapshot()
             .diagnostics
-            .effective_max_connections,
+            .scale_out_max_connections,
         Some(4)
     );
     assert_eq!(
@@ -187,7 +230,7 @@ async fn review_followup_pool_options_rebind_only_the_modified_endpoint() {
             .counters()
             .snapshot()
             .diagnostics
-            .effective_max_connections,
+            .scale_out_max_connections,
         Some(2)
     );
     server.abort();
@@ -355,7 +398,7 @@ async fn review_regression_reprepared_cap_uses_shared_budget() {
             .counters()
             .snapshot()
             .diagnostics
-            .effective_max_connections,
+            .scale_out_max_connections,
         Some(2),
         "new owner must report the retained dynamic cap"
     );
@@ -372,7 +415,7 @@ async fn review_regression_cap_refresh_survives_other_observer() {
             .counters()
             .snapshot()
             .diagnostics
-            .effective_max_connections,
+            .scale_out_max_connections,
         Some(2)
     );
     tokio::time::advance(Duration::from_secs(31)).await;
@@ -384,7 +427,7 @@ async fn review_regression_cap_refresh_survives_other_observer() {
             .counters()
             .snapshot()
             .diagnostics
-            .effective_max_connections,
+            .scale_out_max_connections,
         Some(4),
         "permit acquisition must not consume the diagnostics refresh"
     );

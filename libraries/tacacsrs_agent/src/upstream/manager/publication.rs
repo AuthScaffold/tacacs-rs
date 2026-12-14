@@ -56,7 +56,7 @@ use tacacsrs_config::TacacsPlusServer;
 use tacacsrs_networking::routed::EndpointConnector;
 
 use super::server_set::{RuntimeRoutingSnapshot, ServerSet};
-use super::prepared_server::PreparedServer;
+use super::prepared_server::{PreparedServer, SocketBudgets};
 use super::UpstreamManager;
 use crate::config::{PreparedProxyPolicy, RuntimePolicy};
 use crate::runtime::{RuntimeGeneration, RuntimeHealthPublisher, UpstreamAvailability};
@@ -123,10 +123,7 @@ impl NativePreparation {
     fn run(
         mut self,
         baseline: &[Arc<PreparedServer>],
-        live_budgets: &std::collections::HashMap<
-            String,
-            Arc<tacacsrs_networking::PhysicalSocketBudget>,
-        >,
+        live_budgets: &SocketBudgets,
         options: tacacsrs_config::prepare::PrepareOptions,
         #[cfg(test)] pause: Option<Box<dyn FnOnce() + Send>>,
     ) -> Self {
@@ -146,6 +143,7 @@ impl NativePreparation {
         if let Some(pause) = pause {
             pause();
         }
+        let mut budgets = live_budgets.clone();
         for server in self.servers.drain(..) {
             let reusable = baseline
                 .iter()
@@ -153,15 +151,7 @@ impl NativePreparation {
                 .cloned();
             let slot = match reusable {
                 Some(slot) => Ok(slot),
-                None => {
-                    let shared_budget = baseline
-                        .iter()
-                        .find(|state| state.server.name == server.name)
-                        .map(|state| state.endpoint.prepared().socket_budget())
-                        .or_else(|| live_budgets.get(&server.name).cloned());
-                    PreparedServer::new_with_shared_budget(server, options.clone(), shared_budget)
-                        .map(Arc::new)
-                }
+                None => PreparedServer::new(server, options.clone(), &mut budgets).map(Arc::new),
             };
             match slot {
                 Ok(slot) => self.prepared_servers.push(slot),
@@ -584,10 +574,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 None => None,
             },
         };
-        let live_budgets: std::collections::HashMap<
-            String,
-            Arc<tacacsrs_networking::PhysicalSocketBudget>,
-        > = {
+        let live_budgets: SocketBudgets = {
             let mut map = self
                 .socket_budgets
                 .lock()
@@ -775,12 +762,8 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 budgets.retain(|_, weak| weak.strong_count() > 0);
-                for server in &new_set.servers {
-                    server.apply_committed_socket_cap();
-                    budgets.insert(
-                        server.server.name.clone(),
-                        Arc::downgrade(&server.endpoint.prepared().socket_budget()),
-                    );
+                for (key, budget) in PreparedServer::apply_committed_socket_caps(&new_set.servers) {
+                    budgets.insert(key, Arc::downgrade(&budget));
                 }
             }
             generation

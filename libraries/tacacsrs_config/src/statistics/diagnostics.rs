@@ -101,7 +101,12 @@ pub struct ServerDiagnostics {
     pub routing_instance: Option<String>,
     pub configured_single_connect: bool,
     pub configured_max_connections: u16,
-    pub effective_max_connections: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale_out_max_connections: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_max_connections: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "optional_counter64")]
+    pub pooled_connections_in_use: Option<u64>,
     pub configured_max_in_flight_per_connection: u16,
     pub configured_congestion_control: &'static str,
     pub connection_timeout_seconds: u16,
@@ -213,9 +218,9 @@ impl ServerDiagnostics {
             routing_instance: server.vrf_instance.clone(),
             configured_single_connect: server.single_connection,
             configured_max_connections: server.max_connections,
-            effective_max_connections: value
-                .effective_max_connections
-                .unwrap_or(server.max_connections),
+            scale_out_max_connections: value.scale_out_max_connections,
+            shared_max_connections: value.shared_max_connections,
+            pooled_connections_in_use: value.pooled_connections_in_use,
             configured_max_in_flight_per_connection: server.max_in_flight_per_connection,
             configured_congestion_control: server.congestion_control.as_rfc7951_str(),
             connection_timeout_seconds: server.timeout,

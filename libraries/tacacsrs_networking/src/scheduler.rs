@@ -99,18 +99,26 @@ impl SocketBudgetState {
     }
 }
 
-/// Server-wide physical upstream connection budget shared across overlapping client generations
-/// and live configuration reloads for the same logical TACACS+ server.
+/// Pooled socket budget shared across client owners and draining generations.
+///
+/// The host associates a budget with a configured destination. Request windows
+/// and latency measurements remain independent on each connection.
 #[derive(Debug)]
 pub struct PhysicalSocketBudget {
     state: Mutex<SocketBudgetState>,
 }
 
+pub(crate) struct SocketBudgetSnapshot {
+    pub(crate) shared_max: usize,
+    pub(crate) scale_out_max: usize,
+    pub(crate) in_use: usize,
+}
+
 impl PhysicalSocketBudget {
-    /// Creates a physical socket budget bounded by `max_connections` (`>= 1`).
+    /// Creates a pooled socket budget, clamping the limit to the supported `1..=256` range.
     #[must_use]
     pub fn new(max_connections: usize) -> Arc<Self> {
-        let cap = max_connections.max(1);
+        let cap = max_connections.clamp(1, usize::from(crate::MAX_CONNECTIONS_PER_SERVER_LIMIT));
         Arc::new(Self {
             state: Mutex::new(SocketBudgetState {
                 connections_in_use: 0,
@@ -124,8 +132,9 @@ impl PhysicalSocketBudget {
 
     /// Updates `configured_max` on commit without losing `connections_in_use` from draining
     /// sockets, waking waiting schedulers if capacity increased.
+    /// Values outside the supported `1..=256` range are clamped.
     pub fn set_configured_max(&self, max_connections: usize) {
-        let cap = max_connections.max(1);
+        let cap = max_connections.clamp(1, usize::from(crate::MAX_CONNECTIONS_PER_SERVER_LIMIT));
         let to_wake = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let prev = state.configured_max;
@@ -150,16 +159,26 @@ impl PhysicalSocketBudget {
         state.schedulers.push(Arc::downgrade(scheduler));
     }
 
-    pub(crate) fn effective_max(&self) -> usize {
+    pub(crate) fn snapshot(&self) -> SocketBudgetSnapshot {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state
+        let scale_out_max = if state
             .clamp_until
             .is_some_and(|until| Instant::now() < until)
         {
             state.dynamic_max
         } else {
             state.configured_max
+        };
+        SocketBudgetSnapshot {
+            shared_max: state.configured_max,
+            scale_out_max,
+            in_use: state.connections_in_use,
         }
+    }
+
+    pub(crate) fn allows_scale_out_publication(&self) -> bool {
+        let current = self.snapshot();
+        current.in_use <= current.scale_out_max
     }
 
     pub(crate) fn is_clamp_cooldown_active(&self, now: Instant) -> bool {

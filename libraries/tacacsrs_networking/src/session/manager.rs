@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -234,9 +234,9 @@ struct ManagerState {
     #[cfg(test)]
     queued_removal_visits: usize,
     routes: HashMap<u32, SessionRoute>,
-    express_queue: VecDeque<(u32, u64)>,
-    abort_queue: VecDeque<(u32, u64)>,
-    initial_queue: VecDeque<(u32, u64)>,
+    express_queue: super::ticket_queue::TicketQueue,
+    abort_queue: super::ticket_queue::TicketQueue,
+    initial_queue: super::ticket_queue::TicketQueue,
     next_ticket: u64,
     live_sessions: usize,
     wire_in_flight: usize,
@@ -311,22 +311,16 @@ impl ManagerState {
     }
 
     fn remove_queued_ticket(&mut self, lane: OutboundLane, session_id: u32, ticket: u64) {
+        let queue = match lane {
+            OutboundLane::Initial => &mut self.initial_queue,
+            OutboundLane::Express => &mut self.express_queue,
+        };
+        #[cfg(test)]
+        let before = queue.visits();
+        queue.remove((session_id, ticket));
         #[cfg(test)]
         {
-            self.queued_removal_visits += match lane {
-                OutboundLane::Initial => self.initial_queue.len(),
-                OutboundLane::Express => self.express_queue.len(),
-            };
-        }
-        match lane {
-            OutboundLane::Initial => {
-                self.initial_queue
-                    .retain(|entry| *entry != (session_id, ticket));
-            }
-            OutboundLane::Express => {
-                self.express_queue
-                    .retain(|entry| *entry != (session_id, ticket));
-            }
+            self.queued_removal_visits += queue.visits() - before;
         }
     }
 }
@@ -432,9 +426,9 @@ impl SessionManager {
                 #[cfg(test)]
                 queued_removal_visits: 0,
                 routes: HashMap::new(),
-                express_queue: VecDeque::new(),
-                abort_queue: VecDeque::new(),
-                initial_queue: VecDeque::new(),
+                express_queue: super::ticket_queue::TicketQueue::default(),
+                abort_queue: super::ticket_queue::TicketQueue::default(),
+                initial_queue: super::ticket_queue::TicketQueue::default(),
                 next_ticket: 1,
                 live_sessions: 0,
                 wire_in_flight: 0,
@@ -1491,6 +1485,11 @@ impl SessionManager {
             let notified = self.close_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let saturated = self.lock_state().orphan_saturated();
+            if !saturated {
+                notified.await;
+                continue;
+            }
             let other = has_other_pooled_socket();
             match self.orphan_rotation_deadline(other) {
                 Some(deadline) => {

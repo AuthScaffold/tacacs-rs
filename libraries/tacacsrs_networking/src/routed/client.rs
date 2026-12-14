@@ -559,6 +559,50 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn lazy_factory_retains_priority_until_actual_transport_activation() {
+        let endpoint = PreparedEndpoint::new(
+            crate::ServerAddress::parse("127.0.0.1:49", 49).unwrap(),
+            crate::PreparedTransport::Tcp,
+            true,
+            None,
+            ConnectOptions::default(),
+        );
+        let counters = endpoint.counters();
+        let sockets = endpoint.socket_budget();
+        let client = RoutedClient::new(vec![Endpoint::new("lazy", endpoint, OperationKind::ALL)]);
+        let budget = crate::admission::OperationQueueBudget::new(1);
+        let deadline = crate::RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let earlier = budget
+            .reserve(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
+        let later = budget
+            .reserve(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
+        let mut owner =
+            Box::pin(earlier.scope_wire_activation(client.bind(OperationKind::Accounting, HOLD)));
+        assert!(futures::poll!(&mut owner).is_pending());
+        assert_eq!(sockets.connections_in_use(), 0);
+        assert_eq!(counters.snapshot().connection_opens, 0);
+        let error = later
+            .scope_wire_activation(client.bind(OperationKind::Accounting, HOLD))
+            .await
+            .err()
+            .unwrap();
+        assert!(error
+            .chain()
+            .any(|cause| cause.is::<crate::admission::QueueFullError>()));
+        drop(owner.await.unwrap());
+        assert_eq!(sockets.connections_in_use(), 0);
+        drop((earlier, later));
+        assert_eq!(budget.snapshot().active, 0);
+        client.close_and_join(deadline).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn preflight_owner_does_not_consume_followers_queue_rank() {
         use crate::admission::OperationQueueBudget;
 

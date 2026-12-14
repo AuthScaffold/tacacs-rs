@@ -88,8 +88,11 @@ impl ServerCounters {
         self.sample_wire_state(&mut snapshot.diagnostics);
         drop(state);
         if let Some(budget) = self.2.as_ref().and_then(Weak::upgrade) {
-            snapshot.diagnostics.effective_max_connections =
-                u16::try_from(budget.effective_max()).ok();
+            let budget = budget.snapshot();
+            snapshot.diagnostics.shared_max_connections = u16::try_from(budget.shared_max).ok();
+            snapshot.diagnostics.scale_out_max_connections =
+                u16::try_from(budget.scale_out_max).ok();
+            snapshot.diagnostics.pooled_connections_in_use = u64::try_from(budget.in_use).ok();
         }
         snapshot
     }

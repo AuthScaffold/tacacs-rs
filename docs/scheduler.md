@@ -57,6 +57,8 @@ An initial reservation can optimistically proceed while capacity appears availab
 
 Queue admission also preserves the order of earlier reservations that have not yet reached their next admission check. A later caller can therefore be rejected while the `queued` gauge is below the configured limit: an earlier optimistic reservation still has the first claim on that waiting space. The queue limit is a ceiling, not a guarantee that every apparently empty place can be assigned to a later arrival. Creating a lazy connection owner does not release an existing queue reservation; actual transport setup or session acquisition does.
 
+Holding a lazy factory lock or a recovery-trial gate does not itself activate a wire request. Before actual setup or session admission, that request retains its arrival claim across both rate and wire stages. This distinction matters with very small queue budgets: a later metadata waiter can be rejected before the earlier request starts socket I/O.
+
 With `max-queued-requests = 0`, a request can proceed without a contention wait, including owning an initial setup. If it needs to queue behind another request, the agent rejects it locally. A full queue produces overload; it does not send the rejected request to another server to evade the local limit.
 
 Packet rate and concurrency are independent controls. A token bucket allows a burst of up to one second's configured rate, then paces further admissions. The default per-operation rates are 128 packets/s for authentication, 256 for authorization, and 512 for accounting; the shared upstream rate is 512 packets/s. Passing one limiter does not bypass the other. A wait can fail early if its estimated token availability is already beyond its deadline.
@@ -81,7 +83,11 @@ Weights control selection opportunities, not guaranteed completion rates or resp
 
 With single-connect enabled, the first request on a connection negotiates whether multiple TACACS+ sessions may share it. Other callers wait for the initial capability decision. Every additional pooled socket negotiates its own first request and reply.
 
-The default `tacacsrs:max-connections = 4` bounds the single-connect pool. Establishing and draining pool sockets retain permits, so removing a socket from the selectable pool does not immediately make its permit reusable. The agent preserves the physical budget across overlapping client generations and reloads of the same logical server name.
+The default `tacacsrs:max-connections = 4` bounds pooled sockets. The agent shares one budget across entries with the same configured host, port, and local binding constraints, using the lowest configured limit among those entries. Renaming an entry preserves that budget; changing its destination or routing context selects a different budget. DNS case differences are ignored, while absolute and search-relative names remain distinct. DNS aliases are not resolved to discover whether they reach the same server.
+
+Establishing and draining pool sockets retain permits, so removing a socket from the selectable pool does not immediately make its permit reusable. This accounting continues across reloads and overlapping generations. Each connection still has its own in-flight window and latency controller. Two connections with 48 ordinary request credits each provide up to 96 ordinary credits in total; throughput still depends on latency, upstream capacity, and the agent's shared rate limits.
+
+Sharing this socket budget does not merge connection owners, credentials, or their turn queues. Separate entries can compete for the same socket capacity. Use one entry for compatible operation types when separate connection policies are not needed.
 
 If single-connect is disabled or the server declines it, dedicated mode opens a connection for each conversation when the caller is ready. Dedicated requests do not wait behind the single-connect pool's four-connection cap. Agent rate limits, deadlines, local ingress limits, and operating-system resources still apply. A dedicated login waiting for a password retains its socket until that conversation finishes or expires.
 
@@ -277,12 +283,14 @@ Do not manually replay accounting or authentication requests with unknown outcom
 
 Pool growth and endpoint recovery use different backoffs. A failed extra connection need not invalidate healthy siblings. Rejected scale-out dials, early failures of new sockets, and abrupt incumbent losses correlated with scale-out can reduce the effective scale-out connection allowance for about 30 seconds. This is a connection-cap heuristic, not proof that the server or VIP has a particular connection limit. Clean idle EOF alone does not trigger that clamp.
 
+A connected sibling awaiting its discovery reply remains a candidate for the next request. A failure on another socket still fails that socket's affected requests and records their connection errors; it does not establish that every backend behind the VIP is unavailable. Pool isolation suppresses endpoint-wide failure action while such alternatives remain. If an unused sibling closes before carrying a request, subsequent real setup or request outcomes determine availability. This preserves failure identity without treating an untested alternative as proof of either success or failure.
+
 If the usable transport generation fails, routed recovery controls replacement. A previously productive connection can receive an immediate replacement opportunity under the stability policy. Unproductive failures or repeated rapid failures back off from 250 ms exponentially, capped by the configured recovery interval. The one-second stability check uses established-transport age, so time spent in a slow handshake does not count as a stable connection.
 
 | Mechanism | What waits | What to inspect |
 | --- | --- | --- |
 | Rate pacing | Admission through a token bucket | Operation rates, aggregate rate, `queued`, `wait-expiries` |
-| Pool scale-out cooldown | Additional pooled connection attempts | `configured-max-connections`, `effective-max-connections`, recent connection losses |
+| Pool scale-out cooldown | Additional pooled connection attempts | `configured-max-connections`, `scale-out-max-connections`, recent connection losses |
 | Cold reconnect backoff | Replacement of a failed endpoint owner | `connection-policy.cold-reconnect-blocked-by`, `reconnect-eligible-in-milliseconds` |
 | Operation recovery trial | A real request testing an operation's held circuit | `routing[].on-hold`, `recovery-trial-in-progress` |
 | Prompt idle timeout | Downstream authentication input | `authentication/prompt-idle-timeout-seconds` |
@@ -332,18 +340,23 @@ These queries do not send upstream requests, start recovery trials, or extend ti
 
 Read changes over time rather than one isolated counter value. Record the runtime generation, counter epoch or discontinuity time, and snapshot time with each sample. Endpoint replacement can reset per-endpoint counters while manager-lifetime admission totals remain.
 
+Connection and wire gauges describe the reported counter epoch. The shared pooled-socket usage also includes other entries and draining generations. If the current epoch shows no connected sockets but `pooled-connections-in-use` is at `shared-max-connections`, existing owners still hold the capacity. A temporary scale-out clamp is a separate ceiling: initial and replacement setup use the shared cap so an empty pool does not wait through that cooldown.
+
 | Field or group | How to interpret it |
 | --- | --- |
 | `tacacsrs:local-ingress.admission[].queued` | Requests charged to the operation's waiting budget |
 | Admission `active` | Optimistic reservations and active work, including setup; it is not a count of packets at the server |
 | `queue-full-rejections` | Cumulative local queue-cap rejections; inspect its increase over an interval |
 | `wait-expiries` | Admission or wire waits that expired; a ticket records expiry once even across retry stages |
-| `connecting`, `connected` | Transport establishment and open-connection gauges |
-| `expected-replies` | Per-server unanswered-reply accounting; inspect connection rows for pooled socket detail |
+| `connecting`, `connected` | Transport establishment and open-connection gauges for this counter epoch |
+| `expected-replies` | Unanswered requests for this counter epoch; inspect its connection rows for detail |
 | `connection[].wire-in-flight` | Unanswered requests on that pooled socket, including orphans |
 | `connection[].orphaned-in-flight` | The orphan subset; do not add it to `wire-in-flight` again |
 | `connection[].effective-window` | The last published adaptive new-session window; orphan occupancy can reduce usable headroom further |
-| `configured-max-connections`, `effective-max-connections` | Configured pool cap and reported scale-out allowance |
+| `configured-max-connections` | This entry's configured pooled-socket limit |
+| `shared-max-connections` | Lowest configured limit shared by entries for this destination and routing context |
+| `scale-out-max-connections` | Additional-socket ceiling after any temporary rejection clamp; it can be below existing usage |
+| `pooled-connections-in-use` | Socket permits held across entries and generations, including establishing and draining sockets |
 | `configured-max-in-flight-per-connection`, `configured-congestion-control` | Applied wire policy and adaptive/fixed mode |
 | `last-disconnect-reason`, timeout and I/O counters | Evidence of peer closure, malformed packets, silence, or transport errors |
 | `connection-policy`, `routing` | Generation, reconnect eligibility, retirement causes, operation preference and circuit recovery |

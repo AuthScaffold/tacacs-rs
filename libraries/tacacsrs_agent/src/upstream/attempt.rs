@@ -9,14 +9,17 @@ use tacacsrs_protocol::failure::ServiceError;
 pub(crate) fn classify_binding_failure(
     error: &anyhow::Error,
 ) -> (FailureCategory, tacacsrs_logging::FaultCode) {
-    use tacacsrs_logging::FaultCode;
+    use tacacsrs_logging::{FaultClassified as _, FaultCode};
     if error
         .chain()
         .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
     {
         (FailureCategory::Overloaded, FaultCode::AdmissionQueueFull)
-    } else if error.is::<tacacsrs_networking::DeadlineElapsed>() {
-        (FailureCategory::Deadline, FaultCode::RequestDeadlineElapsed)
+    } else if let Some(elapsed) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<tacacsrs_networking::DeadlineElapsed>())
+    {
+        (FailureCategory::Deadline, elapsed.fault_code())
     } else {
         (FailureCategory::Unavailable, FaultCode::NoEligibleServer)
     }

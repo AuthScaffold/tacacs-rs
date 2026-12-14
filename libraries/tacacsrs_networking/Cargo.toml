@@ -22,6 +22,7 @@ openssl-sys = "0.9.116"
 tokio-openssl = "0.6.5"
 foreign-types = "0.3.2"
 url = "2.5.8"
+slab = "0.4.12"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rtnetlink = "0.23.0"

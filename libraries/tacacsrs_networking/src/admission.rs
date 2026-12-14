@@ -568,8 +568,7 @@ struct QueueBudgetState {
     active: usize,
     queued: usize,
     next_seq: u64,
-    pending_rate: std::collections::BTreeSet<u64>,
-    pending_wire: std::collections::BTreeSet<u64>,
+    pending: std::collections::BTreeSet<u64>,
     queue_full_rejections: u64,
 }
 
@@ -606,8 +605,7 @@ impl OperationQueueBudget {
                 active: 0,
                 queued: 0,
                 next_seq: 1,
-                pending_rate: std::collections::BTreeSet::new(),
-                pending_wire: std::collections::BTreeSet::new(),
+                pending: std::collections::BTreeSet::new(),
                 queue_full_rejections: 0,
             }),
             wait_expiries: AtomicU64::new(0),
@@ -691,8 +689,7 @@ impl OperationQueueBudget {
             let seq = state.next_seq;
             if !force_queued && state.queued == 0 {
                 state.next_seq = state.next_seq.wrapping_add(1);
-                state.pending_rate.insert(seq);
-                state.pending_wire.insert(seq);
+                state.pending.insert(seq);
                 state.active += 1;
                 (seq, PHASE_OPTIMISTIC_ACTIVE)
             } else {
@@ -701,8 +698,7 @@ impl OperationQueueBudget {
                     return Err(AdmissionError::Full);
                 }
                 state.next_seq = state.next_seq.wrapping_add(1);
-                state.pending_rate.insert(seq);
-                state.pending_wire.insert(seq);
+                state.pending.insert(seq);
                 state.queued += 1;
                 (seq, PHASE_QUEUED)
             }
@@ -834,8 +830,7 @@ impl RequestAdmissionSlot {
             }
             PHASE_OPTIMISTIC_ACTIVE | PHASE_WIRE_ACTIVE => {
                 if state.closed {
-                    state.pending_rate.remove(&self.seq);
-                    state.pending_wire.remove(&self.seq);
+                    state.pending.remove(&self.seq);
                     state.active -= 1;
                     self.phase.store(PHASE_RELEASED, Ordering::Release);
                     return Err(AdmissionError::Closed);
@@ -844,27 +839,17 @@ impl RequestAdmissionSlot {
                 let arrival_rank = if full {
                     0
                 } else if self.seq != 0 {
-                    if wire_barrier {
-                        state.pending_wire.insert(self.seq);
-                        state
-                            .pending_wire
-                            .range(..=self.seq)
-                            .take(state.queued_limit.saturating_add(1))
-                            .count()
-                    } else {
-                        state.pending_rate.insert(self.seq);
-                        state
-                            .pending_rate
-                            .range(..=self.seq)
-                            .take(state.queued_limit.saturating_add(1))
-                            .count()
-                    }
+                    state.pending.insert(self.seq);
+                    state
+                        .pending
+                        .range(..=self.seq)
+                        .take(state.queued_limit.saturating_add(1))
+                        .count()
                 } else {
                     state.queued.saturating_add(1)
                 };
                 if full || arrival_rank > state.queued_limit {
-                    state.pending_rate.remove(&self.seq);
-                    state.pending_wire.remove(&self.seq);
+                    state.pending.remove(&self.seq);
                     state.active -= 1;
                     state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
                     self.phase.store(PHASE_REJECTED_FULL, Ordering::Release);
@@ -909,8 +894,7 @@ impl RequestAdmissionSlot {
             return AdmissionError::Closed;
         }
         if self.phase.load(Ordering::Acquire) == PHASE_QUEUED {
-            state.pending_rate.remove(&self.seq);
-            state.pending_wire.remove(&self.seq);
+            state.pending.remove(&self.seq);
             state.queued -= 1;
             state.active += 1;
             self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
@@ -944,8 +928,7 @@ impl RequestAdmissionSlot {
             return;
         }
         if self.phase.load(Ordering::Acquire) == PHASE_QUEUED {
-            state.pending_rate.remove(&self.seq);
-            state.pending_wire.remove(&self.seq);
+            state.pending.remove(&self.seq);
             state.queued -= 1;
             state.active += 1;
             self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
@@ -968,13 +951,11 @@ impl RequestAdmissionSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match self.phase.load(Ordering::Acquire) {
             PHASE_OPTIMISTIC_ACTIVE => {
-                state.pending_rate.remove(&self.seq);
-                state.pending_wire.remove(&self.seq);
+                state.pending.remove(&self.seq);
                 self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
             }
             PHASE_QUEUED => {
-                state.pending_rate.remove(&self.seq);
-                state.pending_wire.remove(&self.seq);
+                state.pending.remove(&self.seq);
                 state.queued -= 1;
                 state.active += 1;
                 self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
@@ -998,8 +979,7 @@ impl RequestAdmissionSlot {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.pending_rate.remove(&self.seq);
-        state.pending_wire.remove(&self.seq);
+        state.pending.remove(&self.seq);
         match self.phase.load(Ordering::Acquire) {
             PHASE_OPTIMISTIC_ACTIVE | PHASE_WIRE_ACTIVE => {
                 state.active -= 1;
@@ -1185,14 +1165,11 @@ impl QueueTicket {
             return Err(err);
         }
         let closed = {
-            let mut state = slot
+            let state = slot
                 .budget
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.phase.load(Ordering::Acquire) != PHASE_QUEUED {
-                state.pending_rate.remove(&slot.seq);
-            }
             state.closed
         };
         if closed {
@@ -1218,6 +1195,22 @@ pub struct ActivePermit {
 }
 
 impl ActivePermit {
+    /// Enters bounded wire waiting after rate admission, retaining the original arrival rank.
+    ///
+    /// Call [`Self::mark_wire_active`] after acquiring capacity, or drop the permit
+    /// to release its reservation. Pinned continuation permits bypass this queue.
+    ///
+    /// # Errors
+    /// Initial requests return [`AdmissionError::Full`], [`AdmissionError::Closed`],
+    /// or [`AdmissionError::Expired`]. A shorter stage expiry leaves a live caller's
+    /// permit available for a backup attempt.
+    pub fn enter_wire_wait(&self, stage_deadline: RequestDeadline) -> Result<(), AdmissionError> {
+        if self.slot.seq == 0 {
+            return Ok(());
+        }
+        self.slot.enter_wait(Some(stage_deadline), true)
+    }
+
     /// Transitions the permit to `WireActive` once an upstream session or mock connection is bound.
     pub fn mark_wire_active(&self) {
         self.slot.mark_wire_active();

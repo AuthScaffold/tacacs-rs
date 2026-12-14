@@ -3,15 +3,15 @@
 //!
 //! 1. [`OperationQueueBudget`] + [`QueueTicket`] + [`ActivePermit`] (`admission`):
 //!    Executes randomized sequences of optimistic reservations, explicit queue reservations,
-//!    rate-wait barriers, wire-wait barriers (under `scope_wire_activation`), wire-slot
+//!    rate-wait barriers, wire-wait admission, task-local wire-slot
 //!    promotions (`notify_wire_slot_acquired`), continuation bypasses, live `queued_limit`
 //!    updates, out-of-order drops, expiry, and closure. Verifies exact gauge conservation
 //!    (`active`, `queued`, `queue_full_rejections`, `wait_expiries`) and FIFO arrival-rank
 //!    priority after every step, plus zero leaked gauges on teardown.
-//! 2. [`TransportEpoch`] + [`TransportOrigin`] + [`SmoothWrr`] (`transport_observation`, `scheduler`):
-//!    Executes randomized epoch advances, sibling scale-out origins, epoch invalidations,
-//!    and dynamic weight updates across active/idle operation subsets, verifying exact
-//!    current-epoch fencing and Smooth WRR fairness / zero-idle-burst-debt invariants.
+//! 2. [`SharedOperationWeights`] + [`SmoothWrr`] (`scheduler`):
+//!    Executes dynamic weight updates across active/idle operation subsets, verifying
+//!    proportional selection and zero idle-lane burst debt. Epoch fencing is covered
+//!    separately by the explicit-state models.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -51,8 +51,7 @@ struct RefBudgetState {
     queued_limit: usize,
     closed: bool,
     next_seq: u64,
-    pending_rate: BTreeSet<u64>,
-    pending_wire: BTreeSet<u64>,
+    pending: BTreeSet<u64>,
     slots: Vec<RefSlot>,
     rejections: u64,
     expiries: u64,
@@ -93,6 +92,7 @@ enum BudgetTransition {
     TicketEnterRateWait { idx: usize, expired: bool },
     FinishRateAdmission { idx: usize, expired: bool },
     PermitMarkWireActive { idx: usize },
+    PermitEnterWireWait { idx: usize, expired: bool },
     DropSlot { idx: usize },
     UpdateLimit { new_limit: usize },
     Close,
@@ -110,8 +110,7 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                 queued_limit,
                 closed: false,
                 next_seq: 1,
-                pending_rate: BTreeSet::new(),
-                pending_wire: BTreeSet::new(),
+                pending: BTreeSet::new(),
                 slots: Vec::new(),
                 rejections: 0,
                 expiries: 0,
@@ -167,6 +166,14 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                     .prop_map(|idx| BudgetTransition::PermitMarkWireActive { idx })
                     .boxed(),
             );
+            choices.push(
+                (0..len, any::<bool>())
+                    .prop_map(|(idx, expired)| BudgetTransition::PermitEnterWireWait {
+                        idx,
+                        expired,
+                    })
+                    .boxed(),
+            );
         }
 
         proptest::strategy::Union::new(choices).boxed()
@@ -174,6 +181,16 @@ impl ReferenceStateMachine for QueueBudgetMachine {
 
     fn preconditions(state: &Self::State, transition: &Self::Transition) -> bool {
         match *transition {
+            BudgetTransition::PermitEnterWireWait { idx, .. } => {
+                state.slots.get(idx).is_some_and(|s| {
+                    matches!(
+                        s.phase,
+                        RefSlotPhase::OptimisticPermit
+                            | RefSlotPhase::QueuedPermit
+                            | RefSlotPhase::WireActivePermit
+                    )
+                })
+            }
             BudgetTransition::DropSlot { idx } => idx < state.slots.len(),
             BudgetTransition::TicketEnterRateWait { idx, .. }
             | BudgetTransition::FinishRateAdmission { idx, .. } => {
@@ -205,8 +222,7 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                     let seq = state.next_seq;
                     if state.queued_count() == 0 {
                         state.next_seq += 1;
-                        state.pending_rate.insert(seq);
-                        state.pending_wire.insert(seq);
+                        state.pending.insert(seq);
                         state.slots.push(RefSlot {
                             seq,
                             phase: RefSlotPhase::OptimisticTicket,
@@ -216,8 +232,7 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                         state.rejections += 1;
                     } else {
                         state.next_seq += 1;
-                        state.pending_rate.insert(seq);
-                        state.pending_wire.insert(seq);
+                        state.pending.insert(seq);
                         state.slots.push(RefSlot {
                             seq,
                             phase: RefSlotPhase::QueuedTicket,
@@ -235,8 +250,7 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                     } else {
                         let seq = state.next_seq;
                         state.next_seq += 1;
-                        state.pending_rate.insert(seq);
-                        state.pending_wire.insert(seq);
+                        state.pending.insert(seq);
                         state.slots.push(RefSlot {
                             seq,
                             phase: RefSlotPhase::QueuedTicket,
@@ -264,29 +278,25 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                         state.slots[idx].expired = true;
                         state.expiries += 1;
                     }
-                    state.pending_rate.remove(&seq);
-                    state.pending_wire.remove(&seq);
+                    state.pending.remove(&seq);
                     state.slots.remove(idx);
                 } else {
                     match state.slots[idx].phase {
                         RefSlotPhase::QueuedTicket => {
                             if state.closed {
-                                state.pending_rate.remove(&seq);
-                                state.pending_wire.remove(&seq);
+                                state.pending.remove(&seq);
                                 state.slots.remove(idx);
                             }
                         }
                         RefSlotPhase::OptimisticTicket => {
                             if state.closed {
-                                state.pending_rate.remove(&seq);
-                                state.pending_wire.remove(&seq);
+                                state.pending.remove(&seq);
                                 state.slots.remove(idx);
                             } else {
-                                state.pending_rate.insert(seq);
-                                let rank = state.pending_rate.range(..=seq).count();
+                                state.pending.insert(seq);
+                                let rank = state.pending.range(..=seq).count();
                                 if queued_now >= state.queued_limit || rank > state.queued_limit {
-                                    state.pending_rate.remove(&seq);
-                                    state.pending_wire.remove(&seq);
+                                    state.pending.remove(&seq);
                                     state.rejections += 1;
                                     state.slots.remove(idx);
                                 } else {
@@ -305,17 +315,14 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                         state.slots[idx].expired = true;
                         state.expiries += 1;
                     }
-                    state.pending_rate.remove(&seq);
-                    state.pending_wire.remove(&seq);
+                    state.pending.remove(&seq);
                     state.slots.remove(idx);
                 } else if state.closed {
-                    state.pending_rate.remove(&seq);
-                    state.pending_wire.remove(&seq);
+                    state.pending.remove(&seq);
                     state.slots.remove(idx);
                 } else {
                     match state.slots[idx].phase {
                         RefSlotPhase::OptimisticTicket => {
-                            state.pending_rate.remove(&seq);
                             state.slots[idx].phase = RefSlotPhase::OptimisticPermit;
                         }
                         RefSlotPhase::QueuedTicket => {
@@ -325,12 +332,40 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                     }
                 }
             }
+            BudgetTransition::PermitEnterWireWait { idx, expired } => {
+                let seq = state.slots[idx].seq;
+                if expired {
+                    if !state.slots[idx].expired {
+                        state.expiries += 1;
+                        state.slots[idx].expired = true;
+                    }
+                    if state.closed {
+                        state.pending.remove(&seq);
+                        state.slots.remove(idx);
+                    } else if state.slots[idx].phase == RefSlotPhase::QueuedPermit {
+                        state.pending.remove(&seq);
+                        state.slots[idx].phase = RefSlotPhase::WireActivePermit;
+                    }
+                } else if state.closed {
+                    state.pending.remove(&seq);
+                    state.slots.remove(idx);
+                } else if state.slots[idx].phase != RefSlotPhase::QueuedPermit {
+                    state.pending.insert(seq);
+                    let rank = state.pending.range(..=seq).count();
+                    if state.queued_count() >= state.queued_limit || rank > state.queued_limit {
+                        state.pending.remove(&seq);
+                        state.rejections += 1;
+                        state.slots.remove(idx);
+                    } else {
+                        state.slots[idx].phase = RefSlotPhase::QueuedPermit;
+                    }
+                }
+            }
             BudgetTransition::PermitMarkWireActive { idx } => {
                 let seq = state.slots[idx].seq;
                 match state.slots[idx].phase {
                     RefSlotPhase::OptimisticPermit | RefSlotPhase::QueuedPermit => {
-                        state.pending_rate.remove(&seq);
-                        state.pending_wire.remove(&seq);
+                        state.pending.remove(&seq);
                         state.slots[idx].phase = RefSlotPhase::WireActivePermit;
                     }
                     RefSlotPhase::WireActivePermit | RefSlotPhase::ContinuationPermit => {}
@@ -339,8 +374,7 @@ impl ReferenceStateMachine for QueueBudgetMachine {
             }
             BudgetTransition::DropSlot { idx } => {
                 let removed = state.slots.remove(idx);
-                state.pending_rate.remove(&removed.seq);
-                state.pending_wire.remove(&removed.seq);
+                state.pending.remove(&removed.seq);
             }
             BudgetTransition::UpdateLimit { new_limit } => {
                 state.queued_limit = new_limit;
@@ -430,6 +464,17 @@ impl StateMachineTest for QueueBudgetMachine {
                     sut.handles.insert(idx, LiveHandle::Permit(permit));
                 }
             }
+            BudgetTransition::PermitEnterWireWait { idx, expired } => {
+                let LiveHandle::Permit(ref permit) = sut.handles[idx] else {
+                    unreachable!();
+                };
+                if matches!(
+                    permit.enter_wire_wait(make_deadline(expired)),
+                    Err(AdmissionError::Full | AdmissionError::Closed)
+                ) {
+                    sut.handles.remove(idx);
+                }
+            }
             BudgetTransition::PermitMarkWireActive { idx } => {
                 let LiveHandle::Permit(ref permit) = sut.handles[idx] else {
                     unreachable!();
@@ -482,12 +527,6 @@ impl StateMachineTest for QueueBudgetMachine {
         assert_eq!(after_drop.queue_full_rejections, ref_state.rejections);
     }
 }
-
-// Also fix `RefBudgetState::apply` for `TicketEnterRateWait` on `QueuedTicket` when `state.closed` is true
-// so reference matches `sut.handles.remove(idx)`!
-// Wait — let's check: in `TicketEnterRateWait`, if `state.closed` is true on `QueuedTicket`,
-// `enter_wait` returns `Err(AdmissionError::Closed)` and our SUT drops the ticket (`sut.handles.remove(idx)`),
-// which decrements `queued`! Let's make sure `RefBudgetState::apply` removes `QueuedTicket` when `state.closed` too!
 
 // ============================================================================
 // Suite 2: SharedOperationWeights + SmoothWrr Proportional & Zero-Debt Machine

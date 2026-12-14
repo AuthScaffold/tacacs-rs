@@ -1270,6 +1270,7 @@ struct RotationModelState {
     draining_has_getpass: bool,
     primary_has_getpass: bool,
     primary_orphans_75pct: bool,
+    primary_orphans_full: bool,
     replacement_dial_epoch: Option<u8>,
     inflight_scale_out_epoch: Option<u8>,
     published_stale_or_empty_scale_out: bool,
@@ -1283,6 +1284,7 @@ struct RotationModelState {
 enum RotationModelAction {
     OpenGetpassOnPrimary,
     SaturateOrphans75Pct,
+    SaturateOrphansFully,
     StartScaleOutDial,
     RotatePrimaryOnOrphans,
     BeginReplacementDialAfterRotation,
@@ -1314,6 +1316,7 @@ impl Model for DrainingRotationAndScaleOutModel {
             draining_has_getpass: false,
             primary_has_getpass: false,
             primary_orphans_75pct: false,
+            primary_orphans_full: false,
             replacement_dial_epoch: None,
             inflight_scale_out_epoch: None,
             published_stale_or_empty_scale_out: false,
@@ -1334,6 +1337,9 @@ impl Model for DrainingRotationAndScaleOutModel {
         if s.primary_epoch.is_some() && !s.primary_orphans_75pct {
             actions.push(RotationModelAction::SaturateOrphans75Pct);
         }
+        if s.primary_epoch.is_some() && s.primary_orphans_75pct && !s.primary_orphans_full {
+            actions.push(RotationModelAction::SaturateOrphansFully);
+        }
         if s.pool_count >= 1
             && s.pool_count < self.max_connections
             && s.inflight_scale_out_epoch.is_none()
@@ -1341,16 +1347,11 @@ impl Model for DrainingRotationAndScaleOutModel {
             actions.push(RotationModelAction::StartScaleOutDial);
         }
         if s.primary_epoch.is_some() && s.primary_orphans_75pct && s.draining_epoch.is_none() {
-            let can_open_another = (s.pool_count
-                + u8::from(s.draining_epoch.is_some())
-                + u8::from(s.replacement_dial_epoch.is_some())
-                + u8::from(s.inflight_scale_out_epoch.is_some()))
-                < self.max_connections;
             let has_other_pooled = s.pool_count > 1;
             let defer = !self.buggy_rotate_last_socket_with_getpass
                 && s.primary_has_getpass
                 && !has_other_pooled
-                && !can_open_another;
+                && !s.primary_orphans_full;
             if !defer {
                 actions.push(RotationModelAction::RotatePrimaryOnOrphans);
             }
@@ -1389,19 +1390,23 @@ impl Model for DrainingRotationAndScaleOutModel {
             RotationModelAction::SaturateOrphans75Pct => {
                 next.primary_orphans_75pct = true;
             }
+            RotationModelAction::SaturateOrphansFully => {
+                next.primary_orphans_full = true;
+            }
             RotationModelAction::StartScaleOutDial => {
                 next.inflight_scale_out_epoch = Some(next.epoch);
             }
             RotationModelAction::RotatePrimaryOnOrphans => {
+                let had_headroom = !next.primary_orphans_full;
                 let p_ep = next.primary_epoch.take()?;
                 next.pool_count -= 1;
                 next.primary_orphans_75pct = false;
+                next.primary_orphans_full = false;
                 if next.primary_has_getpass {
                     next.primary_has_getpass = false;
                     next.draining_epoch = Some(p_ep);
                     next.draining_has_getpass = true;
-                    if next.pool_count == 0 && self.max_connections == 1 {
-                        // Socket disabled new sessions while holding the ONLY ConnectionSlotPermit!
+                    if next.pool_count == 0 && had_headroom {
                         next.starved_behind_getpass_rotation = true;
                     }
                 }

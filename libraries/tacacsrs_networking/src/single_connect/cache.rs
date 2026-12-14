@@ -787,7 +787,7 @@ impl SharedConnectionCache {
         &self,
         expected_generation: u64,
         connection: Arc<MultiplexedConnection>,
-        max_connections: usize,
+        socket_budget: &crate::PhysicalSocketBudget,
         dial_guard: &mut SiblingDialGuard,
         on_repopulated: impl FnOnce() + Send,
     ) -> bool {
@@ -818,7 +818,7 @@ impl SharedConnectionCache {
                 if was_empty {
                     meta.confirmed_epoch = 0;
                 }
-                if slots.len() >= max_connections {
+                if !socket_budget.allows_scale_out_publication() {
                     return false;
                 }
                 if was_empty {
@@ -963,7 +963,7 @@ mod tests {
                     .publish_scale_out_if_current(
                         cache.generation(),
                         candidate,
-                        2,
+                        &crate::PhysicalSocketBudget::new(2),
                         &mut dial,
                         || {},
                     )
@@ -1012,7 +1012,7 @@ mod tests {
                 .publish_scale_out_if_current(
                     generation,
                     candidate.clone(),
-                    4,
+                    &crate::PhysicalSocketBudget::new(4),
                     &mut dial,
                     || panic!("obsolete candidate published"),
                 )
@@ -1182,7 +1182,13 @@ mod tests {
         cache.evict_if_same(&primary, || {}).await;
         assert!(
             !cache
-                .publish_scale_out_if_current(gen0, Arc::clone(&sibling), 4, &mut sib_guard, || {})
+                .publish_scale_out_if_current(
+                    gen0,
+                    Arc::clone(&sibling),
+                    &crate::PhysicalSocketBudget::new(4),
+                    &mut sib_guard,
+                    || {}
+                )
                 .await,
             "scale-out must never repopulate an empty pool"
         );
@@ -1223,7 +1229,13 @@ mod tests {
         ));
         assert!(
             !cache
-                .publish_scale_out_if_current(gen0, stale_sibling, 4, &mut sib_guard, || {})
+                .publish_scale_out_if_current(
+                    gen0,
+                    stale_sibling,
+                    &crate::PhysicalSocketBudget::new(4),
+                    &mut sib_guard,
+                    || {}
+                )
                 .await,
             "scale-out with obsolete TransportEpoch must be rejected"
         );
@@ -1386,7 +1398,7 @@ mod tests {
                 .publish_scale_out_if_current(
                     gen0,
                     Arc::clone(&sibling),
-                    4,
+                    &crate::PhysicalSocketBudget::new(4),
                     &mut sibling_dial,
                     || {
                         repopulated = true;

@@ -765,7 +765,7 @@ async fn archetype_b_stop_reading_worker_limit_express_continue_and_presend_fail
 
 /// Archetype C: Server enforces a hard active-connection limit of `2`, immediately resetting
 /// any 3rd connection. Verifies `TacacsClient` isolates the scale-out failure without
-/// poisoning the 2 healthy pooled connections and clamps `effective_max_connections` to `2`.
+/// poisoning the 2 healthy pooled connections and clamps `scale_out_max_connections` to `2`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn archetype_c_connection_cap_isolates_scale_out_rejection_and_clamps_pool() {
     const SERVER_MAX_CONNS: usize = 2;
@@ -870,13 +870,13 @@ async fn archetype_c_connection_cap_isolates_scale_out_rejection_and_clamps_pool
         counters
             .snapshot()
             .diagnostics
-            .effective_max_connections
+            .scale_out_max_connections
             .is_some_and(|cap| cap <= 2),
-        "effective_max_connections must clamp to <= 2 after scale-out rejection: {:?}",
-        counters.snapshot().diagnostics.effective_max_connections
+        "scale_out_max_connections must clamp to <= 2 after scale-out rejection: {:?}",
+        counters.snapshot().diagnostics.scale_out_max_connections
     );
 
-    // Wave 2: With effective_max_connections clamped to 2, all 120 requests succeed 100% with 0 new rejections!
+    // Wave 2: With scale_out_max_connections clamped to 2, all 120 requests succeed 100% with 0 new rejections!
     let rejections_before_wave2 = rejected_conns.load(Ordering::SeqCst);
     let mut wave2 = JoinSet::new();
     for i in 0..120 {

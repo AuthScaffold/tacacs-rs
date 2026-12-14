@@ -139,6 +139,9 @@ module tacacsrs {
         "Maximum concurrent active, establishing, and draining connections
          in the single-connect pool for this server. Dedicated conversations
          are outside this pool cap.
+         Entries with the same configured destination and local binding
+         constraints share the lowest configured limit. Each connection
+         retains its own in-flight window.
          Under normal load, multiplexed single-connect sessions pack onto one
          warm connection and open extra connections only during load spikes.";
     }
@@ -257,17 +260,19 @@ module tacacsrs {
       leaf source-address { type string; description "Configured source address when present."; }
       leaf routing-instance { type string; description "Configured routing instance when present."; }
       leaf configured-single-connect { type boolean; description "Configured negotiation policy, not observed server support."; }
-      leaf configured-max-connections { type uint16; description "Configured upper bound on concurrent connections to this server."; }
-      leaf effective-max-connections { type uint16; description "Current effective connection pool cap after any scale-out rejection clamp."; }
+      leaf configured-max-connections { type uint16; description "This entry's configured pooled socket limit."; }
+      leaf shared-max-connections { type uint16; description "Current socket-claim cap shared by entries for this configured destination and routing context. Existing permits survive a cap reduction until their sockets close."; }
+      leaf scale-out-max-connections { type uint16; description "Current ceiling for additional pooled sockets, including any temporary rejection clamp. Initial and replacement setup use shared-max-connections."; }
+      leaf pooled-connections-in-use { type uint64; description "Shared pooled socket permits held by establishing, active, and draining connections across entries and generations. Dedicated connections are excluded."; }
       leaf configured-max-in-flight-per-connection { type uint16; description "Configured hard unanswered packet limit per connection."; }
       leaf configured-congestion-control { type congestion-control-mode; description "Configured per-connection window control mode."; }
       leaf connection-timeout-seconds { type uint16; units "seconds"; description "Configured connection timeout."; }
       leaf client-certificate-sha256 { type string { pattern '[0-9a-f]{64}'; } description "Lowercase hex SHA-256 digest of the prepared DER client certificate. Absent for TCP, PSK, and TLS without a client certificate."; }
       leaf state { type enumeration { enum connected; enum connecting; enum disconnected; enum not-attempted; } description "Transport state, distinct from routing eligibility and agent readiness."; }
-      leaf connecting { type uint64; description "Transport attempts in progress."; }
-      leaf connected { type uint64; description "Established transports not yet closed."; }
-      leaf expected-replies { type uint64; description "Unanswered TACACS+ requests currently in flight on established connections to this server, including orphaned requests awaiting late server replies."; }
-      leaf orphaned-in-flight { type uint64; description "Unanswered TACACS+ requests on established connections whose local caller timed out or cancelled after transmission."; }
+      leaf connecting { type uint64; description "Transport attempts in progress in this counter epoch."; }
+      leaf connected { type uint64; description "Established transports not yet closed in this counter epoch."; }
+      leaf expected-replies { type uint64; description "Unanswered TACACS+ requests in this counter epoch, including orphaned requests awaiting late server replies."; }
+      leaf orphaned-in-flight { type uint64; description "Unanswered TACACS+ requests in this counter epoch whose local caller timed out or cancelled after transmission."; }
       leaf last-attempt { type yang:date-and-time; description "Most recent transport attempt."; }
       leaf last-success { type yang:date-and-time; description "Most recent completed transport establishment."; }
       leaf last-disconnect { type yang:date-and-time; description "Most recent established-transport close."; }

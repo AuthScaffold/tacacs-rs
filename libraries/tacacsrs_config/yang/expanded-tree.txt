@@ -168,7 +168,9 @@ module: ietf-system-tacacs-plus
        |  |  +--ro trs:routing-instance?                          string
        |  |  +--ro trs:configured-single-connect?                 boolean
        |  |  +--ro trs:configured-max-connections?                uint16
-       |  |  +--ro trs:effective-max-connections?                 uint16
+       |  |  +--ro trs:shared-max-connections?                    uint16
+       |  |  +--ro trs:scale-out-max-connections?                 uint16
+       |  |  +--ro trs:pooled-connections-in-use?                 uint64
        |  |  +--ro trs:configured-max-in-flight-per-connection?   uint16
        |  |  +--ro trs:configured-congestion-control?             congestion-control-mode
        |  |  +--ro trs:connection-timeout-seconds?                uint16

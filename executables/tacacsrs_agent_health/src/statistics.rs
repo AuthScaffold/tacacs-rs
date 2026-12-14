@@ -71,7 +71,9 @@ pub(crate) fn render(json: &str, format: OutputFormat) -> anyhow::Result<String>
         row(&mut output, "Configured single-connect", &diagnostics["configured-single-connect"])?;
         for (key, title) in [
             ("configured-max-connections", "Configured max connections"),
-            ("effective-max-connections", "Effective max connections"),
+            ("shared-max-connections", "Shared pooled connection cap"),
+            ("scale-out-max-connections", "Scale-out connection cap"),
+            ("pooled-connections-in-use", "Pooled connections in use across owners"),
             ("configured-max-in-flight-per-connection", "Configured max in-flight per connection"),
             ("configured-congestion-control", "Configured congestion control"),
         ] {

@@ -2687,6 +2687,7 @@ dependencies = [
  "proptest-state-machine",
  "rand 0.10.4",
  "rtnetlink",
+ "slab",
  "stateright",
  "tacacsrs-logging",
  "tacacsrs-protocol",

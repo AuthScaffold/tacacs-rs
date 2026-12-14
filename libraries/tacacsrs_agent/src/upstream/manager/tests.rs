@@ -1104,6 +1104,7 @@ async fn captured_lease_admission_outlives_manager() {
             })
         ));
         let active = captured.admit(1024).await.unwrap();
+        active.mark_wire_active();
         let waiting = captured.admit(1);
         tokio::pin!(waiting);
         std::future::poll_fn(|context| {
@@ -1314,7 +1315,7 @@ async fn review_round4_budget_identity_follows_destination_not_server_name() {
         .counters
         .snapshot()
         .diagnostics
-        .effective_max_connections;
+        .scale_out_max_connections;
     assert_eq!(
         (Arc::ptr_eq(&first, &second), !Arc::ptr_eq(&second, &third), cap),
         (true, true, Some(4)),
@@ -1347,7 +1348,7 @@ async fn review_round4_same_destination_entries_share_the_lowest_cap() {
                 .counters
                 .snapshot()
                 .diagnostics
-                .effective_max_connections
+                .scale_out_max_connections
         })
         .collect::<Vec<_>>();
     assert_eq!(caps, [Some(2), Some(2)], "aliases did not share the lowest configured cap");
@@ -1357,9 +1358,47 @@ async fn review_round4_same_destination_entries_share_the_lowest_cap() {
             .counters
             .snapshot()
             .diagnostics
-            .effective_max_connections,
+            .scale_out_max_connections,
         Some(4)
     );
+}
+
+#[tokio::test]
+async fn destination_budget_normalizes_dns_case_but_preserves_routing_context() {
+    let mut first = test_server("AAA.EXAMPLE.:49");
+    first.name = "first".into();
+    let mut second = test_server("aaa.example.:49");
+    second.name = "second".into();
+    second.max_connections = 2;
+    let mut relative = test_server("aaa.example:49");
+    relative.name = "relative".into();
+    relative.max_connections = 3;
+    let mut routed = second.clone();
+    routed.name = "different-route".into();
+    routed.source_ip = Some("192.0.2.10".into());
+    routed.max_connections = 1;
+    let state = UpstreamManager::new(
+        vec![first, second, relative, routed],
+        Arc::new(FakeConnector::new(HashMap::new())),
+        Duration::from_secs(30),
+        test_health(),
+    );
+    let caps = state
+        .active_snapshot
+        .read()
+        .unwrap()
+        .server_set
+        .servers
+        .iter()
+        .map(|server| {
+            server
+                .counters
+                .snapshot()
+                .diagnostics
+                .shared_max_connections
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(caps, [Some(2), Some(2), Some(3), Some(1)]);
 }
 
 #[tokio::test]

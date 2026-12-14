@@ -1,11 +1,36 @@
 //! Source metadata paired with a reusable prepared endpoint identity.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tacacsrs_config::{TacacsPlusServer, TacacsPlusServerExt, TacacsPlusServerType};
 use tacacsrs_config::prepare::PrepareOptions;
 use tacacsrs_networking::routed::{Endpoint, OperationKind};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct SocketBudgetKey {
+    host: String,
+    port: u16,
+    binding: tacacsrs_networking::LocalBinding,
+}
+
+impl From<&tacacsrs_networking::PreparedEndpoint> for SocketBudgetKey {
+    fn from(endpoint: &tacacsrs_networking::PreparedEndpoint) -> Self {
+        let host = endpoint.address().host();
+        let host = host
+            .parse::<std::net::IpAddr>()
+            .map_or_else(|_| host.to_ascii_lowercase(), |ip| ip.to_canonical().to_string());
+        Self {
+            host,
+            port: endpoint.address().port(),
+            binding: endpoint.local_binding().clone(),
+        }
+    }
+}
+
+pub(super) type SocketBudgets =
+    HashMap<SocketBudgetKey, Arc<tacacsrs_networking::PhysicalSocketBudget>>;
 
 pub(super) struct PreparedServer {
     pub(super) server: Arc<TacacsPlusServer>,
@@ -32,19 +57,14 @@ impl PreparedServer {
     pub(super) fn new(
         server: Arc<TacacsPlusServer>,
         options: PrepareOptions,
-    ) -> anyhow::Result<Self> {
-        Self::new_with_shared_budget(server, options, None)
-    }
-
-    pub(super) fn new_with_shared_budget(
-        server: Arc<TacacsPlusServer>,
-        options: PrepareOptions,
-        shared_budget: Option<Arc<tacacsrs_networking::PhysicalSocketBudget>>,
+        budgets: &mut SocketBudgets,
     ) -> anyhow::Result<Self> {
         let mut prepared = tacacsrs_config::prepare::prepare_endpoint(&server, options)?;
-        if let Some(budget) = shared_budget {
-            prepared = prepared.with_shared_socket_budget(budget);
-        }
+        let budget = budgets
+            .entry(SocketBudgetKey::from(&prepared))
+            .or_insert_with(|| prepared.socket_budget())
+            .clone();
+        prepared = prepared.with_shared_socket_budget(budget);
         let counters = prepared.counters();
         let client_certificate_sha256 = prepared.client_certificate_sha256();
         let operations = [
@@ -69,20 +89,27 @@ impl PreparedServer {
         })
     }
 
-    /// Applies this server's configured `max-connections` onto its shared
-    /// [`tacacsrs_networking::PhysicalSocketBudget`] only after the candidate server set commits.
-    pub(super) fn apply_committed_socket_cap(&self) {
-        let max_conns = usize::from(
-            self.endpoint
-                .prepared()
-                .pool_options()
-                .max_connections()
-                .get(),
-        );
-        self.endpoint
-            .prepared()
-            .socket_budget()
-            .set_configured_max(max_conns);
+    /// Applies the lowest configured cap per destination after catalog commit.
+    pub(super) fn apply_committed_socket_caps(servers: &[Arc<Self>]) -> SocketBudgets {
+        let mut grouped: HashMap<
+            SocketBudgetKey,
+            (Arc<tacacsrs_networking::PhysicalSocketBudget>, u16),
+        > = HashMap::new();
+        for server in servers {
+            let endpoint = server.endpoint.prepared();
+            let cap = endpoint.pool_options().max_connections().get();
+            grouped
+                .entry(SocketBudgetKey::from(endpoint))
+                .and_modify(|(_, minimum)| *minimum = (*minimum).min(cap))
+                .or_insert_with(|| (endpoint.socket_budget(), cap));
+        }
+        grouped
+            .into_iter()
+            .map(|(key, (budget, cap))| {
+                budget.set_configured_max(usize::from(cap));
+                (key, budget)
+            })
+            .collect()
     }
 
     pub(crate) fn note_generation(&self, config_gen: u64) {
