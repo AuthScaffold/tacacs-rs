@@ -9,6 +9,15 @@ use crate::EnabledServices;
 
 #[tokio::test(start_paused = true)]
 async fn review_round8_late_abort_after_native_cleanup_does_not_start_a_new_request() {
+    late_abort_after_cleanup(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_round9_oversized_late_abort_does_not_create_ingress() {
+    late_abort_after_cleanup(true).await;
+}
+
+async fn late_abort_after_cleanup(oversized: bool) {
     let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut server = native_server(&upstream);
     server.single_connection = true;
@@ -18,12 +27,21 @@ async fn review_round8_late_abort_after_native_cleanup_does_not_start_a_new_requ
         Duration::from_secs(30),
         RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
     ));
+    let limits = RequestLimits::new(256, 1).unwrap();
     manager.reload_runtime_policy(
-        RuntimePolicy::default()
-            .with_authentication_prompt_idle_timeout(Duration::from_secs(1))
-            .unwrap()
-            .with_max_proxy_sessions_per_connection(1)
-            .unwrap(),
+        RuntimePolicy::new(
+            FailoverStrategy::default(),
+            FailoverStrategy::default(),
+            OperationPolicies::new(limits, limits, limits),
+            Duration::from_secs(30),
+        )
+        .unwrap()
+        .with_max_packet_body_length(256)
+        .unwrap()
+        .with_authentication_prompt_idle_timeout(Duration::from_secs(1))
+        .unwrap()
+        .with_max_proxy_sessions_per_connection(1)
+        .unwrap(),
     );
     let provider = Arc::new(UpstreamConversationProvider::new(OperationRouter::new(
         manager.clone(),
@@ -108,9 +126,17 @@ async fn review_round8_late_abort_after_native_cleanup_does_not_start_a_new_requ
         }
     }
     assert!(removed, "native cleanup did not release the connection's session slot");
+    let before = manager.ingress.snapshot().service_operations[3].clone();
     let abort = AuthenticationContinue {
         user_msg: String::new(),
-        data: b"cancel".to_vec(),
+        data: vec![
+            b'x';
+            if oversized {
+                512
+            } else {
+                6
+            }
+        ],
         flags: TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT,
     }
     .to_bytes()
@@ -126,6 +152,18 @@ async fn review_round8_late_abort_after_native_cleanup_does_not_start_a_new_requ
         ),
     )
     .await;
+    if oversized {
+        proxy_task.await.unwrap().unwrap();
+        assert_eq!(client_stream.read(&mut [0; 1]).await.unwrap(), 0);
+        peer_task.abort();
+        let after = manager.ingress.snapshot().service_operations[3].clone();
+        assert_eq!(
+            (after.requests, after.execution_failures, after.cancelled),
+            (before.requests, before.execution_failures, before.cancelled),
+            "an unmatched frame-oversized ABORT created a phantom logical request"
+        );
+        return;
+    }
     write_packet(
         &mut client_stream,
         &test_packet_with_sequence(
@@ -185,7 +223,25 @@ async fn review_round7_native_oversized_aborts_never_receive_error_replies() {
     }
 }
 
-async fn native_continuation(continuation: Continuation, aggregate: bool, obfuscated: bool) {
+#[tokio::test(start_paused = true)]
+async fn review_round9_rejected_aborts_have_consistent_cancellation_accounting() {
+    for continuation in [
+        Continuation::OperationOversizeAbort,
+        Continuation::FrameOversizeAbort,
+    ] {
+        assert_eq!(
+            native_continuation(continuation, false, false).await,
+            (1, 0, 1),
+            "the size-rejection boundary changed ABORT outcome accounting"
+        );
+    }
+}
+
+async fn native_continuation(
+    continuation: Continuation,
+    aggregate: bool,
+    obfuscated: bool,
+) -> (u64, u64, u64) {
     let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let manager = Arc::new(UpstreamManager::new(
         vec![native_server(&upstream)],
@@ -366,4 +422,6 @@ async fn native_continuation(continuation: Continuation, aggregate: bool, obfusc
         )
         .await
         .unwrap();
+    let row = manager.ingress.snapshot().service_operations[3].clone();
+    (row.requests, row.execution_failures, row.cancelled)
 }

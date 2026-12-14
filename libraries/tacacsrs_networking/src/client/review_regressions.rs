@@ -405,6 +405,121 @@ async fn review_round8_full_pool_scale_out_checks_neither_allocate_nor_wake_wait
     server.abort();
 }
 
+#[tokio::test]
+async fn review_round9_window_diagnostics_require_confirmed_single_connect() {
+    for supported in [false, true] {
+        let (client, server) = cold_client(ConnectOptions::default(), supported).await;
+        let mut conversation = client.open_conversation().await.unwrap();
+        assert_eq!(
+            client
+                .endpoint
+                .counters()
+                .snapshot()
+                .diagnostics
+                .last_connection
+                .unwrap()
+                .effective_window,
+            None,
+            "an unnegotiated socket advertised a pooled window"
+        );
+        conversation
+            .round_trip(accounting_packet(conversation.session_id().unwrap()))
+            .await
+            .unwrap();
+        let expected = supported.then_some(48);
+        assert_eq!(
+            client
+                .endpoint
+                .counters()
+                .snapshot()
+                .diagnostics
+                .last_connection
+                .unwrap()
+                .effective_window,
+            expected
+        );
+        conversation.complete().await;
+        client
+            .close_and_join(RequestDeadline::after(Duration::from_secs(1)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .endpoint
+                .counters()
+                .snapshot()
+                .diagnostics
+                .last_connection
+                .unwrap()
+                .effective_window,
+            expected
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn review_round9_protocol_eviction_keeps_the_driver_join_owned() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = PreparedEndpoint::new(
+        listener.local_addr().unwrap().try_into().unwrap(),
+        PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default(),
+    );
+    let (fault, inject_fault) = oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let PacketReadResult::Success(request) =
+            PacketReader::new(None).read_packet(&mut stream).await
+        else {
+            panic!("expected warmup request")
+        };
+        let body = AccountingReply {
+            status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
+            server_msg: String::new(),
+            data: String::new(),
+        }
+        .to_bytes()
+        .unwrap();
+        let mut header = request.header().clone();
+        header.seq_no += 1;
+        header.flags |= TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG;
+        header.length = u32::try_from(body.len()).unwrap();
+        let _ = PacketWriter::new(None)
+            .write_packet(&mut stream, Packet::new(header, body).unwrap())
+            .await;
+        inject_fault.await.unwrap();
+        stream.write_all(&[0xff; 12]).await.unwrap();
+    });
+    let client = TacacsClient::connect_prepared(endpoint).await.unwrap();
+    client
+        .execute(&operation().exchange().unwrap())
+        .await
+        .unwrap();
+    let connection = std::sync::Arc::downgrade(&client.shared_connection.current().await.unwrap());
+    fault.send(()).unwrap();
+    peer.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while connection
+            .upgrade()
+            .is_some_and(|conn| !conn.driver_finished())
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let error = client
+        .close_and_join(RequestDeadline::after(Duration::from_secs(1)).unwrap())
+        .await
+        .expect_err("protocol eviction discarded the driver's join result");
+    assert!(crate::connection::failure::ConnectionFailure::is_delivered(&error));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_round8_close_fences_scale_out_and_pruner_task_registration() {
     for pruner in [false, true] {

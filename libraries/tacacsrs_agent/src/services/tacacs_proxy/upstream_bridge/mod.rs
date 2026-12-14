@@ -722,6 +722,9 @@ mod tests {
     }
 
     struct FakeConversationProvider {
+        captured_generation: u64,
+        current_generation: u64,
+        rejections: std::sync::Mutex<Vec<(u64, tacacsrs_logging::FaultCode)>>,
         ingress: Arc<crate::upstream::ingress::IngressStatistics>,
         conversations: Mutex<VecDeque<FakeProxySession>>,
         strategy: FailoverStrategy,
@@ -737,6 +740,9 @@ mod tests {
         fn new(conversations: Vec<FakeProxySession>) -> Self {
             let defaults = RuntimePolicy::default();
             Self {
+                captured_generation: 0,
+                current_generation: 0,
+                rejections: std::sync::Mutex::new(Vec::new()),
                 ingress: crate::upstream::ingress::IngressStatistics::new(),
                 conversations: Mutex::new(conversations.into()),
                 strategy: FailoverStrategy::DeferredFailover,
@@ -756,6 +762,9 @@ mod tests {
         fn ordered(conversations: Vec<FakeProxySession>) -> Self {
             let defaults = RuntimePolicy::default();
             Self {
+                captured_generation: 0,
+                current_generation: 0,
+                rejections: std::sync::Mutex::new(Vec::new()),
                 ingress: crate::upstream::ingress::IngressStatistics::new(),
                 conversations: Mutex::new(conversations.into()),
                 strategy: FailoverStrategy::OrderedSafeRetry,
@@ -784,6 +793,24 @@ mod tests {
             (FailoverPlan, tacacsrs_networking::ExecutionBudget, tacacsrs_networking::ActiveTurn);
         type Reservation = tacacsrs_networking::admission::AdmissionReservation;
         type Permit = tacacsrs_networking::admission::AdmissionPermit;
+
+        fn generation(&self, _: &Self::Request) -> u64 {
+            self.captured_generation
+        }
+
+        fn current_generation(&self) -> u64 {
+            self.current_generation
+        }
+
+        fn record_local_rejection(
+            &self,
+            _: OperationKind,
+            generation: u64,
+            fault: tacacsrs_logging::FaultCode,
+            _: &dyn std::fmt::Display,
+        ) {
+            self.rejections.lock().unwrap().push((generation, fault));
+        }
 
         fn start_ingress(
             &self,
@@ -909,6 +936,101 @@ mod tests {
             .expect("the frame read must succeed")
             .expect("the peer must send a frame")
             .packet
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_round9_expired_request_logs_its_captured_generation() {
+        let mut provider =
+            FakeConversationProvider::new(vec![
+                FakeProxySession::new(100, Vec::new()).with_stall_after_replies()
+            ]);
+        provider.captured_generation = 17;
+        provider.current_generation = 23;
+        let provider = Arc::new(provider);
+        let (mut client, stream) = tokio::io::duplex(4096);
+        let task = tokio::spawn(proxy_multiplexed_connection(
+            stream,
+            Duration::from_secs(5),
+            None,
+            provider.clone(),
+        ));
+        write_packet(
+            &mut client,
+            &test_packet_with_sequence(
+                TacacsType::TacPlusAuthentication,
+                1,
+                1,
+                TacacsFlags::empty(),
+                b"start".to_vec(),
+            ),
+        )
+        .await;
+        read_packet(&mut client).await;
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            provider.rejections.lock().unwrap().last().unwrap().0,
+            17,
+            "captured request rejection used an unrelated generation"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_round9_uncaptured_rejections_log_the_current_generation() {
+        use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
+        use tacacsrs_protocol::enumerations::TacacsAuthenticationContinueFlags;
+
+        for oversized in [false, true] {
+            let mut provider = FakeConversationProvider::new(Vec::new());
+            provider.captured_generation = 17;
+            provider.current_generation = 23;
+            provider.max_packet_body_length.store(32, Ordering::Release);
+            let provider = Arc::new(provider);
+            let (mut client, stream) = tokio::io::duplex(4096);
+            let task = tokio::spawn(proxy_multiplexed_connection(
+                stream,
+                Duration::from_secs(5),
+                None,
+                provider.clone(),
+            ));
+            if oversized {
+                let header = Header {
+                    major_version: TacacsMajorVersion::TacacsPlusMajor1,
+                    minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    tacacs_type: TacacsType::TacPlusAuthorisation,
+                    seq_no: 1,
+                    flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                    session_id: 1,
+                    length: u32::MAX,
+                };
+                client.write_all(&header.to_bytes()).await.unwrap();
+                read_packet(&mut client).await;
+            } else {
+                let body = AuthenticationContinue {
+                    user_msg: String::new(),
+                    data: Vec::new(),
+                    flags: TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT,
+                }
+                .to_bytes()
+                .unwrap();
+                write_packet(
+                    &mut client,
+                    &test_packet_with_sequence(
+                        TacacsType::TacPlusAuthentication,
+                        1,
+                        3,
+                        TacacsFlags::empty(),
+                        body,
+                    ),
+                )
+                .await;
+            }
+            task.await.unwrap().unwrap();
+            assert_eq!(
+                provider.rejections.lock().unwrap().last().unwrap().0,
+                23,
+                "uncaptured frame rejection reported generation zero"
+            );
+        }
     }
 
     fn test_packet(tacacs_type: TacacsType, session_id: u32, body: Vec<u8>) -> Packet {
@@ -2855,6 +2977,17 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_frame_returns_error_before_body_read_or_upstream_selection() {
+        check_header_only_oversize(TacacsType::TacPlusAuthorisation, 1, u32::MAX).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_round9_impossible_abort_length_rejects_without_a_prefix_read() {
+        for length in [131_076, u32::MAX] {
+            check_header_only_oversize(TacacsType::TacPlusAuthentication, 3, length).await;
+        }
+    }
+
+    async fn check_header_only_oversize(kind: TacacsType, sequence: u8, length: u32) {
         for obfuscated in [false, true] {
             for single_connect in [false, true] {
                 let provider = Arc::new(FakeConversationProvider::ordered(Vec::new()));
@@ -2873,11 +3006,11 @@ mod tests {
                 let header = Header {
                     major_version: TacacsMajorVersion::TacacsPlusMajor1,
                     minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
-                    tacacs_type: TacacsType::TacPlusAuthorisation,
-                    seq_no: 1,
+                    tacacs_type: kind,
+                    seq_no: sequence,
                     flags,
                     session_id: 17,
-                    length: u32::MAX,
+                    length,
                 };
                 client_stream.write_all(&header.to_bytes()).await.unwrap();
                 let reply = tacacsrs_networking::PacketReader::new(key)
@@ -2888,7 +3021,7 @@ mod tests {
                 };
                 assert!(tacacsrs_protocol::proxy_session::is_validated_error_reply(&reply).unwrap());
                 assert_eq!(reply.header().session_id, header.session_id);
-                assert_eq!(reply.header().seq_no, 2);
+                assert_eq!(reply.header().seq_no, sequence + 1);
                 tokio::time::timeout(Duration::from_secs(2), proxy)
                     .await
                     .unwrap()

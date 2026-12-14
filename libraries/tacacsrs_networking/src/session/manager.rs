@@ -2565,6 +2565,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn review_round9_confirmed_negotiation_wakes_only_the_selected_turn() {
+        let scheduler = crate::scheduler::TurnScheduler::new(4, Arc::default());
+        let manager = Arc::new(SessionManager::new_pooled(
+            SingleConnectionState::Initial,
+            None,
+            None,
+            PoolOptions::default(),
+            Duration::from_secs(5),
+            Some(scheduler.clone()),
+        ));
+        let _discovery = manager.create_session().unwrap();
+        let tickets: Vec<_> = (0..32)
+            .map(|_| {
+                scheduler
+                    .enqueue(crate::routed::OperationKind::Authentication)
+                    .unwrap()
+            })
+            .collect();
+        tickets[0].notified().await;
+        let allocations = allocation_counter::measure(|| manager.set_single_connection_state(true));
+        let mut woke = 0;
+        for ticket in &tickets {
+            let mut notification = Box::pin(ticket.notified());
+            woke += usize::from(futures::poll!(&mut notification).is_ready());
+        }
+        assert_eq!(
+            (allocations.count_total, woke),
+            (0, 1),
+            "one socket negotiation woke the whole client backlog"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn last_socket_with_live_getpass_defers_orphan_rotation_until_conversation_completes() {
         let scheduler = crate::scheduler::TurnScheduler::new(

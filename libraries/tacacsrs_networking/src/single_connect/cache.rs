@@ -1012,6 +1012,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_round9_retiring_another_member_preserves_completed_driver_failure() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let cache = std::sync::Arc::new(SharedConnectionCache::default());
+        let (failed, mut peer) = live_member(&cache, cache.begin_transport());
+        let _session = failed.create_session().unwrap();
+        cache.lock_meta().retain_retiring(failed.clone());
+        peer.write_all(&[0xff; 12]).await.unwrap();
+        failed.wait_driver_exited().await;
+        let other = std::sync::Arc::new(
+            crate::connection::MultiplexedConnection::new_single_connect_confirmed(None, None),
+        );
+        cache.lock_meta().retain_retiring(other);
+        let error = cache
+            .retire_all_until(
+                crate::RequestDeadline::after(std::time::Duration::from_secs(1)).unwrap(),
+            )
+            .await
+            .expect_err("a completed but unjoined driver failure was pruned");
+        assert!(crate::connection::failure::ConnectionFailure::is_delivered(&error));
+    }
+
+    #[tokio::test]
     async fn review_round6_pruning_cannot_resurrect_failed_member_evidence() {
         let cache = std::sync::Arc::new(SharedConnectionCache::default());
         let origin = cache.begin_transport();

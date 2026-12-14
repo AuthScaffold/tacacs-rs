@@ -53,6 +53,9 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
     fn generation(&self, _request: &Self::Request) -> u64 {
         0
     }
+    fn current_generation(&self) -> u64 {
+        0
+    }
     fn record_local_rejection(
         &self,
         _operation: OperationKind,
