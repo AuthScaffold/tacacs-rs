@@ -150,11 +150,16 @@ impl PhysicalSocketBudget {
         state.schedulers.push(Arc::downgrade(scheduler));
     }
 
-    pub(crate) fn refresh_and_effective_max(&self, now: Instant) -> Option<usize> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let had_clamp = state.clamp_until.is_some();
-        state.refresh_clamp(now);
-        (had_clamp && state.clamp_until.is_none()).then_some(state.dynamic_max)
+    pub(crate) fn effective_max(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state
+            .clamp_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            state.dynamic_max
+        } else {
+            state.configured_max
+        }
     }
 
     pub(crate) fn is_clamp_cooldown_active(&self, now: Instant) -> bool {
@@ -220,6 +225,37 @@ pub(crate) struct TurnScheduler {
     state: Mutex<TurnState>,
 }
 
+/// Checks turn eligibility in the same critical section as the session reservation.
+pub(crate) struct PoolClaim<'a> {
+    scheduler: &'a TurnScheduler,
+    turn: Option<(OperationKind, u64)>,
+}
+
+impl PoolClaim<'_> {
+    pub(crate) fn reserve<T>(
+        &self,
+        reserve: impl FnOnce() -> anyhow::Result<Option<T>>,
+    ) -> anyhow::Result<Option<T>> {
+        let mut state = self
+            .scheduler
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return Err(PacketNotSent::new(
+                FaultCode::ServiceClosed,
+                "The TACACS+ client is closed",
+            )
+            .into());
+        }
+        TurnScheduler::ensure_selected_state_locked(&mut state);
+        if state.selected != self.turn {
+            return Ok(None);
+        }
+        reserve()
+    }
+}
+
 /// RAII registration for one queued caller awaiting a connection or wire window slot.
 pub(crate) struct TurnTicket<'sched> {
     scheduler: &'sched TurnScheduler,
@@ -262,6 +298,13 @@ impl ConnectionSlotPermit {
 }
 
 impl TurnScheduler {
+    pub(crate) fn pool_claim(&self, turn: Option<(OperationKind, u64)>) -> PoolClaim<'_> {
+        PoolClaim {
+            scheduler: self,
+            turn,
+        }
+    }
+
     pub(crate) fn with_budget(
         budget: Arc<PhysicalSocketBudget>,
         weights: Arc<SharedOperationWeights>,
@@ -298,11 +341,6 @@ impl TurnScheduler {
     pub(crate) fn clamp_dynamic_max(&self, max_connections: usize) -> usize {
         self.budget
             .clamp_dynamic_max(max_connections, Instant::now())
-    }
-
-    /// Refreshes any expired clamp cooldown on the shared budget, returning `Some(restored_max)` if cleared.
-    pub(crate) fn refresh_clamp(&self, now: Instant) -> Option<usize> {
-        self.budget.refresh_and_effective_max(now)
     }
 
     pub(crate) fn is_clamp_cooldown_active(&self, now: Instant) -> bool {
@@ -366,16 +404,12 @@ impl TurnScheduler {
 
     /// Fast-path physical connection slot claim when this client has no waiters and endpoint budget is free.
     pub(crate) fn try_acquire_connection_fast(self: &Arc<Self>) -> Option<ConnectionSlotPermit> {
-        {
-            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.closed
-                || state.selected.is_some()
-                || state.queues.iter().any(|q| !q.is_empty())
-            {
-                return None;
-            }
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed || state.selected.is_some() || state.queues.iter().any(|q| !q.is_empty()) {
+            return None;
         }
         let permit = self.budget.try_claim_permit(false)?;
+        drop(state);
         crate::admission::notify_wire_slot_acquired();
         Some(permit)
     }

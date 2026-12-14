@@ -73,12 +73,8 @@ impl FirstReplyPublication {
         self,
         connection: &Arc<MultiplexedConnection>,
         flag: SingleConnectFlag,
-        counters: Option<&crate::ServerCounters>,
     ) {
         let supported = flag == SingleConnectFlag::Set;
-        if let Some(counters) = counters {
-            counters.single_connect(supported);
-        }
 
         let accepted = self
             .shared_connection

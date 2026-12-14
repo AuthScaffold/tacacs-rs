@@ -240,6 +240,7 @@ impl ServerCounters {
                 wire_in_flight: std::sync::atomic::AtomicU64::new(0),
                 orphaned_in_flight: std::sync::atomic::AtomicU64::new(0),
             })),
+            Arc::clone(&self.2),
         )
     }
 
@@ -301,6 +302,7 @@ impl ServerCounters {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_effective_max_connections(&self, effective_max: u16) {
         let mut snapshot = self
             .0

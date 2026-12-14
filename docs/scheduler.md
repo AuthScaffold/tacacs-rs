@@ -67,6 +67,8 @@ Increasing queue capacity can absorb a short burst. It cannot increase server th
 
 When callers contend for pooled connection or session capacity, the per-client scheduler uses **smooth weighted round-robin**. It chooses among authentication, authorization, and accounting queues using default weights `4:2:1`. Within each operation lane, callers wait in arrival order.
 
+Waiter registration and capacity reservation share a synchronization boundary. A caller that saw an empty queue before waiting for the pool lock must check turn eligibility again when reserving a session. This prevents a fast-path caller from bypassing a turn selected while it was waiting.
+
 If all three lanes remain busy, those weights aim to give authentication four selection opportunities for every two authorization opportunities and one accounting opportunity. The scheduler distributes the opportunities rather than sending four authentication requests as a mandatory batch. If only accounting has work, accounting can use all available opportunities: it is not restricted to one seventh of the capacity.
 
 Weights control selection opportunities, not guaranteed completion rates or response times. Different request costs, rate limits, connection readiness, and server behavior still affect completion. The next authentication packet in an existing conversation follows the separate continuation path described below.
@@ -97,7 +99,7 @@ flowchart LR
     Driver --> Socket["TCP or TLS socket"]
 ```
 
-The express lane lets `CONTINUE` use the reserved headroom even while new requests are waiting. It still needs space below the total unanswered-request limit. An `ABORT` expects no reply and consumes no reply credit; the writer can find it behind a `CONTINUE` blocked by the hard limit. Express scheduling cannot interrupt a frame already being written or guarantee that a server will read the socket.
+The express lane lets `CONTINUE` use the reserved headroom even while new requests are waiting. It still needs space below the total unanswered-request limit. An `ABORT` expects no reply and consumes no reply credit. Separate internal queues let the writer select an eligible `ABORT` without scanning the blocked continuation backlog on each wakeup. Eligible express packets retain their arrival order, and blocked continuations keep their order when capacity returns. Express scheduling cannot interrupt a frame already being written or guarantee that a server will read the socket.
 
 Pinned continuation turns bypass the initial-request queue-cap check, but the agent still applies packet rate limits. The conversation stays on its original connection; it cannot move to another backend halfway through a login.
 
@@ -177,7 +179,7 @@ Latency thresholds are heuristics, not proof of server saturation. The controlle
 
 Sustained load can prevent the client from observing a relatively uncongested response. After roughly 10 seconds without a qualifying low-occupancy sample, the controller can enter `ProbeRtt`: it temporarily limits new-session wire dispatch to two credits and seeks samples sent with at most two requests outstanding.
 
-The probe lasts up to three times the estimated baseline, bounded to 50–250 ms. It ends after enough qualifying samples or when the deadline expires; the writer can observe that deadline even without a new reply. The controller restores the saved window afterward, and also restores it if the connection becomes idle during a probe. Pool packing uses the saved window during this short interval so the probe alone does not look like a reason to open more sockets.
+The probe lasts up to three times the estimated baseline, bounded to 50–250 ms. It ends after enough qualifying samples or when the deadline expires; the writer can observe that deadline even without a new reply and wake a capacity waiter when the window recovers. The controller restores the saved window afterward, and also restores it if the connection becomes idle during a probe. Session admission uses the reduced window, so requests that must wait still consume queue capacity and can be rejected when `max-queued-requests = 0`. Pool packing alone uses the saved window during this short interval so the probe does not look like a reason to open more sockets.
 
 This is **BBR-inspired application-level probing**, not a full implementation of BBR, the TCP congestion-control algorithm. TCP still has its own congestion control underneath the TACACS+ scheduler. A probe may fail to obtain useful low-occupancy samples, and increased RTT can have causes other than queueing on this socket.
 
@@ -214,7 +216,7 @@ flowchart LR
 
 The pool can request another socket when fast-band connections reach their packing threshold. A lone congestion-clamped socket under load, or a lone socket with substantial orphan pressure, can also trigger scale-out. One scale-out dial runs at a time per client; connection permits and cooldowns still restrict growth. A new connection uses real traffic for discovery, rather than sending a separate synthetic latency probe.
 
-During scale-in, a periodic check retains the fastest measured viable connection and retires slower or extra sockets that have been idle for at least 15 seconds. Checks run approximately every five seconds while the pruner is active, so closure is not promised at exactly 15 seconds. A live conversation, active write, or unanswered request prevents idle scale-in.
+During scale-in, a periodic check retains the fastest measured viable connection and retires slower or extra sockets that have been idle for at least 15 seconds. Once started by scale-out, the maintenance task remains active until client shutdown, including intervals when only one socket remains. This avoids losing maintenance when a new sibling appears during a pruning pass. Checks run approximately every five seconds, so closure is not promised at exactly 15 seconds. A live conversation, active write, or unanswered request prevents idle scale-in.
 
 Connection RTT reflects the work carried on that socket as well as the backend. Authentication dependencies and deliberate server delays can affect it. The implementation has selective outlier handling, but ranking remains an estimate; a slower sample is not proof that a particular backend is unhealthy.
 

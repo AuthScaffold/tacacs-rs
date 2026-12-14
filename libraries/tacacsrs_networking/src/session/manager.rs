@@ -234,6 +234,7 @@ impl Error for PacketDispatchError {
 struct ManagerState {
     routes: HashMap<u32, SessionRoute>,
     express_queue: VecDeque<(u32, u64)>,
+    abort_queue: VecDeque<(u32, u64)>,
     initial_queue: VecDeque<(u32, u64)>,
     next_ticket: u64,
     live_sessions: usize,
@@ -293,8 +294,10 @@ impl ManagerState {
         let load = live_in_flight
             .saturating_add(self.queued_initial_live)
             .saturating_add(self.unstarted_sessions);
-        let effective_live_window = self.congestion.scheduling_window().min(physical_headroom);
-        let soft_pack = PoolOptions::soft_pack_limit(effective_live_window);
+        let effective_live_window = self.congestion.effective_window().min(physical_headroom);
+        let soft_pack = PoolOptions::soft_pack_limit(
+            self.congestion.scheduling_window().min(physical_headroom),
+        );
         (load, effective_live_window, soft_pack)
     }
 
@@ -420,6 +423,7 @@ impl SessionManager {
             state: Mutex::new(ManagerState {
                 routes: HashMap::new(),
                 express_queue: VecDeque::new(),
+                abort_queue: VecDeque::new(),
                 initial_queue: VecDeque::new(),
                 next_ticket: 1,
                 live_sessions: 0,
@@ -467,6 +471,8 @@ impl SessionManager {
             .congestion
             .on_reply(now, Duration::from_millis(10), 8, 8);
         assert_eq!(state.congestion.effective_window(), 2);
+        drop(state);
+        self.write_notify.notify_one();
     }
 
     fn publish_wire_state(&self, state: &ManagerState) {
@@ -765,7 +771,7 @@ impl SessionManager {
                 packet,
                 abort_written,
             };
-            state.express_queue.push_back((session_id, ticket));
+            state.abort_queue.push_back((session_id, ticket));
         }
         self.write_notify.notify_one();
         Ok(receiver)
@@ -939,51 +945,45 @@ impl SessionManager {
         let live_in_flight = state
             .wire_in_flight
             .saturating_sub(state.orphaned_in_flight);
+        let previous_window = state.congestion.effective_window();
         let effective_wire_limit = state
             .congestion
             .effective_window_at(Instant::now())
             .min(physical_headroom);
+        let window_recovered = state.congestion.effective_window() > previous_window;
 
         // 1. Express lane: ABORTs always send (requiring zero reply credit) without reordering
         // blocked CONTINUEs; CONTINUEs send when wire_in_flight < hard_limit.
         let mut express_found = None;
         let mut express_sid = 0_u32;
         let mut express_is_abort = false;
-        let mut idx = 0_usize;
-        while idx < state.express_queue.len() {
+        loop {
+            let abort_first = state.abort_queue.front().is_some_and(|&(_, abort)| {
+                state.wire_in_flight >= hard_limit
+                    || state
+                        .express_queue
+                        .front()
+                        .is_none_or(|&(_, continuation)| {
+                            continuation.wrapping_sub(abort) < (1_u64 << 63)
+                        })
+            });
+            let next = if abort_first {
+                state.abort_queue.pop_front()
+            } else if state.wire_in_flight < hard_limit {
+                state.express_queue.pop_front()
+            } else {
+                None
+            };
+            let Some((session_id, ticket)) = next else {
+                break;
+            };
             #[cfg(test)]
             self.express_scan_visits.fetch_add(1, Ordering::Relaxed);
-            let (session_id, ticket) = state.express_queue[idx];
-            enum ExpressCandidate {
-                Pull,
-                BlockedContinue,
-                Stale,
-            }
-            let status = match state.routes.get(&session_id).map(|r| &r.phase) {
-                Some(RoutePhase::AbortQueued { ticket: t, .. }) if *t == ticket => {
-                    ExpressCandidate::Pull
-                }
-                Some(RoutePhase::Queued { ticket: t, .. }) if *t == ticket => {
-                    if state.wire_in_flight < hard_limit {
-                        ExpressCandidate::Pull
-                    } else {
-                        ExpressCandidate::BlockedContinue
-                    }
-                }
-                _ => ExpressCandidate::Stale,
-            };
-            match status {
-                ExpressCandidate::Stale => {
-                    state.express_queue.remove(idx);
-                    continue;
-                }
-                ExpressCandidate::BlockedContinue => {
-                    idx += 1;
-                    continue;
-                }
-                ExpressCandidate::Pull => {
-                    state.express_queue.remove(idx);
-                }
+            if !matches!(state.routes.get(&session_id).map(|r| &r.phase),
+                Some(RoutePhase::AbortQueued { ticket: t, .. } | RoutePhase::Queued { ticket: t, .. })
+                    if *t == ticket)
+            {
+                continue;
             }
             let route = state.routes.get_mut(&session_id).expect("checked above");
             let closed_session = route.session_closed;
@@ -1044,7 +1044,7 @@ impl SessionManager {
             }
         }
 
-        if let Some(pulled) = express_found {
+        let outbound = if let Some(pulled) = express_found {
             OutboundPoll::Ready(pulled, ActiveWriteGuard(self, express_sid, express_is_abort))
         } else {
             // 2. Initial lane: enforce the adaptive window and configured request-credit limit.
@@ -1112,7 +1112,12 @@ impl SessionManager {
             } else {
                 OutboundPoll::Pending
             }
+        };
+        drop(guard);
+        if window_recovered {
+            self.notify_capacity_one();
         }
+        outbound
     }
 
     pub(crate) fn write_notified(&self) -> tokio::sync::futures::Notified<'_> {
@@ -1185,6 +1190,9 @@ impl SessionManager {
             *state = new_state;
             drop(state);
 
+            if let Some(counters) = &self.counters {
+                counters.single_connect(server_supports_single_connection);
+            }
             crate::telemetry::log_single_connect_negotiated(
                 self.endpoint_identity.as_deref(),
                 self.counters.as_ref(),
@@ -1248,6 +1256,7 @@ impl SessionManager {
                     *conn_state = SingleConnectionState::Negotiating;
                 }
                 SingleConnectionState::Supported => {
+                    let _ = state.congestion.effective_window_at(Instant::now());
                     let (committed, limit, _) = state.live_load_and_window();
                     if committed >= limit {
                         return Ok(None);
@@ -1549,6 +1558,7 @@ impl SessionManager {
             let mut state = self.lock_state();
             state.writer_closed = true;
             state.express_queue.clear();
+            state.abort_queue.clear();
             state.initial_queue.clear();
             state.live_sessions = 0;
             state.wire_in_flight = 0;
@@ -2630,7 +2640,7 @@ mod tests {
             assert_eq!(st.congestion.scheduling_window(), 48);
         }
         let (_, sched_win, soft_pack) = manager.load_window_and_soft_pack();
-        assert_eq!(sched_win, 48);
+        assert_eq!(sched_win, 2);
         assert_eq!(soft_pack, 36);
 
         // Enqueue 3 initial STARTs: only 2 may pull onto the wire while ProbeRtt is active!
@@ -2982,7 +2992,7 @@ mod tests {
                     st.routes.len()
                 );
                 assert!(
-                    st.express_queue.len() <= st.routes.len(),
+                    st.express_queue.len() + st.abort_queue.len() <= st.routes.len(),
                     "express_queue ({}) exceeded routes.len() ({}) — leaked cancelled entries!",
                     st.express_queue.len(),
                     st.routes.len()

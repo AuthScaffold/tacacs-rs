@@ -698,9 +698,7 @@ impl ConnectionRuntime {
                     }
                     if let Some(publication) = self.session_manager.take_publication() {
                         if let Some(conn) = owner.and_then(Weak::upgrade) {
-                            publication
-                                .settle(&conn, flag, self.packet_writer.counters().as_ref())
-                                .await;
+                            publication.settle(&conn, flag).await;
                         }
                     }
                     if dispatch.deliver().is_err() {

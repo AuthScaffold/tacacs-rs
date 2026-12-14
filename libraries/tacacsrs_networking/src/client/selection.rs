@@ -219,11 +219,6 @@ impl TacacsClient {
             return;
         }
         let now = tokio::time::Instant::now();
-        if let Some(restored) = self.turn_scheduler.refresh_clamp(now) {
-            if let Ok(cap) = u16::try_from(restored) {
-                self.endpoint.counters().set_effective_max_connections(cap);
-            }
-        }
         if self.turn_scheduler.is_clamp_cooldown_active(now) {
             return;
         }
@@ -310,10 +305,7 @@ impl TacacsClient {
                     drop(task_dial_guard.take());
                     if shared_connection.take_lru_eviction_detected() {
                         let surviving = shared_connection.live_pooled_count().max(1);
-                        let clamped = turn_scheduler.clamp_dynamic_max(surviving);
-                        if let Ok(cap) = u16::try_from(clamped) {
-                            endpoint.counters().set_effective_max_connections(cap);
-                        }
+                        turn_scheduler.clamp_dynamic_max(surviving);
                     }
                     turn_scheduler.wake_selected_waiter();
 
@@ -334,7 +326,6 @@ impl TacacsClient {
                             let pruner_state = Arc::downgrade(&single_state);
                             let pruner_sched = Arc::downgrade(&turn_scheduler);
                             let pruner_scale = Arc::clone(&scale_out_arc);
-                            let pruner_ep = endpoint.clone();
                             let pruner_task = Arc::new(DriverTask::spawn(async move {
                                 struct PrunerGuard(Arc<Mutex<ScaleOutState>>);
                                 impl Drop for PrunerGuard {
@@ -354,15 +345,10 @@ impl TacacsClient {
                                     if cache.take_lru_eviction_detected() {
                                         if let Some(sched) = pruner_sched.upgrade() {
                                             let surviving = cache.live_pooled_count().max(1);
-                                            let clamped = sched.clamp_dynamic_max(surviving);
-                                            if let Ok(cap) = u16::try_from(clamped) {
-                                                pruner_ep
-                                                    .counters()
-                                                    .set_effective_max_connections(cap);
-                                            }
+                                            sched.clamp_dynamic_max(surviving);
                                         }
                                     }
-                                    let remaining = cache
+                                    let _remaining = cache
                                         .prune_idle_non_best_connections(
                                             EXTRA_CONNECTION_IDLE_TIMEOUT,
                                             |last| {
@@ -390,12 +376,9 @@ impl TacacsClient {
                                             .prune_pause
                                             .take();
                                         if let Some((observed, resume)) = pause {
-                                            let _ = observed.send(remaining);
+                                            let _ = observed.send(_remaining);
                                             let _ = resume.await;
                                         }
-                                    }
-                                    if remaining <= 1 {
-                                        break;
                                     }
                                 }
                                 Ok(())
@@ -424,21 +407,14 @@ impl TacacsClient {
                                     let _ = cache.evict_if_same(&conn, || {}).await;
                                     let surviving = cache.live_pooled_count();
                                     if surviving > 0 {
-                                        let clamped =
-                                            turn_scheduler.clamp_dynamic_max(surviving.max(1));
-                                        if let Ok(cap) = u16::try_from(clamped) {
-                                            endpoint.counters().set_effective_max_connections(cap);
-                                        }
+                                        turn_scheduler.clamp_dynamic_max(surviving.max(1));
                                     }
                                 }
                             }
                         }
                         if shared_connection.take_lru_eviction_detected() {
                             let surviving = shared_connection.live_pooled_count().max(1);
-                            let clamped = turn_scheduler.clamp_dynamic_max(surviving);
-                            if let Ok(cap) = u16::try_from(clamped) {
-                                endpoint.counters().set_effective_max_connections(cap);
-                            }
+                            turn_scheduler.clamp_dynamic_max(surviving);
                         }
                     } else {
                         let _ = conn.retire_for_scale_in();
@@ -454,9 +430,6 @@ impl TacacsClient {
                         (surviving > 0).then(|| turn_scheduler.clamp_dynamic_max(surviving.max(1)));
                     drop(task_dial_guard.take());
                     if let Some(clamped) = clamped {
-                        if let Ok(cap) = u16::try_from(clamped) {
-                            endpoint.counters().set_effective_max_connections(cap);
-                        }
                         tracing::debug!(
                             server.name = endpoint.server_name(),
                             server.addr = %endpoint.address(),
@@ -511,7 +484,7 @@ impl TacacsClient {
                     if !self.turn_scheduler.has_waiters() {
                         match self
                             .shared_connection
-                            .acquire_pooled_session(|last| {
+                            .acquire_pooled_session(&self.turn_scheduler.pool_claim(None), |last| {
                                 self.update_state_after_shared_connection_rejection(last);
                             })
                             .await
@@ -558,9 +531,16 @@ impl TacacsClient {
                             {
                                 match self
                                     .shared_connection
-                                    .acquire_pooled_session(|last| {
-                                        self.update_state_after_shared_connection_rejection(last);
-                                    })
+                                    .acquire_pooled_session(
+                                        &self
+                                            .turn_scheduler
+                                            .pool_claim(Some((ticket.operation(), ticket.id()))),
+                                        |last| {
+                                            self.update_state_after_shared_connection_rejection(
+                                                last,
+                                            );
+                                        },
+                                    )
                                     .await
                                 {
                                     PooledAcquire::Acquired {
@@ -685,7 +665,7 @@ impl TacacsClient {
             if self.single_connection_state() == SingleConnectionState::Supported {
                 if let PooledAcquire::Acquired { session, .. } = self
                     .shared_connection
-                    .acquire_pooled_session(|last| {
+                    .acquire_pooled_session(&self.turn_scheduler.pool_claim(None), |last| {
                         self.update_state_after_shared_connection_rejection(last);
                     })
                     .await

@@ -181,6 +181,23 @@ async fn review_regression_probe_rtt_respects_zero_queue_admission() {
     server.abort();
 }
 
+#[tokio::test(start_paused = true)]
+async fn probe_rtt_expiry_wakes_admission_without_a_reply() {
+    let (client, server) = warm_client().await;
+    let conn = client.shared_connection.current().await.unwrap();
+    conn.start_probe_for_test();
+    let _first = client.create_session().await.unwrap();
+    let _second = client.create_session().await.unwrap();
+    let mut waiting = std::pin::pin!(client.create_session());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    tokio::time::advance(Duration::from_millis(251)).await;
+    let _third = tokio::time::timeout(Duration::from_millis(1), waiting)
+        .await
+        .expect("probe expiry must wake the waiting admission")
+        .unwrap();
+    server.abort();
+}
+
 #[tokio::test]
 async fn review_regression_scale_out_reports_negotiated_capability() {
     let (client, server) = warm_client().await;
@@ -210,7 +227,10 @@ async fn review_regression_saturated_pool_ranking_does_not_allocate() {
     let sessions = (0..48)
         .map(|_| conn.create_session().unwrap())
         .collect::<Vec<_>>();
-    let mut acquisition = std::pin::pin!(client.shared_connection.acquire_pooled_session(|_| {}));
+    let claim = client.turn_scheduler.pool_claim(None);
+    let mut acquisition = std::pin::pin!(client
+        .shared_connection
+        .acquire_pooled_session(&claim, |_| {}));
     let mut context = Context::from_waker(futures::task::noop_waker_ref());
     let allocations = allocation_counter::measure(|| {
         assert!(matches!(

@@ -456,6 +456,9 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                             error.kind,
                             super::endpoint::AcquireFailureKind::ConnectLockTimeout
                         ) {
+                            if let Some(caller) = crate::admission::current_slot_deadline() {
+                                caller.check()?;
+                            }
                             continue;
                         }
                         let pass_label = match pass {

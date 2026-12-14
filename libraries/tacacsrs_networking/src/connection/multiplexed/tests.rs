@@ -64,10 +64,13 @@ async fn simultaneous_orphan_rotations_keep_one_prompt_socket_usable() {
             .publish_if_current(cache.generation(), &connection, || Some(true))
             .await;
         if connections.is_empty() {
+            let scheduler = crate::scheduler::TurnScheduler::new(2, Arc::default());
             let crate::single_connect::PooledAcquire::Acquired {
                 session,
                 should_scale_out,
-            } = cache.acquire_pooled_session(|_| {}).await
+            } = cache
+                .acquire_pooled_session(&scheduler.pool_claim(None), |_| {})
+                .await
             else {
                 panic!("last socket still has wire headroom");
             };

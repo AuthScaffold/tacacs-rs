@@ -331,6 +331,7 @@ impl SharedConnectionCache {
     /// and Shortest-Expected-Delay (`srtt * (load + 1)`) spillover across backend nodes.
     pub(crate) async fn acquire_pooled_session<OnAllRejected>(
         &self,
+        claim: &crate::scheduler::PoolClaim<'_>,
         on_all_rejected: OnAllRejected,
     ) -> PooledAcquire
     where
@@ -355,17 +356,20 @@ impl SharedConnectionCache {
             let mut min_srtt_ns: Option<u64> = None;
             let mut orphan_pressure = false;
 
+            #[derive(Clone, Copy)]
             struct Candidate<'a> {
                 conn: &'a Arc<MultiplexedConnection>,
+                index: usize,
                 load: usize,
                 window: usize,
                 soft_pack: usize,
                 srtt_ns: Option<u64>,
                 clamped: bool,
             }
-            let mut candidates: Vec<Candidate<'_>> = Vec::with_capacity(slots.len());
+            let mut storage = [None; crate::MAX_CONNECTIONS_PER_SERVER_LIMIT as usize];
+            let mut count = 0;
 
-            for conn in slots.iter() {
+            for (index, conn) in slots.iter().enumerate() {
                 if conn.driver_finished() {
                     dead_found = true;
                     continue;
@@ -397,15 +401,21 @@ impl SharedConnectionCache {
                 if let Some(rtt) = srtt_ns {
                     min_srtt_ns = Some(min_srtt_ns.map_or(rtt, |cur| cur.min(rtt)));
                 }
-                candidates.push(Candidate {
+                let candidate = Candidate {
                     conn,
+                    index,
                     load,
                     window,
                     soft_pack,
                     srtt_ns,
                     clamped,
-                });
+                };
+                if let Some(entry) = storage.get_mut(count) {
+                    *entry = Some(candidate);
+                    count += 1;
+                }
             }
+            let candidates = &mut storage[..count];
 
             let fast_band_limit_ns = min_srtt_ns
                 .map(|min_rtt| (min_rtt.saturating_mul(5) / 4).saturating_add(FAST_BAND_JITTER_NS));
@@ -420,14 +430,14 @@ impl SharedConnectionCache {
             // (a) every fast-band socket has reached `soft_pack` (with `window >= soft_pack`), OR
             // (b) only 1 socket is open and its backend VIP node is actively congestion-clamped (`load >= 2`).
             if !any_negotiating && !candidates.is_empty() {
-                let any_unclamped_fast_headroom = candidates.iter().any(|c| {
+                let any_unclamped_fast_headroom = candidates.iter().flatten().any(|c| {
                     in_fast_band(c.srtt_ns)
                         && !c.clamped
                         && (c.load < c.soft_pack || c.window < c.soft_pack)
                 });
                 let single_clamped_under_load =
-                    viable_count == 1 && candidates[0].clamped && candidates[0].load >= 2;
-                let all_fast_at_soft_pack = !candidates.iter().any(|c| {
+                    viable_count == 1 && candidates[0].is_some_and(|c| c.clamped && c.load >= 2);
+                let all_fast_at_soft_pack = !candidates.iter().flatten().any(|c| {
                     in_fast_band(c.srtt_ns) && (c.load < c.soft_pack || c.window < c.soft_pack)
                 });
                 // Establish a replacement before withdrawing the last prompt-bearing
@@ -442,21 +452,23 @@ impl SharedConnectionCache {
             // Priority 1: Fast-band sockets with `load < soft_pack` ordered by lowest `srtt_ns`.
             // Priority 2: Shortest Expected Delay (`srtt_ns * (load + 1)`) across all `load < window` sockets.
             let default_rtt = min_srtt_ns.unwrap_or(1_000_000).max(1);
-            candidates.retain(|c| c.load < c.window);
-            candidates.sort_by_key(|c| {
+            candidates.sort_unstable_by_key(|candidate| {
+                let Some(c) = candidate else {
+                    return (3_u8, 0_u128, usize::MAX);
+                };
                 if c.srtt_ns.is_none() && c.load == 0 {
-                    (0_u8, 0_u128)
+                    (0_u8, 0_u128, c.index)
                 } else if in_fast_band(c.srtt_ns) && c.load < c.soft_pack {
-                    (1_u8, u128::from(c.srtt_ns.unwrap_or(default_rtt)))
+                    (1_u8, u128::from(c.srtt_ns.unwrap_or(default_rtt)), c.index)
                 } else {
                     let est_rtt = u128::from(c.srtt_ns.unwrap_or(default_rtt));
                     let sed = est_rtt.saturating_mul((c.load as u128) + 1);
-                    (2_u8, sed)
+                    (2_u8, sed, c.index)
                 }
             });
 
-            for chosen in candidates {
-                match chosen.conn.try_create_session_within_window() {
+            for chosen in candidates.iter().flatten().filter(|c| c.load < c.window) {
+                match claim.reserve(|| chosen.conn.try_create_session_within_window()) {
                     Ok(Some(session)) => {
                         return PooledAcquire::Acquired {
                             session,
