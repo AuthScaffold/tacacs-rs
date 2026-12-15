@@ -13,10 +13,10 @@
 //!        -> OperationSlot    (one circuit per operation kind)
 //! ```
 //!
-//! [`Endpoint`] identity is an opaque `Arc`: cloning reuses a cache slot across
-//! replacement catalogs, while a fresh identity resets the cached connection and
-//! circuit. Each endpoint slot owns its cached owner, binding count, idle
-//! eviction state, and aggregate health. The [`lifecycle`](super::lifecycle)
+//! Cloning an [`Endpoint`] retains its route and circuits across catalogs.
+//! [`Endpoint::pool_alias`] creates a separate route that shares the transport
+//! pool, binding count, idle eviction state, and aggregate health.
+//! The [`lifecycle`](super::lifecycle)
 //! module owns setup and retirement tasks, and the
 //! [`connection`](crate::connection) runtimes own packet I/O.
 //!

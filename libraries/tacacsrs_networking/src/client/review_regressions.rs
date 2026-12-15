@@ -185,10 +185,7 @@ async fn cold_setup_owner_cancellation_preserves_followers_with_a_shared_full_bu
     );
     let (client, server) = cold_client(options, true).await;
     let old_generation = TacacsClient::from_prepared(client.endpoint.clone());
-    let held = old_generation
-        .turn_scheduler
-        .try_acquire_connection_fast()
-        .unwrap();
+    let held = old_generation.turn_scheduler.claim_test_permit().unwrap();
     let mut owner = Box::pin(client.create_session());
     assert!(futures::poll!(&mut owner).is_pending());
     let mut follower = Box::pin(client.open_conversation());
@@ -963,8 +960,8 @@ async fn review_round6_scale_out_clamp_counts_other_destination_owners() {
     }
     let (mut client, server) = warm_client().await;
     let other = TacacsClient::from_prepared(client.endpoint.clone());
-    let _other_first = other.turn_scheduler.try_acquire_connection_fast().unwrap();
-    let _other_second = other.turn_scheduler.try_acquire_connection_fast().unwrap();
+    let _other_first = other.turn_scheduler.claim_test_permit().unwrap();
+    let _other_second = other.turn_scheduler.claim_test_permit().unwrap();
     client.endpoint = client.endpoint.clone().with_connection_guard(RejectDial);
     client.maybe_spawn_scale_out();
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -1111,8 +1108,8 @@ async fn pooled_sockets_keep_independent_request_windows() {
 async fn diagnostics_distinguish_scale_out_clamp_from_replacement_capacity() {
     let (client, server) = warm_client().await;
     client.turn_scheduler.clamp_dynamic_max(1);
-    let _first_replacement = client.turn_scheduler.try_acquire_connection_fast().unwrap();
-    let _second_replacement = client.turn_scheduler.try_acquire_connection_fast().unwrap();
+    let _first_replacement = client.turn_scheduler.claim_test_permit().unwrap();
+    let _second_replacement = client.turn_scheduler.claim_test_permit().unwrap();
     assert!(client.turn_scheduler.try_acquire_scale_out_slot().is_none());
     let diagnostics = client.endpoint.counters().snapshot().diagnostics;
     assert_eq!(diagnostics.shared_max_connections, Some(4));
@@ -1357,7 +1354,7 @@ async fn review_regression_cap_refresh_survives_other_observer() {
         Some(2)
     );
     tokio::time::advance(Duration::from_secs(31)).await;
-    let _permit = client.turn_scheduler.try_acquire_connection_fast().unwrap();
+    let _permit = client.turn_scheduler.claim_test_permit().unwrap();
     client.maybe_spawn_scale_out();
     assert_eq!(
         client

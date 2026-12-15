@@ -73,11 +73,11 @@ Increasing queue capacity can absorb a short burst. It cannot increase server th
 
 ### Sharing turns fairly
 
-When callers contend for pooled connection or session capacity, the per-client scheduler uses **smooth weighted round-robin**. It chooses among authentication, authorization, and accounting queues using default weights `4:2:1`. Within each operation lane, callers wait in arrival order.
+Every initial request for a pooled connection takes a turn, even when a warm socket has free capacity. The pool uses **smooth weighted round-robin** to choose among authentication, authorization, and accounting queues with default weights `4:2:1`. Within each operation lane, callers wait in arrival order. Registration alone does not consume a waiting slot if the request can proceed immediately.
 
-Waiter registration and capacity reservation share a synchronization boundary. A caller that saw an empty queue before waiting for the pool lock must check turn eligibility again when reserving a session. This prevents a fast-path caller from bypassing a turn selected while it was waiting.
+The scheduler checks the selected turn again when it reserves a session. For example, if accounting registers first and then waits for the pool lock, a later authentication request cannot take that turn. The weights decide the next selection after the current turn ends.
 
-The turn queues belong to one client. Overlapping client generations share the physical socket budget, but they do not share a global FIFO or weighted turn queue. The shared budget prevents excess connections; it does not promise ordering between independent clients. A request that waits through several setup stages keeps its queue reservation until it acquires a session or obtains a socket permit for active setup. If that owner later needs to wait again, admission checks the queue bound again.
+Compatible routes use the same pool and weighted turn queues. Pools that cannot share a socket still coordinate their demand for physical connections. Only the selected setup owner from each pool joins the destination's first-in, first-out queue. While that queue has demand, speculative scale-out cannot take the next permit. A request that waits through several setup stages keeps its queue reservation until it acquires a session or obtains a socket permit for active setup. If that owner later needs to wait again, admission checks the queue bound again.
 
 Within a client, callers waiting for connection setup or first-reply negotiation retain their weighted turn and per-operation FIFO position when the pool becomes ready. A new arrival cannot bypass that registered backlog. Only the selected turn can become a setup owner when callers are already queued. If another generation holds all socket permits, the setup owner remains a queued waiter until a permit becomes available; cancelling that owner lets a follower take over.
 
@@ -91,11 +91,30 @@ Weights control selection opportunities, not guaranteed completion rates or resp
 
 With single-connect enabled, the first request on a connection negotiates whether multiple TACACS+ sessions may share it. Other callers wait for the initial capability decision. Every additional pooled socket negotiates its own first request and reply.
 
-The default `tacacsrs:max-connections = 4` bounds pooled sockets. The agent shares one budget across entries with the same configured host, port, and local binding constraints, using the lowest configured limit among those entries. Renaming an entry preserves that budget; changing its destination or routing context selects a different budget. DNS case differences are ignored, while absolute and search-relative names remain distinct. DNS aliases are not resolved to discover whether they reach the same server.
+The default `tacacsrs:max-connections = 4` bounds pooled sockets. The agent shares one budget across single-connect entries with the same configured host, port, and local binding constraints, using the lowest configured limit among those entries. A dedicated-only entry neither limits a pool nor reports its usage. Renaming an entry preserves that budget; changing its destination or routing context selects a different budget. DNS case differences are ignored, while absolute and search-relative names remain distinct because a resolver can append a search suffix to a relative name. DNS aliases are not resolved to discover whether they reach the same server.
 
 The routing context consists of the requested source address or interface, egress interface, and VRF. Strict and best-effort failure policies share a budget when those constraints match. A best-effort connection that relaxes an unavailable constraint retains its original configured budget; the agent does not infer a new destination identity from the fallback route.
 
 Configuration entries must have unique names, but they may share an address and port. Entries for the same address through different routing constraints have separate budgets.
+
+### When two routes share a destination
+
+The agent compares the materialized server settings, including credentials, transport, binding policy, timeout, and window settings. If only the name, eligible operations, or destination cap differ, the routes can share one pool. Each route keeps its own operation circuits. The pool owns connection counters and reconnect state. When inspecting statistics, do not add together rows with the same counter epoch: they describe the same activity.
+
+```mermaid
+flowchart TD
+    A[Authentication route] --> P[Shared weighted pool]
+    B[Accounting route] --> P
+    C[Route with different credentials] --> Q[Separate weighted pool]
+    P --> D[Destination socket permits]
+    Q --> D
+    D --> S1[Socket 1: independent window]
+    D --> S2[Socket 2: independent window]
+```
+
+For example, with a cap of one, accounting can use a compatible connection while a login waits at a password prompt. A name-only reload can reuse that connection too. A route with different credentials cannot use it. When that route needs a permit, the coordinator first looks for an idle socket. If all eligible sockets are busy, it stops assigning new sessions to one confirmed socket and lets existing sessions finish. The permit becomes available only when the transport releases it.
+
+If requests expire during this handoff, check for parked prompts and entries with incompatible settings before raising the cap. A long-lived prompt can keep the only socket occupied. The agent cannot move the prompt to a different server or exceed the configured connection limit to start another conversation.
 
 Establishing and draining pool sockets retain permits, so removing a socket from the selectable pool does not immediately make its permit reusable. This accounting continues across reloads and overlapping generations. Each connection still has its own in-flight window and latency controller. Two connections with 48 ordinary request credits each provide up to 96 ordinary credits in total; throughput still depends on latency, upstream capacity, and the agent's shared rate limits.
 
@@ -129,9 +148,11 @@ The express lane lets `CONTINUE` use the reserved headroom even while new reques
 
 Pinned continuation turns bypass the initial-request queue-cap check, but ordinary `CONTINUE` packets still pass packet rate limits. A validated `ABORT` bypasses rate admission so it can cancel upstream work promptly. Packet and body-size validation, session limits, and bounded writes still apply. The proxy never sends a reply to a validated `ABORT`, including when local validation rejects its body size or the upstream write fails. The conversation stays on its original connection; it cannot move to another backend halfway through a login.
 
-An ABORT for an unknown or already-expired session is discarded before new-request admission and does not create a second logical request. For an existing session, the pending-request record carries the no-reply rule through validation and fallback-error paths.
+An ABORT for an unknown or already-expired session is discarded before new-request admission and does not create a second logical request. On a live prompt the proxy verifies the expected sequence before granting the no-reply exception. A wrong-sequence continuation with the ABORT bit set fails validation and receives a local ERROR when sequence space permits. A valid ABORT clears the pending reply before admission or writing, so a later error cannot generate a fallback reply.
 
-Oversized frames are rejected before admission, routing, or upstream scheduling. For an authentication continuation, the proxy reads and, if necessary, deobfuscates only its five-byte fixed prefix to distinguish ABORT from an ordinary continuation. A declared body longer than 131,075 bytes cannot be a valid continuation because its two variable-length fields each have a 16-bit length; the proxy rejects that header without waiting for a prefix. It sends ERROR for other oversized requests when session ownership permits a reply, but sends no reply for ABORT. The remaining body stays unread and the connection closes. Prefix inspection uses the existing frame-read deadline.
+Oversized frames are rejected before admission, routing, or upstream scheduling. For a possible authentication continuation, the proxy reads and, if necessary, deobfuscates only its five-byte fixed prefix to distinguish ABORT from an ordinary continuation. A declared body longer than 131,075 bytes cannot be a valid continuation because its two variable-length fields each have a 16-bit length; the proxy rejects that header without waiting for a prefix. It sends ERROR for other oversized requests when session ownership permits a reply, but sends no reply for ABORT. The remaining body stays unread and the connection closes. Prefix inspection uses the existing frame-read deadline.
+
+The size limit still applies to ABORT. An oversized ABORT is not forwarded, so the upstream server may retain its own session until expiry. The rejection rollup counts the size violation, while the local request counter records cancellation of the live login. These measurements describe different events.
 
 An incomplete prefix or a framing error also closes the downstream connection. Before closing, the proxy lets a sibling reply already claimed by the writer finish within that reply's existing deadline. Other active sessions are cancelled, so their unclaimed replies are discarded. A claimed reply counts as successfully delivered only after its complete frame has been written.
 
@@ -315,6 +336,8 @@ The clamp samples held socket permits across the whole destination budget, inclu
 
 At the connection cap, scale-out checks return without allocating a new transport origin or waking a capacity waiter. Releasing a setup lease wakes a deferred setup owner only when one registered that wait. Scale-out and maintenance tasks register under the same closed-state lock used by shutdown, and their handles remain owned until joins complete, including when a join is cancelled and retried.
 
+The pool registers a connection before starting its driver. The first validated reply determines whether other sessions can use the connection. If the first exchange fails or the caller cancels it, the pool still owns driver cleanup and collects the result. Shutdown includes these negotiating connections even if they never became selectable.
+
 A connected sibling awaiting its discovery reply remains a candidate for the next request. A failure on another socket still fails that socket's affected requests and records their connection errors; it does not establish that every backend behind the VIP is unavailable. Pool isolation suppresses endpoint-wide failure action while such alternatives remain. If an unused sibling closes before carrying a request, subsequent real setup or request outcomes determine availability. This preserves failure identity without treating an untested alternative as proof of either success or failure.
 
 If the usable transport generation fails, routed recovery controls replacement. A previously productive connection can receive an immediate replacement opportunity under the stability policy. Unproductive failures or repeated rapid failures back off from 250 ms exponentially, capped by the configured recovery interval. The one-second stability check uses established-transport age, so time spent in a slow handshake does not count as a stable connection.
@@ -329,7 +352,7 @@ If the usable transport generation fails, routed recovery controls replacement. 
 
 A valid request-level `ERROR` does not inherently close every connection. Operation-specific failures and aggregate endpoint evidence have separate rules. Read [failover behavior](agent.md#failover-behavior) and the [routing design](design/upstream-routing.md) before treating every scheduler timeout as a server-wide outage.
 
-An authoritative server deadline can expire while a request waits for a pool window or a setup turn, before a specific transport is assigned. That timeout opens only the affected operation's circuit and rearms a failed recovery trial. It does not record aggregate transport failure or retire healthy connections. Background scale-out has no caller deadline: its configured setup timeout is recorded as a server timeout.
+An authoritative server deadline can expire while a request waits for a pool window or a setup turn, before a specific transport is assigned. The circuit transition records `capacity_timeout`. This lets failover shift subsequent traffic for the affected operation to another endpoint without recording a transport failure or retiring healthy connections. A failed recovery trial restarts its cooldown. An assigned transport that stalls during setup has a separate `setup_timeout` path. Background scale-out has no caller deadline: its configured setup timeout is recorded as a server timeout.
 
 ## Configuration and reloads
 

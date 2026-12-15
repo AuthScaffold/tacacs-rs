@@ -114,7 +114,6 @@ struct PendingRequest {
     header: Header,
     obfuscation: packet_io::DownstreamObfuscation,
     advertise_single_connect: bool,
-    reply_expected: bool,
 }
 
 impl SessionChannel {
@@ -140,7 +139,6 @@ impl SessionChannel {
             header: packet.packet.header().clone(),
             obfuscation: packet.reply_obfuscation,
             advertise_single_connect: packet.advertise_single_connect,
-            reply_expected: !packet.is_abort(),
         });
     }
 
@@ -153,11 +151,6 @@ impl SessionChannel {
             .pending
             .as_ref()
             .expect("a reply has a pending client request");
-        if !pending.reply_expected {
-            self.pending = None;
-            self.turn.fail_ingress(false, false);
-            return Ok(false);
-        }
         let classification = match &reply {
             PreparedReply::Forwarded(_, classification) => Some(*classification),
             PreparedReply::LocalError(_) => None,
@@ -176,7 +169,7 @@ impl SessionChannel {
             }
         };
         let opener = matches!(classification, Some(ReplyClassification::Challenge))
-            .then(|| self.turn.prepare());
+            .then(|| self.turn.prepare(packet.header().seq_no));
         let (reply, receipt) = pending
             .reply(packet, deadline)
             .observe_tracked(
@@ -219,10 +212,6 @@ impl SessionChannel {
         let Some(pending) = self.pending.take() else {
             return Ok(());
         };
-        if !pending.reply_expected {
-            self.turn.fail_ingress(false, false);
-            return Ok(());
-        }
         let Some(packet) = build_local_error_reply(&pending.header, GENERIC_UPSTREAM_ERROR) else {
             self.turn.fail_ingress(false, false);
             return Ok(());

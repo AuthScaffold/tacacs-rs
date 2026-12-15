@@ -1088,6 +1088,8 @@ impl SessionManager {
                         if closed_session {
                             state.live_sessions = state.live_sessions.saturating_sub(1);
                             state.routes.remove(&session_id);
+                        } else if !route.answered {
+                            state.unstarted_sessions += 1;
                         }
                         continue;
                     }
@@ -2664,7 +2666,7 @@ mod tests {
             1,
             Arc::new(crate::SharedOperationWeights::new(crate::OperationWeights::default())),
         );
-        let _sole_permit = scheduler.try_acquire_connection_fast().unwrap();
+        let _sole_permit = scheduler.claim_test_permit().unwrap();
         // hard_limit = 5 -> express = 1, max_new = 4. 3 orphans = 75% of max_new, leaving 1 free slot!
         let options = PoolOptions::new(1, 5, crate::CongestionControl::Fixed).unwrap();
         let manager = Arc::new(SessionManager::new_pooled(

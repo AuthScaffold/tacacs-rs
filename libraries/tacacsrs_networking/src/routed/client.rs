@@ -789,7 +789,7 @@ mod tests {
         let counters = endpoint.counters();
         let draining =
             crate::scheduler::TurnScheduler::with_budget(endpoint.socket_budget(), Arc::default());
-        let _occupied = draining.try_acquire_connection_fast().unwrap();
+        let _occupied = draining.claim_test_permit().unwrap();
         let client =
             RoutedClient::new(vec![Endpoint::new("preflight", endpoint, OperationKind::ALL)]);
         let deadline = crate::RequestDeadline::after(Duration::from_secs(2)).unwrap();

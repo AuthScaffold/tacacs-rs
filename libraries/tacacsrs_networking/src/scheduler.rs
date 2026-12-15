@@ -549,15 +549,10 @@ impl TurnScheduler {
     }
 
     #[cfg(test)]
-    pub(crate) fn try_acquire_connection_fast(self: &Arc<Self>) -> Option<ConnectionSlotPermit> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.closed || state.selected.is_some() || state.queues.iter().any(|q| !q.is_empty()) {
-            return None;
-        }
-        let permit = self.budget.try_claim_permit(false, None)?;
-        drop(state);
-        crate::admission::notify_wire_slot_acquired();
-        Some(permit)
+    pub(crate) fn claim_test_permit(self: &Arc<Self>) -> Option<ConnectionSlotPermit> {
+        let turn = self.enqueue(OperationKind::Authentication).ok()?;
+        self.try_claim_connection_for_turn(turn.operation(), turn.id())
+            .ok()?
     }
 
     /// Acquires a secondary scale-out physical connection slot if `connections_in_use < dynamic_max`.
@@ -854,14 +849,14 @@ mod tests {
         let budget = PhysicalSocketBudget::new(1);
         let first = TurnScheduler::with_budget(budget.clone(), Arc::default());
         let second = TurnScheduler::with_budget(budget.clone(), Arc::default());
-        let held = first.try_acquire_connection_fast().unwrap();
+        let held = first.claim_test_permit().unwrap();
         let waiting = first.enqueue(OperationKind::Authentication).unwrap();
         assert!(first
             .try_claim_connection_for_turn(waiting.operation(), waiting.id())
             .unwrap()
             .is_none());
         drop(held);
-        let other_client = second.try_acquire_connection_fast().unwrap();
+        let other_client = second.claim_test_permit().unwrap();
         assert_eq!(budget.connections_in_use(), 1);
         assert!(first.is_turn(waiting.operation(), waiting.id()).unwrap());
         assert!(first
@@ -935,15 +930,15 @@ mod tests {
     fn turn_scheduler_cancels_dropped_waiters_and_preserves_permits_on_weight_swap() {
         let sched = TurnScheduler::new(1, Arc::new(SharedOperationWeights::default()));
 
-        let permit1 = sched.try_acquire_connection_fast().unwrap();
-        assert!(sched.try_acquire_connection_fast().is_none());
+        let permit1 = sched.claim_test_permit().unwrap();
+        assert!(sched.claim_test_permit().is_none());
 
         // Swapping weights in place must preserve `connections_in_use == 1`!
         let custom_weights =
             Arc::new(SharedOperationWeights::new(OperationWeights::new(8, 2, 1).unwrap()));
         sched.set_weights(custom_weights);
         assert_eq!(sched.connections_in_use(), 1);
-        assert!(sched.try_acquire_connection_fast().is_none());
+        assert!(sched.claim_test_permit().is_none());
 
         let first = sched.enqueue(OperationKind::Authentication).unwrap();
         assert!(sched.is_turn(first.operation(), first.id()).unwrap());

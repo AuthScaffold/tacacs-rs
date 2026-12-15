@@ -220,9 +220,9 @@ where
                             tacacsrs_logging::FaultCode::AdmissionBodyTooLarge,
                             &oversized,
                         );
-                        let ingress = if let Some(turn) = session_turns.get(&session_id) {
-                            match turn.claim_open_for_error() {
-                                Ok(ingress) => ingress,
+                        let (ingress, possible_abort) = if let Some(turn) = session_turns.get(&session_id) {
+                            match turn.claim_open_for_error(oversized.header.seq_no) {
+                                Ok(claim) => claim,
                                 Err(error) => {
                                     break Err(ProxyConnectionError::Downstream(anyhow::anyhow!(
                                         "Downstream TACACS+ session {session_id:#x} {error}"
@@ -230,9 +230,14 @@ where
                                 }
                             }
                         } else {
-                            None
+                            (None, true)
                         };
-                        match downstream.oversized_is_abort(&oversized.header).await {
+                        let abort = if possible_abort {
+                            downstream.oversized_is_abort(&oversized.header).await
+                        } else {
+                            Ok(false)
+                        };
+                        match abort {
                             Ok(true) => {
                                 drop(ingress);
                                 break Ok(());

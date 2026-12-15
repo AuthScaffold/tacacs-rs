@@ -43,9 +43,10 @@
 //! Atomic operation/aggregate rate admission is outside these state spaces.
 //! Paused-clock tests in `admission/operation_rates.rs` exercise its production
 //! cancellation, expiry, closure, and rate-update boundaries.
-//! Driver task ownership and result collection are also outside these models:
-//! `review_round9_*` cache regressions and `connection/task.rs` cancellation
-//! tests exercise eviction, pruning, and joining actual runtime tasks.
+//! [`destination`] models a persistent socket holder, a competing pool,
+//! driver registration before publication, and shutdown before the first reply.
+//! Runtime task results and cancellation are exercised by `review_round9_*`,
+//! `review_round10_*` and `connection/task.rs`, not by abstract join actions.
 
 use std::collections::BTreeSet;
 
@@ -53,6 +54,8 @@ use stateright::{Checker, Model, Property};
 
 #[path = "state_machine_model_check/pool_failure.rs"]
 mod pool_failure;
+#[path = "state_machine_model_check/destination.rs"]
+mod destination;
 
 // ============================================================================
 // Model 1: RequestAdmissionSlot + Cold-Setup Owner Rank + Wire Contention

@@ -1135,8 +1135,8 @@ mod tests {
         let budget = crate::PhysicalSocketBudget::new(4);
         let scheduler =
             crate::scheduler::TurnScheduler::with_budget(budget.clone(), std::sync::Arc::default());
-        let _held = scheduler.try_acquire_connection_fast().unwrap();
-        let _candidate = scheduler.try_acquire_connection_fast().unwrap();
+        let _held = scheduler.claim_test_permit().unwrap();
+        let _candidate = scheduler.claim_test_permit().unwrap();
         budget.set_configured_max(1);
         assert!(
             !cache

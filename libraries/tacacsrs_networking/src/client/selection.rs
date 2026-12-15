@@ -830,7 +830,7 @@ impl TacacsClient {
         &self,
         deadline: Option<crate::RequestDeadline>,
     ) -> anyhow::Result<ClientSession> {
-        let permit = self.turn_scheduler.try_acquire_connection_fast();
+        let permit = self.turn_scheduler.claim_test_permit();
         let transport = self
             .lifecycle
             .establish(
