@@ -328,9 +328,6 @@ impl TacacsClient {
                         .await;
                     drop(sibling_dial_guard);
                     drop(task_dial_guard.take());
-                    if shared_connection.take_lru_eviction_detected() {
-                        turn_scheduler.clamp_after_capacity_failure();
-                    }
                     turn_scheduler.wake_selected_waiter();
 
                     if published {
@@ -365,11 +362,6 @@ impl TacacsClient {
                                         let Some(cache) = pruner_cache.upgrade() else {
                                             break;
                                         };
-                                        if cache.take_lru_eviction_detected() {
-                                            if let Some(sched) = pruner_sched.upgrade() {
-                                                sched.clamp_after_capacity_failure();
-                                            }
-                                        }
                                         let _remaining = cache
                                             .prune_idle_non_best_connections(
                                                 EXTRA_CONNECTION_IDLE_TIMEOUT,
@@ -430,9 +422,6 @@ impl TacacsClient {
                                     }
                                 }
                             }
-                        }
-                        if shared_connection.take_lru_eviction_detected() {
-                            turn_scheduler.clamp_after_capacity_failure();
                         }
                     } else {
                         let _ = conn.retire_for_scale_in();

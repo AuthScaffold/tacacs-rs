@@ -1220,7 +1220,15 @@ async fn review_round5_pruner_cannot_consume_a_failed_dials_failure_evidence() {
         .shared_connection
         .current_transport_failure_origin()
         .is_none());
-    assert!(client.shared_connection.take_lru_eviction_detected());
+    assert_eq!(
+        client
+            .endpoint
+            .counters()
+            .snapshot()
+            .diagnostics
+            .scale_out_max_connections,
+        Some(1)
+    );
     resume.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
         while client.pool_tasks.lock().unwrap().dialling {

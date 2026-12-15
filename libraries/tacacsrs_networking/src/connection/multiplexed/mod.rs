@@ -372,6 +372,12 @@ impl MultiplexedConnection {
         }
     }
 
+    pub(crate) fn record_eviction(&self) {
+        if let Some(control) = self.runtime.transport_control.get().and_then(Weak::upgrade) {
+            control.record_eviction();
+        }
+    }
+
     fn note_peer_idle_eof(&self) {
         if let Some((cache, _)) = &self.cache_eviction {
             if let Some(cache) = cache.upgrade() {

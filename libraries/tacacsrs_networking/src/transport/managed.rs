@@ -131,6 +131,17 @@ impl TransportControl {
         drop(permit);
     }
 
+    pub(crate) fn record_eviction(&self) {
+        if let Some(permit) = self
+            .slot_permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            permit.record_eviction();
+        }
+    }
+
     fn finish(&self, graceful: bool) {
         self.reader.close();
         self.writer.close();

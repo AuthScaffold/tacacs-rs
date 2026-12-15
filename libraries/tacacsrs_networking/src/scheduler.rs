@@ -72,6 +72,7 @@ impl SmoothWrr {
 #[derive(Debug)]
 struct SocketBudgetState {
     connections_in_use: usize,
+    evicted_in_use: usize,
     configured_max: usize,
     dynamic_max: usize,
     clamp_until: Option<Instant>,
@@ -134,6 +135,7 @@ impl PhysicalSocketBudget {
         Arc::new(Self {
             state: Mutex::new(SocketBudgetState {
                 connections_in_use: 0,
+                evicted_in_use: 0,
                 configured_max: cap,
                 dynamic_max: cap,
                 clamp_until: None,
@@ -191,8 +193,10 @@ impl PhysicalSocketBudget {
     }
 
     pub(crate) fn allows_scale_out_publication(&self) -> bool {
-        let current = self.snapshot();
-        current.in_use <= current.scale_out_max
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.refresh_clamp(Instant::now());
+        state.connections_in_use <= state.configured_max
+            && state.connections_in_use - state.evicted_in_use <= state.dynamic_max
     }
 
     #[cfg(test)]
@@ -203,7 +207,7 @@ impl PhysicalSocketBudget {
 
     fn clamp_to_current_usage(&self) -> usize {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let in_use = state.connections_in_use;
+        let in_use = state.connections_in_use - state.evicted_in_use;
         state.clamp(in_use, Instant::now())
     }
 
@@ -253,6 +257,7 @@ impl PhysicalSocketBudget {
         state.connections_in_use += 1;
         Some(ConnectionSlotPermit {
             budget: Arc::clone(self),
+            evicted: false,
         })
     }
 }
@@ -411,6 +416,7 @@ pub(crate) struct TurnTicket<'sched> {
 /// RAII lease on one physical upstream connection within `max_connections`.
 pub(crate) struct ConnectionSlotPermit {
     budget: Arc<PhysicalSocketBudget>,
+    evicted: bool,
 }
 
 impl Drop for ConnectionSlotPermit {
@@ -422,6 +428,9 @@ impl Drop for ConnectionSlotPermit {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             state.connections_in_use = state.connections_in_use.saturating_sub(1);
+            if self.evicted {
+                state.evicted_in_use -= 1;
+            }
             state.live_schedulers()
         };
         for sched in to_wake {
@@ -431,6 +440,23 @@ impl Drop for ConnectionSlotPermit {
 }
 
 impl ConnectionSlotPermit {
+    /// Failed transports retain their physical charge until close. They do
+    /// not count as surviving capacity when estimating a peer's socket limit.
+    pub(crate) fn record_eviction(&mut self) {
+        if self.evicted {
+            return;
+        }
+        let mut state = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.evicted = true;
+        state.evicted_in_use += 1;
+        let surviving = state.connections_in_use - state.evicted_in_use;
+        state.clamp(surviving, Instant::now());
+    }
+
     fn select_and_clone_notify_locked(state: &mut TurnState) -> Option<Arc<Notify>> {
         TurnScheduler::ensure_selected_state_locked(state);
         let (op, ticket) = state.selected?;

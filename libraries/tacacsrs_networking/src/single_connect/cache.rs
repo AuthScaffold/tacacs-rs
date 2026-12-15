@@ -102,7 +102,6 @@ struct PoolMeta {
     in_flight_replacement_dials: usize,
     in_flight_sibling_dials: usize,
     lru_repopulate_tokens: usize,
-    lru_clamp_pending: bool,
     member_failure_sequence: u64,
     last_scale_out_published_at: Option<Instant>,
 }
@@ -225,11 +224,6 @@ impl SharedConnectionCache {
         }
     }
 
-    pub(crate) fn take_lru_eviction_detected(&self) -> bool {
-        let mut meta = self.lock_meta();
-        std::mem::replace(&mut meta.lru_clamp_pending, false)
-    }
-
     /// Correlates a peer-initiated clean `IdleEof` on an active pooled member with an
     /// active sibling dial so an incoming sibling can repopulate an emptied pool without
     /// falsely clamping `dynamic_max` behind a multi-node load-balanced VIP.
@@ -329,7 +323,7 @@ impl SharedConnectionCache {
                 .last_scale_out_published_at
                 .is_some_and(|at| at.elapsed() <= POST_PUBLISH_ABRUPT_EVICTION_WINDOW);
             if !is_retiring && (sibling_dialling || just_published) {
-                meta.lru_clamp_pending = true;
+                failed_conn.record_eviction();
                 if sibling_dialling {
                     meta.lru_repopulate_tokens = meta
                         .in_flight_sibling_dials
@@ -1662,7 +1656,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accept_new_evict_old_lru_peer_survives_onto_sibling_and_flags_clamp() {
+    async fn accept_new_evict_old_lru_peer_survives_onto_sibling() {
         use std::sync::Arc;
 
         use crate::PoolOptions;
@@ -1731,7 +1725,6 @@ mod tests {
         );
         drop(sibling_dial);
         assert!(repopulated);
-        assert!(cache.take_lru_eviction_detected());
         assert_eq!(cache.live_pooled_count(), 1);
         // A replacement owner may have observed the empty pool before the sibling
         // published. Both direct and routed origin allocation must join that pool.
