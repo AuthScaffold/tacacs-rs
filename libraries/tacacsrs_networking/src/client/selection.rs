@@ -100,7 +100,7 @@ struct ConnectAttemptGuard<'client> {
 
 enum ConnectionSlotAcquisition {
     Permit(ConnectionSlotPermit),
-    Session(ClientSession),
+    Restored,
     Dedicated,
 }
 
@@ -164,11 +164,11 @@ impl TacacsClient {
         observation: Option<&crate::TransportObservation>,
     ) -> anyhow::Result<ClientSession> {
         self.lifecycle.ensure_open()?;
-        let session = self
+        let mut session = self
             .create_open_session(operation, deadline, observation)
             .await?;
         if let Some(observation) = observation {
-            observation.session(session.transport_origin())?;
+            session.observe(observation)?;
         }
         self.lifecycle.ensure_open()?;
         crate::admission::notify_wire_slot_acquired();
@@ -217,35 +217,7 @@ impl TacacsClient {
                 }
             }
             if self.shared_connection.live_pooled_count() > 0 {
-                match self
-                    .shared_connection
-                    .acquire_pooled_session(
-                        &self
-                            .turn_scheduler
-                            .pool_claim(Some((operation, ticket.id()))),
-                        |last| self.update_state_after_shared_connection_rejection(last),
-                    )
-                    .await
-                {
-                    PooledAcquire::Acquired {
-                        session,
-                        should_scale_out,
-                    } => {
-                        self.turn_scheduler.finish_turn(ticket);
-                        if should_scale_out {
-                            self.maybe_spawn_scale_out();
-                        }
-                        return Ok(ConnectionSlotAcquisition::Session(ClientSession::shared(
-                            session,
-                        )));
-                    }
-                    PooledAcquire::Busy { should_scale_out } => {
-                        if should_scale_out {
-                            self.maybe_spawn_scale_out();
-                        }
-                    }
-                    PooledAcquire::Empty => continue,
-                }
+                return Ok(ConnectionSlotAcquisition::Restored);
             } else if let Some(permit) = self
                 .turn_scheduler
                 .try_claim_connection_for_turn(operation, ticket.id())?
@@ -296,7 +268,7 @@ impl TacacsClient {
         let sibling_dial_guard = self.shared_connection.begin_sibling_dial(&origin);
         let socket_budget = self.endpoint.socket_budget();
 
-        let endpoint = self.endpoint.clone();
+        let endpoint = self.endpoint.for_dial();
         let lifecycle = Arc::clone(&self.lifecycle);
         let shared_connection = Arc::clone(&self.shared_connection);
         let single_state = Arc::clone(&self.single_connection_state);
@@ -340,7 +312,11 @@ impl TacacsClient {
                         wedge_timeout,
                         Some(Arc::clone(&turn_scheduler)),
                     ));
-                    shared_connection.start_driver(&conn, transport)?;
+                    if shared_connection.start_driver(&conn, transport).is_err() {
+                        // Closure won the registration fence. Dropping the transport
+                        // returns the permit and wakes the next destination claimant.
+                        return Ok(());
+                    }
                     let published = shared_connection
                         .publish_scale_out_if_current(
                             expected_generation,
@@ -351,8 +327,6 @@ impl TacacsClient {
                         )
                         .await;
                     drop(sibling_dial_guard);
-                    let published_at = tokio::time::Instant::now();
-                    let _ = published_at;
                     drop(task_dial_guard.take());
                     if shared_connection.take_lru_eviction_detected() {
                         turn_scheduler.clamp_after_capacity_failure();
@@ -730,7 +704,7 @@ impl TacacsClient {
                         .await?
                     {
                         ConnectionSlotAcquisition::Permit(permit) => permit,
-                        ConnectionSlotAcquisition::Session(session) => return Ok(session),
+                        ConnectionSlotAcquisition::Restored => continue,
                         ConnectionSlotAcquisition::Dedicated => {
                             drop(_guard);
                             let session = self
@@ -773,9 +747,10 @@ impl TacacsClient {
             if let Some(observation) = observation {
                 observation.pending(Arc::clone(&attempt))?;
             }
+            let endpoint = self.endpoint.for_dial();
             let transport = self
                 .lifecycle
-                .establish(self.endpoint.clone(), attempt, Some(slot_permit))
+                .establish(endpoint.clone(), attempt, Some(slot_permit))
                 .await;
             if let Some(deadline) = deadline {
                 deadline.check()?;
@@ -785,6 +760,7 @@ impl TacacsClient {
                 transport?,
                 origin,
                 Some(replacement_dial_guard),
+                &endpoint,
             )?;
             self.turn_scheduler.finish_turn(ticket);
             return Ok(session);
@@ -843,6 +819,7 @@ impl TacacsClient {
             transport,
             self.shared_connection.begin_transport(),
             None,
+            &self.endpoint,
         )
     }
 
@@ -851,6 +828,7 @@ impl TacacsClient {
         transport: BoxedTransport,
         origin: crate::TransportOrigin,
         replacement_dial: Option<ReplacementDialGuard>,
+        endpoint: &crate::PreparedEndpoint,
     ) -> anyhow::Result<ClientSession> {
         let Some(publication) = FirstReplyPublication::begin(
             Arc::clone(&self.shared_connection),
@@ -859,13 +837,13 @@ impl TacacsClient {
         )
         .map(|pub_handle| pub_handle.with_replacement_dial(replacement_dial)) else {
             return Ok(ClientSession::dedicated(
-                self.create_dedicated_session_with_transport(transport),
+                self.create_dedicated_session_with_transport(transport, endpoint),
             ));
         };
 
         let counters = transport.counters();
         let connection = Arc::new(MultiplexedConnection::new_negotiating(
-            Some(Arc::clone(self.endpoint.log_identity())),
+            Some(Arc::clone(endpoint.log_identity())),
             self.endpoint.obfuscation_key.clone(),
             self.endpoint.packet_body_limit(),
             counters,
@@ -934,20 +912,22 @@ impl TacacsClient {
         if let Some(observation) = observation {
             observation.pending(Arc::clone(&setup))?;
         }
+        let endpoint = self.endpoint.for_dial();
         let transport = self
             .lifecycle
-            .establish(self.endpoint.clone(), setup, None)
+            .establish(endpoint.clone(), setup, None)
             .await?;
         if let Some(deadline) = deadline {
             deadline.check()?;
         }
 
-        Ok(self.create_dedicated_session_with_transport(transport))
+        Ok(self.create_dedicated_session_with_transport(transport, &endpoint))
     }
 
     fn create_dedicated_session_with_transport(
         &self,
         transport: BoxedTransport,
+        endpoint: &crate::PreparedEndpoint,
     ) -> DedicatedSession {
         if let Some(control) = transport.control().and_then(|control| control.upgrade()) {
             control.release_pooled_permit();
@@ -961,7 +941,7 @@ impl TacacsClient {
             transport,
             obfuscation_key,
             self.endpoint.packet_body_limit(),
-            Some(Arc::clone(self.endpoint.log_identity())),
+            Some(Arc::clone(endpoint.log_identity())),
         )
     }
 }

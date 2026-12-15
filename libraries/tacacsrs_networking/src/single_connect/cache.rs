@@ -47,22 +47,15 @@ impl Drop for ReplacementDialGuard {
 /// incumbents are isolated and survive onto the incoming sibling.
 pub(crate) struct SiblingDialGuard {
     cache: Arc<SharedConnectionCache>,
-    repopulate_claimed: bool,
     failure_sequence: u64,
     origin: crate::TransportOrigin,
-}
-
-impl SiblingDialGuard {
-    pub(crate) fn mark_repopulate_claimed(&mut self) {
-        self.repopulate_claimed = true;
-    }
 }
 
 impl Drop for SiblingDialGuard {
     fn drop(&mut self) {
         let finalized = self.origin.with_current(|| {
             let mut meta = self.cache.lock_meta();
-            meta.finish_sibling_dial(self.repopulate_claimed);
+            meta.finish_sibling_dial();
             if !meta.closed
                 && meta.in_flight_sibling_dials == 0
                 && meta.member_failure_sequence != self.failure_sequence
@@ -76,9 +69,7 @@ impl Drop for SiblingDialGuard {
             }
         });
         if finalized.is_none() {
-            self.cache
-                .lock_meta()
-                .finish_sibling_dial(self.repopulate_claimed);
+            self.cache.lock_meta().finish_sibling_dial();
         }
     }
 }
@@ -128,11 +119,9 @@ impl PoolMeta {
         }
     }
 
-    fn finish_sibling_dial(&mut self, repopulate_claimed: bool) {
+    fn finish_sibling_dial(&mut self) {
         self.in_flight_sibling_dials = self.in_flight_sibling_dials.saturating_sub(1);
-        if !repopulate_claimed && self.in_flight_sibling_dials == 0 {
-            self.lru_repopulate_tokens = 0;
-        }
+        self.lru_repopulate_tokens = self.lru_repopulate_tokens.min(self.in_flight_sibling_dials);
     }
 
     fn is_viable_member(conn: &Arc<MultiplexedConnection>) -> bool {
@@ -231,7 +220,6 @@ impl SharedConnectionCache {
         meta.in_flight_sibling_dials += 1;
         SiblingDialGuard {
             cache: Arc::clone(self),
-            repopulate_claimed: false,
             failure_sequence: meta.member_failure_sequence,
             origin: origin.clone(),
         }
@@ -252,7 +240,9 @@ impl SharedConnectionCache {
             .iter()
             .any(|conn| std::ptr::eq(Arc::as_ptr(conn), eof_conn));
         if !is_retiring && meta.in_flight_sibling_dials > 0 {
-            meta.lru_repopulate_tokens = meta.lru_repopulate_tokens.saturating_add(1);
+            meta.lru_repopulate_tokens = meta
+                .in_flight_sibling_dials
+                .min(meta.lru_repopulate_tokens + 1);
         }
     }
 
@@ -341,7 +331,9 @@ impl SharedConnectionCache {
             if !is_retiring && (sibling_dialling || just_published) {
                 meta.lru_clamp_pending = true;
                 if sibling_dialling {
-                    meta.lru_repopulate_tokens = meta.lru_repopulate_tokens.saturating_add(1);
+                    meta.lru_repopulate_tokens = meta
+                        .in_flight_sibling_dials
+                        .min(meta.lru_repopulate_tokens + 1);
                     meta.member_failure_sequence = meta.member_failure_sequence.wrapping_add(1);
                 }
             }
@@ -894,7 +886,7 @@ impl SharedConnectionCache {
         expected_generation: u64,
         connection: Arc<MultiplexedConnection>,
         socket_budget: &crate::PhysicalSocketBudget,
-        dial_guard: &mut SiblingDialGuard,
+        _dial_guard: &mut SiblingDialGuard,
         on_repopulated: impl FnOnce() + Send,
     ) -> bool {
         let mut slots = self.slots.write().await;
@@ -935,7 +927,6 @@ impl SharedConnectionCache {
                         return false;
                     }
                     meta.lru_repopulate_tokens -= 1;
-                    dial_guard.mark_repopulate_claimed();
                     meta.confirmed_epoch = connection
                         .transport_origin()
                         .raw_epoch()

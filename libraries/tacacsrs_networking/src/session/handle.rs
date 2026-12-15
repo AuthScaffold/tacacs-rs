@@ -18,6 +18,17 @@ enum ClientSessionInner {
 }
 
 impl ClientSession {
+    pub(crate) fn observe(
+        &mut self,
+        observation: &crate::TransportObservation,
+    ) -> anyhow::Result<()> {
+        observation.session(self.transport_origin())?;
+        if let ClientSessionInner::Shared(session) = &mut self.inner {
+            session.observation = Some(observation.clone());
+        }
+        Ok(())
+    }
+
     pub(crate) fn transport_origin(&self) -> crate::TransportOrigin {
         match &self.inner {
             ClientSessionInner::Shared(session) => session

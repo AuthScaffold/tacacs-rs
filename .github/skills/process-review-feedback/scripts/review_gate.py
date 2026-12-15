@@ -335,7 +335,6 @@ def validate(manifest_path, git):
             text(finding.get("reply_comment_id"), f"{key}.reply_comment_id")
             threads[thread] = finding
         findings[key] = finding
-    require(threads, "no GitHub review threads covered")
 
     contexts = {text(evidence.get("author_context_id"), "author_context_id")}
     reviewer_ids = set()
@@ -373,7 +372,7 @@ def validate(manifest_path, git):
                     f"{key}: reviewer and adjudication invariant differ")
         unique(reported_ids, f"{reviewer}.findings")
 
-    captured_list = items(snapshot.get("threads"), "snapshot.threads")
+    captured_list = items(snapshot.get("threads"), "snapshot.threads", empty=True)
     unique([t["id"] for t in captured_list], "snapshot thread IDs")
     captured = {t["id"]: t for t in captured_list}
     require(set(threads) == {key for key, t in captured.items() if t["resolved"] is False},
@@ -413,6 +412,8 @@ def process(manifest, git, github, *, apply=False):
     current = check_live(snapshot, threads, live)
     if not apply:
         return f"Evidence valid for {snapshot['head_sha']}; {len(threads)} threads covered. No mutation."
+    if not threads:
+        return f"Evidence valid for {snapshot['head_sha']}; no inline threads to resolve."
     for thread in threads:
         # Revalidate files and remote feedback before each irreversible API request.
         fresh_evidence, fresh_snapshot, fresh_threads = validate(manifest, git)

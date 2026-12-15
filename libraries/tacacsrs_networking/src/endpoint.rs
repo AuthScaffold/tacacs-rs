@@ -12,6 +12,9 @@ use tacacsrs_secrets::SecretBytes;
 
 use crate::establish::{ConnectOptions, PreparedTransport};
 
+pub(crate) type PoolLogIdentity =
+    Arc<std::sync::RwLock<Arc<tacacsrs_logging::EndpointLogIdentity>>>;
+
 /// Host-owned checks for resolved and connected TCP destinations.
 ///
 /// Guards must be thread-safe and must not perform network I/O. Endpoint clones
@@ -61,6 +64,7 @@ pub struct PreparedEndpoint {
     pub(crate) counters: crate::ServerCounters,
     pub(crate) preparation_payload: crate::PreparationPayload,
     pub(crate) log_identity: Arc<tacacsrs_logging::EndpointLogIdentity>,
+    pub(crate) pool_identity: Option<PoolLogIdentity>,
 }
 
 impl PreparedEndpoint {
@@ -146,6 +150,7 @@ impl PreparedEndpoint {
             counters,
             preparation_payload: crate::PreparationPayload::default(),
             log_identity: Arc::new(log_identity),
+            pool_identity: None,
         }
     }
 
@@ -166,6 +171,18 @@ impl PreparedEndpoint {
     #[must_use]
     pub fn log_identity(&self) -> &Arc<tacacsrs_logging::EndpointLogIdentity> {
         &self.log_identity
+    }
+
+    /// Pins the current published pool name for the lifetime of one new socket.
+    pub(crate) fn for_dial(&self) -> Self {
+        let mut endpoint = self.clone();
+        if let Some(identity) = endpoint.pool_identity.take() {
+            endpoint.log_identity = identity
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+        }
+        endpoint
     }
 
     /// Records whether the configured server accepts accounting requests.

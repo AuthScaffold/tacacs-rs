@@ -99,7 +99,9 @@ Configuration entries must have unique names, but they may share an address and 
 
 ### When two routes share a destination
 
-The agent compares the materialized server settings, including credentials, transport, binding policy, timeout, and window settings. If only the name, eligible operations, or destination cap differ, the routes can share one pool. Each route keeps its own operation circuits. The pool owns connection counters and reconnect state. When inspecting statistics, do not add together rows with the same counter epoch: they describe the same activity.
+The agent compares the materialized server settings, including credentials, transport, binding policy, timeout, and window settings. If only the name, eligible operations, or destination cap differ, the routes can share one pool. Each route keeps its own operation circuits, including across a cap-only reload. A transport failure affects every route on that pool. Aggregate failure checks consider all operations served by the pool, even if different names serve different operations. When inspecting statistics, do not add together rows with the same counter epoch: they describe the same activity.
+
+When creating the pooled client, the agent checks whether any compatible entry supports accounting before deciding whether to run a configured WATCHDOG preflight. A reload does not repeat connection preflight on an already established client. New sockets record the first configured name of the pool at dial time. Existing sockets keep their original name for the whole connection so an operator can match establishment and closure events after a rename.
 
 ```mermaid
 flowchart TD
@@ -112,7 +114,9 @@ flowchart TD
     D --> S2[Socket 2: independent window]
 ```
 
-For example, with a cap of one, accounting can use a compatible connection while a login waits at a password prompt. A name-only reload can reuse that connection too. A route with different credentials cannot use it. When that route needs a permit, the coordinator first looks for an idle socket. If all eligible sockets are busy, it stops assigning new sessions to one confirmed socket and lets existing sessions finish. The permit becomes available only when the transport releases it.
+For example, with a cap of one, accounting can use a compatible connection while a login waits at a password prompt. A name-only reload can reuse that connection too. A route with different credentials cannot use it. When that route needs a permit, the coordinator first looks for an idle socket. If all eligible sockets are busy, it pauses new sessions on one confirmed socket and lets existing sessions finish. If a different socket becomes idle first, the coordinator can retire that socket instead. The permit becomes available only when the transport releases it.
+
+If the waiting request is cancelled, expires, or finds that its own pool has recovered, the coordinator lifts the pause and releases the request's position in the destination queue. Waiting for a window on a recovered pool does not reserve the next socket for that pool.
 
 If requests expire during this handoff, check for parked prompts and entries with incompatible settings before raising the cap. A long-lived prompt can keep the only socket occupied. The agent cannot move the prompt to a different server or exceed the configured connection limit to start another conversation.
 
@@ -352,7 +356,7 @@ If the usable transport generation fails, routed recovery controls replacement. 
 
 A valid request-level `ERROR` does not inherently close every connection. Operation-specific failures and aggregate endpoint evidence have separate rules. Read [failover behavior](agent.md#failover-behavior) and the [routing design](design/upstream-routing.md) before treating every scheduler timeout as a server-wide outage.
 
-An authoritative server deadline can expire while a request waits for a pool window or a setup turn, before a specific transport is assigned. The circuit transition records `capacity_timeout`. This lets failover shift subsequent traffic for the affected operation to another endpoint without recording a transport failure or retiring healthy connections. A failed recovery trial restarts its cooldown. An assigned transport that stalls during setup has a separate `setup_timeout` path. Background scale-out has no caller deadline: its configured setup timeout is recorded as a server timeout.
+An authoritative server deadline can expire while a request waits for a pool window or a setup turn, before a specific transport is assigned. A request can also expire after session creation while its packet is still queued for the writer. If the writer has not claimed that packet, withdrawing it proves it was never sent. Both cases can open the affected operation's circuit with `capacity_timeout` for the recovery interval. They do not count as missing replies or aggregate transport failure evidence. A failed recovery trial restarts its cooldown. An assigned transport that stalls during setup has a separate `setup_timeout` path. Background scale-out has no caller deadline: its configured setup timeout is recorded as a server timeout.
 
 ## Configuration and reloads
 

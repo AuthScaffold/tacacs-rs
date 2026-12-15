@@ -89,13 +89,20 @@ impl PreparedServer {
                 .filter(|candidate| {
                     Arc::ptr_eq(&budget, &candidate.endpoint.prepared().socket_budget())
                 })
-                .find(|candidate| {
+                .filter(|candidate| {
                     comparable.name.clone_from(&candidate.server.name);
                     comparable.server_type = candidate.server.server_type;
                     comparable.max_connections = candidate.server.max_connections;
                     &comparable == candidate.server.as_ref()
-                });
+                })
+                .min_by_key(|candidate| candidate.server.name != server.name);
             match compatible {
+                Some(owner)
+                    if owner.server.name == server.name
+                        && owner.server.server_type == server.server_type =>
+                {
+                    owner.endpoint.clone()
+                }
                 Some(owner) => owner.endpoint.pool_alias(&server.name, operations),
                 None => Endpoint::new(
                     &server.name,

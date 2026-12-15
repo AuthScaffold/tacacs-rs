@@ -232,6 +232,8 @@ impl FixedExchangeError {
             crate::routed::ExchangeFailure::LocalRejection
         } else if self.state == TransmissionState::InvalidReply {
             crate::routed::ExchangeFailure::InvalidReply
+        } else if self.state == TransmissionState::NotSent && self.is_timeout() {
+            crate::routed::ExchangeFailure::UnsentTimeout
         } else if self.is_timeout() {
             crate::routed::ExchangeFailure::TimedOut
         } else {

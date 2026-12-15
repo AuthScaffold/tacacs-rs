@@ -158,10 +158,15 @@ impl ClientConversation {
         let deadline = deadline.into();
         let result = self.round_trip_inner(request, Some(deadline)).await;
         if result.is_err() {
-            if let Some(elapsed) = result.as_ref().err().and_then(|err| {
-                err.chain()
-                    .find_map(|c| c.downcast_ref::<crate::DeadlineElapsed>())
-            }) {
+            if let Some(elapsed) = result
+                .as_ref()
+                .err()
+                .filter(|err| !err.is::<crate::PacketNotSent>())
+                .and_then(|err| {
+                    err.chain()
+                        .find_map(|c| c.downcast_ref::<crate::DeadlineElapsed>())
+                })
+            {
                 if elapsed.is_server_authoritative() {
                     if let Some(session) = self.session.as_ref() {
                         session.record_timeout();

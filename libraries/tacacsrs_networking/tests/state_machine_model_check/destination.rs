@@ -1,7 +1,9 @@
-//! Two incompatible pools, one permit, and no voluntary idle expiry.
+//! Two incompatible pools and no voluntary idle expiry.
 //! A permanently pinned conversation may block progress. Once it ends, the
 //! model requires a handoff without peer EOF. Driver exit and join are separate.
 //! Finite traces assume enabled cleanup runs and no new external failures.
+//! The second model holds one prompt indefinitely while another member
+//! becomes idle. It allows cancellation and pool restoration before handoff.
 
 use stateright::{Checker, Model, Property};
 
@@ -156,6 +158,154 @@ fn destination_demand_survives_persistent_holder_and_early_driver_exit() {
         (Mutation::NoHandoff, "handoff and join"),
         (Mutation::LateRegistration, "driver owned through join"),
         (Mutation::Bypass, "demand precedes growth"),
+    ] {
+        mutation
+            .checker()
+            .spawn_bfs()
+            .join()
+            .assert_any_discovery(property);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Demand {
+    Waiting,
+    Cancelled,
+    RestoredBusy,
+    Granted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Contention {
+    demand: Demand,
+    paused_prompt: bool,
+    sibling_idle: bool,
+    sibling_retiring: bool,
+    permit_free: bool,
+    incumbent_admitted: bool,
+    head_held: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Handoff {
+    PausePrompt,
+    FinishSibling,
+    ReclaimSibling,
+    ReleasePermit,
+    Cancel,
+    RestoreBusyPool,
+    Grant,
+    UseIncumbent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandoffModel {
+    Correct,
+    IrreversiblePause,
+    IgnoreSibling,
+    HoldRestoredTurn,
+}
+
+impl Model for HandoffModel {
+    type State = Contention;
+    type Action = Handoff;
+
+    fn init_states(&self) -> Vec<Contention> {
+        vec![Contention {
+            demand: Demand::Waiting,
+            paused_prompt: false,
+            sibling_idle: false,
+            sibling_retiring: false,
+            permit_free: false,
+            incumbent_admitted: false,
+            head_held: true,
+        }]
+    }
+
+    fn actions(&self, s: &Contention, actions: &mut Vec<Handoff>) {
+        if !s.sibling_idle {
+            actions.push(Handoff::FinishSibling);
+        }
+        if s.sibling_retiring && !s.permit_free && s.demand != Demand::Granted {
+            actions.push(Handoff::ReleasePermit);
+        }
+        if s.demand == Demand::Waiting {
+            actions.extend([Handoff::Cancel, Handoff::RestoreBusyPool]);
+            if !s.paused_prompt && !s.sibling_idle {
+                actions.push(Handoff::PausePrompt);
+            }
+            if s.sibling_idle
+                && !s.sibling_retiring
+                && (!s.paused_prompt || *self != Self::IgnoreSibling)
+            {
+                actions.push(Handoff::ReclaimSibling);
+            }
+            if s.permit_free {
+                actions.push(Handoff::Grant);
+            }
+        } else if !s.paused_prompt && !s.incumbent_admitted {
+            actions.push(Handoff::UseIncumbent);
+        }
+    }
+
+    fn next_state(&self, s: &Contention, action: Handoff) -> Option<Contention> {
+        let mut next = *s;
+        match action {
+            Handoff::PausePrompt => next.paused_prompt = true,
+            Handoff::FinishSibling => next.sibling_idle = true,
+            Handoff::ReclaimSibling => {
+                next.sibling_retiring = true;
+                next.paused_prompt = false;
+            }
+            Handoff::ReleasePermit => next.permit_free = true,
+            Handoff::Cancel | Handoff::RestoreBusyPool | Handoff::Grant => {
+                next.demand = match action {
+                    Handoff::Cancel => Demand::Cancelled,
+                    Handoff::RestoreBusyPool => Demand::RestoredBusy,
+                    _ => Demand::Granted,
+                };
+                next.head_held =
+                    next.demand == Demand::RestoredBusy && *self == Self::HoldRestoredTurn;
+                next.paused_prompt &= *self == Self::IrreversiblePause;
+                next.permit_free &= next.demand != Demand::Granted;
+            }
+            Handoff::UseIncumbent => next.incumbent_admitted = true,
+        }
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always("destination head follows demand", |_, s: &Contention| {
+                s.head_held == (s.demand == Demand::Waiting)
+            }),
+            Property::always("an idle sibling is reclaimable", |model, s: &Contention| {
+                let mut enabled = Vec::new();
+                model.actions(s, &mut enabled);
+                s.demand != Demand::Waiting
+                    || !s.sibling_idle
+                    || s.sibling_retiring
+                    || enabled.contains(&Handoff::ReclaimSibling)
+            }),
+            Property::eventually("incumbent can resume", |_, s: &Contention| s.incumbent_admitted),
+            Property::sometimes("grant without prompt completion", |_, s: &Contention| {
+                s.demand == Demand::Granted
+            }),
+        ]
+    }
+}
+
+#[test]
+fn reversible_demand_rechecks_idle_siblings_and_releases_restored_turns() {
+    HandoffModel::Correct
+        .checker()
+        .spawn_bfs()
+        .join()
+        .assert_properties();
+    for (mutation, property) in [
+        (HandoffModel::IrreversiblePause, "incumbent can resume"),
+        (HandoffModel::IgnoreSibling, "an idle sibling is reclaimable"),
+        (HandoffModel::HoldRestoredTurn, "destination head follows demand"),
     ] {
         mutation
             .checker()

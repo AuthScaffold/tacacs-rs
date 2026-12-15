@@ -13,6 +13,7 @@ use super::SessionManager;
 
 struct RoundTripGuard<'session> {
     manager: &'session SessionManager,
+    observation: Option<&'session crate::TransportObservation>,
     session_id: u32,
     ticket: u64,
     completed: bool,
@@ -21,17 +22,26 @@ struct RoundTripGuard<'session> {
 impl RoundTripGuard<'_> {
     fn cancel_or_orphan(mut self) -> bool {
         self.completed = true;
-        self.manager
-            .cancel_or_orphan_round_trip(self.session_id, self.ticket)
+        self.withdraw()
+    }
+
+    fn withdraw(&self) -> bool {
+        let unsent = self
+            .manager
+            .cancel_or_orphan_round_trip(self.session_id, self.ticket);
+        if unsent {
+            if let Some(observation) = self.observation {
+                observation.withdrawn();
+            }
+        }
+        unsent
     }
 }
 
 impl Drop for RoundTripGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            let _ = self
-                .manager
-                .cancel_or_orphan_round_trip(self.session_id, self.ticket);
+            self.withdraw();
         }
     }
 }
@@ -46,6 +56,7 @@ impl Drop for RoundTripGuard<'_> {
 /// connection closes.
 pub(crate) struct SharedSession {
     pub(crate) connection_owner: Option<Arc<crate::connection::MultiplexedConnection>>,
+    pub(super) observation: Option<crate::TransportObservation>,
     id: u32,
     complete: AtomicBool,
     manager: Arc<SessionManager>,
@@ -55,6 +66,7 @@ impl SharedSession {
     pub(crate) fn new(id: u32, manager: Arc<SessionManager>) -> Self {
         Self {
             connection_owner: None,
+            observation: None,
             id,
             complete: AtomicBool::new(false),
             manager,
@@ -89,6 +101,7 @@ impl SharedSession {
         let (ticket, mut reply) = self.manager.enqueue_round_trip(self.id, packet)?;
         let mut guard = RoundTripGuard {
             manager: &self.manager,
+            observation: self.observation.as_ref(),
             session_id: self.id,
             ticket,
             completed: false,

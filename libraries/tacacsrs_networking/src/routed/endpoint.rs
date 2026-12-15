@@ -154,6 +154,7 @@ pub(super) struct EndpointSlot<Connector: EndpointConnector> {
 
 /// Connection state is shared across compatible routes; circuits belong to the route.
 pub(super) struct TransportPool<Connector: EndpointConnector> {
+    pub(super) log_identity: crate::endpoint::PoolLogIdentity,
     state: Mutex<EndpointState<Connector::Connection>>,
     pub(super) connect_lock: tokio::sync::Mutex<()>,
     // Route commits check these fences without acquiring endpoint locks while
@@ -177,10 +178,13 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         lifecycle: Arc<EndpointLifecycle<Connector>>,
         runtime: Weak<RoutingRuntime<Connector>>,
     ) -> Self {
+        let log_identity =
+            Arc::new(std::sync::RwLock::new(endpoint.prepared().log_identity().clone()));
         Self {
             endpoint,
             operations: std::array::from_fn(|_| OperationSlot::default()),
             pool: Arc::new(TransportPool {
+                log_identity,
                 state: Mutex::new(EndpointState::default()),
                 connect_lock: tokio::sync::Mutex::new(()),
                 generation: AtomicU64::new(0),
@@ -314,6 +318,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         connector: &Connector,
         operation: OperationKind,
         recovery_interval: Duration,
+        catalog: &Catalog<Connector>,
     ) -> Result<Option<CachedConnection<Connector::Connection>>, AcquireFailure> {
         self.lifecycle
             .ensure_open()
@@ -387,10 +392,16 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             };
             generation
         };
-        let result = self
-            .lifecycle
-            .connect(self.endpoint.prepared().clone(), operation)
-            .await;
+        let mut prepared = self.endpoint.prepared().clone();
+        prepared.pool_identity = Some(Arc::clone(&self.log_identity));
+        if catalog.endpoints.iter().any(|member| {
+            member.shares_pool(self)
+                && member.endpoint.supports(OperationKind::Accounting)
+                && member.endpoint.prepared().supports_accounting()
+        }) {
+            prepared = prepared.with_supports_accounting(true);
+        }
+        let result = self.lifecycle.connect(prepared, operation).await;
         let mut state = self.state();
         let pending = match result {
             Ok(pending) => pending,

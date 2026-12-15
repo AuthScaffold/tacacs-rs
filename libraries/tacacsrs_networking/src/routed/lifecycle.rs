@@ -16,6 +16,7 @@ use super::catalog::{Catalog, Catalogs};
 const FAILURE_RETIREMENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct State<Connection: ?Sized> {
+    retired_names: Vec<String>,
     closed: bool,
     cutoff: Option<RequestDeadline>,
     connections: Vec<Arc<Connection>>,
@@ -71,6 +72,7 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
             endpoint_identity: None,
             connector,
             state: Mutex::new(State {
+                retired_names: Vec::new(),
                 closed: false,
                 cutoff: None,
                 connections: Vec::new(),
@@ -90,6 +92,24 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         lifecycle.endpoint_identity = Some(endpoint.identity());
         lifecycle._payload = endpoint.prepared().preparation_payload.clone();
         lifecycle
+    }
+
+    pub(super) fn record_retired_name(&self, name: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.retired_names.iter().any(|retired| retired == name) {
+            state.retired_names.push(name.to_owned());
+        }
+    }
+
+    pub(super) fn retired_names(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retired_names
+            .clone()
     }
 
     pub(super) fn connector(&self) -> &Connector {

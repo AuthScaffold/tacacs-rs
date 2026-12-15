@@ -264,13 +264,14 @@ impl PhysicalSocketBudget {
 pub(crate) struct SocketDemand<'a> {
     budget: &'a PhysicalSocketBudget,
     notify: &'a Arc<Notify>,
-    draining: Weak<MultiplexedConnection>,
+    paused: Weak<MultiplexedConnection>,
+    retiring: Weak<MultiplexedConnection>,
 }
 
 impl SocketDemand<'_> {
     pub(crate) fn reclaim(&mut self) {
         if self
-            .draining
+            .retiring
             .upgrade()
             .is_some_and(|member| !member.driver_finished())
         {
@@ -300,25 +301,41 @@ impl SocketDemand<'_> {
         // remains charged until its transport actually releases its permit.
         for member in members.iter().rev() {
             if member.can_create_sessions() && member.retire_for_scale_in() {
-                self.draining = Arc::downgrade(member);
+                self.retiring = Arc::downgrade(member);
+                self.resume();
                 return;
             }
         }
-        // A permanently busy pool might never become idle. Stop only new
-        // sessions on one confirmed member; pinned conversations keep the socket.
+        // The pause belongs to this demand, not to the connection's lifecycle.
+        // A different member can become idle first, including during a prompt.
+        if self
+            .paused
+            .upgrade()
+            .is_some_and(|member| member.can_create_sessions())
+        {
+            return;
+        }
+        self.resume();
         if let Some(member) = members.iter().rev().find(|member| {
             member.can_create_sessions()
                 && member.single_connection_state()
                     == crate::single_connect::SingleConnectionState::Supported
         }) {
-            member.disable_new_sessions();
-            self.draining = Arc::downgrade(member);
+            member.yield_capacity(true);
+            self.paused = Arc::downgrade(member);
+        }
+    }
+
+    fn resume(&mut self) {
+        if let Some(member) = std::mem::take(&mut self.paused).upgrade() {
+            member.yield_capacity(false);
         }
     }
 }
 
 impl Drop for SocketDemand<'_> {
     fn drop(&mut self) {
+        self.resume();
         let mut state = self
             .budget
             .state
@@ -342,7 +359,7 @@ struct TurnState {
     wrr: SmoothWrr,
     weights: Arc<SharedOperationWeights>,
     queues: [VecDeque<(u64, Arc<Notify>)>; 3],
-    reusable_notify: Arc<Notify>,
+    available_notifiers: Vec<Arc<Notify>>,
     selected: Option<(OperationKind, u64)>,
 }
 
@@ -445,7 +462,7 @@ impl TurnScheduler {
                 wrr: SmoothWrr::default(),
                 weights,
                 queues: std::array::from_fn(|_| VecDeque::with_capacity(1)),
-                reusable_notify: Arc::new(Notify::new()),
+                available_notifiers: vec![Arc::new(Notify::new())],
                 selected: None,
             }),
         });
@@ -612,12 +629,10 @@ impl TurnScheduler {
         state.next_ticket = state.next_ticket.wrapping_add(1);
         // Reuse storage only after the previous ticket and all outstanding
         // wakeups have released it. Registration and ordering are identical.
-        let notify = if let Some(unused) = Arc::get_mut(&mut state.reusable_notify) {
-            *unused = Notify::new();
-            Arc::clone(&state.reusable_notify)
-        } else {
-            Arc::new(Notify::new())
-        };
+        let notify = state
+            .available_notifiers
+            .pop()
+            .unwrap_or_else(|| Arc::new(Notify::new()));
         state.queues[operation.index()].push_back((ticket, Arc::clone(&notify)));
         Self::ensure_selected_state_locked(&mut state);
         if state.selected == Some((operation, ticket)) {
@@ -731,7 +746,8 @@ impl TurnTicket<'_> {
         SocketDemand {
             budget,
             notify: &self.notify,
-            draining: Weak::new(),
+            paused: Weak::new(),
+            retiring: Weak::new(),
         }
     }
 
@@ -752,6 +768,15 @@ impl Drop for TurnTicket<'_> {
     fn drop(&mut self) {
         if self.active.load(std::sync::atomic::Ordering::Acquire) {
             self.scheduler.cancel_ticket(self.operation, self.ticket);
+        }
+        if let Some(unused) = Arc::get_mut(&mut self.notify) {
+            *unused = Notify::new();
+            self.scheduler
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .available_notifiers
+                .push(Arc::clone(&self.notify));
         }
     }
 }

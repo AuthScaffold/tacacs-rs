@@ -245,6 +245,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     None,
                 );
             }
+            slot.lifecycle.record_retired_name(slot.endpoint.name());
             slot.lifecycle.retire(deadline(slot.endpoint.name()));
         }
         for lifecycle in historical.into_iter().filter(|historical| {
@@ -255,7 +256,9 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 .chain(&replacement.catalog.endpoints)
                 .any(|slot| Arc::ptr_eq(&slot.lifecycle, historical))
         }) {
-            lifecycle.retire(deadline(&lifecycle.endpoint_name));
+            for name in lifecycle.retired_names() {
+                lifecycle.retire(deadline(&name));
+            }
         }
     }
 
@@ -433,7 +436,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     );
                 }
                 match slot
-                    .acquire(&self.connector, operation, recovery_interval)
+                    .acquire(&self.connector, operation, recovery_interval, &self.catalog)
                     .await
                 {
                     Ok(Some(cached)) => {
@@ -823,6 +826,7 @@ mod tests {
     #[derive(Default)]
     struct ControlledConnector {
         preflight_eligible: std::sync::atomic::AtomicBool,
+        dial_source: std::sync::Mutex<Option<PreparedEndpoint>>,
         attempts: AtomicUsize,
         retired: AtomicUsize,
         entered: Notify,
@@ -887,6 +891,7 @@ mod tests {
         ) -> anyhow::Result<Arc<usize>> {
             self.preflight_eligible
                 .store(endpoint.supports_accounting(), Ordering::Release);
+            *self.dial_source.lock().unwrap() = Some(endpoint.clone());
             let attempt = self.attempts.fetch_add(1, Ordering::AcqRel) + 1;
             if self.refused_host.lock().unwrap().as_deref() == Some(&*endpoint.address().host()) {
                 bail!("injected connection refusal");
@@ -2355,7 +2360,18 @@ mod tests {
                 .pool_alias("renamed", OperationKind::ALL)])
             .await;
         let deadline = crate::RequestDeadline::after(HOLD).unwrap();
+        let source = client
+            .connector
+            .dial_source
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        let existing = source.for_dial();
+        assert_eq!(existing.server_name(), Some("primary"));
         client.retire_replaced_until(&renamed, deadline);
+        assert_eq!(source.for_dial().server_name(), Some("renamed"));
+        assert_eq!(existing.server_name(), Some("primary"));
         let empty = renamed.with_endpoints(Vec::new()).await;
         renamed.retire_replaced_until(&empty, deadline);
         let next = empty.with_endpoints(Vec::new()).await;
@@ -3352,7 +3368,7 @@ mod tests {
         });
         let slot = &client.catalog.endpoints[0];
         let failure = slot
-            .acquire(&client.connector, OperationKind::Accounting, HOLD)
+            .acquire(&client.connector, OperationKind::Accounting, HOLD, &client.catalog)
             .await
             .err()
             .unwrap();
@@ -3440,7 +3456,7 @@ mod tests {
         let slot = &client.catalog.endpoints[0];
         client.connector.set_transport_failed(true);
         let failure = slot
-            .acquire(&client.connector, OperationKind::Accounting, HOLD)
+            .acquire(&client.connector, OperationKind::Accounting, HOLD, &client.catalog)
             .await
             .err()
             .unwrap();
@@ -3473,7 +3489,7 @@ mod tests {
         let slot = &client.catalog.endpoints[0];
         client.connector.set_transport_failed(true);
         let failure = slot
-            .acquire(&client.connector, OperationKind::Accounting, HOLD)
+            .acquire(&client.connector, OperationKind::Accounting, HOLD, &client.catalog)
             .await
             .err()
             .unwrap();

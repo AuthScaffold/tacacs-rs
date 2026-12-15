@@ -956,6 +956,7 @@ enum Observation {
     Pending(Arc<SetupProgress>),
     Transport(TransportOrigin),
     Session(TransportOrigin),
+    Unsent(TransportOrigin),
 }
 
 /// Progress of one routed exchange toward an upstream session.
@@ -969,6 +970,8 @@ pub enum TransportPhase {
     Connected,
     /// The exchange holds an open session and has entered the operation phase.
     Session,
+    /// A queued packet was withdrawn before the writer claimed it.
+    Unsent,
 }
 
 /// Transport identity and progress captured for one routed exchange.
@@ -1008,7 +1011,7 @@ impl TransportObservation {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Observation::Session(origin) = &*state {
+            if let Observation::Session(origin) | Observation::Unsent(origin) = &*state {
                 *state = Observation::Transport(origin.clone());
             }
         }
@@ -1037,6 +1040,20 @@ impl TransportObservation {
                 origin: origin.clone(),
                 phase: TransportPhase::Session,
             }),
+            Observation::Unsent(origin) => Some(ObservedTransport {
+                origin: origin.clone(),
+                phase: TransportPhase::Unsent,
+            }),
+        }
+    }
+
+    pub(crate) fn withdrawn(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Observation::Session(origin) = &*state {
+            *state = Observation::Unsent(origin.clone());
         }
     }
 
@@ -1054,7 +1071,7 @@ impl TransportObservation {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         anyhow::ensure!(
-            !matches!(*state, Observation::Session(_)),
+            !matches!(*state, Observation::Session(_) | Observation::Unsent(_)),
             "Transport observation is already bound to a session"
         );
         *state = setup;
@@ -1066,7 +1083,7 @@ impl TransportObservation {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Observation::Session(previous) = &*state {
+        if let Observation::Session(previous) | Observation::Unsent(previous) = &*state {
             anyhow::ensure!(
                 previous.same_source(&origin),
                 "Transport observation cannot be rebound to a different session transport"

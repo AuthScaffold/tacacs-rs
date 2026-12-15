@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use crate::ExchangeDeadline;
 use crate::transport_observation::SetupCancelled;
 
-use super::{Endpoint, EndpointConnector, NativeConnector, OperationKind, RoutedClient};
+use super::{
+    Endpoint, EndpointAttempt, EndpointConnector, NativeConnector, OperationKind, RoutedClient,
+};
 use super::endpoint::CachedConnection;
 use super::circuit::RecoveryPermit;
 use super::outcome::{AttemptOutcome, ObservedOutcome, OutcomeReporter};
@@ -20,6 +22,8 @@ pub enum ExchangeFailure {
     InvalidReply,
     /// The exchange enforced its execution deadline or timer and timed out.
     TimedOut,
+    /// The deadline elapsed with positive evidence that the packet was never sent.
+    UnsentTimeout,
     /// Upstream transport or protocol I/O failed.
     Upstream,
 }
@@ -51,6 +55,8 @@ pub fn classify_anyhow_exchange_error(error: &anyhow::Error) -> ExchangeFailure 
             || cause.is::<crate::admission::QueueFullError>()
     }) {
         ExchangeFailure::LocalRejection
+    } else if error.is::<crate::PacketNotSent>() && is_anyhow_timeout(error) {
+        ExchangeFailure::UnsentTimeout
     } else if is_anyhow_timeout(error) {
         ExchangeFailure::TimedOut
     } else {
@@ -255,13 +261,24 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                         observation
                             .report(ObservedOutcome::Reply(AttemptOutcome::OperationFailure));
                     }
-                    ExchangeFailure::TimedOut
+                    ExchangeFailure::UnsentTimeout | ExchangeFailure::TimedOut
                         if exec_deadline.deadline().check().is_err()
                             && !observation.server_authoritative =>
                     {
                         observation.disarm();
                     }
-                    ExchangeFailure::TimedOut | ExchangeFailure::Upstream => observation.fail(),
+                    ExchangeFailure::UnsentTimeout
+                        if observation.server_authoritative
+                            && server_deadline.check().is_err()
+                            && self.report.attempt.observed_transport().is_some_and(
+                                |observed| observed.phase == crate::TransportPhase::Session,
+                            ) =>
+                    {
+                        observation.report(ObservedOutcome::UnsentDeadline);
+                    }
+                    ExchangeFailure::UnsentTimeout
+                    | ExchangeFailure::TimedOut
+                    | ExchangeFailure::Upstream => observation.fail(),
                 },
             }
         }

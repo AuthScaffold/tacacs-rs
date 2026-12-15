@@ -231,6 +231,7 @@ impl Error for PacketDispatchError {
 
 #[derive(Debug)]
 struct ManagerState {
+    yielding_capacity: bool,
     window_confirmed: bool,
     #[cfg(test)]
     queued_removal_visits: usize,
@@ -425,6 +426,7 @@ impl SessionManager {
             #[cfg(test)]
             express_scan_visits: std::sync::atomic::AtomicUsize::new(0),
             state: Mutex::new(ManagerState {
+                yielding_capacity: false,
                 window_confirmed,
                 #[cfg(test)]
                 queued_removal_visits: 0,
@@ -650,6 +652,14 @@ impl SessionManager {
         self.close_notify.notify_waiters();
         self.notify_capacity_all();
         true
+    }
+
+    /// A waiting destination owner can pause new sessions without retiring a live socket.
+    pub(crate) fn yield_capacity(&self, paused: bool) {
+        self.lock_state().yielding_capacity = paused;
+        if !paused {
+            self.notify_capacity_one();
+        }
     }
 
     /// Retires a spillover connection for scale-in ONLY when zero live session handles
@@ -1263,6 +1273,9 @@ impl SessionManager {
         self: &Arc<Self>,
     ) -> anyhow::Result<Option<SharedSession>> {
         let mut state = self.lock_state();
+        if state.yielding_capacity {
+            return Ok(None);
+        }
         if !self.can_accept_new_sessions.load(Ordering::Acquire) || state.writer_closed {
             return Err(
                 FaultCode::ConnClosedMidFlight.error("Connection is not accepting new sessions")

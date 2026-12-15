@@ -18,8 +18,8 @@ use crate::{ClientConversation, ExchangeDeadline, FixedExchangeError, ObservedTr
 /// after timely transport setup before the attempt holds a session opens only
 /// the operation's circuit without adding aggregate evidence, regardless of
 /// whether setup published before or after the deadline. Expiry in
-/// [`crate::TransportPhase::Session`] is a session timeout that can contribute
-/// aggregate failure evidence.
+/// [`crate::TransportPhase::Session`] can contribute aggregate failure evidence
+/// unless withdrawal or the classified result proves the packet was never sent.
 ///
 /// A server deadline while no transport has been assigned opens only the
 /// operation's circuit. The cached client generation and circuit revision fence

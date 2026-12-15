@@ -41,6 +41,7 @@ pub(super) enum ObservedOutcome {
     Reply(AttemptOutcome),
     TransportFailure,
     ServerDeadline(RequestDeadline),
+    UnsentDeadline,
 }
 
 pub(super) struct OutcomeReporter<Connector: EndpointConnector> {
@@ -138,7 +139,10 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
         }
 
         let Some(observed) = self.attempt.observed_transport() else {
-            if matches!(outcome, ObservedOutcome::ServerDeadline(_)) {
+            if matches!(
+                outcome,
+                ObservedOutcome::ServerDeadline(_) | ObservedOutcome::UnsentDeadline
+            ) {
                 let state = self
                     .state
                     .lock()
@@ -228,8 +232,12 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
             ObservedOutcome::TransportFailure => {
                 self.fail(state.revision, origin, FailureKind::Transport);
             }
+            ObservedOutcome::UnsentDeadline => {
+                self.fail(state.revision, origin, FailureKind::CapacityTimeout);
+            }
             ObservedOutcome::ServerDeadline(deadline) => {
                 let kind = match (observed.phase, timeout) {
+                    (crate::TransportPhase::Unsent, _) => FailureKind::CapacityTimeout,
                     (_, Some(SetupTimeout::Pending)) => {
                         state.release_trial();
                         self.defer_server_timeout(origin, deadline, state.revision);
@@ -404,6 +412,7 @@ enum FailureKind {
 
 struct OutcomeRoutes<'a, Connector: EndpointConnector> {
     published: Vec<(Arc<Catalog<Connector>>, usize)>,
+    pool_catalogs: Vec<Arc<Catalog<Connector>>>,
     unpublished_origin: Option<(&'a Arc<Catalog<Connector>>, usize)>,
     originating: Option<OriginatingRequest<'a, Connector>>,
 }
@@ -415,14 +424,98 @@ impl<'a, Connector: EndpointConnector> OutcomeRoutes<'a, Connector> {
         originating: Option<OriginatingRequest<'a, Connector>>,
     ) -> Self {
         let published = catalogs.retaining(slot).collect();
+        let pool_catalogs = catalogs
+            .live()
+            .filter(|catalog| {
+                catalog
+                    .endpoints
+                    .iter()
+                    .any(|member| member.shares_pool(slot))
+            })
+            .collect();
         let unpublished_origin = originating
             .filter(|orig| !catalogs.is_published(orig.catalog))
             .and_then(|orig| Some((orig.catalog, orig.catalog.endpoint_index(slot)?)));
         Self {
             published,
+            pool_catalogs,
             unpublished_origin,
             originating,
         }
+    }
+
+    fn pool_supports(&self, slot: &EndpointSlot<Connector>, operation: OperationKind) -> bool {
+        self.pool_catalogs
+            .last()
+            .or_else(|| self.unpublished_origin.map(|(catalog, _)| catalog))
+            .map_or_else(
+                || slot.endpoint.supports(operation),
+                |catalog| {
+                    catalog.endpoints.iter().any(|member| {
+                        member.shares_pool(slot) && member.endpoint.supports(operation)
+                    })
+                },
+            )
+    }
+
+    fn fail_pool(
+        &self,
+        slot: &EndpointSlot<Connector>,
+        originating_op: OperationKind,
+    ) -> [bool; 3] {
+        let mut opened = [false; 3];
+        let mut visited = Vec::new();
+        for catalog in self
+            .pool_catalogs
+            .iter()
+            .chain(self.unpublished_origin.map(|(catalog, _)| catalog))
+        {
+            for member in catalog
+                .endpoints
+                .iter()
+                .filter(|member| member.shares_pool(slot))
+            {
+                if visited.iter().any(|prior| Arc::ptr_eq(prior, member)) {
+                    continue;
+                }
+                visited.push(Arc::clone(member));
+                for op in OperationKind::ALL {
+                    if member.endpoint.supports(op) {
+                        opened[op.index()] |= member.operation(op).circuit.open();
+                    }
+                }
+            }
+            for op in OperationKind::ALL {
+                let Some((before, after)) = catalog
+                    .route(op)
+                    .advance_past_pool(&catalog.endpoints, slot)
+                else {
+                    continue;
+                };
+                if op == originating_op {
+                    if let Some(request) = self
+                        .originating
+                        .filter(|req| Arc::ptr_eq(req.catalog, catalog))
+                    {
+                        let mut state = request
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if state.route_revision == before {
+                            state.route_revision = after;
+                        }
+                    }
+                }
+            }
+        }
+        if visited.is_empty() {
+            for op in OperationKind::ALL {
+                if slot.endpoint.supports(op) {
+                    opened[op.index()] = slot.operation(op).circuit.open();
+                }
+            }
+        }
+        opened
     }
 
     fn advance(&self, affected: OperationKind, originating_op: OperationKind) -> bool {
@@ -609,7 +702,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                             origin.shared_epoch(),
                             operation,
                             evidence_kind,
-                            OperationKind::ALL.map(|kind| self.endpoint.supports(kind)),
+                            OperationKind::ALL.map(|kind| routes.pool_supports(self, kind)),
                             policy.recovery_interval,
                         )
                     });
@@ -762,14 +855,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         // `TransportOrigin::with_current` and `EndpointSlot::state` so custom connectors
         // that advance `TransportEpoch` on close can never re-enter the epoch mutex.
         let detached = self.detach_failed(state, generation, reason);
-        let mut newly_opened = [false; 3];
-        for affected in OperationKind::ALL {
-            if self.endpoint.supports(affected) {
-                let circuit = &self.operation(affected).circuit;
-                newly_opened[affected.index()] = circuit.open();
-                routes.advance(affected, operation);
-            }
-        }
+        let newly_opened = routes.fail_pool(self, operation);
         (detached.map(|cached| cached.connection), newly_opened)
     }
 }

@@ -178,6 +178,20 @@ impl<Connector: EndpointConnector> Catalogs<Connector> {
             next.inherit_preferences(previous, true);
         }
         self.0.retain(|catalog| catalog.strong_count() != 0);
+        // Physical socket events use the first current name for a shared pool.
+        // A speculative catalog must not relabel a live connection owner.
+        for (index, slot) in next.endpoints.iter().enumerate() {
+            if !next.endpoints[..index]
+                .iter()
+                .any(|prior| prior.shares_pool(slot))
+            {
+                *slot
+                    .log_identity
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Arc::clone(slot.endpoint.prepared().log_identity());
+            }
+        }
         self.0.push(Arc::downgrade(next));
     }
 
@@ -281,6 +295,26 @@ impl OperationRoute {
 
     pub(super) fn active_index(&self) -> Option<usize> {
         self.indices.get(self.state().position).copied()
+    }
+
+    pub(super) fn advance_past_pool<C: EndpointConnector>(
+        &self,
+        entries: &[Arc<EndpointSlot<C>>],
+        failed: &EndpointSlot<C>,
+    ) -> Option<(u64, u64)> {
+        let mut state = self.state();
+        if !entries[*self.indices.get(state.position)?].shares_pool(failed) {
+            return None;
+        }
+        for _ in 0..self.indices.len() {
+            state.position = (state.position + 1) % self.indices.len();
+            if !entries[self.indices[state.position]].shares_pool(failed) {
+                break;
+            }
+        }
+        let previous = state.revision;
+        state.revision = previous.wrapping_add(1);
+        Some((previous, state.revision))
     }
 
     pub(super) fn advance_if_active(&self, failed_index: usize) -> Option<(u64, u64)> {

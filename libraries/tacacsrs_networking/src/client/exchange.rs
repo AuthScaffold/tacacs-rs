@@ -185,7 +185,10 @@ async fn execute_session_until<Exchange: FixedExchange>(
     deadline.check().map_err(FixedExchangeError::not_sent)?;
     let result = execute_on_session(&session, exchange, Some(deadline)).await;
     if let Err(ref err) = result {
-        if err.is_timeout() && deadline.server_deadline().is_some() {
+        if err.transmission_state() != crate::TransmissionState::NotSent
+            && err.is_timeout()
+            && deadline.server_deadline().is_some()
+        {
             session.record_timeout();
         }
     }
