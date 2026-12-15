@@ -63,6 +63,7 @@ pub struct PreparedEndpoint {
     pub(crate) socket_budget: Arc<crate::PhysicalSocketBudget>,
     pub(crate) counters: crate::ServerCounters,
     pub(crate) preparation_payload: crate::PreparationPayload,
+    pub(crate) route_payload: crate::PreparationPayload,
     pub(crate) log_identity: Arc<tacacsrs_logging::EndpointLogIdentity>,
     pub(crate) pool_identity: Option<PoolLogIdentity>,
 }
@@ -149,6 +150,7 @@ impl PreparedEndpoint {
             socket_budget,
             counters,
             preparation_payload: crate::PreparationPayload::default(),
+            route_payload: crate::PreparationPayload::default(),
             log_identity: Arc::new(log_identity),
             pool_identity: None,
         }
@@ -286,7 +288,20 @@ impl PreparedEndpoint {
     /// Returns retained Rust preparation payload, excluding native allocations.
     #[must_use]
     pub fn retained_payload_bytes(&self) -> u64 {
+        self.transport_payload_bytes() + self.route_payload.retained_bytes()
+    }
+
+    /// Returns the payload shared by all aliases of this transport.
+    #[must_use]
+    pub fn transport_payload_bytes(&self) -> u64 {
         self.preparation_payload.retained_bytes()
+    }
+
+    /// Attaches the independent name reservation for this route.
+    #[must_use]
+    pub fn with_route_payload(mut self, payload: crate::PreparationPayload) -> Self {
+        self.route_payload = payload;
+        self
     }
 
     /// Attaches execution-time host checks without changing the source configuration.

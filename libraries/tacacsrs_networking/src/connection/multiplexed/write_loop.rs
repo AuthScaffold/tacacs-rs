@@ -105,7 +105,7 @@ pub(super) async fn run_write_loop(
             Ok(Err(error)) => return Err(error),
             Err(_) => {
                 if let Some(counters) = packet_writer.counters() {
-                    counters.disconnect_reason(crate::DisconnectReason::NoResponse);
+                    counters.io_error(&std::io::ErrorKind::TimedOut.into(), true);
                 }
                 return Err(FaultCode::ConnWriteFailed
                     .error("timed out writing TACACS+ packet to stalled upstream peer"));

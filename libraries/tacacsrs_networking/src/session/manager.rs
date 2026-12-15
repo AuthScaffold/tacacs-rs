@@ -265,6 +265,14 @@ pub(crate) struct PoolSelectionMetrics {
 }
 
 impl ManagerState {
+    fn initial_window(&self) -> usize {
+        if self.yielding_capacity {
+            0
+        } else {
+            self.congestion.effective_window()
+        }
+    }
+
     fn orphan_saturated(&self) -> bool {
         self.orphaned_in_flight.saturating_mul(4)
             >= self
@@ -296,7 +304,7 @@ impl ManagerState {
             .wire_in_flight
             .saturating_add(self.queued_initial_live)
             .saturating_add(self.unstarted_sessions);
-        let effective_window = self.congestion.effective_window().min(max_new);
+        let effective_window = self.initial_window().min(max_new);
         let soft_pack =
             PoolOptions::soft_pack_limit(self.congestion.scheduling_window().min(max_new));
         (load, effective_window, soft_pack)
@@ -492,7 +500,7 @@ impl SessionManager {
                 u64::try_from(state.orphaned_in_flight).unwrap_or(u64::MAX),
                 state
                     .window_confirmed
-                    .then(|| u64::try_from(state.congestion.effective_window()).ok())
+                    .then(|| u64::try_from(state.initial_window()).ok())
                     .flatten(),
             );
         }
@@ -655,11 +663,29 @@ impl SessionManager {
     }
 
     /// A waiting destination owner can pause new sessions without retiring a live socket.
-    pub(crate) fn yield_capacity(&self, paused: bool) {
-        self.lock_state().yielding_capacity = paused;
+    pub(crate) fn yield_capacity(&self, paused: bool) -> bool {
+        let mut state = self.lock_state();
+        // A parked conversation cannot drain until the client responds.
+        // Withholding its unused window would penalize both pools.
+        if paused
+            && state
+                .routes
+                .values()
+                .any(|route| route.answered && matches!(route.phase, RoutePhase::Idle))
+        {
+            return false;
+        }
+        state.yielding_capacity = paused;
+        self.publish_wire_state(&state);
+        drop(state);
         if !paused {
             self.notify_capacity_one();
         }
+        true
+    }
+
+    pub(crate) fn yielding_capacity(&self) -> bool {
+        self.lock_state().yielding_capacity
     }
 
     /// Retires a spillover connection for scale-in ONLY when zero live session handles
@@ -1693,6 +1719,15 @@ impl SessionManager {
                     }
                     route.answered = true;
                     let closed_session = route.session_closed;
+                    if state.yielding_capacity
+                        && !closed_session
+                        && matches!(
+                            tacacsrs_protocol::proxy_session::classify_reply_packet(&packet),
+                            Some(tacacsrs_protocol::proxy_session::ReplyClassification::Challenge)
+                        )
+                    {
+                        state.yielding_capacity = false;
+                    }
                     if closed_session {
                         let _ = state.remove_route(session_id);
                     }

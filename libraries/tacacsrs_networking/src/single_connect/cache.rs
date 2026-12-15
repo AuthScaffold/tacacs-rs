@@ -497,6 +497,9 @@ impl SharedConnectionCache {
                     clamped,
                     orphan_saturated,
                 } = conn.pool_selection_metrics();
+                if window == 0 {
+                    continue;
+                }
                 orphan_pressure |= orphan_saturated;
                 if let Some(rtt) = srtt_ns {
                     min_srtt_ns = Some(min_srtt_ns.map_or(rtt, |cur| cur.min(rtt)));

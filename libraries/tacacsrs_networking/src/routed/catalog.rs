@@ -105,6 +105,17 @@ impl Endpoint {
         name: &str,
         operations: impl IntoIterator<Item = OperationKind>,
     ) -> Self {
+        self.pool_alias_with_payload(name, operations, crate::PreparationPayload::default())
+    }
+
+    /// Creates an alias with its own candidate-ledger reservation for the route name.
+    #[must_use]
+    pub fn pool_alias_with_payload(
+        &self,
+        name: &str,
+        operations: impl IntoIterator<Item = OperationKind>,
+        payload: crate::PreparationPayload,
+    ) -> Self {
         let mut eligible = [false; 3];
         for operation in operations {
             eligible[operation.index()] = true;
@@ -113,6 +124,7 @@ impl Endpoint {
             .prepared()
             .clone()
             .with_server_name(name)
+            .with_route_payload(payload)
             .with_supports_accounting(eligible[OperationKind::Accounting.index()]);
         Self {
             inputs: Arc::new(EndpointInputs {
@@ -124,7 +136,9 @@ impl Endpoint {
         }
     }
 
-    pub(super) fn shares_pool(&self, other: &Self) -> bool {
+    /// Reports whether the routes share the same prepared transport owner.
+    #[must_use]
+    pub fn shares_pool(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inputs.identity, &other.inputs.identity)
     }
 

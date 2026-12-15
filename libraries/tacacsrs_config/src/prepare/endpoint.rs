@@ -33,6 +33,21 @@ pub struct PrepareOptions {
 }
 
 impl PrepareOptions {
+    /// Accounts for the route name and its copy in the logging identity.
+    ///
+    /// # Errors
+    /// Returns an error if either copy exceeds the candidate material limit.
+    pub fn route_payload(&self, name: &str) -> Result<tacacsrs_networking::PreparationPayload> {
+        let payload = self
+            .payload_ledger
+            .clone()
+            .map(tacacsrs_networking::PreparationPayload::new)
+            .unwrap_or_default();
+        payload.retain(name.len())?;
+        payload.retain(name.len())?;
+        Ok(payload)
+    }
+
     /// Uses one candidate ledger for Rust-owned endpoint preparation payload.
     #[must_use]
     pub fn with_payload_ledger(
@@ -115,6 +130,7 @@ pub fn prepare_endpoint(
             "A TLS client identity cannot select both certificate and PSK authentication"
         );
     }
+    let route_payload = options.route_payload(&server.name)?;
     let payload = options
         .payload_ledger
         .map(tacacsrs_networking::PreparationPayload::new)
@@ -125,9 +141,6 @@ pub fn prepare_endpoint(
     if let Some(secret) = &server.shared_secret {
         payload.retain(secret.expose_secret().len())?;
     }
-    // Routed EndpointInputs and EndpointLifecycle each retain one owned copy of `server.name`.
-    payload.retain(server.name.len())?;
-    payload.retain(server.name.len())?;
     for value in [
         &server.source_interface,
         &server.egress_interface,
@@ -158,7 +171,8 @@ pub fn prepare_endpoint(
         .with_supports_accounting(
             server.supports_server_type(crate::TacacsPlusServerType::ACCOUNTING),
         )
-        .with_preparation_payload(payload.clone());
+        .with_preparation_payload(payload.clone())
+        .with_route_payload(route_payload.clone());
         if let Some(weights) = operation_weights.clone() {
             prepared = prepared.with_operation_weights(weights);
         }

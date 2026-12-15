@@ -114,11 +114,11 @@ flowchart TD
     D --> S2[Socket 2: independent window]
 ```
 
-For example, with a cap of one, accounting can use a compatible connection while a login waits at a password prompt. A name-only reload can reuse that connection too. A route with different credentials cannot use it. When that route needs a permit, the coordinator first looks for an idle socket. If all eligible sockets are busy, it pauses new sessions on one confirmed socket and lets existing sessions finish. If a different socket becomes idle first, the coordinator can retire that socket instead. The permit becomes available only when the transport releases it.
+For example, with a cap of one, accounting can use a compatible connection while a login waits at a password prompt. A name-only reload can reuse that connection too. A route with different credentials cannot use it. When that route needs a permit, the coordinator first looks for an idle socket. If all eligible sockets are busy, it can pause new sessions on one confirmed socket and let existing exchanges finish. A paused socket reports an effective window of zero and is excluded from ranking. If a different socket becomes idle first, the coordinator can retire that socket instead. The permit becomes available only when the transport releases it.
 
 If the waiting request is cancelled, expires, or finds that its own pool has recovered, the coordinator lifts the pause and releases the request's position in the destination queue. Waiting for a window on a recovered pool does not reserve the next socket for that pool.
 
-If requests expire during this handoff, check for parked prompts and entries with incompatible settings before raising the cap. A long-lived prompt can keep the only socket occupied. The agent cannot move the prompt to a different server or exceed the configured connection limit to start another conversation.
+If requests expire during this handoff, check for parked prompts and entries with incompatible settings before raising the cap. A long-lived prompt can keep the only socket occupied. The agent cannot move the prompt to a different server or exceed the limit. It keeps the remaining window available to compatible traffic while the prompt waits for input, even if another pool repeatedly asks for a socket.
 
 Establishing and draining pool sockets retain permits, so removing a socket from the selectable pool does not immediately make its permit reusable. This accounting continues across reloads and overlapping generations. Each connection still has its own in-flight window and latency controller. Two connections with 48 ordinary request credits each provide up to 96 ordinary credits in total; throughput still depends on latency, upstream capacity, and the agent's shared rate limits.
 
@@ -158,7 +158,7 @@ Oversized frames are rejected before admission, routing, or upstream scheduling.
 
 The size limit still applies to ABORT. An oversized ABORT is not forwarded, so the upstream server may retain its own session until expiry. The rejection rollup counts the size violation, while the local request counter records cancellation of the live login. These measurements describe different events.
 
-An incomplete prefix or a framing error also closes the downstream connection. Before closing, the proxy lets a sibling reply already claimed by the writer finish within that reply's existing deadline. Other active sessions are cancelled, so their unclaimed replies are discarded. A claimed reply counts as successfully delivered only after its complete frame has been written.
+After an oversized header, the proxy stops reading new requests and ends parked prompts because it cannot reach the next frame safely. It keeps writing sibling replies while inspecting the prefix. Even if the prefix is incomplete, other accepted exchanges can finish within their existing deadlines before the connection closes. A failed downstream write can still prevent delivery. For other framing errors, the proxy cancels unclaimed exchanges and lets an already started reply finish within its deadline.
 
 ### One login, multiple uses of a credit
 
@@ -314,7 +314,7 @@ Once orphans consume at least 75% of the configured new-session window and have 
 
 The last usable socket keeps its live conversations and remaining wire headroom until a sibling is actually published. New arrivals request a sibling under orphan pressure even below the normal packing threshold. Concurrent rotations recheck membership under the pool lock so they cannot each remove what they thought was a non-final usable socket.
 
-Silence with a small number of orphans does not by itself terminate a live password prompt. A separate orphan timeout becomes eligible when no live conversations remain or orphans exhaust new-session capacity. If that timeout expires, the connection closes and any remaining conversations fail. A write that cannot complete also has a bounded stall timeout.
+Silence with a small number of orphans does not by itself terminate a live password prompt. A separate orphan timeout becomes eligible when no live conversations remain or orphans exhaust new-session capacity. If that timeout expires, the connection closes and any remaining conversations fail. A stalled write has its own timeout. Look for `write-error` and a send timeout when the client cannot finish writing, and `no-response` when the client is waiting for a reply.
 
 These timeout durations are derived from twice the prepared endpoint connection timeout, bounded to 2–30 seconds; when no connection timeout is supplied, the fallback is 15 seconds. They are implementation values, not an additional configurable prompt deadline.
 

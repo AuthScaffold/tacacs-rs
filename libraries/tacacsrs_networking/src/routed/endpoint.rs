@@ -207,6 +207,13 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         Arc::ptr_eq(&self.pool, &other.pool)
     }
 
+    pub(super) fn pool_log_identity(&self) -> Arc<tacacsrs_logging::EndpointLogIdentity> {
+        self.log_identity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub(super) fn runtime(&self) -> Option<Arc<RoutingRuntime<Connector>>> {
         self.runtime.upgrade()
     }
@@ -547,7 +554,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             });
             if let Some(detached) = detached {
                 crate::telemetry::log_connection_retired(
-                    slot.endpoint.prepared().log_identity(),
+                    &slot.pool_log_identity(),
                     detached.generation,
                     ConnectionRetirementReason::IdleExpiry,
                     None,

@@ -311,7 +311,7 @@ impl SocketDemand<'_> {
         if self
             .paused
             .upgrade()
-            .is_some_and(|member| member.can_create_sessions())
+            .is_some_and(|member| member.can_create_sessions() && member.yielding_capacity())
         {
             return;
         }
@@ -320,8 +320,8 @@ impl SocketDemand<'_> {
             member.can_create_sessions()
                 && member.single_connection_state()
                     == crate::single_connect::SingleConnectionState::Supported
+                && member.yield_capacity(true)
         }) {
-            member.yield_capacity(true);
             self.paused = Arc::downgrade(member);
         }
     }

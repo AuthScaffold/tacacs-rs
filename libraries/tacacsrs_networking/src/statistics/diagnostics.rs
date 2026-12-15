@@ -408,8 +408,8 @@ impl ServerCounters {
             std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof => {
                 DisconnectReason::Peer
             }
-            std::io::ErrorKind::TimedOut => DisconnectReason::NoResponse,
             _ if writing => DisconnectReason::WriteError,
+            std::io::ErrorKind::TimedOut => DisconnectReason::NoResponse,
             _ => DisconnectReason::ReadError,
         };
         if let Some(scope) = &self.1 {

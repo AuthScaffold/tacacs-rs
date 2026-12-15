@@ -362,8 +362,10 @@ struct FailureReport {
     require_published_retainer: bool,
 }
 
+type CircuitEvents = Vec<(Arc<tacacsrs_logging::EndpointLogIdentity>, OperationKind)>;
+
 struct OpenedCircuits {
-    mask: [bool; 3],
+    events: CircuitEvents,
     generation: u64,
     reason: &'static str,
     cooldown: Duration,
@@ -462,8 +464,8 @@ impl<'a, Connector: EndpointConnector> OutcomeRoutes<'a, Connector> {
         &self,
         slot: &EndpointSlot<Connector>,
         originating_op: OperationKind,
-    ) -> [bool; 3] {
-        let mut opened = [false; 3];
+    ) -> CircuitEvents {
+        let mut opened = Vec::new();
         let mut visited = Vec::new();
         for catalog in self
             .pool_catalogs
@@ -480,8 +482,8 @@ impl<'a, Connector: EndpointConnector> OutcomeRoutes<'a, Connector> {
                 }
                 visited.push(Arc::clone(member));
                 for op in OperationKind::ALL {
-                    if member.endpoint.supports(op) {
-                        opened[op.index()] |= member.operation(op).circuit.open();
+                    if member.endpoint.supports(op) && member.operation(op).circuit.open() {
+                        opened.push((member.endpoint.prepared().log_identity().clone(), op));
                     }
                 }
             }
@@ -510,8 +512,8 @@ impl<'a, Connector: EndpointConnector> OutcomeRoutes<'a, Connector> {
         }
         if visited.is_empty() {
             for op in OperationKind::ALL {
-                if slot.endpoint.supports(op) {
-                    opened[op.index()] = slot.operation(op).circuit.open();
+                if slot.endpoint.supports(op) && slot.operation(op).circuit.open() {
+                    opened.push((slot.endpoint.prepared().log_identity().clone(), op));
                 }
             }
         }
@@ -586,21 +588,19 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             return;
         };
         if let Some(opened) = effect.opened_circuits {
-            for op in OperationKind::ALL {
-                if opened.mask[op.index()] {
-                    crate::telemetry::log_circuit_opened(
-                        self.endpoint.prepared().log_identity(),
-                        op,
-                        opened.generation,
-                        opened.reason,
-                        opened.cooldown,
-                    );
-                }
+            for (identity, op) in opened.events {
+                crate::telemetry::log_circuit_opened(
+                    &identity,
+                    op,
+                    opened.generation,
+                    opened.reason,
+                    opened.cooldown,
+                );
             }
         }
         if let Some(retired) = effect.retired_generation {
             crate::telemetry::log_connection_retired(
-                self.endpoint.prepared().log_identity(),
+                &self.pool_log_identity(),
                 retired.generation,
                 retired.reason,
                 Some(retired.cooldown),
@@ -720,15 +720,12 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                         Some(FailureEffect {
                             detached,
                             check_unused: false,
-                            opened_circuits: newly_opened
-                                .into_iter()
-                                .any(std::convert::identity)
-                                .then_some(OpenedCircuits {
-                                    mask: newly_opened,
-                                    generation: failed_generation,
-                                    reason: "aggregate_failure",
-                                    cooldown: policy.recovery_interval,
-                                }),
+                            opened_circuits: (!newly_opened.is_empty()).then_some(OpenedCircuits {
+                                events: newly_opened,
+                                generation: failed_generation,
+                                reason: "aggregate_failure",
+                                cooldown: policy.recovery_interval,
+                            }),
                             retired_generation: Some(RetiredGeneration {
                                 generation: failed_generation,
                                 reason: super::ConnectionRetirementReason::AggregateFailure,
@@ -754,19 +751,18 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                             FailureKind::SetupTimeout => "setup_timeout",
                             FailureKind::ProvisionalError | FailureKind::Transport => "transport",
                         };
-                        let mut mask = [false; 3];
-                        mask[operation.index()] = true;
                         Some(FailureEffect {
                             detached: None,
                             check_unused,
-                            opened_circuits: transition.should_log_open().then_some(
-                                OpenedCircuits {
-                                    mask,
-                                    generation: failed_generation,
-                                    reason,
-                                    cooldown: policy.recovery_interval,
-                                },
-                            ),
+                            opened_circuits: transition.should_log_open().then(|| OpenedCircuits {
+                                events: vec![(
+                                    self.endpoint.prepared().log_identity().clone(),
+                                    operation,
+                                )],
+                                generation: failed_generation,
+                                reason,
+                                cooldown: policy.recovery_interval,
+                            }),
                             retired_generation: None,
                         })
                     }
@@ -805,15 +801,12 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                     Some(FailureEffect {
                         detached,
                         check_unused: false,
-                        opened_circuits: newly_opened
-                            .into_iter()
-                            .any(std::convert::identity)
-                            .then_some(OpenedCircuits {
-                                mask: newly_opened,
-                                generation: failed_generation,
-                                reason: "transport_failure",
-                                cooldown: policy.recovery_interval,
-                            }),
+                        opened_circuits: (!newly_opened.is_empty()).then_some(OpenedCircuits {
+                            events: newly_opened,
+                            generation: failed_generation,
+                            reason: "transport_failure",
+                            cooldown: policy.recovery_interval,
+                        }),
                         retired_generation,
                     })
                 }
@@ -850,7 +843,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         generation: u64,
         state: &mut EndpointState<Connector::Connection>,
         reason: super::ConnectionRetirementReason,
-    ) -> (Option<Arc<Connector::Connection>>, [bool; 3]) {
+    ) -> (Option<Arc<Connector::Connection>>, CircuitEvents) {
         // Defer `connector.close` to `finish_failure -> retire_detached` outside
         // `TransportOrigin::with_current` and `EndpointSlot::state` so custom connectors
         // that advance `TransportEpoch` on close can never re-enter the epoch mutex.

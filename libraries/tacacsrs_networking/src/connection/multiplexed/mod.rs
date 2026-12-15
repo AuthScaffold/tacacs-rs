@@ -782,8 +782,12 @@ impl MultiplexedConnection {
         self.session_manager.retire_for_scale_in()
     }
 
-    pub(crate) fn yield_capacity(&self, paused: bool) {
-        self.session_manager.yield_capacity(paused);
+    pub(crate) fn yield_capacity(&self, paused: bool) -> bool {
+        self.session_manager.yield_capacity(paused)
+    }
+
+    pub(crate) fn yielding_capacity(&self) -> bool {
+        self.session_manager.yielding_capacity()
     }
 
     pub(crate) fn has_live_sessions(&self) -> bool {

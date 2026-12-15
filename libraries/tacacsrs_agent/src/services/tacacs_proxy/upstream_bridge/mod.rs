@@ -147,8 +147,9 @@ where
     tokio::pin!(writer_task);
     let mut writer_finished = false;
     let mut mode = DownstreamConnectionMode::Negotiating;
-    let mut session_turns = HashMap::<u32, ClientTurnSender>::new();
+    let mut session_turns = HashMap::<u32, (ClientTurnSender, tokio::task::AbortHandle)>::new();
     let mut session_tasks = JoinSet::new();
+    let mut drain_siblings = false;
 
     let mut result = loop {
         let sessions_in_flight = !session_tasks.is_empty();
@@ -209,6 +210,7 @@ where
                         if let Err(error) = mode.validate_session_id(session_id) {
                             break Err(error);
                         }
+                        drain_siblings = session_turns.keys().any(|id| *id != session_id);
                         // Size rejection cannot bypass session ownership or
                         // generate a second reply while a client turn is closed.
                         let operation = crate::upstream::OperationKind::try_from(
@@ -220,8 +222,10 @@ where
                             tacacsrs_logging::FaultCode::AdmissionBodyTooLarge,
                             &oversized,
                         );
-                        let (ingress, possible_abort) = if let Some(turn) = session_turns.get(&session_id) {
-                            match turn.claim_open_for_error(oversized.header.seq_no) {
+                        let (ingress, possible_abort) = if let Some((turn, task)) = session_turns.get(&session_id) {
+                            let claim = turn.claim_open_for_error(oversized.header.seq_no);
+                            task.abort();
+                            match claim {
                                 Ok(claim) => claim,
                                 Err(error) => {
                                     break Err(ProxyConnectionError::Downstream(anyhow::anyhow!(
@@ -232,8 +236,17 @@ where
                         } else {
                             (None, true)
                         };
+                        // No more complete requests can arrive. End parked prompts
+                        // now, including any that open while the prefix is pending.
+                        session_turns.clear();
                         let abort = if possible_abort {
-                            downstream.oversized_is_abort(&oversized.header).await
+                            tokio::select! {
+                                result = &mut writer_task => {
+                                    writer_finished = true;
+                                    break result;
+                                }
+                                abort = downstream.oversized_is_abort(&oversized.header) => abort,
+                            }
                         } else {
                             Ok(false)
                         };
@@ -306,7 +319,7 @@ where
                     DownstreamConnectionMode::Dedicated(_) | DownstreamConnectionMode::SingleConnect => {}
                 }
 
-                if let Some(turn) = session_turns.get(&session_id) {
+                if let Some((turn, _)) = session_turns.get(&session_id) {
                     match turn.deliver(packet) {
                         Ok(()) => {}
                         Err(error @ TurnError::OutOfTurn) => {
@@ -393,10 +406,9 @@ where
                     }
                 };
                 let (turn_sender, turn_receiver) = client_turn();
-                session_turns.insert(session_id, turn_sender);
                 let provider = Arc::clone(&provider);
                 let reply_sender = reply_sender.clone();
-                session_tasks.spawn(async move {
+                let task = session_tasks.spawn(async move {
                     let result = run_proxy_session(
                         session_id,
                         timeout,
@@ -409,12 +421,33 @@ where
                     .await;
                     (session_id, result)
                 });
+                session_turns.insert(session_id, (turn_sender, task));
             }
         }
     };
 
-    session_tasks.shutdown().await;
     drop(session_turns);
+    if drain_siblings && !writer_finished {
+        while !session_tasks.is_empty() {
+            tokio::select! {
+                write = &mut writer_task => {
+                    writer_finished = true;
+                    result = result.and(write);
+                    break;
+                }
+                joined = session_tasks.join_next() => match joined {
+                    Some(Err(error)) if !error.is_cancelled() => {
+                        result = result.and(Err(ProxyConnectionError::Upstream(error.into())));
+                    }
+                    Some(Ok((_, Err(error @ ProxyConnectionError::Downstream(_))))) => {
+                        result = result.and(Err(error));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    session_tasks.shutdown().await;
     drop(reply_sender);
     if !writer_finished {
         // A failed read must not truncate a sibling reply already being written.

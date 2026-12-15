@@ -552,14 +552,32 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             .take()
             .unwrap_or_else(|| self.current_server_set());
         if let Some(preparation) = &candidate.preparation {
+            let mut retained_pools: Vec<&tacacsrs_networking::routed::Endpoint> = Vec::new();
             for server in &candidate.servers {
                 if let Some(slot) = previous
                     .servers
                     .iter()
                     .find(|slot| slot.server.as_ref() == server.as_ref())
+                    .or_else(|| PreparedServer::compatible(server, previous.servers.iter()))
                 {
+                    let prepared = slot.endpoint.prepared();
+                    let shared = prepared.transport_payload_bytes();
+                    let first = !retained_pools
+                        .iter()
+                        .any(|endpoint| endpoint.shares_pool(&slot.endpoint));
+                    if first {
+                        retained_pools.push(&slot.endpoint);
+                    }
                     preparation.with_ledger(|ledger| {
-                        ledger.reserve_logical(slot.endpoint.prepared().retained_payload_bytes())
+                        if first {
+                            ledger.reserve_logical(shared)?;
+                        }
+                        if slot.server.name == server.name
+                            && slot.server.server_type == server.server_type
+                        {
+                            ledger.reserve_logical(prepared.retained_payload_bytes() - shared)?;
+                        }
+                        Ok(())
                     })?;
                 }
             }

@@ -267,7 +267,9 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                             recovery_eligible_in: eligible
                                 .then_some(circuit.recovery_eligible_in)
                                 .flatten(),
-                            recent_failure: health.failures[operation.index()],
+                            recent_failure: eligible
+                                .then_some(health.failures[operation.index()])
+                                .flatten(),
                         }
                     }),
                 }

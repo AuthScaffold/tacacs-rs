@@ -2,8 +2,9 @@
 //! A permanently pinned conversation may block progress. Once it ends, the
 //! model requires a handoff without peer EOF. Driver exit and join are separate.
 //! Finite traces assume enabled cleanup runs and no new external failures.
-//! The second model holds one prompt indefinitely while another member
-//! becomes idle. It allows cancellation and pool restoration before handoff.
+//! The second model lets a busy exchange become an indefinitely parked
+//! prompt. It distinguishes a sibling going idle from delivery of its wake.
+//! One replacement demand can arrive after cancellation or restoration.
 
 use stateright::{Checker, Model, Property};
 
@@ -179,6 +180,10 @@ enum Demand {
 struct Contention {
     demand: Demand,
     paused_prompt: bool,
+    parked: bool,
+    renewed: bool,
+    wake_pending: bool,
+    notified: bool,
     sibling_idle: bool,
     sibling_retiring: bool,
     permit_free: bool,
@@ -189,6 +194,9 @@ struct Contention {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Handoff {
     PausePrompt,
+    ParkPrompt,
+    Renew,
+    Notify,
     FinishSibling,
     ReclaimSibling,
     ReleasePermit,
@@ -201,6 +209,8 @@ enum Handoff {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HandoffModel {
     Correct,
+    PauseParked,
+    LostWake,
     IrreversiblePause,
     IgnoreSibling,
     HoldRestoredTurn,
@@ -214,6 +224,10 @@ impl Model for HandoffModel {
         vec![Contention {
             demand: Demand::Waiting,
             paused_prompt: false,
+            parked: false,
+            renewed: false,
+            wake_pending: false,
+            notified: false,
             sibling_idle: false,
             sibling_retiring: false,
             permit_free: false,
@@ -223,6 +237,15 @@ impl Model for HandoffModel {
     }
 
     fn actions(&self, s: &Contention, actions: &mut Vec<Handoff>) {
+        if !s.parked {
+            actions.push(Handoff::ParkPrompt);
+        }
+        if !s.renewed && matches!(s.demand, Demand::Cancelled | Demand::RestoredBusy) {
+            actions.push(Handoff::Renew);
+        }
+        if s.wake_pending {
+            actions.push(Handoff::Notify);
+        }
         if !s.sibling_idle {
             actions.push(Handoff::FinishSibling);
         }
@@ -231,10 +254,11 @@ impl Model for HandoffModel {
         }
         if s.demand == Demand::Waiting {
             actions.extend([Handoff::Cancel, Handoff::RestoreBusyPool]);
-            if !s.paused_prompt && !s.sibling_idle {
+            if !s.paused_prompt && !s.sibling_idle && (!s.parked || *self == Self::PauseParked) {
                 actions.push(Handoff::PausePrompt);
             }
             if s.sibling_idle
+                && s.notified
                 && !s.sibling_retiring
                 && (!s.paused_prompt || *self != Self::IgnoreSibling)
             {
@@ -243,7 +267,8 @@ impl Model for HandoffModel {
             if s.permit_free {
                 actions.push(Handoff::Grant);
             }
-        } else if !s.paused_prompt && !s.incumbent_admitted {
+        }
+        if !s.paused_prompt && !s.incumbent_admitted {
             actions.push(Handoff::UseIncumbent);
         }
     }
@@ -251,8 +276,25 @@ impl Model for HandoffModel {
     fn next_state(&self, s: &Contention, action: Handoff) -> Option<Contention> {
         let mut next = *s;
         match action {
+            Handoff::Renew => {
+                next.demand = Demand::Waiting;
+                next.head_held = true;
+                next.renewed = true;
+                next.notified = s.sibling_idle;
+            }
+            Handoff::ParkPrompt => {
+                next.parked = true;
+                next.paused_prompt = false;
+            }
+            Handoff::Notify => {
+                next.wake_pending = false;
+                next.notified = *self != Self::LostWake;
+            }
             Handoff::PausePrompt => next.paused_prompt = true,
-            Handoff::FinishSibling => next.sibling_idle = true,
+            Handoff::FinishSibling => {
+                next.sibling_idle = true;
+                next.wake_pending = true;
+            }
             Handoff::ReclaimSibling => {
                 next.sibling_retiring = true;
                 next.paused_prompt = false;
@@ -279,12 +321,22 @@ impl Model for HandoffModel {
             Property::always("destination head follows demand", |_, s: &Contention| {
                 s.head_held == (s.demand == Demand::Waiting)
             }),
+            Property::always("parked window stays available", |_, s: &Contention| {
+                !s.parked || !s.paused_prompt
+            }),
+            Property::always("pause has a current owner", |_, s: &Contention| {
+                !s.paused_prompt || s.head_held
+            }),
+            Property::sometimes("renewed demand and live incumbent", |_, s: &Contention| {
+                s.renewed && s.parked && s.head_held && s.incumbent_admitted
+            }),
             Property::always("an idle sibling is reclaimable", |model, s: &Contention| {
                 let mut enabled = Vec::new();
                 model.actions(s, &mut enabled);
                 s.demand != Demand::Waiting
                     || !s.sibling_idle
                     || s.sibling_retiring
+                    || s.wake_pending
                     || enabled.contains(&Handoff::ReclaimSibling)
             }),
             Property::eventually("incumbent can resume", |_, s: &Contention| s.incumbent_admitted),
@@ -303,7 +355,9 @@ fn reversible_demand_rechecks_idle_siblings_and_releases_restored_turns() {
         .join()
         .assert_properties();
     for (mutation, property) in [
-        (HandoffModel::IrreversiblePause, "incumbent can resume"),
+        (HandoffModel::IrreversiblePause, "pause has a current owner"),
+        (HandoffModel::PauseParked, "parked window stays available"),
+        (HandoffModel::LostWake, "an idle sibling is reclaimable"),
         (HandoffModel::IgnoreSibling, "an idle sibling is reclaimable"),
         (HandoffModel::HoldRestoredTurn, "destination head follows demand"),
     ] {
