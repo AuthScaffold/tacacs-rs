@@ -9,6 +9,12 @@ use crate::EnabledServices;
 
 #[tokio::test]
 async fn review_round21_backup_overload_preserves_validated_error_on_both_surfaces() {
+    tokio::time::timeout(Duration::from_secs(10), backup_overload())
+        .await
+        .unwrap();
+}
+
+async fn backup_overload() {
     use tacacsrs_protocol::operations::{AccountingOperation, AccountingResponseStatus};
     use crate::services::client_api::UpstreamBridge;
 
@@ -21,7 +27,7 @@ async fn review_round21_backup_overload_preserves_validated_error_on_both_surfac
         vec![native_server(&primary), second],
         NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
         Duration::from_secs(30),
-        RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY | EnabledServices::CLIENT_API),
+        RuntimeHealthPublisher::new(EnabledServices::BOTH),
     ));
     let limits = RequestLimits::new(1024, 1)
         .unwrap()
