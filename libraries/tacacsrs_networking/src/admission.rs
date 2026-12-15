@@ -594,7 +594,45 @@ struct QueueBudgetState {
     queued: usize,
     next_seq: u64,
     pending: std::collections::BTreeSet<u64>,
+    first_excluded: Option<u64>,
     queue_full_rejections: u64,
+}
+
+impl QueueBudgetState {
+    // A single insertion or removal shifts the queue cutoff by at most one
+    // ordered entry. Only a policy change needs to recompute the full rank.
+    fn register(&mut self, seq: u64) {
+        if !self.pending.insert(seq) {
+            return;
+        }
+        match self.first_excluded {
+            Some(boundary) if seq < boundary => {
+                self.first_excluded = self.pending.range(..boundary).next_back().copied();
+            }
+            None if self.pending.len() > self.queued_limit => {
+                self.first_excluded = self.pending.last().copied();
+            }
+            _ => {}
+        }
+    }
+
+    fn unregister(&mut self, seq: u64) {
+        if !self.pending.remove(&seq) {
+            return;
+        }
+        if let Some(boundary) = self.first_excluded.filter(|&boundary| seq <= boundary) {
+            use std::ops::Bound::{Excluded, Unbounded};
+            self.first_excluded = self
+                .pending
+                .range((Excluded(boundary), Unbounded))
+                .next()
+                .copied();
+            #[cfg(test)]
+            {
+                self.rank_visits += 1;
+            }
+        }
+    }
 }
 
 struct QueueBudgetInner {
@@ -635,6 +673,7 @@ impl OperationQueueBudget {
                 queued: 0,
                 next_seq: 1,
                 pending: std::collections::BTreeSet::new(),
+                first_excluded: None,
                 queue_full_rejections: 0,
             }),
             wait_expiries: AtomicU64::new(0),
@@ -661,11 +700,15 @@ impl OperationQueueBudget {
 
     /// Updates `queued_limit` atomically without evicting existing waiters or active requests.
     pub fn update(&self, queued_limit: usize) {
-        self.0
+        let mut state = self
+            .0
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .queued_limit = queued_limit;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.queued_limit != queued_limit {
+            state.queued_limit = queued_limit;
+            state.first_excluded = state.pending.iter().nth(queued_limit).copied();
+        }
     }
 
     /// Permanently closes the budget to new work.
@@ -720,7 +763,7 @@ impl OperationQueueBudget {
             let seq = state.next_seq;
             if !force_queued && state.queued == 0 {
                 state.next_seq = state.next_seq.wrapping_add(1);
-                state.pending.insert(seq);
+                state.register(seq);
                 state.active += 1;
                 (seq, PHASE_OPTIMISTIC_ACTIVE)
             } else {
@@ -729,7 +772,7 @@ impl OperationQueueBudget {
                     return Err(AdmissionError::Full);
                 }
                 state.next_seq = state.next_seq.wrapping_add(1);
-                state.pending.insert(seq);
+                state.register(seq);
                 state.queued += 1;
                 (seq, PHASE_QUEUED)
             }
@@ -865,31 +908,21 @@ impl RequestAdmissionSlot {
             }
             PHASE_OPTIMISTIC_ACTIVE | PHASE_WIRE_ACTIVE => {
                 if state.closed {
-                    state.pending.remove(&self.seq);
+                    state.unregister(self.seq);
                     state.active -= 1;
                     self.phase.store(PHASE_RELEASED, Ordering::Release);
                     return Err(AdmissionError::Closed);
                 }
                 let full = state.queued >= state.queued_limit;
-                let arrival_rank = if full {
-                    0
-                } else if self.seq != 0 {
-                    state.pending.insert(self.seq);
-                    let rank = state
-                        .pending
-                        .range(..=self.seq)
-                        .take(state.queued_limit.saturating_add(1))
-                        .count();
-                    #[cfg(test)]
-                    {
-                        state.rank_visits += rank;
-                    }
-                    rank
-                } else {
-                    state.queued.saturating_add(1)
-                };
-                if full || arrival_rank > state.queued_limit {
-                    state.pending.remove(&self.seq);
+                if !full && self.seq != 0 {
+                    state.register(self.seq);
+                }
+                if full
+                    || state
+                        .first_excluded
+                        .is_some_and(|cutoff| self.seq >= cutoff)
+                {
+                    state.unregister(self.seq);
                     if wire_barrier {
                         state.wire_wait_refusals = state.wire_wait_refusals.wrapping_add(1);
                         self.phase.store(PHASE_SPILL, Ordering::Release);
@@ -943,7 +976,7 @@ impl RequestAdmissionSlot {
             return AdmissionError::Closed;
         }
         if self.phase.load(Ordering::Acquire) == PHASE_QUEUED {
-            state.pending.remove(&self.seq);
+            state.unregister(self.seq);
             state.queued -= 1;
             state.active += 1;
             self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
@@ -977,7 +1010,7 @@ impl RequestAdmissionSlot {
             return;
         }
         if self.phase.load(Ordering::Acquire) == PHASE_QUEUED {
-            state.pending.remove(&self.seq);
+            state.unregister(self.seq);
             state.queued -= 1;
             state.active += 1;
             self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
@@ -1003,11 +1036,11 @@ impl RequestAdmissionSlot {
                 if matches!(phase, PHASE_SPILL | PHASE_SELECTING_ALTERNATE) {
                     state.capacity_spillovers = state.capacity_spillovers.wrapping_add(1);
                 }
-                state.pending.remove(&self.seq);
+                state.unregister(self.seq);
                 self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
             }
             PHASE_QUEUED => {
-                state.pending.remove(&self.seq);
+                state.unregister(self.seq);
                 state.queued -= 1;
                 state.active += 1;
                 self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
@@ -1031,7 +1064,7 @@ impl RequestAdmissionSlot {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.pending.remove(&self.seq);
+        state.unregister(self.seq);
         match self.phase.load(Ordering::Acquire) {
             PHASE_SPILL => {
                 state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
