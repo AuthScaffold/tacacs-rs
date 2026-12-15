@@ -747,6 +747,9 @@ impl TacacsClient {
             if let Some(observation) = observation {
                 observation.pending(Arc::clone(&attempt))?;
             }
+            // A speculative permit can still be returned to a restored pool.
+            // Release the queue reservation only when committing to this dial.
+            crate::admission::notify_wire_slot_acquired();
             let endpoint = self.endpoint.for_dial();
             let transport = self
                 .lifecycle

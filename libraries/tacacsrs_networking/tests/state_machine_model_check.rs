@@ -6,7 +6,8 @@
 //!    `OptimisticActive -> SetupOwner / Queued -> WireActive -> Released`, including
 //!    `queued_limit == 0` contention rejection, setup election separately from a
 //!    destination-shared socket claim, and backup failover re-queueing. An elected
-//!    owner leaves `pending_wire` only after obtaining a socket permit. An external
+//!    owner leaves `pending_wire` only when committing a socket permit to a dial.
+//!    The handoff model separately covers speculative permit release. An external
 //!    generation can hold that permit until a separate release transition.
 //! 2. [`WireCreditModel`]: Verifies the configured client request bound
 //!    (`server_unanswered <= MODEL_HARD_LIMIT`), orphan credit retention past `1s`, graceful
@@ -2093,6 +2094,8 @@ struct HandoffState {
     phase: HandoffPhase,
     queued: bool,
     owner_promoted: bool,
+    younger_queued: bool,
+    younger_attempted: bool,
     pool_published: bool,
     pool_busy: bool,
 }
@@ -2103,6 +2106,7 @@ enum HandoffAction {
     FinishPreSessionWait,
     AcquireSetupPermit,
     BecomeSetupOwner,
+    YoungerArrives,
     PublishSibling,
     ReleaseUnusedSetupPermit,
     EnterNextWait,
@@ -2113,7 +2117,7 @@ enum HandoffAction {
 struct HandoffModel {
     activate_lazy_factory: bool,
     release_pre_session_reservation: bool,
-    skip_cached_guard_reentry: bool,
+    promote_before_recheck: bool,
     require_unused_physical_permit: bool,
 }
 
@@ -2125,6 +2129,8 @@ impl Model for HandoffModel {
         vec![
             HandoffState {
                 phase: HandoffPhase::LazyFactory,
+                younger_queued: false,
+                younger_attempted: false,
                 queued: true,
                 owner_promoted: false,
                 pool_published: false,
@@ -2132,6 +2138,8 @@ impl Model for HandoffModel {
             },
             HandoffState {
                 phase: HandoffPhase::FirstWait,
+                younger_queued: false,
+                younger_attempted: false,
                 queued: true,
                 owner_promoted: false,
                 pool_published: false,
@@ -2139,6 +2147,8 @@ impl Model for HandoffModel {
             },
             HandoffState {
                 phase: HandoffPhase::PhysicalWait,
+                younger_queued: false,
+                younger_attempted: false,
                 queued: true,
                 owner_promoted: false,
                 pool_published: false,
@@ -2164,6 +2174,12 @@ impl Model for HandoffModel {
                 }
             }
             HandoffPhase::SetupPermitHeld => actions.push(HandoffAction::BecomeSetupOwner),
+            HandoffPhase::SetupOwner if !s.younger_attempted => {
+                actions.push(HandoffAction::YoungerArrives);
+                if s.pool_published {
+                    actions.push(HandoffAction::ReleaseUnusedSetupPermit);
+                }
+            }
             HandoffPhase::SetupOwner if s.pool_published => {
                 actions.push(HandoffAction::ReleaseUnusedSetupPermit);
             }
@@ -2197,16 +2213,18 @@ impl Model for HandoffModel {
             HandoffAction::BecomeSetupOwner => {
                 next.phase = HandoffPhase::SetupOwner;
                 next.owner_promoted = true;
-                next.queued = false;
+                next.queued = !self.promote_before_recheck;
+            }
+            HandoffAction::YoungerArrives => {
+                next.younger_attempted = true;
+                next.younger_queued = !s.queued;
             }
             HandoffAction::AcquireSetupPermit => next.phase = HandoffPhase::SetupPermitHeld,
             HandoffAction::PublishSibling => next.pool_published = true,
             HandoffAction::ReleaseUnusedSetupPermit => next.phase = HandoffPhase::BetweenStages,
             HandoffAction::EnterNextWait => {
                 next.phase = HandoffPhase::PoolWait;
-                if !self.skip_cached_guard_reentry {
-                    next.queued = true;
-                }
+                next.queued = !s.younger_queued;
             }
             HandoffAction::ReleaseReplyCapacity => next.pool_busy = false,
             HandoffAction::ClaimPooledSession => {
@@ -2226,12 +2244,18 @@ impl Model for HandoffModel {
             Property::<Self>::always("every repeated pool wait consumes queue capacity", |_, s| {
                 s.phase != HandoffPhase::PoolWait || s.queued
             }),
+            Property::<Self>::always("unused permit cannot displace the older waiter", |_, s| {
+                !s.younger_queued
+            }),
             Property::<Self>::eventually(
                 "published pool can serve a physical-permit waiter",
                 |_, s| s.phase == HandoffPhase::Done,
             ),
             Property::<Self>::sometimes("promoted follower reenters a busy pool", |_, s| {
-                s.owner_promoted && s.phase == HandoffPhase::PoolWait && s.pool_busy
+                s.owner_promoted
+                    && s.younger_attempted
+                    && s.phase == HandoffPhase::PoolWait
+                    && s.pool_busy
             }),
         ]
     }
@@ -2242,22 +2266,22 @@ fn stateright_checks_multistage_admission_and_repopulated_pool_liveness() {
     HandoffModel {
         activate_lazy_factory: false,
         release_pre_session_reservation: false,
-        skip_cached_guard_reentry: false,
+        promote_before_recheck: false,
         require_unused_physical_permit: false,
     }
     .checker()
     .spawn_bfs()
     .join()
     .assert_properties();
-    for (release, skip, require, property) in [
+    for (release, early, require, property) in [
         (true, false, false, "pre-session handoff retains the older reservation"),
-        (false, true, false, "every repeated pool wait consumes queue capacity"),
+        (false, true, false, "unused permit cannot displace the older waiter"),
         (false, false, true, "published pool can serve a physical-permit waiter"),
     ] {
         HandoffModel {
             activate_lazy_factory: false,
             release_pre_session_reservation: release,
-            skip_cached_guard_reentry: skip,
+            promote_before_recheck: early,
             require_unused_physical_permit: require,
         }
         .checker()
@@ -2268,7 +2292,7 @@ fn stateright_checks_multistage_admission_and_repopulated_pool_liveness() {
     HandoffModel {
         activate_lazy_factory: true,
         release_pre_session_reservation: false,
-        skip_cached_guard_reentry: false,
+        promote_before_recheck: false,
         require_unused_physical_permit: false,
     }
     .checker()

@@ -210,9 +210,7 @@ impl PhysicalSocketBudget {
     pub(crate) fn has_scale_out_headroom(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.refresh_clamp(Instant::now());
-        state.demand.is_empty()
-            && state.clamp_until.is_none()
-            && state.connections_in_use < state.dynamic_max
+        state.demand.is_empty() && state.connections_in_use < state.dynamic_max
     }
 
     #[cfg(test)]
@@ -609,11 +607,7 @@ impl TurnScheduler {
         let notify = state.queues[operation.index()]
             .front()
             .map(|(_, notify)| notify);
-        let Some(permit) = self.budget.try_claim_permit(false, notify) else {
-            return Ok(None);
-        };
-        crate::admission::notify_wire_slot_acquired();
-        Ok(Some(permit))
+        Ok(self.budget.try_claim_permit(false, notify))
     }
 
     pub(crate) fn enqueue(&self, operation: OperationKind) -> anyhow::Result<TurnTicket<'_>> {
