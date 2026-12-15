@@ -213,6 +213,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_round22_capacity_stops_retry_and_preserves_only_validated_replies() {
+        for rejected in [false, true] {
+            for unsent in [false, true] {
+                let mut attempts = Vec::new();
+                if rejected {
+                    attempts.push(Attempt::Rejected("server ERROR"));
+                }
+                if unsent {
+                    attempts.push(Attempt::Failed {
+                        error: "connection failed",
+                        disposition: AttemptDisposition::NotSent,
+                    });
+                }
+                attempts.push(Attempt::NoCapacity("busy"));
+                attempts.push(Attempt::Accepted("unexpected retry"));
+                let mut runner = ScriptedRunner::new(attempts);
+                let outcome = run_with_failover(FailoverPlan::new(4), &mut runner).await;
+                if rejected {
+                    assert!(matches!(outcome, FailoverOutcome::Rejected("server ERROR")));
+                } else {
+                    assert!(matches!(outcome, FailoverOutcome::Aborted("busy")));
+                }
+                assert_eq!(runner.scripted.len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn definitive_errors_supersede_saved_rejections() {
         for (attempt, aborted) in [
             (Attempt::Aborted("invalid request"), true),

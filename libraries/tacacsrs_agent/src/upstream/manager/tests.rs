@@ -214,6 +214,41 @@ fn materialized_secret_changes_generated_server_equality() {
 }
 
 #[tokio::test]
+async fn review_round22_caller_expiry_is_not_an_upstream_failure() {
+    use tacacsrs_logging::{FailureOutcome, FaultCode};
+    use crate::config::PolicyService;
+
+    let manager = UpstreamManager::new(
+        vec![test_server("primary:49")],
+        Arc::new(FakeConnector::new(HashMap::new())),
+        Duration::from_secs(1),
+        test_health(),
+    );
+    let runtime = manager.current_runtime();
+    let server = &runtime.server_set.servers[0];
+    for service in [PolicyService::ClientApi, PolicyService::TacacsProxy] {
+        for (fault, outcome) in [
+            (FaultCode::RequestDeadlineElapsed, FailureOutcome::FailoverRescued),
+            (FaultCode::ServerTimeout, FailureOutcome::TerminalFailure),
+        ] {
+            server.record_failure(
+                service,
+                1,
+                OperationKind::Accounting,
+                fault,
+                outcome,
+                &"elapsed",
+            );
+        }
+    }
+    let mut buckets = Vec::new();
+    server
+        .failure_rollup
+        .drain_suppressed(|b| buckets.push((b.fault, b.total, b.failover_rescued)));
+    assert_eq!(buckets, [(FaultCode::ServerTimeout, 2, 0)]);
+}
+
+#[tokio::test]
 async fn operational_statistics_follow_published_endpoint_identity() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = test_server(&listener.local_addr().unwrap().to_string());

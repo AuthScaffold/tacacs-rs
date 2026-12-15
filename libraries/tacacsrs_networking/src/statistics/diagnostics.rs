@@ -748,10 +748,8 @@ mod tests {
         assert_eq!(snapshot.diagnostics.other_disconnects, 0);
     }
 
-    #[test]
-    fn wire_state_tracks_orphans_and_reconciles_on_disconnect() {
-        let counters = ServerCounters::default();
-        let packet = Packet::new(
+    fn initial_packet() -> Packet {
+        Packet::new(
             tacacsrs_protocol::header::Header {
                 major_version:
                     tacacsrs_protocol::enumerations::TacacsMajorVersion::TacacsPlusMajor1,
@@ -765,7 +763,30 @@ mod tests {
             },
             Vec::new(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn review_round22_writer_counts_dispatch_while_server_snapshot_is_locked() {
+        let counters = ServerCounters::default();
+        let writer = counters.for_connection(None, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard = counters.0.lock().unwrap();
+        let worker = std::thread::spawn(move || {
+            writer.record_operation_request(&initial_packet());
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(guard);
+        worker.join().unwrap();
+        assert_eq!(result, Ok(()));
+        assert_eq!(counters.snapshot().diagnostics.authentication.requests, 1);
+    }
+
+    #[test]
+    fn wire_state_tracks_orphans_and_reconciles_on_disconnect() {
+        let counters = ServerCounters::default();
+        let packet = initial_packet();
         counters.record_operation_request(&packet);
         let conn1 = counters.for_connection(None, None);
         let rec1 = ConnectionRecord::new(conn1.clone());
