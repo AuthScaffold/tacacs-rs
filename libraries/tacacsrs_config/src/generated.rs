@@ -1875,8 +1875,10 @@ pub mod tacacsrs {
         pub weight: u16,
         /// Maximum pending requests waiting for upstream wire dispatch for
         /// one operation, shared by client API and proxy callers.
-        /// Zero rejects new requests when wire capacity is not immediately available.
-        /// A full queue rejects the request locally without upstream failover.
+        /// Zero permits no waiting. Ingress and rate admission overload are local.
+        /// If an admitted request cannot wait for upstream capacity, it can
+        /// try an untried eligible server before transmission. The request
+        /// cannot enter another waiting queue on later attempts.
         /// Pinned authentication CONTINUE and ABORT packets bypass this queue.
         /// Reducing this limit retains existing waiters and rejects new waiters
         /// until the pending count drops below the new limit.
@@ -1941,8 +1943,10 @@ pub mod tacacsrs {
         pub weight: u16,
         /// Maximum pending requests waiting for upstream wire dispatch for
         /// one operation, shared by client API and proxy callers.
-        /// Zero rejects new requests when wire capacity is not immediately available.
-        /// A full queue rejects the request locally without upstream failover.
+        /// Zero permits no waiting. Ingress and rate admission overload are local.
+        /// If an admitted request cannot wait for upstream capacity, it can
+        /// try an untried eligible server before transmission. The request
+        /// cannot enter another waiting queue on later attempts.
         /// Pinned authentication CONTINUE and ABORT packets bypass this queue.
         /// Reducing this limit retains existing waiters and rejects new waiters
         /// until the pending count drops below the new limit.
@@ -1999,8 +2003,10 @@ pub mod tacacsrs {
         pub weight: u16,
         /// Maximum pending requests waiting for upstream wire dispatch for
         /// one operation, shared by client API and proxy callers.
-        /// Zero rejects new requests when wire capacity is not immediately available.
-        /// A full queue rejects the request locally without upstream failover.
+        /// Zero permits no waiting. Ingress and rate admission overload are local.
+        /// If an admitted request cannot wait for upstream capacity, it can
+        /// try an untried eligible server before transmission. The request
+        /// cannot enter another waiting queue on later attempts.
         /// Pinned authentication CONTINUE and ABORT packets bypass this queue.
         /// Reducing this limit retains existing waiters and rejects new waiters
         /// until the pending count drops below the new limit.

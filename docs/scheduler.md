@@ -414,7 +414,7 @@ Connection and wire gauges describe the reported counter epoch. The shared poole
 | `tacacsrs:local-ingress.admission[].queued` | Requests charged to the operation's waiting budget |
 | Admission `active` | Optimistic reservations and active work, including setup; it is not a count of packets at the server |
 | `queue-full-rejections` | Local queue-cap rejections. A refused wait followed by an alternate binding failure does not also count as a queue rejection. |
-| `capacity-spillovers` | Requests that obtained setup or session capacity after a refused wire wait. This counts capacity acquisition, not successful replies. |
+| `capacity-spillovers` | Requests that obtained setup or session capacity after a refused wire wait. This counts capacity acquisition once per request, even if a later attempt fails. |
 | `wire-wait-refusals` | Requests that could not wait for upstream capacity. A refusal remains visible even if an alternate succeeds or fails to connect. |
 | `rate-limit-rejections` | Initial requests or continuations rejected because tokens could not arrive in time. Unlike `wait-expiries`, these decisions occur before the deadline. |
 | `wait-expiries` | Admission or wire waits that expired; a ticket records expiry once even across retry stages |

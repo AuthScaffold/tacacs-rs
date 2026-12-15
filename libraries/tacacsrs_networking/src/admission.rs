@@ -785,6 +785,7 @@ impl OperationQueueBudget {
                 active_wait_deadline: Mutex::new((phase == PHASE_QUEUED).then_some(deadline)),
                 phase: AtomicU8::new(phase),
                 expired_recorded: std::sync::atomic::AtomicBool::new(false),
+                spill_recorded: std::sync::atomic::AtomicBool::new(false),
             }),
             consumed: false,
         })
@@ -818,6 +819,7 @@ impl OperationQueueBudget {
                 active_wait_deadline: Mutex::new(None),
                 phase: AtomicU8::new(PHASE_WIRE_ACTIVE),
                 expired_recorded: std::sync::atomic::AtomicBool::new(false),
+                spill_recorded: std::sync::atomic::AtomicBool::new(false),
             }),
         })
     }
@@ -863,6 +865,7 @@ struct RequestAdmissionSlot {
     /// counters remain in exact lockstep with slot phases at all times.
     phase: AtomicU8,
     expired_recorded: std::sync::atomic::AtomicBool,
+    spill_recorded: std::sync::atomic::AtomicBool,
 }
 
 impl RequestAdmissionSlot {
@@ -1032,10 +1035,16 @@ impl RequestAdmissionSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match self.phase.load(Ordering::Acquire) {
-            phase @ (PHASE_OPTIMISTIC_ACTIVE | PHASE_SPILL | PHASE_SELECTING_ALTERNATE) => {
-                if matches!(phase, PHASE_SPILL | PHASE_SELECTING_ALTERNATE) {
+            PHASE_SPILL | PHASE_SELECTING_ALTERNATE => {
+                // Capacity acquisition and no-wait eligibility have different
+                // lifetimes. An ordered retry still belongs to this request.
+                if !self.spill_recorded.swap(true, Ordering::Relaxed) {
                     state.capacity_spillovers = state.capacity_spillovers.wrapping_add(1);
                 }
+                self.phase
+                    .store(PHASE_SELECTING_ALTERNATE, Ordering::Release);
+            }
+            PHASE_OPTIMISTIC_ACTIVE => {
                 state.unregister(self.seq);
                 self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
             }

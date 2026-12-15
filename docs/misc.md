@@ -84,7 +84,7 @@ The defaults suit a single host with many short TACACS+ requests. Size the daemo
 | `tacacsrs:max-connections` (per server) | `4` | Maximum concurrent pooled and draining single-connect sockets per upstream server or VIP (dedicated mode dispatches fire-when-ready under packet rate limiters). |
 | `tacacsrs:max-in-flight-per-connection` (per server) | `56` | Hard unanswered wire packet ceiling per upstream connection (`48` general + `8` express continuation slots). |
 | `weight` | `4`, `2`, `1` | Work-conserving smooth weighted round-robin share for authentication, authorization, and accounting. |
-| `max-queued-requests` | `256` per operation | Pending pre-dispatch admissions per operation. Zero permits only immediate dispatch when wire and burst capacity are available. A full queue returns a local overload error without upstream failover. |
+| `max-queued-requests` | `256` per operation | Zero permits no waiting. Ingress and rate overload are local. Admitted requests refused a wire wait can try another eligible server before transmission without queuing again. |
 | `max-packets-per-second` | `128`, `256`, `512` | Steady upstream packet rate for authentication, authorization, and accounting. |
 | `max-upstream-packets-per-second` | `512` | Combined upstream packet rate of all operations. |
 | `max-proxy-sessions-per-connection` | `64` | Concurrent sessions on one single-connect proxy connection. |

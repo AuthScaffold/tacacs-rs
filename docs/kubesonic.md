@@ -204,7 +204,7 @@ Connect preflight accepts `disabled` or `accounting-watchdog`. The `TACACSD_POLI
 | `MAX_QUEUED_REQUESTS` | `256` | `256` | `256` |
 | `MAX_PACKETS_PER_SECOND` | `128` | `256` | `512` |
 
-`WEIGHT` (`1..=1024`) sets each operation's work-conserving smooth weighted round-robin share when contending for upstream wire slots, while `MAX_QUEUED_REQUESTS` bounds pending wait-room occupancy independently for each operation and accepts unsigned 32-bit values including zero. Zero permits only immediate dispatch when wire and burst capacity are free; packet rate protections still apply. A full queue returns a local overload error without upstream I/O or failover and does not change listener connection limits.
+`WEIGHT` (`1..=1024`) sets each operation's share of upstream scheduling turns. `MAX_QUEUED_REQUESTS` bounds waiting requests independently for each operation and accepts unsigned 32-bit values including zero. Zero permits no waiting. Overload at ingress or during rate admission ends the request locally. If an admitted request cannot wait for upstream capacity, the agent can try another eligible server before transmission without taking another waiting slot. Listener connection limits are independent.
 
 ### Loopback registration variables
 

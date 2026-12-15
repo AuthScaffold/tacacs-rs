@@ -112,9 +112,9 @@ impl ClientConversation {
             .take()
             .context("TACACS+ conversation is complete")?;
         self.state.complete();
-        let result = session.send_abort(request).await;
-        session.complete().await;
-        result
+        // The confirmed write completes this no-reply turn. Dedicated
+        // transport shutdown belongs to the session's bounded drop guard.
+        session.send_abort(request).await
     }
 
     /// Rejects a reply that the caller could not accept and completes the conversation.
