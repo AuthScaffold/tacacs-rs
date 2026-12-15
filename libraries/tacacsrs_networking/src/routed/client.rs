@@ -435,24 +435,14 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         "Using open-circuit server as last resort"
                     );
                 }
-                if attempted.len() > 1 {
-                    crate::admission::begin_alternate_selection();
-                    let mut state = request
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if state.setup_wait_error.as_ref().is_some_and(|error| {
-                        error
-                            .chain()
-                            .any(|cause| cause.is::<crate::admission::QueueFullError>())
-                    }) {
-                        state.setup_wait_error = None;
-                    }
-                }
                 match slot
                     .acquire(&self.connector, operation, recovery_interval, &self.catalog)
                     .await
                 {
                     Ok(Some(cached)) => {
+                        if attempted.len() > 1 {
+                            crate::admission::begin_alternate_selection();
+                        }
                         return Ok(Some(self.binding(
                             index,
                             operation,
@@ -473,10 +463,6 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                                 .chain()
                                 .any(|cause| cause.is::<crate::admission::QueueFullError>())
                             {
-                                request
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .setup_wait_error = Some(error.source);
                                 continue;
                             }
                             return Err(error.source);

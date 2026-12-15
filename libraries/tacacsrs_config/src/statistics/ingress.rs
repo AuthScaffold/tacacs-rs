@@ -74,6 +74,12 @@ pub struct AdmissionStatistics {
     /// Admitted requests that obtained alternate capacity after a refused wire wait.
     #[serde(serialize_with = "counter64")]
     pub capacity_spillovers: u64,
+    /// Requests refused a wire wait before considering alternate servers.
+    #[serde(serialize_with = "counter64")]
+    pub wire_wait_refusals: u64,
+    /// Rate admissions predicted to exceed the remaining request budget.
+    #[serde(serialize_with = "counter64")]
+    pub rate_limit_rejections: u64,
     /// Admission concurrency or rate-limit waits that expired before admission.
     #[serde(serialize_with = "counter64")]
     pub wait_expiries: u64,

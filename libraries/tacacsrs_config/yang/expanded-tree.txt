@@ -316,6 +316,8 @@ module: ietf-system-tacacs-plus
        |     +--ro trs:queued?                  uint64
        |     +--ro trs:queue-full-rejections?   yang:counter64
        |     +--ro trs:capacity-spillovers?     yang:counter64
+       |     +--ro trs:wire-wait-refusals?      yang:counter64
+       |     +--ro trs:rate-limit-rejections?   yang:counter64
        |     +--ro trs:wait-expiries?           yang:counter64
        +--rw trs:certificate-revocation
           +--rw trs:enforcement?                   enumeration

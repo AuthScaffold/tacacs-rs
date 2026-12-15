@@ -399,6 +399,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             };
             generation
         };
+        crate::admission::begin_alternate_selection();
         let mut prepared = self.endpoint.prepared().clone();
         prepared.pool_identity = Some(Arc::clone(&self.log_identity));
         if catalog.endpoints.iter().any(|member| {

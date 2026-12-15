@@ -92,6 +92,7 @@ struct RefBudgetState {
     pending: BTreeSet<u64>,
     slots: Vec<RefSlot>,
     rejections: u64,
+    wire_wait_refusals: u64,
     expiries: u64,
 }
 
@@ -151,6 +152,7 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                 pending: BTreeSet::new(),
                 slots: Vec::new(),
                 rejections: 0,
+                wire_wait_refusals: 0,
                 expiries: 0,
             })
             .boxed()
@@ -393,6 +395,7 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                     if state.queued_count() >= state.queued_limit || rank > state.queued_limit {
                         state.pending.remove(&seq);
                         state.rejections += 1;
+                        state.wire_wait_refusals += 1;
                         state.slots.remove(idx);
                     } else {
                         state.slots[idx].phase = RefSlotPhase::QueuedPermit;
@@ -549,6 +552,7 @@ impl StateMachineTest for QueueBudgetMachine {
     ) {
         let expected_queued = u64::try_from(ref_state.queued_count()).unwrap();
         let expected = AdmissionSnapshot {
+            wire_wait_refusals: ref_state.wire_wait_refusals,
             capacity_spillovers: 0,
             active: ref_state.active_count(),
             queued: expected_queued,

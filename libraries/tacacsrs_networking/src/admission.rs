@@ -26,6 +26,8 @@ pub struct AdmissionSnapshot {
     pub queue_full_rejections: u64,
     /// Admitted requests that obtained setup or session capacity after a refused wire wait.
     pub capacity_spillovers: u64,
+    /// Requests refused a wire wait, regardless of subsequent alternate selection.
+    pub wire_wait_refusals: u64,
     /// Admission attempts and queued waits whose deadline expired before admission.
     pub wait_expiries: u64,
 }
@@ -96,6 +98,7 @@ impl AdmissionPool {
             active: u64::try_from(state.active).unwrap_or(u64::MAX),
             queued: u64::try_from(state.pending.len()).unwrap_or(u64::MAX),
             capacity_spillovers: 0,
+            wire_wait_refusals: 0,
             queue_full_rejections: state.queue_full_rejections,
             wait_expiries: self.0.wait_expiries.load(Ordering::Relaxed),
         }
@@ -581,7 +584,10 @@ impl RateLimiter {
 }
 
 struct QueueBudgetState {
+    #[cfg(test)]
+    rank_visits: usize,
     capacity_spillovers: u64,
+    wire_wait_refusals: u64,
     queued_limit: usize,
     closed: bool,
     active: usize,
@@ -619,7 +625,10 @@ impl OperationQueueBudget {
     pub fn new(queued_limit: usize) -> Self {
         Self(Arc::new(QueueBudgetInner {
             state: Mutex::new(QueueBudgetState {
+                #[cfg(test)]
+                rank_visits: 0,
                 capacity_spillovers: 0,
+                wire_wait_refusals: 0,
                 queued_limit,
                 closed: false,
                 active: 0,
@@ -644,6 +653,7 @@ impl OperationQueueBudget {
             active: u64::try_from(state.active).unwrap_or(u64::MAX),
             queued: u64::try_from(state.queued).unwrap_or(u64::MAX),
             capacity_spillovers: state.capacity_spillovers,
+            wire_wait_refusals: state.wire_wait_refusals,
             queue_full_rejections: state.queue_full_rejections,
             wait_expiries: self.0.wait_expiries.load(Ordering::Relaxed),
         }
@@ -865,17 +875,23 @@ impl RequestAdmissionSlot {
                     0
                 } else if self.seq != 0 {
                     state.pending.insert(self.seq);
-                    state
+                    let rank = state
                         .pending
                         .range(..=self.seq)
                         .take(state.queued_limit.saturating_add(1))
-                        .count()
+                        .count();
+                    #[cfg(test)]
+                    {
+                        state.rank_visits += rank;
+                    }
+                    rank
                 } else {
                     state.queued.saturating_add(1)
                 };
                 if full || arrival_rank > state.queued_limit {
                     state.pending.remove(&self.seq);
                     if wire_barrier {
+                        state.wire_wait_refusals = state.wire_wait_refusals.wrapping_add(1);
                         self.phase.store(PHASE_SPILL, Ordering::Release);
                         return Err(AdmissionError::Full);
                     }
@@ -1042,8 +1058,14 @@ tokio::task_local! {
     static CURRENT_ADMISSION_SLOT: Arc<RequestAdmissionSlot>;
 }
 
-/// A refused wire wait is no longer the terminal result once another bind
-/// starts. The request still owns one active charge and may not wait again.
+pub(crate) fn wire_wait_refused() -> bool {
+    CURRENT_ADMISSION_SLOT
+        .try_with(|slot| slot.phase.load(Ordering::Acquire) == PHASE_SPILL)
+        .unwrap_or(false)
+}
+
+/// An actual alternate attempt supersedes the prior refusal. The request
+/// still owns one active charge and may not wait again.
 pub(crate) fn begin_alternate_selection() {
     let _ = CURRENT_ADMISSION_SLOT.try_with(|slot| {
         if slot.phase.load(Ordering::Acquire) == PHASE_SPILL {
@@ -1325,6 +1347,7 @@ mod tests {
         let queued = pool.reserve(deadline()).unwrap();
         assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
         let full = AdmissionSnapshot {
+            wire_wait_refusals: 0,
             capacity_spillovers: 0,
             active: 2,
             queued: 1,
@@ -1338,6 +1361,7 @@ mod tests {
         pool.update(0, 0);
         drop((queued, first, second));
         let cleaned = AdmissionSnapshot {
+            wire_wait_refusals: 0,
             capacity_spillovers: 0,
             active: 0,
             queued: 0,
@@ -1391,6 +1415,7 @@ mod tests {
             pool.snapshot(),
             AdmissionSnapshot {
                 active: 0,
+                wire_wait_refusals: 0,
                 queued: 0,
                 capacity_spillovers: 0,
                 queue_full_rejections: 0,
@@ -1647,6 +1672,27 @@ mod tests {
         tokio::task::yield_now().await;
         limiter.close();
         assert_eq!(closed_waiter.await.unwrap(), Err(AdmissionError::Closed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_round18_rank_check_does_not_walk_the_wait_room() {
+        let budget = OperationQueueBudget::new(256);
+        let deadline = deadline();
+        let mut tickets = (0..512)
+            .map(|_| budget.reserve(deadline).unwrap())
+            .collect::<Vec<_>>();
+        let measured = allocation_counter::measure(|| {
+            for ticket in tickets.iter_mut().rev().take(256) {
+                assert_eq!(ticket.enter_wait(deadline), Err(AdmissionError::Full));
+            }
+        });
+        assert_eq!(measured.count_total, 0, "rank checks allocated for existing tickets");
+        let visits = budget.0.state.lock().unwrap().rank_visits;
+        assert!(visits <= 256, "{visits} ordered entries visited for 256 refusals");
+        for ticket in &mut tickets[..256] {
+            ticket.enter_wait(deadline).unwrap();
+        }
+        assert_eq!(budget.snapshot().queued, 256);
     }
 
     #[tokio::test(start_paused = true)]

@@ -63,7 +63,6 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
         &self,
         recovery_interval: Duration,
     ) -> anyhow::Result<BoundEndpoint<Connector>> {
-        crate::admission::begin_alternate_selection();
         let _binding = self.binding.lock().await;
         crate::RequestDeadline::after(recovery_interval)?;
         self.state
@@ -171,6 +170,14 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .setup_wait_error
             .take();
+        if crate::admission::wire_wait_refused() {
+            return Err(crate::PacketNotSent::with_reason_and_source(
+                tacacsrs_logging::FaultCode::AdmissionQueueFull,
+                "The TACACS+ request admission queue is full",
+                crate::admission::QueueFullError,
+            )
+            .into());
+        }
         Err(setup_wait_error.unwrap_or_else(|| self.unavailable_error(recovery_interval)))
     }
 

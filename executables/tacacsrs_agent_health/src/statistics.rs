@@ -266,6 +266,8 @@ fn ingress_text(output: &mut String, ingress: &Value) -> std::fmt::Result {
                 "queued",
                 "queue-full-rejections",
                 "capacity-spillovers",
+                "wire-wait-refusals",
+                "rate-limit-rejections",
                 "wait-expiries",
             ] {
                 row(output, &format!("  {field}"), &pool[field])?;
@@ -363,7 +365,8 @@ mod tests {
                 ],
                 "admission":[{
                     "operation":"authentication", "active":"1", "queued":"2",
-                    "queue-full-rejections":"4", "capacity-spillovers":"6", "wait-expiries":"5"
+                    "queue-full-rejections":"4", "capacity-spillovers":"6", "wait-expiries":"5",
+                    "wire-wait-refusals":"8", "rate-limit-rejections":"3"
                 }]
             }
         }});
@@ -380,6 +383,8 @@ mod tests {
         assert!(text.contains("Admission authentication:"));
         assert!(text.contains("queue-full-rejections: 4"));
         assert!(text.contains("capacity-spillovers: 6"));
+        assert!(text.contains("wire-wait-refusals: 8"));
+        assert!(text.contains("rate-limit-rejections: 3"));
         assert!(text.contains("wait-expiries: 5"));
         assert!(text.contains("No configured servers."));
         assert_eq!(

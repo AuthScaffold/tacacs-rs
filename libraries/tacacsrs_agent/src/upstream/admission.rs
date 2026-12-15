@@ -1,6 +1,7 @@
 //! Shared work-conserving operation queue budgets, packet rate limiters, and admission errors.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tacacsrs_networking::admission::{
@@ -18,6 +19,7 @@ use super::OperationKind;
 /// Shared operation queue budgets, packet rate limiters, and live scheduler weights retained across routing generations.
 pub(crate) struct AdmissionRegistry {
     operations: [OperationQueueBudget; 3],
+    rate_limit_rejections: [AtomicU64; 3],
     rates: OperationRateLimiter,
     weights: Arc<SharedOperationWeights>,
 }
@@ -51,6 +53,7 @@ impl AdmissionRegistry {
         let weights = Arc::new(SharedOperationWeights::new(policy.operation_weights()));
         Self {
             operations,
+            rate_limit_rejections: Default::default(),
             rates,
             weights,
         }
@@ -71,6 +74,9 @@ impl AdmissionRegistry {
                     queued: snapshot.queued,
                     queue_full_rejections: snapshot.queue_full_rejections,
                     capacity_spillovers: snapshot.capacity_spillovers,
+                    wire_wait_refusals: snapshot.wire_wait_refusals,
+                    rate_limit_rejections: self.rate_limit_rejections[operation.index()]
+                        .load(Ordering::Relaxed),
                     wait_expiries: snapshot.wait_expiries,
                 }
             })
@@ -115,6 +121,18 @@ impl AdmissionRegistry {
         Ok(permit)
     }
 
+    fn rate_error(
+        &self,
+        operation: OperationKind,
+        error: PoolError,
+        timeout: Duration,
+    ) -> AdmissionError {
+        if error == PoolError::RateLimited {
+            self.rate_limit_rejections[operation.index()].fetch_add(1, Ordering::Relaxed);
+        }
+        map_wait_error(error, timeout)
+    }
+
     pub(crate) async fn admit_reserved(
         &self,
         operation: OperationKind,
@@ -130,7 +148,7 @@ impl AdmissionRegistry {
                 if matches!(error, PoolError::Expired) {
                     let _ = ticket.record_expiry();
                 }
-                map_wait_error(error, wait_timeout)
+                self.rate_error(operation, error, wait_timeout)
             })?;
         if !fast {
             ticket
@@ -140,7 +158,7 @@ impl AdmissionRegistry {
                 if matches!(error, PoolError::Expired) {
                     let _ = ticket.record_expiry();
                 }
-                return Err(map_wait_error(error, wait_timeout));
+                return Err(self.rate_error(operation, error, wait_timeout));
             }
         }
 
@@ -166,7 +184,7 @@ impl AdmissionRegistry {
             if matches!(error, PoolError::Expired) {
                 permit.record_expiry();
             }
-            return Err(map_wait_error(error, wait_timeout));
+            return Err(self.rate_error(operation, error, wait_timeout));
         }
         Ok(permit)
     }
