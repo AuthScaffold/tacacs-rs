@@ -292,6 +292,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn review_round18_rate_and_wire_pressure_are_visible_separately() {
+        let registry = AdmissionRegistry::new(&policy_with_authentication_queue(1024, 0, 1));
+        let op = OperationKind::Authentication;
+        let deadline = RequestDeadline::after(Duration::from_millis(50)).unwrap();
+        let permit = registry
+            .admit_reserved(
+                op,
+                registry.reserve(op, deadline).unwrap(),
+                deadline,
+                deadline.remaining(),
+            )
+            .await
+            .unwrap();
+        assert!(permit.enter_wire_wait(deadline).is_err());
+        permit.mark_wire_active();
+        drop(permit);
+        assert!(matches!(
+            registry.acquire(op, deadline.remaining()).await,
+            Err(AdmissionError::RateLimited)
+        ));
+        assert!(matches!(
+            registry
+                .admit_continuation(op, deadline, deadline.remaining())
+                .await,
+            Err(AdmissionError::RateLimited)
+        ));
+        let row = serde_json::to_value(registry.statistics()[op.index()]).unwrap();
+        assert_eq!(row["rate-limit-rejections"], "2");
+        assert_eq!(row["wire-wait-refusals"], "1");
+        assert_eq!(row["queue-full-rejections"], "0");
+        assert_eq!(row["wait-expiries"], "0");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn review_round17_predicted_rate_rejection_is_not_a_wait_expiry() {
         let limits = RequestLimits::new(1024, 4)
             .unwrap()

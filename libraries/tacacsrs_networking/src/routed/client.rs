@@ -5299,6 +5299,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_round18_vanished_alternate_preserves_queue_refusal() {
+        let client = distinct_pair();
+        let request = client.request(OperationKind::Accounting);
+        let budget = crate::admission::OperationQueueBudget::new(0);
+        let deadline = crate::RequestDeadline::after(HOLD).unwrap();
+        let permit = budget
+            .reserve(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
+        permit
+            .scope_wire_activation(async {
+                let primary = request.bind(HOLD).await.unwrap();
+                assert!(crate::admission::enter_wire_wait_guard(Some(deadline.into())).is_err());
+                drop(primary);
+                assert!(request.has_untried());
+                client.catalog.endpoints[1].lifecycle.close();
+                let error = request
+                    .bind(HOLD)
+                    .await
+                    .err()
+                    .expect("the alternate closed");
+                assert!(
+                    error
+                        .chain()
+                        .any(|e| e.is::<crate::admission::QueueFullError>()),
+                    "a vanished alternate replaced overload with {error:#}"
+                );
+            })
+            .await;
+        drop(permit);
+        assert_eq!(budget.snapshot().queue_full_rejections, 1);
+    }
+
+    #[tokio::test]
     async fn review_round17_failed_alternate_binding_is_not_a_queue_rejection() {
         let client = distinct_pair();
         *client.connector.refused_host.lock().unwrap() = Some("127.0.0.2".into());
