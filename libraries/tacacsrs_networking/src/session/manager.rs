@@ -2674,6 +2674,56 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn existing_reservation_survives_window_reduction_without_bypassing_the_writer() {
+        let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
+        let budget = crate::admission::OperationQueueBudget::new(0);
+        let deadline = crate::RequestDeadline::after(Duration::from_secs(2)).unwrap();
+        let permit = budget
+            .reserve(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let session = manager.try_create_session_within_window().unwrap().unwrap();
+            let id = session.session_id();
+            let (_, reply) = manager
+                .enqueue_round_trip(id, accounting_packet(id, 1))
+                .unwrap();
+            let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
+                panic!("expected initial dispatch")
+            };
+            drop(write);
+            held.push((session, reply));
+        }
+        permit
+            .scope_wire_activation(async {
+                let reserved = manager.try_create_session_within_window().unwrap().unwrap();
+                manager.start_probe_for_test();
+                let id = reserved.session_id();
+                let (_, _reply) = manager
+                    .enqueue_round_trip(id, accounting_packet(id, 1))
+                    .unwrap();
+                assert!(matches!(manager.poll_next_outbound(), OutboundPoll::Pending));
+                assert!(manager
+                    .try_create_session_within_window()
+                    .unwrap()
+                    .is_none());
+                let counts = budget.snapshot();
+                assert_eq!((counts.active, counts.queued, counts.wire_wait_refusals), (1, 0, 0));
+                assert_eq!(manager.load_window_and_soft_pack().0, 3);
+                manager
+                    .send_message_to_session(accounting_packet(held[0].0.session_id(), 2))
+                    .unwrap();
+                let OutboundPoll::Ready(packet, _write) = manager.poll_next_outbound() else {
+                    panic!("reply should restore dispatch")
+                };
+                assert_eq!(packet.packet.header().session_id, id);
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn review_round7_probe_and_admission_count_orphan_occupancy() {
         let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
         for _ in 0..4 {
