@@ -25,6 +25,7 @@ pub(crate) struct AdmissionRegistry {
 fn map_wait_error(error: PoolError, wait_timeout: Duration) -> AdmissionError {
     match error {
         PoolError::Full => AdmissionError::Full,
+        PoolError::RateLimited => AdmissionError::RateLimited,
         PoolError::Closed => AdmissionError::Closed,
         PoolError::Expired => AdmissionError::CapacityTimeout { wait_timeout },
     }
@@ -198,6 +199,7 @@ pub(crate) enum AdmissionError {
     Closed,
     BodyTooLarge { actual: usize, maximum: usize },
     CapacityTimeout { wait_timeout: Duration },
+    RateLimited,
     Full,
     NoEligibleServer { operation: OperationKind },
 }
@@ -212,6 +214,9 @@ impl std::fmt::Display for AdmissionError {
             ),
             Self::CapacityTimeout { wait_timeout } => {
                 write!(formatter, "No request capacity became available within {wait_timeout:?}")
+            }
+            Self::RateLimited => {
+                formatter.write_str("The packet rate limit prevents admission before the deadline")
             }
             Self::Full => formatter.write_str("The TACACS+ request admission queue is full"),
             Self::NoEligibleServer { operation } => write!(
@@ -232,7 +237,7 @@ impl AdmissionError {
             Self::Closed => FailureCategory::Cancelled,
             Self::BodyTooLarge { .. } => FailureCategory::InvalidRequest,
             Self::CapacityTimeout { .. } => FailureCategory::Deadline,
-            Self::Full => FailureCategory::Overloaded,
+            Self::Full | Self::RateLimited => FailureCategory::Overloaded,
             Self::NoEligibleServer { .. } => FailureCategory::Unavailable,
         };
         ServiceError::new(

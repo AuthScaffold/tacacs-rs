@@ -63,7 +63,7 @@ With queue space available, the agent waits for the preferred pool within the en
 
 With `max-queued-requests = 0`, a request can proceed without a contention wait, including owning an initial setup. If an admitted request cannot wait for a busy upstream, the agent can try an untried eligible server before sending the packet. This also applies with deferred failover: selecting a different server before transmission is not a replay. The request keeps its original deadline and rate charge, and cannot take another waiting slot during spillover. If all eligible servers require a wait, the agent returns overload. A request rejected at initial ingress or while waiting for a rate token never reaches server selection.
 
-Packet rate and concurrency are independent controls. A token bucket allows a burst of up to one second's configured rate, then paces further admissions. The default per-operation rates are 128 packets/s for authentication, 256 for authorization, and 512 for accounting; the shared upstream rate is 512 packets/s. Passing one limiter does not bypass the other. A wait can fail early if its estimated token availability is already beyond its deadline.
+Packet rate and concurrency are independent controls. A token bucket allows a burst of up to one second's configured rate, then paces further admissions. The default per-operation rates are 128 packets/s for authentication, 256 for authorization, and 512 for accounting; the shared upstream rate is 512 packets/s. Passing one limiter does not bypass the other. If the next tokens cannot arrive before the deadline, the agent rejects the request as overloaded (`ADMISSION_RATE_LIMITED`). This early rejection does not increment `wait-expiries`. An actual deadline expiry reports `REQUEST_DEADLINE_ELAPSED`.
 
 Rate admission charges the operation and aggregate buckets together. A request rejected, cancelled, or expired while waiting for rate admission consumes neither token. An operation waiting for its own rate allowance does not reserve aggregate tokens or prevent another eligible operation from proceeding. After rate admission succeeds, later routing or transport failure does not refund the tokens.
 
@@ -411,7 +411,7 @@ Connection and wire gauges describe the reported counter epoch. The shared poole
 | --- | --- |
 | `tacacsrs:local-ingress.admission[].queued` | Requests charged to the operation's waiting budget |
 | Admission `active` | Optimistic reservations and active work, including setup; it is not a count of packets at the server |
-| `queue-full-rejections` | Cumulative local queue-cap rejections; inspect its increase over an interval |
+| `queue-full-rejections` | Local queue-cap rejections. A refused wait followed by an alternate binding failure does not also count as a queue rejection. |
 | `capacity-spillovers` | Requests that obtained setup or session capacity after a refused wire wait. This counts capacity acquisition, not successful replies. |
 | `wait-expiries` | Admission or wire waits that expired; a ticket records expiry once even across retry stages |
 | `connecting`, `connected` | Transport establishment and open-connection gauges for this counter epoch |

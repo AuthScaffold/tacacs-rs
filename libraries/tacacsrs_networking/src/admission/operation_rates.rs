@@ -57,8 +57,8 @@ impl OperationRateLimiter {
     /// Returns `false` when pacing is necessary and feasible within the deadline.
     ///
     /// # Errors
-    /// Returns [`AdmissionError::Closed`] after closure or
-    /// [`AdmissionError::Expired`] when the deadline cannot cover the current backlog.
+    /// Returns [`AdmissionError::Closed`] after closure, [`AdmissionError::Expired`]
+    /// at expiry, or [`AdmissionError::RateLimited`] for an infeasible backlog.
     pub fn try_acquire(
         &self,
         operation: OperationKind,
@@ -96,7 +96,7 @@ impl OperationRateLimiter {
             .checked_add(wait)
             .is_none_or(|ready| ready >= deadline.expires_at())
         {
-            return Err(AdmissionError::Expired);
+            return Err(AdmissionError::RateLimited);
         }
         Ok(false)
     }
@@ -104,8 +104,8 @@ impl OperationRateLimiter {
     /// Waits for both limits, preserving FIFO order among eligible admissions.
     ///
     /// # Errors
-    /// Returns [`AdmissionError::Closed`] after closure or
-    /// [`AdmissionError::Expired`] if capacity cannot arrive before the deadline.
+    /// Returns [`AdmissionError::Closed`] after closure, [`AdmissionError::Expired`]
+    /// at expiry, or [`AdmissionError::RateLimited`] if tokens cannot arrive in time.
     pub async fn acquire(
         &self,
         operation: OperationKind,
@@ -188,9 +188,9 @@ impl OperationRateLimiter {
                 };
                 (now, wait)
             };
-            let ready_at = now.checked_add(wait).ok_or(AdmissionError::Expired)?;
+            let ready_at = now.checked_add(wait).ok_or(AdmissionError::RateLimited)?;
             if ready_at >= deadline.expires_at() {
-                return Err(AdmissionError::Expired);
+                return Err(AdmissionError::RateLimited);
             }
             tokio::select! {
                 () = tokio::time::sleep_until(ready_at) => {}
@@ -230,7 +230,7 @@ mod tests {
                             RequestDeadline::after(Duration::from_millis(100)).unwrap()
                         )
                         .await,
-                    Err(AdmissionError::Expired)
+                    Err(AdmissionError::RateLimited)
                 );
             }
             for _ in 0..3 {

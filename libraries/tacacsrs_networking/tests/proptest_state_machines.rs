@@ -486,7 +486,11 @@ impl StateMachineTest for QueueBudgetMachine {
                             // without releasing until the caller drops the rejected `QueueTicket`.
                             true
                         }
-                        Err(AdmissionError::Full | AdmissionError::Expired) => true,
+                        Err(
+                            AdmissionError::Full
+                            | AdmissionError::Expired
+                            | AdmissionError::RateLimited,
+                        ) => true,
                     },
                     LiveHandle::Permit(_) => unreachable!(),
                 };

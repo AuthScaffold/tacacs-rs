@@ -334,6 +334,8 @@ pub enum AdmissionError {
     Closed,
     /// Immediate admission is unavailable and the pending queue is full.
     Full,
+    /// The current rate backlog cannot clear before the still-live deadline.
+    RateLimited,
     /// The request budget expired before admission.
     Expired,
 }
@@ -343,6 +345,7 @@ impl std::fmt::Display for AdmissionError {
         formatter.write_str(match self {
             Self::Closed => "The TACACS+ admission pool is closed",
             Self::Full => "The TACACS+ request admission queue is full",
+            Self::RateLimited => "The packet rate limit prevents admission before the deadline",
             Self::Expired => "The TACACS+ request deadline expired before admission",
         })
     }
@@ -794,6 +797,7 @@ const PHASE_REJECTED_FULL: u8 = 4;
 // An admitted request may still select another endpoint, but cannot join
 // another wait queue after its first wire-capacity rejection.
 const PHASE_SPILL: u8 = 5;
+const PHASE_SELECTING_ALTERNATE: u8 = 6;
 
 struct RequestAdmissionSlot {
     budget: Arc<QueueBudgetInner>,
@@ -890,6 +894,10 @@ impl RequestAdmissionSlot {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effective);
                 Ok(())
             }
+            PHASE_SELECTING_ALTERNATE => {
+                self.phase.store(PHASE_SPILL, Ordering::Release);
+                Err(AdmissionError::Full)
+            }
             PHASE_REJECTED_FULL | PHASE_SPILL => Err(AdmissionError::Full),
             _ => Err(AdmissionError::Closed),
         }
@@ -975,8 +983,8 @@ impl RequestAdmissionSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match self.phase.load(Ordering::Acquire) {
-            phase @ (PHASE_OPTIMISTIC_ACTIVE | PHASE_SPILL) => {
-                if phase == PHASE_SPILL {
+            phase @ (PHASE_OPTIMISTIC_ACTIVE | PHASE_SPILL | PHASE_SELECTING_ALTERNATE) => {
+                if matches!(phase, PHASE_SPILL | PHASE_SELECTING_ALTERNATE) {
                     state.capacity_spillovers = state.capacity_spillovers.wrapping_add(1);
                 }
                 state.pending.remove(&self.seq);
@@ -1014,7 +1022,7 @@ impl RequestAdmissionSlot {
                 state.active -= 1;
                 self.phase.store(PHASE_RELEASED, Ordering::Release);
             }
-            PHASE_OPTIMISTIC_ACTIVE | PHASE_WIRE_ACTIVE => {
+            PHASE_OPTIMISTIC_ACTIVE | PHASE_WIRE_ACTIVE | PHASE_SELECTING_ALTERNATE => {
                 state.active -= 1;
                 self.phase.store(PHASE_RELEASED, Ordering::Release);
             }
@@ -1032,6 +1040,24 @@ impl RequestAdmissionSlot {
 
 tokio::task_local! {
     static CURRENT_ADMISSION_SLOT: Arc<RequestAdmissionSlot>;
+}
+
+/// A refused wire wait is no longer the terminal result once another bind
+/// starts. The request still owns one active charge and may not wait again.
+pub(crate) fn begin_alternate_selection() {
+    let _ = CURRENT_ADMISSION_SLOT.try_with(|slot| {
+        if slot.phase.load(Ordering::Acquire) == PHASE_SPILL {
+            let _state = slot
+                .budget
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.phase.load(Ordering::Acquire) == PHASE_SPILL {
+                slot.phase
+                    .store(PHASE_SELECTING_ALTERNATE, Ordering::Release);
+            }
+        }
+    });
 }
 
 /// Carries admission through a factory task owned and cancelled by its initiating caller.
@@ -1066,6 +1092,9 @@ pub(crate) fn enter_wire_wait_queue(
     let outcome = CURRENT_ADMISSION_SLOT.try_with(|slot| slot.enter_wait(req_deadline, true));
     match outcome {
         Ok(Ok(())) | Err(_) => Ok(()),
+        Ok(Err(AdmissionError::RateLimited)) => {
+            unreachable!("wire admission does not pace packets")
+        }
         Ok(Err(AdmissionError::Full)) => Err(crate::PacketNotSent::with_reason_and_source(
             FaultCode::AdmissionQueueFull,
             "The TACACS+ request admission queue is full",

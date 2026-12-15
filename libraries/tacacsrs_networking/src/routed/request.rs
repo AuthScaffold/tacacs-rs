@@ -63,6 +63,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
         &self,
         recovery_interval: Duration,
     ) -> anyhow::Result<BoundEndpoint<Connector>> {
+        crate::admission::begin_alternate_selection();
         let _binding = self.binding.lock().await;
         crate::RequestDeadline::after(recovery_interval)?;
         self.state

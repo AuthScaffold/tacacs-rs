@@ -32,7 +32,8 @@ pub(crate) const fn classify_admission_fault(error: &AdmissionError) -> FaultCod
     match error {
         AdmissionError::Closed => FaultCode::ServiceClosed,
         AdmissionError::BodyTooLarge { .. } => FaultCode::AdmissionBodyTooLarge,
-        AdmissionError::CapacityTimeout { .. } => FaultCode::AdmissionRateLimited,
+        AdmissionError::CapacityTimeout { .. } => FaultCode::RequestDeadlineElapsed,
+        AdmissionError::RateLimited => FaultCode::AdmissionRateLimited,
         AdmissionError::Full => FaultCode::AdmissionQueueFull,
         AdmissionError::NoEligibleServer { .. } => FaultCode::NoEligibleServer,
     }
