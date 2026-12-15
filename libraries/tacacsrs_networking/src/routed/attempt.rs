@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tacacsrs_protocol::exchange::FixedExchange;
 
 use crate::{ClientConversation, ExchangeDeadline, FixedExchangeError, ObservedTransport, TacacsClient};
-use crate::client::DispatchCapacity;
+use crate::client::{CapacityWait, DispatchCapacity, DispatchGrant};
 
 /// A routed attempt that identifies its session, setup, or failed transport.
 ///
@@ -40,7 +40,7 @@ pub trait EndpointAttempt: Send + Sync + 'static {
 pub struct NativeAttempt {
     client: Arc<TacacsClient>,
     observation: crate::TransportObservation,
-    reserved: Mutex<Option<crate::session::ClientSession>>,
+    reserved: Mutex<Option<DispatchGrant>>,
 }
 
 impl NativeAttempt {
@@ -54,20 +54,17 @@ impl NativeAttempt {
         }
     }
 
-    pub(super) async fn try_dispatch(
-        &self,
-    ) -> anyhow::Result<Option<tokio::sync::futures::OwnedNotified>> {
+    pub(super) async fn try_dispatch(&self) -> anyhow::Result<Option<CapacityWait>> {
         match self.client.try_dispatch_session(&self.observation).await? {
-            DispatchCapacity::Reserved(session) => {
-                *self.reserved.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
+            DispatchCapacity::Granted(grant) => {
+                *self.reserved.lock().unwrap_or_else(PoisonError::into_inner) = Some(grant);
                 Ok(None)
             }
-            DispatchCapacity::StartConnection => Ok(None),
             DispatchCapacity::Busy(changed) => Ok(Some(changed)),
         }
     }
 
-    fn take_session(&self) -> Option<crate::session::ClientSession> {
+    fn take_grant(&self) -> Option<DispatchGrant> {
         self.reserved
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -86,11 +83,17 @@ impl NativeAttempt {
         exchange: &Exchange,
         deadline: impl Into<ExchangeDeadline>,
     ) -> Result<Exchange::Reply, FixedExchangeError> {
-        if let Some(session) = self.take_session() {
-            return crate::client::execute_session_until(session, exchange, deadline.into()).await;
+        let deadline = deadline.into();
+        if let Some(grant) = self.take_grant() {
+            let session = self
+                .client
+                .open_grant(grant, deadline, &self.observation)
+                .await
+                .map_err(FixedExchangeError::not_sent)?;
+            return crate::client::execute_session_until(session, exchange, deadline).await;
         }
         self.client
-            .execute_classified_observed_until(exchange, deadline.into(), &self.observation)
+            .execute_classified_observed_until(exchange, deadline, &self.observation)
             .await
     }
 
@@ -126,8 +129,11 @@ impl NativeAttempt {
         operation: crate::routed::OperationKind,
         deadline: ExchangeDeadline,
     ) -> anyhow::Result<ClientConversation> {
-        if let Some(session) = self.take_session() {
-            deadline.check()?;
+        if let Some(grant) = self.take_grant() {
+            let session = self
+                .client
+                .open_grant(grant, deadline, &self.observation)
+                .await?;
             return Ok(ClientConversation::new(session));
         }
         self.client

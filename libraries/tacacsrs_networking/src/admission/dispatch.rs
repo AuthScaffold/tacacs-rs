@@ -1,14 +1,17 @@
-//! Atomic operation and aggregate token admission.
+//! Weighted dispatch of runnable operation heads.
 //!
-//! The same weighted selector used for pooled capacity divides aggregate tokens
-//! among eligible operation heads. An operation waiting for its local bucket
-//! cannot hold up another lane. Only successful admissions spend weight.
+//! One turn polls the routing future once. A pending probe has no capacity
+//! yet: its waker makes it eligible again when a pool changes. Only a
+//! successful grant spends tokens and advances the weighted selector.
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::task::{Context, Poll, Wake, Waker};
 
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::{RequestDeadline, SharedOperationWeights, SmoothWrr};
@@ -16,73 +19,69 @@ use crate::routed::OperationKind;
 
 use super::{AdmissionError, BucketState, TOKEN_COST};
 
-struct Rates {
+struct DispatchState {
     local: [BucketState; 3],
     aggregate: BucketState,
     selection: SmoothWrr,
+    heads: [VecDeque<Arc<Head>>; 3],
+    polling: bool,
     closed: bool,
 }
 
-impl Rates {
-    fn charge(
-        &mut self,
-        operation: OperationKind,
-        weights: &SharedOperationWeights,
-        now: Instant,
-    ) -> Option<Duration> {
-        let index = operation.index();
-        let waits = self.local.each_mut().map(|bucket| bucket.token_wait(now));
-        let wait = waits[index].max(self.aggregate.token_wait(now));
-        if !wait.is_zero() {
-            return Some(wait);
-        }
-        let ready = std::array::from_fn(|i| {
-            waits[i].is_zero() && (i == index || self.local[i].waiters != 0)
-        });
-        let mut next = self.selection;
-        if next.select(ready, weights.load()) != Some(operation) {
-            return Some(Duration::ZERO);
-        }
-        self.selection = next;
-        self.local[index].used += TOKEN_COST;
-        self.aggregate.used += TOKEN_COST;
-        None
+struct Head {
+    runnable: AtomicBool,
+    wake: Notify,
+    paid: bool,
+}
+
+impl Wake for Head {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.runnable.store(true, Ordering::Release);
+        self.wake.notify_one();
     }
 }
 
-/// Per-operation FIFO rate limits sharing one aggregate token bucket.
+/// A shared dispatcher for operation FIFO heads and pinned turns.
 ///
-/// Admission consumes one operation token and one aggregate token together.
-/// Cancellation or expiry while waiting consumes neither. Accepted admissions
-/// are not refunded when later routing or transport work fails.
-pub struct OperationRateLimiter {
-    state: Mutex<Rates>,
-    heads: [AsyncMutex<()>; 3],
+/// The dispatcher never holds the state lock while polling a transport.
+/// A poll that returns pending releases the turn before the task sleeps.
+pub struct DispatchScheduler {
+    state: Mutex<DispatchState>,
     changed: Notify,
     weights: Arc<SharedOperationWeights>,
 }
 
 struct WaitingHead<'a> {
-    limiter: &'a OperationRateLimiter,
+    scheduler: &'a DispatchScheduler,
     operation: OperationKind,
-    pending: bool,
+    head: Arc<Head>,
+    polling: bool,
 }
 
 impl Drop for WaitingHead<'_> {
     fn drop(&mut self) {
-        if self.pending {
-            self.limiter
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .local[self.operation.index()]
-            .waiters = 0;
+        let mut state = self
+            .scheduler
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.polling {
+            state.polling = false;
         }
-        self.limiter.changed.notify_waiters();
+        let lane = &mut state.heads[self.operation.index()];
+        if let Some(index) = lane.iter().position(|head| Arc::ptr_eq(head, &self.head)) {
+            lane.remove(index);
+        }
+        drop(state);
+        self.scheduler.changed.notify_waiters();
     }
 }
 
-impl OperationRateLimiter {
+impl DispatchScheduler {
     /// Creates one-second burst buckets in [`OperationKind::ALL`] order.
     #[must_use]
     pub fn new(operations: [NonZeroU32; 3], aggregate: NonZeroU32) -> Self {
@@ -95,13 +94,14 @@ impl OperationRateLimiter {
             closed: false,
         };
         Self {
-            state: Mutex::new(Rates {
+            state: Mutex::new(DispatchState {
                 local: operations.map(bucket),
                 aggregate: bucket(aggregate),
                 selection: SmoothWrr::default(),
+                heads: Default::default(),
+                polling: false,
                 closed: false,
             }),
-            heads: std::array::from_fn(|_| AsyncMutex::new(())),
             changed: Notify::new(),
             weights: Arc::default(),
         }
@@ -140,43 +140,17 @@ impl OperationRateLimiter {
         self.changed.notify_waiters();
     }
 
-    /// Consumes both tokens if no queued caller precedes this request.
-    ///
-    /// Returns `false` when pacing is necessary and feasible within the deadline.
-    ///
-    /// # Errors
-    /// Returns [`AdmissionError::Closed`] after closure, [`AdmissionError::Expired`]
-    /// at expiry, or [`AdmissionError::RateLimited`] for an infeasible backlog.
-    pub fn try_acquire(
+    #[cfg(test)]
+    pub(super) fn try_acquire(
         &self,
         operation: OperationKind,
         deadline: RequestDeadline,
     ) -> Result<bool, AdmissionError> {
-        let head = self.heads[operation.index()].try_lock().ok();
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        deadline.check().map_err(|_| AdmissionError::Expired)?;
-        if state.closed {
-            return Err(AdmissionError::Closed);
-        }
-        let now = Instant::now();
-        if head.is_some() && state.charge(operation, &self.weights, now).is_none() {
-            let waiting = state.local.iter().any(|bucket| bucket.waiters > 0);
-            drop(state);
-            if waiting {
-                self.changed.notify_waiters();
-            }
-            return Ok(true);
-        }
-        let wait = state.local[operation.index()]
-            .estimated_wait_for_new_arrival(now)
-            .max(state.aggregate.estimated_wait_for_new_arrival(now));
-        if now
-            .checked_add(wait)
-            .is_none_or(|ready| ready >= deadline.expires_at())
-        {
-            return Err(AdmissionError::RateLimited);
-        }
-        Ok(false)
+        use futures::FutureExt as _;
+        self.acquire(operation, deadline)
+            .now_or_never()
+            .transpose()
+            .map(|result| result.is_some())
     }
 
     /// Waits for both limits, preserving FIFO order among eligible admissions.
@@ -189,57 +163,125 @@ impl OperationRateLimiter {
         operation: OperationKind,
         deadline: RequestDeadline,
     ) -> Result<(), AdmissionError> {
-        if self.try_acquire(operation, deadline)? {
-            return Ok(());
-        }
-        let _head = deadline
-            .run(self.heads[operation.index()].lock())
+        self.dispatch(operation, deadline, true, async { Ok::<_, std::convert::Infallible>(()) })
             .await
-            .map_err(|_| AdmissionError::Expired)?;
-        let mut head = WaitingHead {
-            limiter: self,
+            .map(|_| ())
+    }
+
+    /// Polls a capacity probe and charges both buckets on the first grant for a request.
+    ///
+    /// `probe` must return the reservation before starting the packet exchange.
+    /// Its own error is returned unchanged inside the outer admission result.
+    ///
+    /// # Errors
+    /// Returns an admission error on closure, expiry, or infeasible pacing.
+    pub async fn dispatch<T, E>(
+        &self,
+        operation: OperationKind,
+        deadline: RequestDeadline,
+        allow_wait: bool,
+        probe: impl Future<Output = Result<T, E>>,
+    ) -> Result<Result<T, E>, AdmissionError> {
+        let index = operation.index();
+        let mut ticket = WaitingHead {
+            scheduler: self,
             operation,
-            pending: true,
+            head: Arc::new(Head {
+                runnable: AtomicBool::new(true),
+                wake: Notify::new(),
+                paid: super::CURRENT_ADMISSION_SLOT
+                    .try_with(|slot| slot.charged.load(Ordering::Acquire))
+                    .unwrap_or(false),
+            }),
+            polling: false,
         };
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .heads[index]
+            .push_back(ticket.head.clone());
+        let waker = Waker::from(ticket.head.clone());
+        tokio::pin!(probe);
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let (now, wait, joined) = {
+            let (selection, wait) = {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 deadline.check().map_err(|_| AdmissionError::Expired)?;
                 if state.closed {
                     return Err(AdmissionError::Closed);
                 }
                 let now = Instant::now();
-                let Some(wait) = state.charge(operation, &self.weights, now) else {
-                    state.local[operation.index()].waiters = 0;
-                    head.pending = false;
-                    return Ok(());
+                let waits = state.local.each_mut().map(|bucket| bucket.token_wait(now));
+                let aggregate = state.aggregate.token_wait(now);
+                let wait = if ticket.head.paid {
+                    std::time::Duration::ZERO
+                } else {
+                    waits[index].max(aggregate)
                 };
-                let joined = state.local[operation.index()].waiters == 0;
-                state.local[operation.index()].waiters = 1;
-                (now, wait, joined)
+                let ready: [_; 3] = std::array::from_fn(|i| {
+                    state.heads[i].iter().find(|head| {
+                        head.runnable.load(Ordering::Acquire)
+                            && (head.paid || (waits[i].is_zero() && aggregate.is_zero()))
+                    })
+                });
+                let mut next = state.selection;
+                let chosen = wait.is_zero()
+                    && !state.polling
+                    && ready[index].is_some_and(|head| Arc::ptr_eq(head, &ticket.head))
+                    && next.select(ready.map(|head| head.is_some()), self.weights.load())
+                        == Some(operation);
+                if chosen {
+                    state.polling = true;
+                    ticket.polling = true;
+                }
+                (chosen.then_some(next), wait)
             };
-            if joined {
+            if let Some(next) = selection {
+                ticket.head.runnable.store(false, Ordering::Release);
+                let result = probe.as_mut().poll(&mut Context::from_waker(&waker));
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.polling = false;
+                ticket.polling = false;
+                if result.is_ready() {
+                    deadline.check().map_err(|_| AdmissionError::Expired)?;
+                }
+                if let Poll::Ready(result) = result {
+                    if result.is_ok() {
+                        state.selection = next;
+                        if !ticket.head.paid {
+                            state.local[index].used += TOKEN_COST;
+                            state.aggregate.used += TOKEN_COST;
+                            let _ = super::CURRENT_ADMISSION_SLOT.try_with(|slot| {
+                                slot.charged.store(true, Ordering::Release);
+                            });
+                        }
+                    }
+                    return Ok(result);
+                }
+                drop(state);
                 self.changed.notify_waiters();
                 continue;
             }
-            if wait.is_zero() {
-                deadline
-                    .run(changed)
-                    .await
-                    .map_err(|_| AdmissionError::Expired)?;
-                continue;
+            if !wait.is_zero() {
+                if wait >= deadline.remaining() {
+                    return Err(AdmissionError::RateLimited);
+                }
+                if !allow_wait {
+                    return Err(AdmissionError::Full);
+                }
             }
-            let ready_at = now.checked_add(wait).ok_or(AdmissionError::RateLimited)?;
-            if ready_at >= deadline.expires_at() {
-                return Err(AdmissionError::RateLimited);
-            }
-            tokio::select! {
-                () = tokio::time::sleep_until(ready_at) => {}
-                () = &mut changed => {}
-            }
+            deadline
+                .run(async {
+                    tokio::select! {
+                        () = tokio::time::sleep(wait), if !wait.is_zero() => {}
+                        () = &mut changed => {}
+                        () = ticket.head.wake.notified() => {}
+                    }
+                })
+                .await
+                .map_err(|_| AdmissionError::Expired)?;
         }
     }
 }
@@ -251,11 +293,101 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn a_single_returned_credit_goes_to_the_weighted_lane() {
+        let rate = NonZeroU32::new(100).unwrap();
+        let scheduler = DispatchScheduler::new([rate; 3], rate);
+        let deadline = RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let credit = AtomicBool::new(false);
+        let changed = Notify::new();
+        let submit = |op| {
+            Box::pin(scheduler.dispatch(op, deadline, true, async {
+                loop {
+                    let wake = changed.notified();
+                    if credit.swap(false, Ordering::AcqRel) {
+                        return Ok::<_, ()>(());
+                    }
+                    wake.await;
+                }
+            }))
+        };
+        let mut heads = OperationKind::ALL.map(submit);
+        let mut counts = [0; 3];
+        for _ in 0..21 {
+            for head in &mut heads {
+                assert!(futures::poll!(head).is_pending());
+            }
+            credit.store(true, Ordering::Release);
+            changed.notify_waiters();
+            for i in (0..3).rev() {
+                if let Poll::Ready(result) = futures::poll!(&mut heads[i]) {
+                    result.unwrap().unwrap();
+                    counts[i] += 1;
+                    heads[i] = submit(OperationKind::ALL[i]);
+                }
+            }
+            assert!(!credit.load(Ordering::Acquire));
+        }
+        assert_eq!(counts, [12, 6, 3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_keeps_the_original_charge_but_a_new_request_needs_a_token() {
+        let one = NonZeroU32::new(1).unwrap();
+        let scheduler = DispatchScheduler::new([one; 3], one);
+        let deadline = RequestDeadline::after(Duration::from_millis(100)).unwrap();
+        let op = OperationKind::Accounting;
+        let budget = super::super::OperationQueueBudget::new(1);
+        let permit = budget
+            .reserve(deadline)
+            .unwrap()
+            .into_dispatch_permit(deadline)
+            .unwrap();
+        permit
+            .scope_wire_activation(async {
+                for _ in 0..2 {
+                    scheduler
+                        .dispatch(op, deadline, true, async { Ok::<_, ()>(()) })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+            })
+            .await;
+        assert_eq!(scheduler.acquire(op, deadline).await, Err(AdmissionError::RateLimited));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_and_failed_probes_do_not_consume_the_shared_token() {
+        let one = NonZeroU32::new(1).unwrap();
+        let scheduler = DispatchScheduler::new([one; 3], one);
+        let deadline = RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let (release, capacity) = tokio::sync::oneshot::channel::<()>();
+        let mut blocked =
+            Box::pin(scheduler.dispatch(OperationKind::Authentication, deadline, true, capacity));
+        assert!(futures::poll!(&mut blocked).is_pending());
+        let failed = scheduler
+            .dispatch(OperationKind::Authorization, deadline, true, async {
+                Err::<(), _>("no eligible server")
+            })
+            .await
+            .unwrap();
+        assert_eq!(failed, Err("no eligible server"));
+        assert!(scheduler
+            .try_acquire(OperationKind::Accounting, deadline)
+            .unwrap());
+        release.send(()).unwrap();
+        assert!(futures::poll!(&mut blocked).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        blocked.await.unwrap().unwrap();
+        assert!(!scheduler
+            .try_acquire(OperationKind::Accounting, deadline)
+            .unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn aggregate_capacity_follows_weights_even_when_low_weight_heads_poll_first() {
-        let limiter = OperationRateLimiter::new(
-            [NonZeroU32::new(100).unwrap(); 3],
-            NonZeroU32::new(1).unwrap(),
-        );
+        let limiter =
+            DispatchScheduler::new([NonZeroU32::new(100).unwrap(); 3], NonZeroU32::new(1).unwrap());
         let deadline = RequestDeadline::after(Duration::from_secs(30)).unwrap();
         limiter
             .acquire(OperationKind::Accounting, deadline)
@@ -286,8 +418,7 @@ mod tests {
     async fn rejected_and_cancelled_local_waits_preserve_aggregate_capacity() {
         for cancel in [false, true] {
             let four = NonZeroU32::new(4).unwrap();
-            let limiter =
-                OperationRateLimiter::new([NonZeroU32::new(1).unwrap(), four, four], four);
+            let limiter = DispatchScheduler::new([NonZeroU32::new(1).unwrap(), four, four], four);
             let deadline = RequestDeadline::after(std::time::Duration::from_secs(10)).unwrap();
             assert!(limiter
                 .try_acquire(OperationKind::Authentication, deadline)
@@ -325,7 +456,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn expiration_during_a_wait_spends_neither_replenished_bucket() {
         let four = NonZeroU32::new(4).unwrap();
-        let limiter = OperationRateLimiter::new([NonZeroU32::new(1).unwrap(), four, four], four);
+        let limiter = DispatchScheduler::new([NonZeroU32::new(1).unwrap(), four, four], four);
         let deadline = RequestDeadline::after(Duration::from_secs(2)).unwrap();
         assert!(limiter
             .try_acquire(OperationKind::Authentication, deadline)
@@ -360,7 +491,7 @@ mod tests {
     async fn cancelling_an_aggregate_wait_preserves_operation_capacity() {
         let four = NonZeroU32::new(4).unwrap();
         let rates = [NonZeroU32::new(1).unwrap(), four, four];
-        let limiter = OperationRateLimiter::new(rates, four);
+        let limiter = DispatchScheduler::new(rates, four);
         let deadline = RequestDeadline::after(Duration::from_secs(10)).unwrap();
         for _ in 0..4 {
             assert!(limiter
@@ -390,7 +521,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn lowering_an_operation_rate_releases_its_aggregate_turn() {
         let four = NonZeroU32::new(4).unwrap();
-        let limiter = OperationRateLimiter::new([four; 3], four);
+        let limiter = DispatchScheduler::new([four; 3], four);
         let deadline = RequestDeadline::after(Duration::from_secs(10)).unwrap();
         for operation in [
             OperationKind::Authentication,
@@ -415,7 +546,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn close_wakes_operation_and_aggregate_waiters_without_spending_tokens() {
         let one = NonZeroU32::new(1).unwrap();
-        let limiter = OperationRateLimiter::new([one; 3], one);
+        let limiter = DispatchScheduler::new([one; 3], one);
         let deadline = RequestDeadline::after(Duration::from_secs(10)).unwrap();
         assert!(limiter
             .try_acquire(OperationKind::Authentication, deadline)

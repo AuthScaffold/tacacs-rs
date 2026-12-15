@@ -764,7 +764,10 @@ async fn overload_is_retriable_without_upstream_io_and_cancellation_releases_cap
                 () = primary.accounting_started.notified() => {},
                 result = &mut active => panic!("request completed before its barrier: {result:?}"),
             }
-            let pending = proxy.admit(1);
+            let pending = async {
+                let permit = proxy.admit(1).await.unwrap();
+                permit.scope_wire_activation(proxy.bind()).await
+            };
             tokio::pin!(pending);
             std::future::poll_fn(|context| {
                 assert!(std::future::Future::poll(pending.as_mut(), context).is_pending());

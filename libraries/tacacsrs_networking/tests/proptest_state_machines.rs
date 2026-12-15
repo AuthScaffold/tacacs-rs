@@ -42,7 +42,7 @@ proptest! {
             let mut ticket = budget.reserve(caller).unwrap();
             ticket.enter_wait(stage).unwrap();
             tokio::time::advance(Duration::from_millis(rate_window_ms / 2)).await;
-            let permit = ticket.finish_rate_admission(stage).unwrap();
+            let permit = ticket.into_dispatch_permit(stage).unwrap();
             tokio::time::advance(Duration::from_millis(idle_ms)).await;
             if wire_wait {
                 permit.enter_wire_wait(RequestDeadline::after(Duration::from_secs(1)).unwrap()).unwrap();
@@ -425,7 +425,7 @@ impl StateMachineTest for QueueBudgetMachine {
                 let LiveHandle::Ticket(ticket) = sut.handles.remove(idx) else {
                     unreachable!();
                 };
-                if let Ok(permit) = ticket.finish_rate_admission(make_deadline(expired)) {
+                if let Ok(permit) = ticket.into_dispatch_permit(make_deadline(expired)) {
                     sut.handles.insert(idx, LiveHandle::Permit(permit));
                 }
             }

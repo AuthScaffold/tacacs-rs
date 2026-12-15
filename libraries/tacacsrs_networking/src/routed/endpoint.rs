@@ -20,6 +20,12 @@ pub(super) struct CachedConnection<Connection: ?Sized> {
     pub(super) connection: Arc<Connection>,
 }
 
+pub(super) enum Acquisition<Connection: ?Sized> {
+    Ready(CachedConnection<Connection>),
+    Busy(crate::client::CapacityWait),
+    Unavailable,
+}
+
 pub(super) enum AcquireFailureKind {
     Establishment,
     Cached(crate::TransportOrigin),
@@ -156,7 +162,7 @@ pub(super) struct EndpointSlot<Connector: EndpointConnector> {
 pub(super) struct TransportPool<Connector: EndpointConnector> {
     pub(super) log_identity: crate::endpoint::PoolLogIdentity,
     state: Mutex<EndpointState<Connector::Connection>>,
-    pub(super) connect_lock: tokio::sync::Mutex<()>,
+    connect_lock: Arc<tokio::sync::Mutex<()>>,
     // Route commits check these fences without acquiring endpoint locks while
     // holding several transport-origin locks. All writes hold the state lock.
     generation: AtomicU64,
@@ -186,7 +192,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             pool: Arc::new(TransportPool {
                 log_identity,
                 state: Mutex::new(EndpointState::default()),
-                connect_lock: tokio::sync::Mutex::new(()),
+                connect_lock: Arc::default(),
                 generation: AtomicU64::new(0),
                 failed_generation: AtomicU64::new(u64::MAX),
                 lifecycle,
@@ -326,7 +332,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         operation: OperationKind,
         recovery_interval: Duration,
         catalog: &Catalog<Connector>,
-    ) -> Result<Option<CachedConnection<Connector::Connection>>, AcquireFailure> {
+    ) -> Result<Acquisition<Connector::Connection>, AcquireFailure> {
         self.lifecycle
             .ensure_open()
             .map_err(|source| AcquireFailure {
@@ -335,11 +341,20 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 kind: AcquireFailureKind::Establishment,
             })?;
         if let Some(cached) = self.lease(connector)? {
-            return Ok(Some(cached));
+            return Ok(Acquisition::Ready(cached));
         }
         let previous = self.state().completed_connect_attempts;
         let _guard = match self.connect_lock.try_lock() {
             Ok(guard) => guard,
+            Err(_)
+                if crate::admission::current_slot_deadline().is_some()
+                    && catalog.route(operation).indices.len() > 1 =>
+            {
+                let lock = Arc::clone(&self.connect_lock);
+                return Ok(Acquisition::Busy(Box::pin(async move {
+                    drop(lock.lock().await);
+                })));
+            }
             Err(_) => {
                 let caller_dl = crate::admission::current_slot_deadline();
                 let server_dl = self
@@ -382,10 +397,10 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 kind: AcquireFailureKind::Establishment,
             })?;
         if let Some(cached) = self.lease(connector)? {
-            return Ok(Some(cached));
+            return Ok(Acquisition::Ready(cached));
         }
         if self.state().completed_connect_attempts != previous {
-            return Ok(None);
+            return Ok(Acquisition::Unavailable);
         }
         let generation = {
             let mut state = self.state();
@@ -395,7 +410,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                     server.addr = %self.endpoint.prepared().address(),
                     "Deferring shared reconnect until recovery interval elapses"
                 );
-                return Ok(None);
+                return Ok(Acquisition::Unavailable);
             };
             generation
         };
@@ -465,7 +480,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 source,
                 kind: AcquireFailureKind::Establishment,
             })?;
-        Ok(Some(state.adopt(generation, pending.adopt())))
+        Ok(Acquisition::Ready(state.adopt(generation, pending.adopt())))
     }
 
     /// Starts or reschedules eviction from the original unused-since instant.

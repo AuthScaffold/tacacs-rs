@@ -353,7 +353,10 @@ mod tests {
         );
         let routing = OperationRouter::new(fixture.manager.clone(), PolicyService::ClientApi)
             .capture_request(OperationKind::Accounting);
-        let _occupied = routing.admit(1).await.unwrap();
+        let _occupied = routing
+            .admit_continuation_at(1, routing.deadline())
+            .await
+            .unwrap();
         assert_eq!(fixture.probe().await, UpstreamProbeOutcome::Inconclusive);
         assert_eq!(fixture.connector.connect_attempts_for("primary:49").await, 0);
         assert!(fixture

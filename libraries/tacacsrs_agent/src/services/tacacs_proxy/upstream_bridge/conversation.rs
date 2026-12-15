@@ -260,8 +260,8 @@ where
             let bound_server = match request.bind().await {
                 Ok(bound) => bound,
                 Err(error) => {
-                    let (_, fault) = crate::upstream::classify_binding_failure(&error);
-                    if fault != tacacsrs_logging::FaultCode::AdmissionQueueFull {
+                    let (category, fault) = crate::upstream::classify_binding_failure(&error);
+                    if category != tacacsrs_protocol::failure::FailureCategory::Overloaded {
                         request.record_local_rejection(fault, &format_args!("{error:#}"));
                     }
                     return Err(error);

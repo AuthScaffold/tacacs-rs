@@ -950,11 +950,20 @@ async fn review_round6_rate_admission_uses_caller_budget_before_endpoint_selecti
         );
         let lease =
             state.capture_request(PolicyService::TacacsProxy, OperationKind::Authentication);
-        drop(lease.admit(1).await.unwrap());
+        drop(
+            lease
+                .admit_continuation_at(1, lease.deadline())
+                .await
+                .unwrap(),
+        );
         let result = if continuation {
             lease.admit_continuation_at(1, lease.deadline()).await
         } else {
-            lease.admit(1).await
+            state
+                .current_runtime()
+                .admission
+                .acquire(OperationKind::Authentication, Duration::from_secs(30))
+                .await
         };
         assert!(result.is_ok(), "an unrelated endpoint timeout cut short local rate admission");
     }
@@ -1101,11 +1110,19 @@ async fn captured_request_keeps_policy_while_admission_waits() {
         };
         state.reload_runtime_policy(policy(1024, 2, 3));
         let captured = state.capture_request(service, OperationKind::Authentication);
-        let first = captured.admit(1).await.unwrap();
-        first.mark_wire_active();
-        let second = captured.admit(1).await.unwrap();
-        second.mark_wire_active();
-        let waiting = captured.admit(768);
+        let first = captured
+            .admit_continuation_at(1, captured.deadline())
+            .await
+            .unwrap();
+        let second = captured
+            .admit_continuation_at(1, captured.deadline())
+            .await
+            .unwrap();
+        let waiting = async {
+            let permit = captured.admit(768).await.unwrap();
+            let bound = state.bind_request(&captured).await?;
+            Ok::<_, anyhow::Error>((permit, bound))
+        };
         tokio::pin!(waiting);
         std::future::poll_fn(|context| {
             assert!(std::future::Future::poll(waiting.as_mut(), context).is_pending());
@@ -1130,9 +1147,9 @@ async fn captured_request_keeps_policy_while_admission_waits() {
 
         drop((first, second));
         tokio::time::advance(Duration::from_secs(1)).await;
-        let retained_permit = waiting.await.unwrap();
-        let retained = state.bind_request(&captured).await.unwrap();
+        let (retained_permit, retained) = waiting.await.unwrap();
         assert_eq!(retained.attempt().server_address(), "server-a:49");
+        tokio::time::advance(Duration::from_secs(1)).await;
         let replacement = state.bind_request(&current).await.unwrap();
         assert_eq!(replacement.attempt().server_address(), "server-b:49");
         assert!(matches!(current.admit(1).await, Err(AdmissionError::Full)));
@@ -1182,9 +1199,19 @@ async fn captured_lease_admission_outlives_manager() {
                 maximum: 1024
             })
         ));
-        let active = captured.admit(1024).await.unwrap();
-        active.mark_wire_active();
-        let waiting = captured.admit(1);
+        let active = captured
+            .admit_continuation_at(1024, captured.deadline())
+            .await
+            .unwrap();
+        let waiting = async {
+            let permit = captured.admit(1).await.unwrap();
+            captured
+                .runtime
+                .admission
+                .dispatch(captured.operation, captured.deadline(), async { Ok(()) })
+                .await?;
+            Ok::<_, anyhow::Error>(permit)
+        };
         tokio::pin!(waiting);
         std::future::poll_fn(|context| {
             assert!(std::future::Future::poll(waiting.as_mut(), context).is_pending());

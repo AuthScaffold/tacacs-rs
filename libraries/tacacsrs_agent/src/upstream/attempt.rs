@@ -10,6 +10,16 @@ pub(crate) fn classify_binding_failure(
     error: &anyhow::Error,
 ) -> (FailureCategory, tacacsrs_logging::FaultCode) {
     use tacacsrs_logging::{FaultClassified as _, FaultCode};
+    if let Some(admission) = error.downcast_ref::<crate::upstream::AdmissionError>() {
+        let fault = crate::upstream::telemetry::classify_admission_fault(admission);
+        let category = match admission {
+            crate::upstream::AdmissionError::Full
+            | crate::upstream::AdmissionError::RateLimited => FailureCategory::Overloaded,
+            crate::upstream::AdmissionError::Closed => FailureCategory::Cancelled,
+            _ => FailureCategory::Deadline,
+        };
+        return (category, fault);
+    }
     if error
         .chain()
         .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
@@ -251,7 +261,7 @@ mod tests {
         let permit = budget
             .reserve(deadline)
             .unwrap()
-            .finish_rate_admission(deadline)
+            .into_dispatch_permit(deadline)
             .unwrap();
         tokio::time::advance(Duration::from_secs(1)).await;
         let error = permit

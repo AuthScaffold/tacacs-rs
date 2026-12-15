@@ -61,6 +61,7 @@ where
     plan: tacacsrs_networking::retry::FailoverPlan,
     exchange: &'request Operation::Exchange,
     purpose: RequestPurpose,
+    overload_fault: tacacsrs_logging::FaultCode,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,6 +117,7 @@ where
                 Err(error) => {
                     let (category, fault) = crate::upstream::classify_binding_failure(&error);
                     if category == FailureCategory::Overloaded {
+                        self.overload_fault = fault;
                         let service_error = ServiceError::new(
                             error.to_string(),
                             FailureFacts::new(
@@ -126,6 +128,19 @@ where
                         )
                         .with_runtime_generation(self.routing.generation());
                         return Attempt::NoCapacity(service_error);
+                    }
+                    if category == FailureCategory::Cancelled {
+                        return Attempt::Aborted(
+                            ServiceError::new(
+                                error.to_string(),
+                                FailureFacts::new(
+                                    category,
+                                    FailurePhase::Admission,
+                                    DeliveryState::NotSent,
+                                ),
+                            )
+                            .with_runtime_generation(self.routing.generation()),
+                        );
                     }
                     if self.purpose == RequestPurpose::Operation {
                         self.routing
@@ -331,6 +346,7 @@ where
                 plan,
                 exchange: &exchange,
                 purpose,
+                overload_fault: tacacsrs_logging::FaultCode::AdmissionQueueFull,
             };
 
             match admission_permit
@@ -344,10 +360,9 @@ where
                     if purpose == RequestPurpose::Operation
                         && error.facts.category() == FailureCategory::Overloaded
                     {
-                        attempt.routing.record_local_rejection(
-                            tacacsrs_logging::FaultCode::AdmissionQueueFull,
-                            &error.message,
-                        );
+                        attempt
+                            .routing
+                            .record_local_rejection(attempt.overload_fault, &error.message);
                     }
                     Err(error)
                 }

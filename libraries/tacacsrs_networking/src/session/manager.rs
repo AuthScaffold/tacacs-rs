@@ -2680,7 +2680,7 @@ mod tests {
         let permit = budget
             .reserve(deadline)
             .unwrap()
-            .finish_rate_admission(deadline)
+            .into_dispatch_permit(deadline)
             .unwrap();
         let mut held = Vec::new();
         for _ in 0..2 {

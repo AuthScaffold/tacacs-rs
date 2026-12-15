@@ -485,7 +485,7 @@ impl PoolClaim<'_> {
         if let Some(notify) = next {
             notify.notify_one();
         }
-        if reserved.is_some() {
+        if reserved.is_some() && self.turn.is_some() {
             crate::admission::notify_wire_slot_acquired();
         }
         Ok(reserved)
@@ -614,6 +614,21 @@ impl TurnScheduler {
 
     pub(crate) fn capacity_changed(&self) -> tokio::sync::futures::OwnedNotified {
         Arc::clone(&self.capacity).notified_owned()
+    }
+
+    pub(crate) fn try_dispatch_socket(&self) -> Option<ConnectionSlotPermit> {
+        self.budget.try_claim_permit(false, None)
+    }
+
+    /// Only request a handoff if the route scan found no other ready pool.
+    pub(crate) async fn wait_for_socket(&self, changed: tokio::sync::futures::OwnedNotified) {
+        let notify = Arc::new(Notify::new());
+        let mut demand = self.request_socket(&notify);
+        demand.reclaim();
+        tokio::select! {
+            () = changed => {}
+            () = notify.notified() => {}
+        }
     }
 
     /// Wake the global dispatcher and the selected direct-client waiter.
@@ -806,21 +821,27 @@ impl TurnScheduler {
     }
 }
 
-impl TurnTicket<'_> {
-    pub(crate) fn request_socket(&self) -> SocketDemand<'_> {
-        let budget = &self.scheduler.budget;
+impl TurnScheduler {
+    fn request_socket<'a>(&'a self, notify: &'a Arc<Notify>) -> SocketDemand<'a> {
+        let budget = &self.budget;
         budget
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .demand
-            .push_back(Arc::clone(&self.notify));
+            .push_back(Arc::clone(notify));
         SocketDemand {
             budget,
-            notify: &self.notify,
+            notify,
             paused: Weak::new(),
             retiring: Weak::new(),
         }
+    }
+}
+
+impl TurnTicket<'_> {
+    pub(crate) fn request_socket(&self) -> SocketDemand<'_> {
+        self.scheduler.request_socket(&self.notify)
     }
 
     pub(crate) const fn id(&self) -> u64 {

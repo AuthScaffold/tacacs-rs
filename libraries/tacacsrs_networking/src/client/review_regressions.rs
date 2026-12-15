@@ -1112,7 +1112,7 @@ async fn review_round6_completed_rate_wait_does_not_expire_during_later_work() {
     let mut ticket = budget.reserve(caller).unwrap();
     ticket.enter_wait(stage).unwrap();
     tokio::time::advance(Duration::from_millis(200)).await;
-    let permit = ticket.finish_rate_admission(stage).unwrap();
+    let permit = ticket.into_dispatch_permit(stage).unwrap();
     tokio::time::advance(Duration::from_secs(1)).await;
     drop(permit);
     assert_eq!(
@@ -1453,7 +1453,7 @@ async fn check_repopulation_admission(competing: bool) {
     let permit = budget
         .reserve(deadline)
         .unwrap()
-        .finish_rate_admission(deadline)
+        .into_dispatch_permit(deadline)
         .unwrap();
     permit
         .scope_wire_activation(async {
@@ -1667,7 +1667,7 @@ async fn review_regression_probe_rtt_respects_zero_queue_admission() {
     let permit = budget
         .reserve(deadline)
         .unwrap()
-        .finish_rate_admission(deadline)
+        .into_dispatch_permit(deadline)
         .unwrap();
     let result = permit
         .scope_wire_activation(client.create_session_for_operation(

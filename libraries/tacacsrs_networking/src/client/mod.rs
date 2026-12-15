@@ -47,7 +47,7 @@ pub(crate) use exchange::execute_session_until;
 mod lifecycle;
 mod preflight;
 mod selection;
-pub(crate) use selection::DispatchCapacity;
+pub(crate) use selection::{CapacityWait, DispatchCapacity, DispatchGrant};
 
 #[cfg(test)]
 mod tests;

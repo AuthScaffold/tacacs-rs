@@ -56,16 +56,13 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         let observation = self
             .publication
             .begin_attempt(runtime.availability_generation);
-        match lease
-            .deadline()
-            .run(
-                lease
-                    .request
-                    .bind(runtime.runtime_policy.failover_recovery_interval()),
-            )
+        let probe = lease
+            .request
+            .bind(runtime.runtime_policy.failover_recovery_interval());
+        match runtime
+            .admission
+            .dispatch(lease.operation, lease.deadline(), probe)
             .await
-            .map_err(anyhow::Error::from)
-            .and_then(std::convert::identity)
         {
             Ok(binding) => {
                 anyhow::ensure!(

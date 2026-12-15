@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tacacsrs_networking::admission::{
-    AdmissionError as PoolError, OperationQueueBudget, OperationRateLimiter, QueueTicket,
+    AdmissionError as PoolError, DispatchScheduler, OperationQueueBudget, QueueTicket,
 };
 use tacacsrs_networking::{RequestDeadline, SharedOperationWeights};
 use tacacsrs_protocol::failure::{DeliveryState, FailureCategory, FailureFacts, FailurePhase};
@@ -20,7 +20,7 @@ use super::OperationKind;
 pub(crate) struct AdmissionRegistry {
     operations: [OperationQueueBudget; 3],
     rate_limit_rejections: [AtomicU64; 3],
-    rates: OperationRateLimiter,
+    scheduler: DispatchScheduler,
     weights: Arc<SharedOperationWeights>,
 }
 
@@ -38,7 +38,7 @@ impl AdmissionRegistry {
         for operation in &self.operations {
             operation.close();
         }
-        self.rates.close();
+        self.scheduler.close();
     }
 
     pub(crate) fn new(policy: &RuntimePolicy) -> Self {
@@ -47,7 +47,7 @@ impl AdmissionRegistry {
             OperationQueueBudget::new(limits.max_queued_requests())
         });
         let weights = Arc::new(SharedOperationWeights::new(policy.operation_weights()));
-        let rates = OperationRateLimiter::new(
+        let scheduler = DispatchScheduler::new(
             OperationKind::ALL.map(|operation| policy.limits(operation).max_packets_per_second()),
             policy.max_upstream_packets_per_second(),
         )
@@ -55,7 +55,7 @@ impl AdmissionRegistry {
         Self {
             operations,
             rate_limit_rejections: Default::default(),
-            rates,
+            scheduler,
             weights,
         }
     }
@@ -89,7 +89,7 @@ impl AdmissionRegistry {
             let limits = policy.limits(operation);
             self.operations[operation.index()].update(limits.max_queued_requests());
         }
-        self.rates.update(
+        self.scheduler.update(
             OperationKind::ALL.map(|operation| policy.limits(operation).max_packets_per_second()),
             policy.max_upstream_packets_per_second(),
         );
@@ -116,8 +116,11 @@ impl AdmissionRegistry {
     ) -> Result<AdmissionPermit, AdmissionError> {
         let reservation = self.reserve(operation, deadline)?;
         let permit = self
-            .admit_reserved(operation, reservation, deadline, wait_timeout)
+            .admit_reserved(reservation, deadline, wait_timeout)
             .await?;
+        self.dispatch(operation, deadline, async { Ok(()) })
+            .await
+            .map_err(|error| error.downcast::<AdmissionError>().unwrap())?;
         permit.mark_wire_active();
         Ok(permit)
     }
@@ -136,8 +139,7 @@ impl AdmissionRegistry {
 
     pub(crate) async fn admit_reserved(
         &self,
-        operation: OperationKind,
-        mut ticket: QueueTicket,
+        ticket: QueueTicket,
         deadline: RequestDeadline,
         wait_timeout: Duration,
     ) -> Result<AdmissionPermit, AdmissionError> {
@@ -146,30 +148,40 @@ impl AdmissionRegistry {
             .wait_for_front(wait_deadline)
             .await
             .map_err(|error| map_wait_error(error, wait_timeout))?;
-        let fast = self
-            .rates
-            .try_acquire(operation, wait_deadline)
-            .map_err(|error| {
-                if matches!(error, PoolError::Expired) {
-                    let _ = ticket.record_expiry();
-                }
-                self.rate_error(operation, error, wait_timeout)
-            })?;
-        if !fast {
-            ticket
-                .enter_wait(wait_deadline)
-                .map_err(|error| map_wait_error(error, wait_timeout))?;
-            if let Err(error) = self.rates.acquire(operation, wait_deadline).await {
-                if matches!(error, PoolError::Expired) {
-                    let _ = ticket.record_expiry();
-                }
-                return Err(self.rate_error(operation, error, wait_timeout));
+        ticket
+            .into_dispatch_permit(wait_deadline)
+            .map_err(|error| map_wait_error(error, wait_timeout))
+    }
+
+    pub(crate) async fn dispatch<T>(
+        &self,
+        operation: OperationKind,
+        deadline: RequestDeadline,
+        probe: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let queue = &self.operations[operation.index()];
+        let allow_wait = queue.allows_waiting();
+        match self
+            .scheduler
+            .dispatch(operation, deadline, allow_wait, probe)
+            .await
+        {
+            Ok(Ok(grant)) => {
+                tacacsrs_networking::admission::notify_wire_slot_acquired();
+                Ok(grant)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(PoolError::Expired) => {
+                queue.record_dispatch_error(PoolError::Expired);
+                Err(tacacsrs_networking::DeadlineElapsed::caller().into())
+            }
+            Err(error) => {
+                queue.record_dispatch_error(error);
+                Err(self
+                    .rate_error(operation, error, deadline.remaining())
+                    .into())
             }
         }
-
-        ticket
-            .finish_rate_admission(wait_deadline)
-            .map_err(|error| map_wait_error(error, wait_timeout))
     }
 
     /// Admits a pinned authentication continuation (`seq_no >= 3`) bypassing `max_queued_requests`
@@ -185,7 +197,7 @@ impl AdmissionRegistry {
         let permit = self.operations[index]
             .acquire_continuation(wait_deadline)
             .map_err(|error| map_wait_error(error, wait_timeout))?;
-        if let Err(error) = self.rates.acquire(operation, wait_deadline).await {
+        if let Err(error) = self.scheduler.acquire(operation, wait_deadline).await {
             if matches!(error, PoolError::Expired) {
                 permit.record_expiry();
             }
@@ -320,15 +332,14 @@ mod tests {
         let op = OperationKind::Authentication;
         let deadline = RequestDeadline::after(Duration::from_millis(50)).unwrap();
         let permit = registry
-            .admit_reserved(
-                op,
-                registry.reserve(op, deadline).unwrap(),
-                deadline,
-                deadline.remaining(),
-            )
+            .admit_reserved(registry.reserve(op, deadline).unwrap(), deadline, deadline.remaining())
             .await
             .unwrap();
         assert!(permit.enter_wire_wait(deadline).is_err());
+        registry
+            .dispatch(op, deadline, async { Ok(()) })
+            .await
+            .unwrap();
         permit.mark_wire_active();
         drop(permit);
         assert!(matches!(
@@ -493,12 +504,7 @@ mod tests {
             Err(AdmissionError::Full)
         ));
         let second_permit = registry
-            .admit_reserved(
-                OperationKind::Authentication,
-                second,
-                deadline(),
-                Duration::from_secs(10),
-            )
+            .admit_reserved(second, deadline(), Duration::from_secs(10))
             .await
             .unwrap();
         assert_eq!(registry.statistics()[0].queued, 1);

@@ -138,11 +138,10 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         deadline: RequestDeadline,
     ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
         let runtime = &self.runtime;
-        let operation = self.operation;
         let wait_timeout = deadline.remaining();
         runtime
             .admission
-            .admit_reserved(operation, reservation, deadline, wait_timeout)
+            .admit_reserved(reservation, deadline, wait_timeout)
             .await
     }
 

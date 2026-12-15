@@ -358,8 +358,8 @@ impl std::error::Error for AdmissionError {}
 
 const TOKEN_COST: u128 = 1_000_000_000;
 
-mod operation_rates;
-pub use operation_rates::OperationRateLimiter;
+mod dispatch;
+pub use dispatch::DispatchScheduler;
 
 struct BucketState {
     rate: u128,
@@ -661,6 +661,40 @@ impl QueueBudgetInner {
 pub struct OperationQueueBudget(Arc<QueueBudgetInner>);
 
 impl OperationQueueBudget {
+    /// Existing queued requests keep their place if the configured limit drops.
+    pub fn allows_waiting(&self) -> bool {
+        CURRENT_ADMISSION_SLOT
+            .try_with(|slot| slot.phase.load(Ordering::Acquire) == PHASE_QUEUED)
+            .unwrap_or_else(|_| {
+                self.0
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .queued_limit
+                    != 0
+            })
+    }
+
+    /// Records a rejection or expiry before the capacity probe could run.
+    pub fn record_dispatch_error(&self, error: AdmissionError) {
+        match error {
+            AdmissionError::Full => {
+                let mut state = self
+                    .0
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
+            }
+            AdmissionError::Expired => {
+                let _ = CURRENT_ADMISSION_SLOT
+                    .try_with(|slot| slot.record_expiry())
+                    .unwrap_or_else(|_| self.0.record_expiry());
+            }
+            _ => {}
+        }
+    }
+
     /// Creates an ingress queue budget with maximum pending wait capacity `queued_limit`.
     #[must_use]
     pub fn new(queued_limit: usize) -> Self {
@@ -782,6 +816,7 @@ impl OperationQueueBudget {
             phase: AtomicU8::new(phase),
             expired_recorded: std::sync::atomic::AtomicBool::new(false),
             spill_recorded: std::sync::atomic::AtomicBool::new(false),
+            charged: false.into(),
         });
         if phase == PHASE_QUEUED {
             state.arrivals.push_back(Arc::downgrade(&slot));
@@ -823,6 +858,7 @@ impl OperationQueueBudget {
                 phase: AtomicU8::new(PHASE_WIRE_ACTIVE),
                 expired_recorded: std::sync::atomic::AtomicBool::new(false),
                 spill_recorded: std::sync::atomic::AtomicBool::new(false),
+                charged: false.into(),
             }),
         })
     }
@@ -870,6 +906,7 @@ struct RequestAdmissionSlot {
     phase: AtomicU8,
     expired_recorded: std::sync::atomic::AtomicBool,
     spill_recorded: std::sync::atomic::AtomicBool,
+    charged: std::sync::atomic::AtomicBool,
 }
 
 impl RequestAdmissionSlot {
@@ -1349,14 +1386,14 @@ impl QueueTicket {
         self.slot.record_expiry()
     }
 
-    /// Completes pre-dispatch rate pacing without prematurely releasing `queued` state.
+    /// Transfers the FIFO place to the dispatcher without releasing it.
     ///
     /// The returned [`ActivePermit`] retains its waiting place until setup
     /// or a session claims capacity.
     ///
     /// # Errors
     /// Returns [`AdmissionError::Closed`] or [`AdmissionError::Expired`].
-    pub fn finish_rate_admission(
+    pub fn into_dispatch_permit(
         mut self,
         stage_deadline: RequestDeadline,
     ) -> Result<ActivePermit, AdmissionError> {
@@ -1803,7 +1840,7 @@ mod tests {
             let first = budget
                 .reserve(dl)
                 .unwrap()
-                .finish_rate_admission(dl)
+                .into_dispatch_permit(dl)
                 .unwrap();
             let second = budget.reserve(dl).unwrap();
             let mut waiting = std::pin::pin!(second.wait_for_front(dl));
@@ -1826,7 +1863,7 @@ mod tests {
         let budget = OperationQueueBudget::new(0);
         let first = budget.reserve(dl).unwrap();
         assert_eq!(budget.snapshot().active, 0);
-        let first = first.finish_rate_admission(dl).unwrap();
+        let first = first.into_dispatch_permit(dl).unwrap();
         assert_eq!(budget.snapshot().active, 0);
         first.mark_wire_active();
         let _second = budget.reserve(dl).unwrap();
@@ -1876,7 +1913,7 @@ mod tests {
     async fn joint_charge_removes_pending_demand() {
         use crate::routed::OperationKind;
         let one = NonZeroU32::new(1).unwrap();
-        let limiter = Arc::new(OperationRateLimiter::new([one; 3], one));
+        let limiter = Arc::new(DispatchScheduler::new([one; 3], one));
         let op = OperationKind::Accounting;
         let dl = deadline();
         limiter.acquire(op, dl).await.unwrap();
@@ -1896,7 +1933,7 @@ mod tests {
             let permit = budget
                 .reserve(dl)
                 .unwrap()
-                .finish_rate_admission(dl)
+                .into_dispatch_permit(dl)
                 .unwrap();
             permit
                 .scope_wire_activation(async {
@@ -1926,7 +1963,7 @@ mod tests {
         let permit = budget
             .reserve(deadline)
             .unwrap()
-            .finish_rate_admission(deadline)
+            .into_dispatch_permit(deadline)
             .unwrap();
         permit
             .scope_wire_activation(async {
@@ -1951,7 +1988,7 @@ mod tests {
         let deadline = deadline();
         let first = budget.reserve(deadline).unwrap();
         assert!(limiter.try_acquire(deadline).unwrap());
-        let first = first.finish_rate_admission(deadline).unwrap();
+        let first = first.into_dispatch_permit(deadline).unwrap();
         assert!(!limiter.try_acquire(deadline).unwrap());
         assert!(
             matches!(budget.reserve(deadline), Err(AdmissionError::Full)),
@@ -1973,7 +2010,7 @@ mod tests {
             let permit = budget
                 .reserve_queued(deadline)
                 .unwrap()
-                .finish_rate_admission(deadline)
+                .into_dispatch_permit(deadline)
                 .unwrap();
             let (resume, resumed) = tokio::sync::oneshot::channel();
             let mut task = None;
@@ -2009,7 +2046,7 @@ mod tests {
         let permit = budget
             .reserve(deadline)
             .unwrap()
-            .finish_rate_admission(deadline)
+            .into_dispatch_permit(deadline)
             .unwrap();
         permit
             .scope_wire_activation(async {
@@ -2039,7 +2076,7 @@ mod tests {
         );
 
         let ticket = budget.reserve(caller_deadline).unwrap();
-        let permit = ticket.finish_rate_admission(caller_deadline).unwrap();
+        let permit = ticket.into_dispatch_permit(caller_deadline).unwrap();
 
         // Enter contended wire wait on primary server with a 5s per-server timeout via RAII
         // `WireWaitGuard`, let it expire and drop (exactly like negotiation/setup/turn timeouts),
@@ -2099,7 +2136,7 @@ mod tests {
         let permit2 = budget
             .reserve(caller2)
             .unwrap()
-            .finish_rate_admission(caller2)
+            .into_dispatch_permit(caller2)
             .unwrap();
         permit2
             .scope_wire_activation(async {

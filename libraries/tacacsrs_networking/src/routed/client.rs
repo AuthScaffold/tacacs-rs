@@ -9,7 +9,7 @@ use super::{Endpoint, EndpointAttempt, EndpointConnector, NativeConnector, Opera
 use super::binding::BoundEndpoint;
 use super::catalog::Catalog;
 use super::circuit::RecoveryPermit;
-use super::endpoint::{CachedConnection, EndpointSlot};
+use super::endpoint::{Acquisition, CachedConnection, EndpointSlot};
 use super::lifecycle::{EndpointLifecycle, RoutingRuntime};
 use super::request::{AttemptState, RoutedRequest};
 
@@ -379,12 +379,22 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             let deadline =
                 crate::admission::current_slot_deadline().map(crate::ExchangeDeadline::from);
             crate::admission::WireWaitGuard::enter_or_resume(&mut waiting, deadline)?;
-            let changed = futures_util::future::select_all(capacity.drain(..));
+            let changed = std::future::poll_fn(|cx| {
+                if capacity
+                    .iter_mut()
+                    .any(|changed| changed.as_mut().poll(cx).is_ready())
+                {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            });
             if let Some(deadline) = deadline {
                 deadline.run(changed).await?;
             } else {
                 changed.await;
             }
+            capacity.clear();
         }
     }
 
@@ -393,7 +403,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         operation: OperationKind,
         recovery_interval: Duration,
         request: Arc<Mutex<AttemptState>>,
-        capacity: &mut Vec<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+        capacity: &mut Vec<crate::client::CapacityWait>,
     ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
         #[derive(Clone, Copy)]
         enum SelectionPass {
@@ -472,7 +482,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         .push(index);
                 };
                 match acquired {
-                    Ok(Some(cached)) => {
+                    Ok(Acquisition::Ready(cached)) => {
                         let binding = self.binding(
                             index,
                             operation,
@@ -487,7 +497,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                                 if let Some(changed) = native.try_dispatch().await? {
                                     // Skip only for this scan. No packet went to the busy
                                     // endpoint, so it remains eligible after a wakeup.
-                                    capacity.push(Box::pin(changed));
+                                    capacity.push(changed);
                                     continue;
                                 }
                             }
@@ -501,7 +511,8 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         }
                         return Ok(Some(binding));
                     }
-                    Ok(None) => record_attempt(),
+                    Ok(Acquisition::Unavailable) => record_attempt(),
+                    Ok(Acquisition::Busy(changed)) => capacity.push(changed),
                     Err(error) => {
                         record_attempt();
                         if matches!(
@@ -640,7 +651,7 @@ mod tests {
         let earlier = budget
             .reserve(deadline)
             .unwrap()
-            .finish_rate_admission(deadline)
+            .into_dispatch_permit(deadline)
             .unwrap();
         let mut owner =
             Box::pin(earlier.scope_wire_activation(client.bind(OperationKind::Accounting, HOLD)));
@@ -674,7 +685,7 @@ mod tests {
         let owner = budget
             .reserve(deadline)
             .unwrap()
-            .finish_rate_admission(deadline)
+            .into_dispatch_permit(deadline)
             .unwrap();
         let mut owner_bind =
             Box::pin(owner.scope_wire_activation(client.bind(OperationKind::Accounting, HOLD)));
@@ -687,7 +698,7 @@ mod tests {
         let follower = budget
             .reserve(deadline)
             .unwrap()
-            .finish_rate_admission(deadline)
+            .into_dispatch_permit(deadline)
             .unwrap();
         {
             let mut follower_bind = Box::pin(
@@ -724,7 +735,7 @@ mod tests {
         let permit = budget
             .reserve(deadline)
             .unwrap()
-            .finish_rate_admission(deadline)
+            .into_dispatch_permit(deadline)
             .unwrap();
         let mut follower =
             Box::pin(permit.scope_wire_activation(client.bind(OperationKind::Accounting, HOLD)));
@@ -763,7 +774,7 @@ mod tests {
             let permit = budget
                 .reserve(deadline)
                 .unwrap()
-                .finish_rate_admission(deadline)
+                .into_dispatch_permit(deadline)
                 .unwrap();
             let error = if scoped {
                 permit
@@ -806,7 +817,7 @@ mod tests {
         let permit = budget
             .reserve_queued(deadline)
             .unwrap()
-            .finish_rate_admission(deadline)
+            .into_dispatch_permit(deadline)
             .unwrap();
         permit
             .scope_wire_activation(async {
@@ -848,7 +859,7 @@ mod tests {
         let permit = budget
             .reserve(deadline)
             .unwrap()
-            .finish_rate_admission(deadline)
+            .into_dispatch_permit(deadline)
             .unwrap();
         let error = deadline
             .run(permit.scope_wire_activation(client.bind(OperationKind::Accounting, HOLD)))
@@ -5331,7 +5342,7 @@ mod tests {
         let permit = budget
             .reserve(deadline)
             .unwrap()
-            .finish_rate_admission(deadline)
+            .into_dispatch_permit(deadline)
             .unwrap();
         permit
             .scope_wire_activation(async {
@@ -5367,7 +5378,7 @@ mod tests {
         let permit = budget
             .reserve(deadline)
             .unwrap()
-            .finish_rate_admission(deadline)
+            .into_dispatch_permit(deadline)
             .unwrap();
         permit
             .scope_wire_activation(async {
@@ -5416,7 +5427,7 @@ mod tests {
         let follower_permit = budget
             .reserve(dl)
             .unwrap()
-            .finish_rate_admission(dl)
+            .into_dispatch_permit(dl)
             .unwrap();
         let follower_err = follower_permit
             .scope_wire_activation(client.bind(OperationKind::Accounting, HOLD))
@@ -5450,7 +5461,7 @@ mod tests {
         let trial_follower_permit = budget
             .reserve(dl)
             .unwrap()
-            .finish_rate_admission(dl)
+            .into_dispatch_permit(dl)
             .unwrap();
         let trial_err = trial_follower_permit
             .scope_wire_activation(trial_client.bind(OperationKind::Accounting, HOLD))

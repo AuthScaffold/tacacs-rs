@@ -394,11 +394,12 @@ where
         {
             Ok(conversation) => conversation,
             Err(error) => {
-                if error
-                    .chain()
-                    .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
-                {
+                let (category, _) = crate::upstream::classify_binding_failure(&error);
+                if category == tacacsrs_protocol::failure::FailureCategory::Overloaded {
                     return Attempt::NoCapacity(error);
+                }
+                if category == tacacsrs_protocol::failure::FailureCategory::Cancelled {
+                    return Attempt::Aborted(error);
                 }
                 return Attempt::Failed {
                     error: error.context("Failed to open a TACACS+ server session"),
@@ -685,14 +686,13 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
             let FirstReply { packet, kind } = match outcome {
                 Ok(value) => value,
                 Err(error) => {
-                    let msg = if error
-                        .chain()
-                        .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
+                    let (category, fault) = crate::upstream::classify_binding_failure(&error);
+                    let msg = if category == tacacsrs_protocol::failure::FailureCategory::Overloaded
                     {
                         provider.record_local_rejection(
                             operation,
                             config_gen,
-                            tacacsrs_logging::FaultCode::AdmissionQueueFull,
+                            fault,
                             &format_args!("{error:#}"),
                         );
                         GENERIC_ADMISSION_ERROR

@@ -25,28 +25,27 @@ A conversation and an outstanding request are particularly easy to confuse. Afte
 
 ### A request's path
 
-The diagram shows the normal agent path. A request may wait at several stages, but those waits use the same operation admission budget rather than separate configured queue allowances at every stage.
+The agent has three global first-in, first-out (FIFO) queues. The Client API and the raw proxy use the same queues. A single scheduler pulls work from them when a server can accept it. If a server disconnects, waiting requests stay in place. Only work already assigned to a connection needs a delivery decision.
 
 ```mermaid
 flowchart TD
-    Client["Client API or raw proxy request"] --> Auth["Authentication FIFO"]
+    Client["Client API and raw proxy"] --> Auth["Authentication FIFO"]
     Client --> Author["Authorization FIFO"]
     Client --> Acct["Accounting FIFO"]
-    Auth --> Rates["Check operation and aggregate rate limits"]
-    Author --> Rates
-    Acct --> Rates
-    Rates --> Route["Choose an eligible upstream server"]
-    Route --> Mode{"Server connection mode"}
-    Mode -- "Single-connect" --> Pool["Weighted scheduler reserves capacity on a ready connection"]
-    Capacity["Connection pool and per-socket credits"] --> Pool
-    Mode -- "Dedicated" --> Dedicated["Establish a connection for this conversation"]
-    Pool --> Queues["Queue packet in the connection driver"]
-    Queues --> Writer["Writer claims a reply credit and writes"]
-    Dedicated --> Exchange["Send on dedicated connection"]
-    Writer --> Reply["Read and validate reply"]
-    Exchange --> Reply
-    Reply --> Result["Deliver result or authentication challenge"]
-    Reply -. "Return credit" .-> Capacity
+    Auth --> Scheduler["Weighted scheduler"]
+    Author --> Scheduler
+    Acct --> Scheduler
+    Rates["Operation and aggregate tokens"] --> Scheduler
+    Scheduler --> Preferred["Preferred server"]
+    Scheduler -->|Preferred pool busy| Backup["Next eligible server"]
+    Preferred --> A["Connection 1"]
+    Preferred --> B["Connection 2"]
+    Backup --> C["Connection 1"]
+    A --> Reply["Validate reply"]
+    B --> Reply
+    C --> Reply
+    Reply -. "Credit available" .-> Scheduler
+    Reply --> Result["Return result or continue on the same connection"]
 ```
 
 The writer pulls a packet only when its lane is eligible. It does not write an unlimited backlog into TCP or TLS buffers and then discover that the server cannot keep up. A reply wakes eligible waiting work; tasks sleep on notifications or timers while nothing can progress.
@@ -67,7 +66,7 @@ With `max-queued-requests = 0`, a request can proceed without a contention wait,
 
 Packet rate and concurrency are independent controls. A token bucket allows a burst of up to one second's configured rate, then paces further admissions. The default per-operation rates are 128 packets/s for authentication, 256 for authorization, and 512 for accounting; the shared upstream rate is 512 packets/s. Passing one limiter does not bypass the other. If the next tokens cannot arrive before the deadline, the agent rejects the request as overloaded (`ADMISSION_RATE_LIMITED`). This early rejection does not increment `wait-expiries`. An actual deadline expiry reports `REQUEST_DEADLINE_ELAPSED`.
 
-Rate admission charges the operation and aggregate buckets together. When several operations compete for the aggregate rate, the scheduler shares tokens according to their configured weights. An operation waiting for its own rate allowance does not reserve aggregate tokens or prevent another eligible operation from proceeding. A request rejected, cancelled, or expired while waiting for rate admission consumes neither token. After rate admission succeeds, later routing or transport failure does not refund the tokens.
+The scheduler checks the operation and aggregate buckets before it looks for a connection. It charges both buckets together when it obtains a session, reserves a pooled socket for setup, or selects dedicated setup. A check that finds all pools busy consumes neither token. Other operations can use the available allowance immediately. A later transport failure does not refund the charge.
 
 Local rate pacing uses the captured caller deadline. It does not use the preferred server's connection timeout: an initial request has not selected a server yet, and an interactive continuation may be pinned to another server. Once rate pacing completes, its stage deadline no longer contributes to wait-expiry diagnostics.
 
@@ -83,15 +82,13 @@ Increasing queue capacity can absorb a short burst. It cannot increase server th
 
 ### Sharing turns fairly
 
-Every initial request for a pooled connection takes a turn, even when a warm socket has free capacity. The pool uses **smooth weighted round-robin** to choose among authentication, authorization, and accounting queues with default weights `4:2:1`. Within each operation lane, callers wait in arrival order. The scheduler only spends a dispatch turn when it obtains capacity. A cancelled request or unsuccessful capacity check does not consume the operation's share.
+The agent uses **smooth weighted round-robin** to choose among authentication, authorization, and accounting with default weights `4:2:1`. Every initial request takes a turn, even when a warm socket has free capacity. If the selected request needs to wait, the scheduler can immediately try another operation. It advances the weights only when it grants capacity.
 
-The scheduler checks the selected turn again when it reserves a session. For example, if accounting registers first and then waits for the pool lock, a later authentication request cannot take that turn. The weights decide the next selection after the current turn ends.
+For example, suppose authentication can use only server A, while accounting can also use server B. If A has no free credits, the authentication request stays at the front of its queue. The scheduler can dispatch accounting to B. When A replies, authentication can compete for the returned credit.
 
-Compatible routes use the same pool and weighted turn queues. Pools that cannot share a socket still coordinate their demand for physical connections. Only the selected setup owner from each pool joins the destination's first-in, first-out queue. While that queue has demand, speculative scale-out cannot take the next permit.
+The agent reserves a session on a ready connection or obtains a setup permit for a new pooled connection. The pool manages the dial and single-connect negotiation. A request that finds negotiation in progress can use another server. The scheduler does not wait for a network reply before considering other work.
 
-Within a client, callers waiting for connection setup or first-reply negotiation retain their weighted turn and per-operation FIFO position when the pool becomes ready. A new arrival cannot bypass that registered backlog. Only the selected turn can become a setup owner when callers are already queued. If another generation holds all socket permits, the setup owner remains a queued waiter until a permit becomes available; cancelling that owner lets a follower take over.
-
-Reserving a setup socket does not complete the owner's scheduling turn or release its waiting place. The owner first checks whether another socket restored the pool. If that pool is busy, the owner returns the unused socket permit and keeps its queue position. A newer arrival cannot take that place during the check. The owner releases the waiting place when it commits to a dial or obtains a session.
+Direct library clients have no agent scheduler. They use a local weighted queue when competing for a pooled connection. An agent request with a grant uses its reserved session or socket directly, without joining that queue.
 
 If all three lanes remain busy, those weights aim to give authentication four selection opportunities for every two authorization opportunities and one accounting opportunity. The scheduler distributes the opportunities rather than sending four authentication requests as a mandatory batch. If only accounting has work, accounting can use all available opportunities: it is not restricted to one seventh of the capacity.
 
@@ -115,9 +112,9 @@ When creating the pooled client, the agent checks whether any compatible entry s
 
 ```mermaid
 flowchart TD
-    A[Authentication route] --> P[Shared weighted pool]
+    A[Authentication route] --> P[Shared connection pool]
     B[Accounting route] --> P
-    C[Route with different credentials] --> Q[Separate weighted pool]
+    C[Route with different credentials] --> Q[Separate connection pool]
     P --> D[Destination socket permits]
     Q --> D
     D --> S1[Socket 1: independent window]
@@ -132,7 +129,7 @@ If requests expire during this handoff, check for parked prompts and entries wit
 
 Establishing and draining pool sockets retain permits, so removing a socket from the selectable pool does not immediately make its permit reusable. This accounting continues across reloads and overlapping generations. Each connection still has its own in-flight window and latency controller. Two connections with 48 ordinary request credits each provide up to 96 ordinary credits in total; throughput still depends on latency, upstream capacity, and the agent's shared rate limits.
 
-Sharing this socket budget does not merge connection owners, credentials, or their turn queues. Separate entries can compete for the same socket capacity. Use one entry for compatible operation types when separate connection policies are not needed.
+Sharing this socket budget does not merge connection owners or credentials. Separate entries can compete for the same socket capacity. Use one entry for compatible operation types when separate connection policies are not needed.
 
 If single-connect is disabled or the server declines it, dedicated mode opens a connection for each conversation when the caller is ready. Dedicated requests do not wait behind the single-connect pool's four-connection cap. Agent rate limits, deadlines, local ingress limits, and operating-system resources still apply. A dedicated login waiting for a password retains its socket until that conversation finishes or expires.
 

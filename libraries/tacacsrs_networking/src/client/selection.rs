@@ -41,7 +41,7 @@ use super::{PoolTaskKind, PoolTasks, TacacsClient};
 const EXTRA_CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One pooled setup owner, shared by initial/replacement and scale-out dials.
-struct PoolSetupGuard {
+pub(crate) struct PoolSetupGuard {
     state: Option<Arc<Mutex<PoolTasks>>>,
     scheduler: Weak<crate::scheduler::TurnScheduler>,
 }
@@ -104,10 +104,17 @@ enum ConnectionSlotAcquisition {
     Dedicated,
 }
 
+pub(crate) enum DispatchGrant {
+    Shared(ClientSession),
+    Dedicated,
+    Setup(PoolSetupGuard, ConnectionSlotPermit),
+}
+
+pub(crate) type CapacityWait = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 pub(crate) enum DispatchCapacity {
-    Reserved(ClientSession),
-    StartConnection,
-    Busy(tokio::sync::futures::OwnedNotified),
+    Granted(DispatchGrant),
+    Busy(CapacityWait),
 }
 
 impl Drop for ConnectAttemptGuard<'_> {
@@ -468,20 +475,13 @@ impl TacacsClient {
         self.lifecycle.ensure_open()?;
         self.check_recorded_transport_failure(Some(observation))?;
         match self.single_connection_state() {
-            SingleConnectionState::NotSupported => return Ok(DispatchCapacity::StartConnection),
-            SingleConnectionState::Initial => {
-                return if self
-                    .pending_connect
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .is_some()
-                {
-                    Ok(DispatchCapacity::Busy(changed))
-                } else {
-                    Ok(DispatchCapacity::StartConnection)
-                };
+            SingleConnectionState::NotSupported => {
+                return Ok(DispatchCapacity::Granted(DispatchGrant::Dedicated))
             }
-            SingleConnectionState::Negotiating => return Ok(DispatchCapacity::Busy(negotiated)),
+            SingleConnectionState::Initial => return Ok(self.try_dispatch_setup(changed)),
+            SingleConnectionState::Negotiating => {
+                return Ok(DispatchCapacity::Busy(Box::pin(negotiated)))
+            }
             SingleConnectionState::Supported => {}
         }
         let acquired = self
@@ -501,16 +501,70 @@ impl TacacsClient {
                 let mut session =
                     ClientSession::shared(session).with_counters(self.endpoint.counters());
                 session.observe(observation)?;
-                Ok(DispatchCapacity::Reserved(session))
+                Ok(DispatchCapacity::Granted(DispatchGrant::Shared(session)))
             }
             PooledAcquire::Busy { should_scale_out } => {
                 if should_scale_out {
                     self.maybe_spawn_scale_out();
                 }
-                Ok(DispatchCapacity::Busy(changed))
+                Ok(DispatchCapacity::Busy(Box::pin(changed)))
             }
-            PooledAcquire::Empty => Ok(DispatchCapacity::StartConnection),
+            PooledAcquire::Empty => Ok(self.try_dispatch_setup(changed)),
         }
+    }
+
+    fn try_dispatch_setup(&self, changed: tokio::sync::futures::OwnedNotified) -> DispatchCapacity {
+        let Some(owner) = PoolSetupGuard::try_acquire(&self.pool_tasks, &self.turn_scheduler, true)
+        else {
+            return DispatchCapacity::Busy(Box::pin(changed));
+        };
+        if self.single_connection_state() != SingleConnectionState::Initial {
+            return DispatchCapacity::Busy(Box::pin(changed));
+        }
+        if let Some(permit) = self.turn_scheduler.try_dispatch_socket() {
+            return DispatchCapacity::Granted(DispatchGrant::Setup(owner, permit));
+        }
+        let scheduler = Arc::clone(&self.turn_scheduler);
+        DispatchCapacity::Busy(Box::pin(async move {
+            scheduler.wait_for_socket(changed).await;
+        }))
+    }
+
+    pub(crate) async fn open_grant(
+        &self,
+        grant: DispatchGrant,
+        deadline: ExchangeDeadline,
+        observation: &crate::TransportObservation,
+    ) -> anyhow::Result<ClientSession> {
+        deadline.check()?;
+        self.lifecycle.ensure_open()?;
+        let mut session = match grant {
+            DispatchGrant::Shared(session) => return Ok(session),
+            DispatchGrant::Dedicated => ClientSession::dedicated(
+                self.create_fresh_dedicated_session(Some(deadline), Some(observation))
+                    .await?,
+            ),
+            DispatchGrant::Setup(_owner, permit) => {
+                let attempt = Arc::new(SetupProgress::shared(
+                    &self.shared_connection,
+                    &self.pending_connect,
+                    Some(deadline),
+                ));
+                let _guard = ConnectAttemptGuard {
+                    client: self,
+                    attempt: Arc::clone(&attempt),
+                };
+                self.establish_negotiating_session(
+                    attempt,
+                    permit,
+                    Some(deadline),
+                    Some(observation),
+                )
+                .await?
+            }
+        };
+        session.observe(observation)?;
+        Ok(session.with_counters(self.endpoint.counters()))
     }
 
     async fn create_open_session(
@@ -770,50 +824,62 @@ impl TacacsClient {
                 continue;
             }
 
-            let replacement_dial_guard = self.shared_connection.begin_replacement_dial();
-            let origin = if self.report_transport_failure {
-                match self
-                    .shared_connection
-                    .join_or_begin_transport_unless_failed()
-                {
-                    Ok(origin) => origin,
-                    Err(failed) => {
-                        if let Some(observation) = observation {
-                            observation.transport(failed)?;
-                        }
-                        anyhow::bail!(
-                            "The shared TACACS+ transport failed; routed selection must choose another endpoint"
-                        );
-                    }
-                }
-            } else {
-                self.shared_connection.join_or_begin_transport()
-            };
-            attempt.start(origin.clone())?;
-            if let Some(observation) = observation {
-                observation.pending(Arc::clone(&attempt))?;
-            }
-            // A speculative permit can still be returned to a restored pool.
-            // Release the queue reservation only when committing to this dial.
-            crate::admission::notify_wire_slot_acquired();
-            let endpoint = self.endpoint.for_dial();
-            let transport = self
-                .lifecycle
-                .establish(endpoint.clone(), attempt, Some(slot_permit))
-                .await;
-            if let Some(deadline) = deadline {
-                deadline.check()?;
-            }
-
-            let session = self.start_negotiating_session_with_transport(
-                transport?,
-                origin,
-                Some(replacement_dial_guard),
-                &endpoint,
-            )?;
+            let session = self
+                .establish_negotiating_session(attempt, slot_permit, deadline, observation)
+                .await?;
             self.turn_scheduler.finish_turn(ticket);
             return Ok(session);
         }
+    }
+
+    async fn establish_negotiating_session(
+        &self,
+        attempt: Arc<SetupProgress>,
+        slot_permit: ConnectionSlotPermit,
+        deadline: Option<ExchangeDeadline>,
+        observation: Option<&crate::TransportObservation>,
+    ) -> anyhow::Result<ClientSession> {
+        let replacement_dial_guard = self.shared_connection.begin_replacement_dial();
+        let origin = if self.report_transport_failure {
+            match self
+                .shared_connection
+                .join_or_begin_transport_unless_failed()
+            {
+                Ok(origin) => origin,
+                Err(failed) => {
+                    if let Some(observation) = observation {
+                        observation.transport(failed)?;
+                    }
+                    anyhow::bail!(
+                            "The shared TACACS+ transport failed; routed selection must choose another endpoint"
+                        );
+                }
+            }
+        } else {
+            self.shared_connection.join_or_begin_transport()
+        };
+        attempt.start(origin.clone())?;
+        if let Some(observation) = observation {
+            observation.pending(Arc::clone(&attempt))?;
+        }
+        // A speculative permit can still be returned to a restored pool.
+        // Release the queue reservation only when committing to this dial.
+        crate::admission::notify_wire_slot_acquired();
+        let endpoint = self.endpoint.for_dial();
+        let transport = self
+            .lifecycle
+            .establish(endpoint.clone(), attempt, Some(slot_permit))
+            .await;
+        if let Some(deadline) = deadline {
+            deadline.check()?;
+        }
+
+        self.start_negotiating_session_with_transport(
+            transport?,
+            origin,
+            Some(replacement_dial_guard),
+            &endpoint,
+        )
     }
 
     /// Opens a sequential packet conversation for transparent proxying and
