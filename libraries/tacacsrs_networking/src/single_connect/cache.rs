@@ -1036,6 +1036,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_round11_peer_fin_and_io_failure_do_not_authorize_a_later_dial() {
+        let cache = std::sync::Arc::new(SharedConnectionCache::default());
+        let origin = cache.begin_transport();
+        let (primary, _peer) = live_member(&cache, origin.clone());
+        let generation = cache.generation();
+        assert!(
+            cache
+                .publish_if_current(generation, &primary, || Some(true))
+                .await
+        );
+        let sibling = cache.begin_sibling_transport().unwrap();
+        let mut dial = cache.begin_sibling_dial(&sibling);
+        cache.note_peer_idle_eof(&primary);
+        cache.record_connection_failure(&primary, &origin);
+        cache.evict_if_same(&primary, || {}).await;
+        let (replacement, _other) = live_member(&cache, sibling);
+        let budget = crate::PhysicalSocketBudget::new(2);
+        assert!(
+            cache
+                .publish_scale_out_if_current(
+                    generation,
+                    replacement.clone(),
+                    &budget,
+                    &mut dial,
+                    || {}
+                )
+                .await
+        );
+        drop(dial);
+        let next = cache.begin_sibling_transport().unwrap();
+        let mut later = cache.begin_sibling_dial(&next);
+        cache.evict_if_same(&replacement, || {}).await;
+        let (unrelated, _third) = live_member(&cache, next);
+        assert!(
+            !cache
+                .publish_scale_out_if_current(generation, unrelated, &budget, &mut later, || {})
+                .await,
+            "an unrelated later dial spent old peer loss evidence"
+        );
+    }
+
+    #[tokio::test]
     async fn review_round7_failed_setup_cannot_poison_a_restored_pool() {
         let cache = std::sync::Arc::new(SharedConnectionCache::default());
         let origin = cache.begin_transport();

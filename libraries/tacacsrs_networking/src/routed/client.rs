@@ -822,6 +822,7 @@ mod tests {
 
     #[derive(Default)]
     struct ControlledConnector {
+        preflight_eligible: std::sync::atomic::AtomicBool,
         attempts: AtomicUsize,
         retired: AtomicUsize,
         entered: Notify,
@@ -884,6 +885,8 @@ mod tests {
             endpoint: PreparedEndpoint,
             _operation: OperationKind,
         ) -> anyhow::Result<Arc<usize>> {
+            self.preflight_eligible
+                .store(endpoint.supports_accounting(), Ordering::Release);
             let attempt = self.attempts.fetch_add(1, Ordering::AcqRel) + 1;
             if self.refused_host.lock().unwrap().as_deref() == Some(&*endpoint.address().host()) {
                 bail!("injected connection refusal");
@@ -2316,6 +2319,119 @@ mod tests {
         assert!(!client
             .circuit_open("primary", OperationKind::Authorization)
             .unwrap());
+    }
+
+    fn split_roles() -> RoutedClient<ControlledConnector> {
+        let pair = distinct_pair();
+        let primary = &pair.catalog.endpoints[0].endpoint;
+        let auth = primary.pool_alias("auth", [OperationKind::Authentication]);
+        let acct = primary.pool_alias("acct", [OperationKind::Accounting]);
+        RoutedClient::with_connector(
+            vec![auth, acct, pair.catalog.endpoints[1].endpoint.clone()],
+            ControlledConnector::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn review_round11_pool_preflight_uses_all_compatible_roles() {
+        let client = split_roles();
+        let _auth = client
+            .bind(OperationKind::Authentication, HOLD)
+            .await
+            .unwrap();
+        assert!(
+            client.connector.preflight_eligible.load(Ordering::Acquire),
+            "auth-first selection suppressed watchdog for the accounting alias"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_round11_historical_deadline_uses_last_published_name() {
+        let client = controlled_client(ControlledConnector::default());
+        let _held = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
+        let renamed = client
+            .with_endpoints(vec![client.catalog.endpoints[0]
+                .endpoint
+                .pool_alias("renamed", OperationKind::ALL)])
+            .await;
+        let deadline = crate::RequestDeadline::after(HOLD).unwrap();
+        client.retire_replaced_until(&renamed, deadline);
+        let empty = renamed.with_endpoints(Vec::new()).await;
+        renamed.retire_replaced_until(&empty, deadline);
+        let next = empty.with_endpoints(Vec::new()).await;
+        let mut names = Vec::new();
+        empty.retire_replaced_with_deadlines(&next, |name| {
+            names.push(name.to_owned());
+            deadline
+        });
+        assert_eq!(names, ["renamed"]);
+    }
+
+    #[tokio::test]
+    async fn review_round11_pool_transport_failure_advances_both_aliases() {
+        let client = split_roles();
+        let auth = client
+            .bind(OperationKind::Authentication, HOLD)
+            .await
+            .unwrap();
+        auth.observe_failure(crate::RequestDeadline::after(HOLD).unwrap())
+            .fail();
+        assert_eq!(client.circuit_open("acct", OperationKind::Accounting), Some(true));
+        assert_eq!(
+            client
+                .active_endpoint(OperationKind::Accounting)
+                .await
+                .unwrap()
+                .name(),
+            "secondary"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_round11_split_role_errors_retire_the_shared_generation() {
+        let client = split_roles();
+        for kind in [OperationKind::Authentication, OperationKind::Accounting] {
+            client
+                .bind(kind, HOLD)
+                .await
+                .unwrap()
+                .note_server_error()
+                .await;
+        }
+        assert_eq!(client.connector.attempts.load(Ordering::Relaxed), 1);
+        assert!(
+            client.catalog.endpoints[0].state().connection.is_none(),
+            "the pool evaluated only the last alias's operation mask"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_round11_unsent_session_deadline_has_no_reply_failure_evidence() {
+        let client = distinct_pair();
+        let bound = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
+        let deadline = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+        let result = bound
+            .run_exchange_deadlines(
+                crate::RequestDeadline::after(HOLD).unwrap(),
+                deadline,
+                crate::routed::classify_anyhow_exchange_error,
+                |_| async {
+                    tokio::time::sleep_until(deadline.expires_at()).await;
+                    Err::<(), anyhow::Error>(
+                        crate::PacketNotSent::from_source(
+                            tacacsrs_logging::FaultCode::RequestDeadlineElapsed,
+                            crate::DeadlineElapsed::server(),
+                        )
+                        .into(),
+                    )
+                },
+            )
+            .await;
+        assert!(matches!(result, Ok(Err(_))));
+        let snapshot = client.endpoint_diagnostics(HOLD).next().unwrap();
+        let accounting = &snapshot.operations[OperationKind::Accounting.index()];
+        assert!(accounting.on_hold);
+        assert!(accounting.recent_failure.is_none(), "unsent packet counted as wire failure");
     }
 
     fn distinct_pair() -> RoutedClient<ControlledConnector> {

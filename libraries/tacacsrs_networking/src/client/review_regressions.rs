@@ -456,6 +456,122 @@ async fn review_round9_window_diagnostics_require_confirmed_single_connect() {
 }
 
 #[tokio::test]
+async fn review_round11_cancelled_demand_restores_busy_primary() {
+    let (first, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),
+    ))
+    .await;
+    let second = TacacsClient::from_prepared(first.endpoint.clone());
+    let _held = first.open_conversation().await.unwrap();
+    let mut demand = Box::pin(second.open_conversation());
+    assert!(futures::poll!(&mut demand).is_pending());
+    drop(demand);
+    let mut next = Box::pin(first.open_conversation());
+    assert!(
+        matches!(futures::poll!(&mut next), Poll::Ready(Ok(_))),
+        "cancelled demand stranded a live socket"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn review_round11_later_idle_member_beats_a_pinned_drain() {
+    let (first, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(2, 56, crate::CongestionControl::Fixed).unwrap(),
+    ))
+    .await;
+    let mut primary = first.open_conversation().await.unwrap();
+    first.maybe_spawn_scale_out();
+    wait_for_pool(&first, 2).await;
+    let mut pinned = first.open_conversation().await.unwrap();
+    pinned
+        .round_trip(accounting_packet(pinned.session_id().unwrap()))
+        .await
+        .unwrap();
+    let second = TacacsClient::from_prepared(first.endpoint.clone());
+    let mut demand = Box::pin(second.open_conversation());
+    assert!(futures::poll!(&mut demand).is_pending());
+    primary.complete().await;
+    let _new = tokio::time::timeout(Duration::from_secs(2), demand)
+        .await
+        .expect("the newly idle socket was ignored behind a pinned drain")
+        .unwrap();
+    assert_eq!(first.endpoint.socket_budget().connections_in_use(), 2);
+    pinned.complete().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn review_round11_busy_repopulation_releases_destination_demand() {
+    let (first, server) = cold_client(ConnectOptions::default(), true).await;
+    let (replacement, _peer, _permit) = ready_sibling(&first);
+    let _sessions: Vec<_> = (0..48)
+        .map(|_| replacement.create_session().unwrap())
+        .collect();
+    let budget = first.endpoint.socket_budget();
+    budget.set_configured_max(1);
+    let mut waiting = Box::pin(first.open_conversation());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(
+        first
+            .shared_connection
+            .publish_if_current(first.shared_connection.generation(), &replacement, || {
+                first.update_single_connection_state(
+                    crate::single_connect::SingleConnectionState::Supported,
+                );
+                Some(true)
+            })
+            .await
+    );
+    first.turn_scheduler.wake_selected_waiter();
+    assert!(futures::poll!(&mut waiting).is_pending());
+    budget.set_configured_max(2);
+    let other = TacacsClient::from_prepared(first.endpoint.clone());
+    assert!(
+        other.turn_scheduler.claim_test_permit().is_some(),
+        "busy repopulation blocked another pool's setup"
+    );
+    server.abort();
+}
+
+#[test]
+fn review_round11_overlapping_turns_reuse_notification_storage() {
+    let scheduler = crate::scheduler::TurnScheduler::new(4, Default::default());
+    let _held = scheduler.enqueue(OperationKind::Authentication).unwrap();
+    drop(scheduler.enqueue(OperationKind::Accounting).unwrap());
+    let measured = allocation_counter::measure(|| {
+        for _ in 0..100 {
+            drop(scheduler.enqueue(OperationKind::Accounting).unwrap());
+        }
+    });
+    assert_eq!(measured.count_total, 0, "steady contention allocated once per waiter");
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_round11_unsent_packet_does_not_increment_receive_timeouts() {
+    let conn = std::sync::Arc::new(
+        crate::connection::MultiplexedConnection::new_single_connect_confirmed(None, None),
+    );
+    let counters = crate::ServerCounters::default();
+    let session = crate::session::ClientSession::shared(conn.create_session().unwrap())
+        .with_counters(counters.clone());
+    let mut conversation = crate::ClientConversation::new(session);
+    let deadline = crate::ExchangeDeadline::for_server(
+        RequestDeadline::after(Duration::from_secs(1)).unwrap(),
+    );
+    let error = conversation
+        .round_trip_until(accounting_packet(conversation.session_id().unwrap()), deadline)
+        .await
+        .unwrap_err();
+    assert!(error.is::<crate::PacketNotSent>());
+    assert_eq!(
+        counters.snapshot().diagnostics.receive_timeouts,
+        0,
+        "unsent packet counted as a missing reply"
+    );
+}
+
+#[tokio::test]
 async fn review_round10_first_reply_fault_is_joined() {
     use tokio::io::AsyncWriteExt as _;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

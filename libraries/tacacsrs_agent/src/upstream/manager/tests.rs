@@ -1365,6 +1365,36 @@ async fn review_round4_budget_identity_follows_destination_not_server_name() {
 }
 
 #[tokio::test]
+async fn review_round11_cap_only_reload_preserves_route_identity() {
+    let mut server = test_server("192.0.2.1:49");
+    server.single_connection = true;
+    let state = UpstreamManager::new(
+        vec![server.clone()],
+        Arc::new(FakeConnector::new(HashMap::new())),
+        Duration::from_secs(30),
+        test_health(),
+    );
+    let first = state.current_runtime();
+    server.max_connections = 1;
+    state.reload_servers(vec![server]).await.unwrap();
+    let current = state.current_runtime();
+    assert!(
+        first.server_set.servers[0]
+            .endpoint
+            .same_identity(&current.server_set.servers[0].endpoint),
+        "capacity-only reload reset the operation circuit owner"
+    );
+    assert_eq!(
+        current.server_set.servers[0]
+            .counters
+            .snapshot()
+            .diagnostics
+            .shared_max_connections,
+        Some(1)
+    );
+}
+
+#[tokio::test]
 async fn review_round10_dedicated_entry_neither_clamps_nor_reports_a_pool() {
     let mut pooled = test_server("192.0.2.1:49");
     pooled.single_connection = true;

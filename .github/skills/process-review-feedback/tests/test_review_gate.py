@@ -244,6 +244,18 @@ def test_remote_changes_block_before_mutation(evidence, change, message):
     assert evidence.hub.resolved == []
 
 
+def test_review_round11_top_level_only_feedback_has_no_resolution_mutation(evidence):
+    evidence.snapshot["threads"] = []
+    evidence.snapshot["reviews"] = [{"id": "R", "body": "Check admission"}]
+    evidence.data["snapshot"] = evidence.save("snapshot.json", evidence.snapshot)
+    finding = evidence.data["findings"][0]
+    del finding["thread_id"], finding["reply_comment_id"]
+    evidence.write()
+    hub = Hub(evidence.snapshot)
+    gate.process(evidence.path, evidence.git, hub, apply=True)
+    assert hub.resolved == []
+
+
 def test_disproved_and_user_accepted_dispositions_have_evidence(evidence):
     finding = evidence.data["findings"][0]
     finding.update(disposition="disproved", documentation=["source.txt"])
