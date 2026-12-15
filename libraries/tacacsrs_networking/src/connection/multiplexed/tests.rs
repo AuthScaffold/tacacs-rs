@@ -778,7 +778,7 @@ async fn rejects_invalid_reply_metadata() {
 }
 
 #[tokio::test]
-async fn stalled_peer_writer_times_out_and_tears_down_connection() {
+async fn review_round12_stalled_peer_writer_times_out_and_tears_down_connection() {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
@@ -830,7 +830,10 @@ async fn stalled_peer_writer_times_out_and_tears_down_connection() {
     tokio::time::timeout(Duration::from_secs(1), connection.wait_driver_exited())
         .await
         .expect("driver must exit after write stall timeout");
-    assert_eq!(counters.snapshot().diagnostics.no_response_disconnects, 1);
+    let diagnostics = counters.snapshot().diagnostics;
+    assert_eq!(diagnostics.last_disconnect_reason, Some(crate::DisconnectReason::WriteError));
+    assert_eq!(diagnostics.send_timeouts, 1);
+    assert_eq!(diagnostics.no_response_disconnects, 0);
 }
 
 async fn fixed_channel_error(response: impl FnOnce(&Packet) -> Vec<u8>) -> anyhow::Error {

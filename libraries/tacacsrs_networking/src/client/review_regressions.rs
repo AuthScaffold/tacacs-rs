@@ -456,6 +456,53 @@ async fn review_round9_window_diagnostics_require_confirmed_single_connect() {
 }
 
 #[tokio::test]
+async fn review_round12_persistent_demand_does_not_pause_a_parked_conversation() {
+    let (first, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),
+    ))
+    .await;
+    let second = TacacsClient::from_prepared(first.endpoint.clone());
+    let mut pinned = first.open_conversation().await.unwrap();
+    pinned
+        .round_trip(accounting_packet(pinned.session_id().unwrap()))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let mut demand = Box::pin(second.open_conversation());
+        assert!(futures::poll!(&mut demand).is_pending());
+        let mut next = Box::pin(first.open_conversation());
+        assert!(
+            matches!(futures::poll!(&mut next), Poll::Ready(Ok(_))),
+            "a parked route blocked both pools"
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn review_round12_paused_window_is_not_usable_headroom() {
+    let (client, server) = warm_client().await;
+    let primary = client.shared_connection.current().await.unwrap();
+    let original = primary.pool_selection_metrics().window;
+    primary.yield_capacity(true);
+    let window = || {
+        client
+            .endpoint
+            .counters()
+            .snapshot()
+            .diagnostics
+            .last_connection
+            .unwrap()
+            .effective_window
+    };
+    assert_eq!((primary.pool_selection_metrics().window, window()), (0, Some(0)));
+    primary.yield_capacity(false);
+    assert_eq!(primary.pool_selection_metrics().window, original);
+    assert_eq!(window(), Some(u64::try_from(original).unwrap()));
+    server.abort();
+}
+
+#[tokio::test]
 async fn review_round11_cancelled_demand_restores_busy_primary() {
     let (first, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
         crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),

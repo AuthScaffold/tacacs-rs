@@ -1391,6 +1391,80 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn review_round12_oversized_frame_drains_pending_sibling() {
+        check_sibling_drain(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_round12_pending_prefix_does_not_stall_sibling_writer() {
+        check_sibling_drain(true).await;
+    }
+
+    async fn check_sibling_drain(slow_prefix: bool) {
+        let session = FakeProxySession::new(
+            100,
+            vec![test_packet(
+                TacacsType::TacPlusAccounting,
+                100,
+                accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusSuccess),
+            )],
+        )
+        .with_reply_delay(Duration::from_millis(100));
+        let observed = session.received_packets_handle();
+        let provider = Arc::new(FakeConversationProvider::new(vec![session]));
+        provider.max_packet_body_length.store(64, Ordering::Release);
+        let (mut peer, stream) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(proxy_multiplexed_connection(
+            stream,
+            Duration::from_secs(30),
+            None,
+            provider,
+        ));
+        write_packet(
+            &mut peer,
+            &test_packet_with_sequence(
+                TacacsType::TacPlusAccounting,
+                1,
+                1,
+                TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                vec![1],
+            ),
+        )
+        .await;
+        while observed.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let mut oversized = test_packet_with_sequence(
+            TacacsType::TacPlusAuthentication,
+            2,
+            3,
+            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+            vec![],
+        )
+        .header()
+        .clone();
+        oversized.length = 100;
+        peer.write_all(&oversized.to_bytes()).await.unwrap();
+        if !slow_prefix {
+            peer.write_all(&[0, 0, 0, 95, 0]).await.unwrap();
+            assert_eq!(read_packet(&mut peer).await.header().session_id, 2);
+        }
+        let sibling = tokio::time::timeout(Duration::from_secs(1), read_packet(&mut peer))
+            .await
+            .expect("prefix read stopped the sibling writer");
+        assert_eq!(sibling.header().session_id, 1);
+        assert_eq!(
+            AccountingReply::from_packet(&sibling).unwrap().status,
+            TacacsAccountingStatus::TacPlusAcctStatusSuccess
+        );
+        if slow_prefix {
+            peer.write_all(&[0, 0, 0, 95, 1]).await.unwrap();
+        }
+        proxy.await.unwrap().unwrap();
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn review_round9_failed_oversized_prefix_preserves_started_sibling_reply() {
         let body = AccountingReply {
             status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,

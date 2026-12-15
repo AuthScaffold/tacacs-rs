@@ -2338,6 +2338,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_round12_alias_evidence_is_visible_only_for_eligible_operations() {
+        let client = split_roles();
+        client
+            .bind(OperationKind::Accounting, HOLD)
+            .await
+            .unwrap()
+            .note_server_error()
+            .await;
+        let rows = client.endpoint_diagnostics(HOLD).collect::<Vec<_>>();
+        let acct = OperationKind::Accounting.index();
+        assert!(rows[1].operations[acct].recent_failure.is_some());
+        assert!(
+            rows[0].operations[acct].recent_failure.is_none(),
+            "ineligible route borrowed accounting failure evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_round12_circuit_events_use_each_affected_route() {
+        let capture = tacacsrs_logging::MemoryJsonCapture::new();
+        let slot = tacacsrs_logging::DeviceMetadataSlot::new(tacacsrs_logging::DeviceIdentity {
+            host: "test".into(),
+            hwsku: None,
+            role: None,
+            deployment_id: None,
+            subtype: None,
+        });
+        let subscriber =
+            tacacsrs_logging::build_subscriber("agent", None, "info", slot, capture.clone())
+                .unwrap();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let client = split_roles();
+        let auth = client
+            .bind(OperationKind::Authentication, HOLD)
+            .await
+            .unwrap();
+        auth.observe_failure(crate::RequestDeadline::after(HOLD).unwrap())
+            .fail();
+        let records = capture.records();
+        let names: Vec<_> = records
+            .iter()
+            .filter(|r| r["event"] == "routing.circuit.opened")
+            .map(|r| r["server"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["auth", "acct"]);
+    }
+
+    #[tokio::test]
     async fn review_round11_pool_preflight_uses_all_compatible_roles() {
         let client = split_roles();
         let _auth = client

@@ -1365,6 +1365,57 @@ async fn review_round4_budget_identity_follows_destination_not_server_name() {
 }
 
 #[tokio::test]
+async fn review_round12_alias_material_charges_shared_transport_once_and_each_name_twice() {
+    use crate::runtime::candidate_preparation::CandidateAdmission;
+    let mut server = test_server("192.0.2.1:49");
+    server.single_connection = true;
+    server.shared_secret = Some(tacacsrs_secrets::SecretString::new("fixture-material".into()));
+    let entries: Vec<_> = ["a", "second", "third"]
+        .into_iter()
+        .map(|name| {
+            let mut entry = server.clone();
+            entry.name = name.to_owned();
+            Arc::new(entry)
+        })
+        .collect();
+    let state = UpstreamManager::new(
+        Vec::new(),
+        Arc::new(FakeConnector::new(HashMap::new())),
+        Duration::from_secs(30),
+        test_health(),
+    );
+    let expected =
+        u64::try_from("fixture-material".len() + 2 * ("a".len() + "second".len() + "third".len()))
+            .unwrap();
+    let mut charges = Vec::new();
+    for _ in 0..2 {
+        let admission =
+            CandidateAdmission::new(crate::config::RuntimeCandidateLimits::default()).unwrap();
+        let preparation = admission
+            .acquire(&Arc::new(tokio::sync::Semaphore::new(1)))
+            .await
+            .unwrap();
+        let mut candidate = state.capture_upstream_reload(entries.clone());
+        candidate.preparation = Some(preparation.clone());
+        let prepared = state.prepare_candidate(candidate).await.unwrap();
+        charges.push(
+            preparation
+                .with_ledger(|budget| Ok(budget.charges()))
+                .unwrap(),
+        );
+        state
+            .reload_shared_servers_with_retirement(prepared, None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        charges,
+        [(0, expected, expected), (expected, 0, expected)],
+        "initial and unchanged alias catalogs must have the same retained charge"
+    );
+}
+
+#[tokio::test]
 async fn review_round11_cap_only_reload_preserves_route_identity() {
     let mut server = test_server("192.0.2.1:49");
     server.single_connection = true;
