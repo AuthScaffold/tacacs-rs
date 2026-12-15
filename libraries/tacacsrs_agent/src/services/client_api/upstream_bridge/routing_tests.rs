@@ -1559,6 +1559,72 @@ async fn ordered_retry_request_deadline_expiry_does_not_open_healthy_backup_circ
 }
 
 #[tokio::test(start_paused = true)]
+async fn review_round23_expired_caller_has_separate_endpoint_telemetry() {
+    let capture = tacacsrs_logging::MemoryJsonCapture::new();
+    let subscriber = tacacsrs_logging::build_subscriber(
+        "tacacsrs-agentd",
+        None,
+        "info",
+        tacacsrs_logging::DeviceMetadataSlot::default(),
+        capture.clone(),
+    )
+    .unwrap();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let primary = Arc::new(ScriptedConnection {
+        accounting_delay: Duration::from_secs(60),
+        ..ScriptedConnection::successful("primary:49")
+    });
+    let connector = Arc::new(OperationConnector::new(operation_map(
+        primary,
+        Arc::new(ScriptedConnection::successful("backup:49")),
+        OperationKind::Accounting,
+    )));
+    let manager = Arc::new(UpstreamManager::new(
+        vec![(*server("primary")).clone(), (*server("backup")).clone()],
+        connector,
+        Duration::from_secs(1),
+        RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+    ));
+    let limits = crate::config::RequestLimits::new(1024, 1)
+        .unwrap()
+        .with_request_timeout(Duration::from_secs(1))
+        .unwrap();
+    manager.reload_runtime_policy(
+        RuntimePolicy::new(
+            FailoverStrategy::OrderedSafeRetry,
+            FailoverStrategy::OrderedSafeRetry,
+            OperationPolicies::new(limits, limits, limits),
+            Duration::from_secs(30),
+        )
+        .unwrap(),
+    );
+    let bridge = UpstreamBridge::new(manager.clone());
+    for _ in 0..2 {
+        let error = bridge
+            .execute_accounting_request(accounting())
+            .await
+            .unwrap_err();
+        assert_eq!(error.facts.category(), tacacsrs_protocol::failure::FailureCategory::Deadline);
+    }
+    manager.flush_failure_rollups(10);
+    let records = capture.records();
+    let events: Vec<_> = records
+        .iter()
+        .filter(|r| r["code"] == "REQUEST_DEADLINE_ELAPSED")
+        .collect();
+    assert_eq!(events.len(), 2, "{records:?}");
+    assert_eq!(events[0]["event"], "ingress.deadline.elapsed");
+    assert_eq!(events[1]["event"], "ingress.deadline.summary");
+    assert_eq!(events[1]["count"], 2);
+    assert!(events
+        .iter()
+        .all(|r| r["server"].is_object() && r["failover_rescued"].is_null()));
+    assert!(records.iter().all(
+        |r| r["event"] != "upstream.request.failed" && r["event"] != "upstream.failure.summary"
+    ));
+}
+
+#[tokio::test(start_paused = true)]
 async fn review_round20_local_pacing_and_retry_expiry_spare_healthy_routes() {
     use crate::config::{PolicyService, RequestLimits};
     use crate::upstream::OperationRouter;
