@@ -71,7 +71,9 @@ Local rate pacing uses the captured caller deadline. It does not use the preferr
 
 For example, if local pacing consumes 26 seconds of a 30-second request budget, the caller has four seconds left. A server configured for five seconds still has its own five-second timeout. The caller stops waiting after four seconds, but that expiry does not open the server's circuit. The same rule applies after pacing an interactive continuation.
 
-Each endpoint attempt shares one best-effort timeout across the capacity wait, connection setup, and reply. If capacity and setup take 4.6 seconds of a five-second timeout, the reply has about 0.4 seconds left. Sending does not restart the timer. If the caller's deadline expires first, the agent excludes that expiry from the server's failure rollup.
+Before the agent binds a request to an endpoint, it may wait for another task to finish connecting or run a configured accounting WATCHDOG preflight. These steps have separate connection timeouts and consume the caller's remaining time. A cold request can therefore take longer than one server timeout.
+
+After binding, the capacity wait, connection setup, and reply share one best-effort timeout. If capacity and setup take 4.6 seconds of a five-second timeout, the reply has about 0.4 seconds left. Sending does not restart the timer. If the caller's deadline expires first during the attempt, look for `ingress.deadline.elapsed` and `ingress.deadline.summary`. These events identify the selected server without reporting a server failure or successful failover. They do not establish whether the request reached the server.
 
 These limiters pace agent request admissions and continuation turns. An admitted request can make an internal safe retry without a new admission, and connection setup can generate preflight traffic. Treat the configured rates as admission controls, not a strict count of every packet written during retries, handshakes, or probes.
 

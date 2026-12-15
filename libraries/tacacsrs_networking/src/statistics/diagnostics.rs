@@ -104,6 +104,8 @@ impl DisconnectReason {
 /// except `passed` extends `consecutive_failures`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OperationStatistics {
+    /// Initial packets dispatched to the writer, including WATCHDOG requests
+    /// and writes that later fail. Sampled independently of reply outcomes.
     pub requests: u64,
     pub passed: u64,
     pub denied: u64,

@@ -51,6 +51,18 @@ pub(crate) fn emit_server_attempt_failure(
     detail: &dyn fmt::Display,
 ) {
     let server = endpoint.server_fields(None);
+    if fault == FaultCode::RequestDeadlineElapsed {
+        tracing::warn!(
+            event = "ingress.deadline.elapsed",
+            code = fault.as_str(),
+            config_gen,
+            surface = service_surface_name(service),
+            operation = operation.name(),
+            server = %JsonField(&server),
+            "Caller deadline elapsed during an upstream attempt"
+        );
+        return;
+    }
     let disposition = match outcome {
         FailureOutcome::TerminalFailure => "terminal",
         FailureOutcome::FailoverRescued => "failover",
@@ -78,6 +90,20 @@ pub(crate) fn emit_server_failure_summary(
 ) {
     let server = endpoint.server_fields(None);
     let operation = OperationKind::ALL[bucket.operation_index].name();
+    if bucket.fault == FaultCode::RequestDeadlineElapsed {
+        tracing::warn!(
+            event = "ingress.deadline.summary",
+            code = bucket.fault.as_str(),
+            config_gen,
+            server = %JsonField(&server),
+            operation,
+            window_secs,
+            count = bucket.total,
+            suppressed = bucket.suppressed,
+            "Caller deadlines elapsed during upstream attempts"
+        );
+        return;
+    }
     tracing::warn!(
         event = "upstream.failure.summary",
         code = bucket.fault.as_str(),

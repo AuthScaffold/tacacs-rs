@@ -245,7 +245,9 @@ async fn review_round22_caller_expiry_is_not_an_upstream_failure() {
     server
         .failure_rollup
         .drain_suppressed(|b| buckets.push((b.fault, b.total, b.failover_rescued)));
-    assert_eq!(buckets, [(FaultCode::ServerTimeout, 2, 0)]);
+    assert_eq!(buckets.len(), 2);
+    assert!(buckets.contains(&(FaultCode::ServerTimeout, 2, 0)));
+    assert!(buckets.contains(&(FaultCode::RequestDeadlineElapsed, 2, 0)));
 }
 
 #[tokio::test]
