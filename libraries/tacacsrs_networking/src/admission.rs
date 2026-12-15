@@ -1729,6 +1729,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn review_round19_spill_is_sticky_across_alternate_activation_and_retry() {
+        for new_limit in [0, 1] {
+            let budget = OperationQueueBudget::new(0);
+            let dl = deadline();
+            let permit = budget
+                .reserve(dl)
+                .unwrap()
+                .finish_rate_admission(dl)
+                .unwrap();
+            permit
+                .scope_wire_activation(async {
+                    assert!(enter_wire_wait_guard(Some(dl.into())).is_err());
+                    begin_alternate_selection();
+                    notify_wire_slot_acquired();
+                    budget.update(new_limit);
+                    assert!(
+                        enter_wire_wait_guard(Some(dl.into())).is_err(),
+                        "retry joined a queue after spill"
+                    );
+                    begin_alternate_selection();
+                    notify_wire_slot_acquired();
+                })
+                .await;
+            drop(permit);
+            let counts = budget.snapshot();
+            assert_eq!((counts.wire_wait_refusals, counts.capacity_spillovers), (1, 1));
+            assert_eq!((counts.active, counts.queued, counts.queue_full_rejections), (0, 0, 0));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn review_round13_spill_keeps_one_active_charge_and_cannot_queue_again() {
         let budget = OperationQueueBudget::new(0);
         let deadline = deadline();

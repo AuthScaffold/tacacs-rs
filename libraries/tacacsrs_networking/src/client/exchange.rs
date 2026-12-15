@@ -316,6 +316,57 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn review_round19_dedicated_abort_result_precedes_shutdown() {
+        use tacacsrs_protocol::enumerations::{TacacsMajorVersion, TacacsMinorVersion, TacacsType};
+        use tacacsrs_protocol::header::Header;
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let session = ClientSession::dedicated(DedicatedSession::new(
+            BoxedTransport::new(PendingCloseTransport(stream)),
+            None,
+        ));
+        let mut conversation = crate::ClientConversation::new(session);
+        let id = conversation.session_id().unwrap();
+        let packet = |seq_no, body: Vec<u8>| {
+            Packet::new(
+                Header {
+                    major_version: TacacsMajorVersion::TacacsPlusMajor1,
+                    minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                    tacacs_type: TacacsType::TacPlusAuthentication,
+                    seq_no,
+                    flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+                    session_id: id,
+                    length: body.len().try_into().unwrap(),
+                },
+                body,
+            )
+            .unwrap()
+        };
+        let abort = packet(3, vec![0, 0, 0, 0, 1]);
+        let prompt = packet(2, vec![5, 0, 0, 0, 0, 0]);
+        let expected = abort.to_bytes();
+        let server = tokio::spawn(async move {
+            let reader = PacketReader::new(None);
+            assert!(matches!(reader.read_packet(&mut peer).await, PacketReadResult::Success(_)));
+            PacketWriter::new(None)
+                .write_packet(&mut peer, prompt)
+                .await;
+            let PacketReadResult::Success(received) = reader.read_packet(&mut peer).await else {
+                panic!("missing ABORT")
+            };
+            assert_eq!(received.to_bytes(), expected);
+        });
+        conversation
+            .round_trip(packet(1, vec![1, 1, 1, 1, 0, 0, 0, 0]))
+            .await
+            .unwrap();
+        let deadline = RequestDeadline::after(Duration::from_millis(10)).unwrap();
+        let result = deadline.run(conversation.send_abort(abort)).await;
+        server.await.unwrap();
+        assert!(matches!(result, Ok(Ok(()))), "shutdown masked the delivered ABORT: {result:?}");
+        assert!(conversation.session_id().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn review_followup_dedicated_shutdown_cannot_replace_completed_reply() {
         let (stream, mut peer) = tokio::io::duplex(1024);
         let session = ClientSession::dedicated(DedicatedSession::new(
