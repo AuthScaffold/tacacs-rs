@@ -443,6 +443,7 @@ impl TurnState {
 pub(crate) struct TurnScheduler {
     budget: Arc<PhysicalSocketBudget>,
     state: Mutex<TurnState>,
+    capacity: Arc<Notify>,
 }
 
 /// Checks turn eligibility in the same critical section as the session reservation.
@@ -564,6 +565,7 @@ impl TurnScheduler {
     ) -> Arc<Self> {
         let sched = Arc::new(Self {
             budget: Arc::clone(&budget),
+            capacity: Arc::default(),
             state: Mutex::new(TurnState {
                 closed: false,
                 weights,
@@ -610,8 +612,13 @@ impl TurnScheduler {
         state.queue.lanes.iter().any(|q| !q.is_empty())
     }
 
-    /// Wakes only the single currently selected Smooth WRR turn holder (`O(1)` wakeup).
+    pub(crate) fn capacity_changed(&self) -> tokio::sync::futures::OwnedNotified {
+        Arc::clone(&self.capacity).notified_owned()
+    }
+
+    /// Wake the global dispatcher and the selected direct-client waiter.
     pub(crate) fn wake_selected_waiter(&self) {
+        self.capacity.notify_waiters();
         let notify = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.next_wakeup()
@@ -623,6 +630,7 @@ impl TurnScheduler {
 
     /// Wakes every queued waiter on broad state transitions (mode switch, pool empty, or close).
     pub(crate) fn wake_all_waiters(&self) {
+        self.capacity.notify_waiters();
         let all: Vec<Arc<Notify>> = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state
@@ -651,6 +659,7 @@ impl TurnScheduler {
             }
             notifications
         };
+        self.capacity.notify_waiters();
         for notify in all {
             notify.notify_one();
         }

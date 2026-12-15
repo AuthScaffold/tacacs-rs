@@ -43,9 +43,11 @@ use crate::scheduler::TurnScheduler;
 use crate::single_connect::{NegotiationState, SharedConnectionCache, SingleConnectionState};
 
 mod exchange;
+pub(crate) use exchange::execute_session_until;
 mod lifecycle;
 mod preflight;
 mod selection;
+pub(crate) use selection::DispatchCapacity;
 
 #[cfg(test)]
 mod tests;

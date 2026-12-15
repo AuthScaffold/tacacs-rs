@@ -24,7 +24,7 @@ pub struct AdmissionSnapshot {
     pub queued: u64,
     /// Reservations rejected because the pending queue reached its configured limit.
     pub queue_full_rejections: u64,
-    /// Admitted requests that obtained setup or session capacity after a refused wire wait.
+    /// Requests sent to an alternate for setup or dispatch because another pool was busy.
     pub capacity_spillovers: u64,
     /// Requests refused a wire wait, regardless of subsequent alternate selection.
     pub wire_wait_refusals: u64,
@@ -1113,6 +1113,19 @@ pub(crate) fn wire_wait_refused() -> bool {
     CURRENT_ADMISSION_SLOT
         .try_with(|slot| slot.phase.load(Ordering::Acquire) == PHASE_SPILL)
         .unwrap_or(false)
+}
+
+pub(crate) fn record_capacity_spill() {
+    let _ = CURRENT_ADMISSION_SLOT.try_with(|slot| {
+        let mut state = slot
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !slot.spill_recorded.swap(true, Ordering::Relaxed) {
+            state.capacity_spillovers = state.capacity_spillovers.wrapping_add(1);
+        }
+    });
 }
 
 /// A failed alternate can refuse a wait without rejecting the original

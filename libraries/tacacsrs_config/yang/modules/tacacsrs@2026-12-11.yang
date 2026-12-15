@@ -466,7 +466,7 @@ module tacacsrs {
         leaf active { type uint64; description "Requests currently admitted into active upstream routing and wire execution, excluding authentication prompt idle time and downstream delivery."; }
         leaf queued { type uint64; description "Current requests waiting in the bounded ingress queue before upstream dispatch."; }
         leaf queue-full-rejections { type yang:counter64; description "Requests rejected because the operation ingress queue reached max-queued-requests."; }
-        leaf capacity-spillovers { type yang:counter64; description "Admitted requests that obtained setup or session capacity after the operation queue could not accept a wire wait. This counts capacity acquisition, not successful replies."; }
+        leaf capacity-spillovers { type yang:counter64; description "Requests that selected an alternate for setup or dispatch because another pool was busy. Each request counts at most once, even if a later attempt fails."; }
         leaf wire-wait-refusals { type yang:counter64; description "Requests refused a wait for upstream capacity, including requests that subsequently try another server."; }
         leaf rate-limit-rejections { type yang:counter64; description "Initial or continuation admissions rejected because the next rate tokens cannot arrive before the deadline."; }
         leaf wait-expiries { type yang:counter64; description "Queued or rate-paced requests whose deadline expired before upstream dispatch."; }

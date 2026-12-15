@@ -49,7 +49,7 @@ pub(crate) struct RoutingLease<
 
 impl<Connector: EndpointConnector> RoutingLease<Connector> {
     pub(crate) fn has_untried(&self) -> bool {
-        self.request.has_untried()
+        self.deadline().check().is_ok() && self.request.has_untried()
     }
 
     pub(crate) fn exclude_operation_health(&self) {

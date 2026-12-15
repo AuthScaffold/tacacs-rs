@@ -225,6 +225,10 @@ impl UpstreamConnection for TacacsUpstreamConnection {
 }
 
 impl EndpointAttempt for TacacsUpstreamAttempt {
+    fn native_attempt(&self) -> Option<&NativeAttempt> {
+        Some(&self.connection)
+    }
+
     fn observed_transport(&self) -> Option<tacacsrs_networking::ObservedTransport> {
         self.connection.observed_transport()
     }

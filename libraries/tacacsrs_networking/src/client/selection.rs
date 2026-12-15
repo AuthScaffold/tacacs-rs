@@ -104,10 +104,17 @@ enum ConnectionSlotAcquisition {
     Dedicated,
 }
 
+pub(crate) enum DispatchCapacity {
+    Reserved(ClientSession),
+    StartConnection,
+    Busy(tokio::sync::futures::OwnedNotified),
+}
+
 impl Drop for ConnectAttemptGuard<'_> {
     fn drop(&mut self) {
         self.attempt
             .release(self.client.lifecycle.ensure_open().is_ok());
+        self.client.turn_scheduler.wake_selected_waiter();
     }
 }
 
@@ -447,6 +454,63 @@ impl TacacsClient {
             }
             Ok(())
         });
+    }
+
+    /// A routed queue head probes each pool without joining a server queue.
+    /// Register the notification before inspecting capacity so a concurrent
+    /// reply cannot be missed between the probe and the global wait.
+    pub(crate) async fn try_dispatch_session(
+        &self,
+        observation: &crate::TransportObservation,
+    ) -> anyhow::Result<DispatchCapacity> {
+        let changed = self.turn_scheduler.capacity_changed();
+        let negotiated = self.single_connection_state.changed();
+        self.lifecycle.ensure_open()?;
+        self.check_recorded_transport_failure(Some(observation))?;
+        match self.single_connection_state() {
+            SingleConnectionState::NotSupported => return Ok(DispatchCapacity::StartConnection),
+            SingleConnectionState::Initial => {
+                return if self
+                    .pending_connect
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some()
+                {
+                    Ok(DispatchCapacity::Busy(changed))
+                } else {
+                    Ok(DispatchCapacity::StartConnection)
+                };
+            }
+            SingleConnectionState::Negotiating => return Ok(DispatchCapacity::Busy(negotiated)),
+            SingleConnectionState::Supported => {}
+        }
+        let acquired = self
+            .shared_connection
+            .acquire_pooled_session(&self.turn_scheduler.pool_claim(None), |_| {
+                self.update_single_connection_state(SingleConnectionState::Initial)
+            })
+            .await;
+        match acquired {
+            PooledAcquire::Acquired {
+                session,
+                should_scale_out,
+            } => {
+                if should_scale_out {
+                    self.maybe_spawn_scale_out();
+                }
+                let mut session =
+                    ClientSession::shared(session).with_counters(self.endpoint.counters());
+                session.observe(observation)?;
+                Ok(DispatchCapacity::Reserved(session))
+            }
+            PooledAcquire::Busy { should_scale_out } => {
+                if should_scale_out {
+                    self.maybe_spawn_scale_out();
+                }
+                Ok(DispatchCapacity::Busy(changed))
+            }
+            PooledAcquire::Empty => Ok(DispatchCapacity::StartConnection),
+        }
     }
 
     async fn create_open_session(

@@ -177,7 +177,7 @@ impl TacacsClient {
     }
 }
 
-async fn execute_session_until<Exchange: FixedExchange>(
+pub(crate) async fn execute_session_until<Exchange: FixedExchange>(
     session: ClientSession,
     exchange: &Exchange,
     deadline: crate::ExchangeDeadline,

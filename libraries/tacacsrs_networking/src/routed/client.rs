@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::bail;
 
-use super::{Endpoint, EndpointConnector, NativeConnector, OperationKind};
+use super::{Endpoint, EndpointAttempt, EndpointConnector, NativeConnector, OperationKind};
 use super::binding::BoundEndpoint;
 use super::catalog::Catalog;
 use super::circuit::RecoveryPermit;
@@ -364,6 +364,37 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         recovery_interval: Duration,
         request: Arc<Mutex<AttemptState>>,
     ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
+        let mut capacity = Vec::new();
+        let mut waiting = None;
+        loop {
+            let result = self
+                .scan_endpoints(operation, recovery_interval, Arc::clone(&request), &mut capacity)
+                .await?;
+            if result.is_some() || capacity.is_empty() {
+                if let Some(guard) = waiting {
+                    crate::admission::WireWaitGuard::finish_pre_session_wait(guard);
+                }
+                return Ok(result);
+            }
+            let deadline =
+                crate::admission::current_slot_deadline().map(crate::ExchangeDeadline::from);
+            crate::admission::WireWaitGuard::enter_or_resume(&mut waiting, deadline)?;
+            let changed = futures_util::future::select_all(capacity.drain(..));
+            if let Some(deadline) = deadline {
+                deadline.run(changed).await?;
+            } else {
+                changed.await;
+            }
+        }
+    }
+
+    async fn scan_endpoints(
+        &self,
+        operation: OperationKind,
+        recovery_interval: Duration,
+        request: Arc<Mutex<AttemptState>>,
+        capacity: &mut Vec<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
         #[derive(Clone, Copy)]
         enum SelectionPass {
             ScheduledRecovery,
@@ -422,11 +453,6 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     }
                 };
                 attempted.push(index);
-                request
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .attempted
-                    .push(index);
                 if matches!(pass, SelectionPass::LastResort) {
                     tracing::debug!(
                         server.name = slot.endpoint.name(),
@@ -435,25 +461,49 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         "Using open-circuit server as last resort"
                     );
                 }
-                match slot
+                let acquired = slot
                     .acquire(&self.connector, operation, recovery_interval, &self.catalog)
-                    .await
-                {
+                    .await;
+                let record_attempt = || {
+                    request
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .attempted
+                        .push(index);
+                };
+                match acquired {
                     Ok(Some(cached)) => {
-                        if attempted.len() > 1 {
-                            crate::admission::begin_alternate_selection();
-                        }
-                        return Ok(Some(self.binding(
+                        let binding = self.binding(
                             index,
                             operation,
                             cached,
                             recovery,
                             revision,
                             Arc::clone(&request),
-                        )));
+                        );
+                        if let Some(deadline) = crate::admission::current_slot_deadline() {
+                            deadline.check()?;
+                            if let Some(native) = binding.attempt().native_attempt() {
+                                if let Some(changed) = native.try_dispatch().await? {
+                                    // Skip only for this scan. No packet went to the busy
+                                    // endpoint, so it remains eligible after a wakeup.
+                                    capacity.push(Box::pin(changed));
+                                    continue;
+                                }
+                            }
+                        }
+                        record_attempt();
+                        if !capacity.is_empty() {
+                            crate::admission::record_capacity_spill();
+                        }
+                        if attempted.len() > 1 {
+                            crate::admission::begin_alternate_selection();
+                        }
+                        return Ok(Some(binding));
                     }
-                    Ok(None) => {}
+                    Ok(None) => record_attempt(),
                     Err(error) => {
+                        record_attempt();
                         if matches!(
                             error.kind,
                             super::endpoint::AcquireFailureKind::AdmissionRejected

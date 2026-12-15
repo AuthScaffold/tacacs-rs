@@ -1,10 +1,11 @@
 //! Attempt-scoped access to an endpoint's transport.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tacacsrs_protocol::exchange::FixedExchange;
 
 use crate::{ClientConversation, ExchangeDeadline, FixedExchangeError, ObservedTransport, TacacsClient};
+use crate::client::DispatchCapacity;
 
 /// A routed attempt that identifies its session, setup, or failed transport.
 ///
@@ -25,6 +26,12 @@ use crate::{ClientConversation, ExchangeDeadline, FixedExchangeError, ObservedTr
 /// operation's circuit. The cached client generation and circuit revision fence
 /// that capacity-wait outcome; it supplies no aggregate transport evidence.
 pub trait EndpointAttempt: Send + Sync + 'static {
+    /// Exposes native pool capacity to the routed dispatcher. Custom transports
+    /// without a shared pool start their exchange directly.
+    fn native_attempt(&self) -> Option<&NativeAttempt> {
+        None
+    }
+
     /// Returns the captured session, started attempt, or recorded transport-failure origin and its phase.
     fn observed_transport(&self) -> Option<ObservedTransport>;
 }
@@ -33,6 +40,7 @@ pub trait EndpointAttempt: Send + Sync + 'static {
 pub struct NativeAttempt {
     client: Arc<TacacsClient>,
     observation: crate::TransportObservation,
+    reserved: Mutex<Option<crate::session::ClientSession>>,
 }
 
 impl NativeAttempt {
@@ -42,7 +50,28 @@ impl NativeAttempt {
         Self {
             client,
             observation: crate::TransportObservation::default(),
+            reserved: Mutex::new(None),
         }
+    }
+
+    pub(super) async fn try_dispatch(
+        &self,
+    ) -> anyhow::Result<Option<tokio::sync::futures::OwnedNotified>> {
+        match self.client.try_dispatch_session(&self.observation).await? {
+            DispatchCapacity::Reserved(session) => {
+                *self.reserved.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
+                Ok(None)
+            }
+            DispatchCapacity::StartConnection => Ok(None),
+            DispatchCapacity::Busy(changed) => Ok(Some(changed)),
+        }
+    }
+
+    fn take_session(&self) -> Option<crate::session::ClientSession> {
+        self.reserved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Executes one fixed exchange within an absolute deadline.
@@ -57,6 +86,9 @@ impl NativeAttempt {
         exchange: &Exchange,
         deadline: impl Into<ExchangeDeadline>,
     ) -> Result<Exchange::Reply, FixedExchangeError> {
+        if let Some(session) = self.take_session() {
+            return crate::client::execute_session_until(session, exchange, deadline.into()).await;
+        }
         self.client
             .execute_classified_observed_until(exchange, deadline.into(), &self.observation)
             .await
@@ -94,6 +126,10 @@ impl NativeAttempt {
         operation: crate::routed::OperationKind,
         deadline: ExchangeDeadline,
     ) -> anyhow::Result<ClientConversation> {
+        if let Some(session) = self.take_session() {
+            deadline.check()?;
+            return Ok(ClientConversation::new(session));
+        }
         self.client
             .open_conversation_observed_for(operation, &self.observation, deadline)
             .await
@@ -101,6 +137,10 @@ impl NativeAttempt {
 }
 
 impl EndpointAttempt for NativeAttempt {
+    fn native_attempt(&self) -> Option<&NativeAttempt> {
+        Some(self)
+    }
+
     fn observed_transport(&self) -> Option<ObservedTransport> {
         self.observation.observed()
     }

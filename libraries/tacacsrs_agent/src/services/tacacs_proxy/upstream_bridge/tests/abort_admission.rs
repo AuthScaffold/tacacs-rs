@@ -130,6 +130,94 @@ async fn backup_overload() {
 
 #[tokio::test]
 async fn review_round13_unsent_work_spills_without_waiting_or_replaying() {
+    spill_while_primary_is_busy(0).await;
+}
+
+#[tokio::test]
+async fn scheduler_prefers_a_free_backup_over_parking_on_the_primary() {
+    spill_while_primary_is_busy(8).await;
+}
+
+#[tokio::test]
+async fn global_queue_wakes_on_either_server_and_keeps_primary_preference() {
+    use tacacsrs_protocol::operations::{AccountingOperation, AccountingResponseStatus};
+
+    use crate::services::client_api::UpstreamBridge;
+
+    let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let servers = [&primary, &backup].map(|listener| {
+        let mut server = native_server(listener);
+        server.single_connection = true;
+        server.max_connections = 1;
+        server
+    });
+    let manager = Arc::new(UpstreamManager::new(
+        servers.into(),
+        NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
+        Duration::from_secs(30),
+        RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+    ));
+    let bridge = UpstreamBridge::new(manager.clone());
+    let launch = || {
+        let bridge = bridge.clone();
+        tokio::spawn(async move {
+            bridge
+                .execute_accounting_request(AccountingOperation {
+                    user: "test".into(),
+                    port: "tty".into(),
+                    remote_address: String::new(),
+                    command: "show".into(),
+                    command_arguments: Vec::new(),
+                })
+                .await
+                .unwrap()
+        })
+    };
+    let reply = async |peer: &mut tokio::net::TcpStream, request: &Packet| {
+        write_packet(
+            peer,
+            &test_packet_with_sequence(
+                TacacsType::TacPlusAccounting,
+                request.header().session_id,
+                2,
+                TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusSuccess),
+            ),
+        )
+        .await;
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let first = launch();
+        let (mut slow, _) = primary.accept().await.unwrap();
+        let first_packet = read_packet(&mut slow).await;
+        let second = launch();
+        let (mut spare, _) = backup.accept().await.unwrap();
+        let second_packet = read_packet(&mut spare).await;
+        let third = launch();
+        while manager.statistics().local_ingress.unwrap().admission[2].queued != 1 {
+            tokio::task::yield_now().await;
+        }
+        reply(&mut spare, &second_packet).await;
+        let third_packet = read_packet(&mut spare).await;
+        reply(&mut spare, &third_packet).await;
+        assert_eq!(second.await.unwrap().status, AccountingResponseStatus::Success);
+        assert_eq!(third.await.unwrap().status, AccountingResponseStatus::Success);
+        assert!(!first.is_finished());
+        reply(&mut slow, &first_packet).await;
+        first.await.unwrap();
+        let fourth = launch();
+        let preferred_packet = read_packet(&mut slow).await;
+        reply(&mut slow, &preferred_packet).await;
+        fourth.await.unwrap();
+        let row = manager.statistics().local_ingress.unwrap().admission[2];
+        assert_eq!((row.active, row.queued, row.capacity_spillovers), (0, 0, 2));
+    })
+    .await
+    .expect("a free connection must wake the global queue");
+}
+
+async fn spill_while_primary_is_busy(queue_limit: usize) {
     let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut first = native_server(&primary);
@@ -143,7 +231,7 @@ async fn review_round13_unsent_work_spills_without_waiting_or_replaying() {
     ));
     let limits = RequestLimits::new(1024, 1)
         .unwrap()
-        .with_max_queued_requests(0);
+        .with_max_queued_requests(queue_limit);
     manager.reload_runtime_policy(
         RuntimePolicy::new(
             FailoverStrategy::DeferredFailover,

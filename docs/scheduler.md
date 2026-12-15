@@ -59,7 +59,9 @@ With a positive limit, each initial request takes a queue place on arrival. If a
 
 Only the first request in each operation FIFO can compete for rate tokens. It keeps its place through routing and any wait for upstream capacity. Starting a transport connection or reserving a session changes that charge from `queued` to `active` and wakes the next arrival. The next request does not need to wait for the previous request's reply.
 
-With queue space available, the agent waits for the preferred pool within the endpoint and caller deadlines. A slow reply alone does not divert the next request. When a shorter endpoint deadline expires, failover can shift traffic for that operation. The retry policy determines whether the current request can try another server.
+The agent checks eligible servers in preference order. If a pool has no free reply credits or is negotiating single-connect, the agent checks the next server immediately, even when the global queue has space. A busy server remains eligible for later requests. Using a backup for capacity does not by itself change the preferred server.
+
+If all eligible pools are busy, the request keeps its place in the global operation queue. The next capacity change wakes the queue head to check the servers again in preference order. For example, if the backup replies while the primary is still busy, the backup can take the next request. The agent does not have to move a backlog from one server to another.
 
 With `max-queued-requests = 0`, a request can proceed without a contention wait, including owning an initial setup. If an admitted request cannot wait for a busy upstream, the agent can try an untried eligible server before sending the packet. This also applies with deferred failover: selecting a different server before transmission is not a replay. The request keeps its original deadline and rate charge, and cannot take another waiting slot during spillover. If all eligible servers require a wait, the agent returns overload. A request rejected at initial ingress or while waiting for a rate token never reaches server selection.
 
@@ -424,7 +426,7 @@ Per-server operation `requests` counts initial packets when the writer starts a 
 | `tacacsrs:local-ingress.admission[].queued` | Requests charged to the operation's waiting budget |
 | Admission `active` | Optimistic reservations and active work, including setup; it is not a count of packets at the server |
 | `queue-full-rejections` | Local queue-cap rejections. A refused wait followed by an alternate binding failure does not also count as a queue rejection. |
-| `capacity-spillovers` | Requests that obtained setup or session capacity after a refused wire wait. This counts capacity acquisition once per request, even if a later attempt fails. |
+| `capacity-spillovers` | Requests that selected an alternate for setup or dispatch because another pool was busy. Each request counts at most once, even if a later attempt fails. |
 | `wire-wait-refusals` | Requests that could not wait for upstream capacity. A refusal remains visible even if an alternate succeeds or fails to connect. |
 | `rate-limit-rejections` | Initial requests or continuations rejected because tokens could not arrive in time. Unlike `wait-expiries`, these decisions occur before the deadline. |
 | `wait-expiries` | Admission or wire waits that expired; a ticket records expiry once even across retry stages |
