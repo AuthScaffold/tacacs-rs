@@ -27,7 +27,7 @@ use crate::ExchangeDeadline;
 use crate::connection::MultiplexedConnection;
 use crate::exchange_error::PacketNotSent;
 use crate::routed::OperationKind;
-use crate::scheduler::{ConnectionSlotPermit, TurnTicket};
+use crate::scheduler::{ConnectionSlotPermit, SocketDemand, TurnTicket};
 use crate::session::{ClientConversation, ClientSession, DedicatedSession};
 use crate::single_connect::{
     FirstReplyPublication, PooledAcquire, ReplacementDialGuard, SingleConnectionState,
@@ -198,9 +198,9 @@ impl TacacsClient {
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
         ticket: &TurnTicket<'_>,
+        mut demand: SocketDemand<'_>,
     ) -> anyhow::Result<ConnectionSlotAcquisition> {
         let operation = ticket.operation();
-        let demand = ticket.request_socket();
         loop {
             let notified = ticket.notified();
             tokio::pin!(notified);
@@ -590,6 +590,7 @@ impl TacacsClient {
                 SingleConnectionState::Initial => {}
             }
 
+            let mut demand = None;
             let acquisition = {
                 let mut pending = self
                     .pending_connect
@@ -615,10 +616,12 @@ impl TacacsClient {
                                 None
                             };
                             if let Some(setup) = setup {
-                                let fast_permit = self
+                                let claim = ticket.request_socket();
+                                let permit = self
                                     .turn_scheduler
                                     .try_claim_connection_for_turn(operation, ticket.id())?;
-                                if fast_permit.is_none() {
+                                if permit.is_none() {
+                                    demand = Some(claim);
                                     crate::admission::WireWaitGuard::enter_or_resume(
                                         &mut session_wait_guard,
                                         deadline,
@@ -630,7 +633,7 @@ impl TacacsClient {
                                     deadline,
                                 ));
                                 *pending = Some(Arc::clone(&attempt));
-                                Some((attempt, true, fast_permit, Some(setup)))
+                                Some((attempt, true, permit, Some(setup)))
                             } else {
                                 crate::admission::WireWaitGuard::enter_or_resume(
                                     &mut session_wait_guard,
@@ -642,7 +645,7 @@ impl TacacsClient {
                     }
                 }
             };
-            let Some((attempt, owner, fast_permit, _setup_guard)) = acquisition else {
+            let Some((attempt, owner, permit, _setup_guard)) = acquisition else {
                 match deadline {
                     Some(deadline) => deadline.run(ticket.notified()).await?,
                     None => ticket.notified().await,
@@ -704,7 +707,7 @@ impl TacacsClient {
             }
 
             if self.single_connection_state() == SingleConnectionState::NotSupported {
-                drop(fast_permit);
+                drop(permit);
                 drop(_guard);
                 let session = self
                     .create_fresh_dedicated_session(deadline, observation)
@@ -712,11 +715,18 @@ impl TacacsClient {
                 return Ok(ClientSession::dedicated(session));
             }
 
-            let slot_permit = match fast_permit {
+            let slot_permit = match permit {
                 Some(permit) => permit,
                 None => {
                     match self
-                        .acquire_connection_slot(deadline, observation, ticket)
+                        .acquire_connection_slot(
+                            deadline,
+                            observation,
+                            ticket,
+                            demand.expect(
+                                "a setup owner without a permit retains destination demand",
+                            ),
+                        )
                         .await?
                     {
                         ConnectionSlotAcquisition::Permit(permit) => permit,

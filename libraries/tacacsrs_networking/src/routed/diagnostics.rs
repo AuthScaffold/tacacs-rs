@@ -34,7 +34,7 @@ impl ReconnectBlockReason {
 pub enum ConnectionCacheState {
     /// No client is cached and no captured binding remains.
     Absent,
-    /// At least one operation prefers this endpoint.
+    /// At least one operation prefers a route using this pool.
     Preferred,
     /// Captured bindings prevent unused eviction.
     Bound,

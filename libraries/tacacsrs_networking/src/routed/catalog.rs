@@ -249,7 +249,7 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
         &self.routes[operation.index()]
     }
 
-    /// Reports whether any operation route currently prefers the endpoint.
+    /// Reports whether any operation route currently prefers this transport pool.
     pub(super) fn is_active_anywhere(&self, index: usize) -> bool {
         self.routes
             .iter()

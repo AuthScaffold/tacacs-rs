@@ -340,8 +340,20 @@ def test_graphql_errors_fail_closed(monkeypatch):
 
 
 def test_github_snapshot_paginates_threads_and_comments(evidence):
+    for field in ("comments", "reviews"):
+        evidence.snapshot[field] = [{"id": field + str(i), "body": "feedback"} for i in range(2)]
+
     class PagedHub(gate.GitHub):
         def graphql(self, query, **variables):
+            for field in ("comments", "reviews"):
+                if query == gate.DISCUSSION_QUERY.replace("FIELD", field):
+                    page = int(variables["after"] or 0)
+                    return {"repository": {"pullRequest": {
+                        "headRefOid": evidence.head, "baseRefOid": evidence.base,
+                        field: {"nodes": [evidence.snapshot[field][page]], "pageInfo": {
+                            "hasNextPage": page == 0, "endCursor": str(page + 1),
+                        }},
+                    }}}
             if query == gate.COMMENTS_QUERY:
                 assert variables == {"id": "THREAD-1", "after": "comment-cursor"}
                 return {"node": {"comments": {

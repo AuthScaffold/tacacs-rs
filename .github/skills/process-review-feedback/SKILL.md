@@ -21,7 +21,7 @@ For a GitHub PR, capture the full discussion with:
 python3 .github/skills/process-review-feedback/scripts/review_gate.py snapshot --repo OWNER/REPO --pr NUMBER > /absolute/session/artifacts/review-snapshot.json
 ```
 
-The placeholder artifact directory must already exist. This command only reads GitHub. It paginates both threads and comments. Read all unresolved findings and relevant previous resolutions; an outdated line reference does not establish that a defect disappeared.
+The placeholder artifact directory must already exist. This command only reads GitHub. It paginates inline threads, their replies, top-level comments, and review bodies. Read all unresolved findings and relevant previous resolutions; an outdated line reference does not establish that a defect disappeared. Record actionable top-level feedback as findings without a thread ID. Only inline review threads can be resolved through the gate.
 
 ## 1. Establish invariants and counterexamples
 

@@ -108,7 +108,7 @@ An unrecognized or unresolved disposition blocks closure. Reviewers' empty findi
 
 ## Verification and race limits
 
-`check` verifies artifacts and local revisions, then reads GitHub to compare base/head, actor, and discussion contents. It refuses new or reopened unresolved threads not covered by the evidence and any edited or appended comments on covered threads. Re-capture discussions only after assessing the new content. Code changes require new final-head validation and fresh integration reviews.
+`check` verifies artifacts and local revisions, then reads GitHub to compare base/head, actor, and discussion contents. It refuses new or reopened unresolved threads not covered by the evidence, changed comments on covered threads, and changes to the snapshot's top-level `comments` or `reviews` arrays. The gate checks those arrays for changes but cannot determine which comments require action. Re-capture discussions only after assessing the new content. Code changes require new final-head validation and fresh integration reviews.
 
 `resolve --apply` repeats validation before each thread mutation and confirms the final remote state. A retry skips threads already resolved with unchanged discussions. It does not repeat evidence replies. If a later thread is blocked after an earlier one was resolved, the command fails and prints the IDs already resolved; the operator must report partial progress.
 

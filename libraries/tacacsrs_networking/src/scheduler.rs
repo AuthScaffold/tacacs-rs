@@ -264,10 +264,18 @@ impl PhysicalSocketBudget {
 pub(crate) struct SocketDemand<'a> {
     budget: &'a PhysicalSocketBudget,
     notify: &'a Arc<Notify>,
+    draining: Weak<MultiplexedConnection>,
 }
 
 impl SocketDemand<'_> {
-    pub(crate) fn reclaim(&self) {
+    pub(crate) fn reclaim(&mut self) {
+        if self
+            .draining
+            .upgrade()
+            .is_some_and(|member| !member.driver_finished())
+        {
+            return;
+        }
         let members = {
             let state = self
                 .budget
@@ -292,8 +300,19 @@ impl SocketDemand<'_> {
         // remains charged until its transport actually releases its permit.
         for member in members.iter().rev() {
             if member.can_create_sessions() && member.retire_for_scale_in() {
+                self.draining = Arc::downgrade(member);
                 return;
             }
+        }
+        // A permanently busy pool might never become idle. Stop only new
+        // sessions on one confirmed member; pinned conversations keep the socket.
+        if let Some(member) = members.iter().rev().find(|member| {
+            member.can_create_sessions()
+                && member.single_connection_state()
+                    == crate::single_connect::SingleConnectionState::Supported
+        }) {
+            member.disable_new_sessions();
+            self.draining = Arc::downgrade(member);
         }
     }
 }
@@ -308,7 +327,9 @@ impl Drop for SocketDemand<'_> {
         state
             .demand
             .retain(|entry| !Arc::ptr_eq(entry, self.notify));
-        if let Some(next) = state.demand.front() {
+        let next = state.demand.front().cloned();
+        drop(state);
+        if let Some(next) = next {
             next.notify_one();
         }
     }
@@ -321,6 +342,7 @@ struct TurnState {
     wrr: SmoothWrr,
     weights: Arc<SharedOperationWeights>,
     queues: [VecDeque<(u64, Arc<Notify>)>; 3],
+    reusable_notify: Arc<Notify>,
     selected: Option<(OperationKind, u64)>,
 }
 
@@ -422,7 +444,8 @@ impl TurnScheduler {
                 next_ticket: 1,
                 wrr: SmoothWrr::default(),
                 weights,
-                queues: std::array::from_fn(|_| VecDeque::new()),
+                queues: std::array::from_fn(|_| VecDeque::with_capacity(1)),
+                reusable_notify: Arc::new(Notify::new()),
                 selected: None,
             }),
         });
@@ -592,7 +615,14 @@ impl TurnScheduler {
         }
         let ticket = state.next_ticket;
         state.next_ticket = state.next_ticket.wrapping_add(1);
-        let notify = Arc::new(Notify::new());
+        // Reuse storage only after the previous ticket and all outstanding
+        // wakeups have released it. Registration and ordering are identical.
+        let notify = if let Some(unused) = Arc::get_mut(&mut state.reusable_notify) {
+            *unused = Notify::new();
+            Arc::clone(&state.reusable_notify)
+        } else {
+            Arc::new(Notify::new())
+        };
         state.queues[operation.index()].push_back((ticket, Arc::clone(&notify)));
         Self::ensure_selected_state_locked(&mut state);
         if state.selected == Some((operation, ticket)) {
@@ -706,6 +736,7 @@ impl TurnTicket<'_> {
         SocketDemand {
             budget,
             notify: &self.notify,
+            draining: Weak::new(),
         }
     }
 

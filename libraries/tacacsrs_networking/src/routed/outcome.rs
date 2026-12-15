@@ -151,7 +151,7 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
                         self.operation,
                         FailureReport {
                             generation: self.generation,
-                            kind: FailureKind::SetupTimeout,
+                            kind: FailureKind::CapacityTimeout,
                             revision: state.revision,
                             fence: FailureFence::PreSession,
                             policy: FailurePolicy::from_request(&self.request),
@@ -394,7 +394,9 @@ enum FailureKind {
     ProvisionalError,
     /// Another execution failure affects only the operation's route.
     Operation,
-    /// The attempt expired before entering a session, possibly before selecting any transport.
+    /// The endpoint's budget expired before a transport was assigned.
+    CapacityTimeout,
+    /// A transport was assigned but session setup did not complete in time.
     SetupTimeout,
     /// Transport setup or an established connection failed during I/O.
     Transport,
@@ -567,8 +569,9 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 | FailureKind::TrialError
                 | FailureKind::ProvisionalError
                 | FailureKind::Operation
+                | FailureKind::CapacityTimeout
                 | FailureKind::SetupTimeout => {
-                    if kind == FailureKind::SetupTimeout
+                    if matches!(kind, FailureKind::SetupTimeout | FailureKind::CapacityTimeout)
                         && (self.lifecycle.ensure_open().is_err()
                             || state.connection.as_ref().is_none_or(|cached| {
                                 cached.generation != failed_generation
@@ -587,6 +590,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                             Some(super::OperationFailureKind::ServerError)
                         }
                         FailureKind::Operation
+                        | FailureKind::CapacityTimeout
                         | FailureKind::SetupTimeout
                         | FailureKind::Transport => None,
                     };
@@ -653,6 +657,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                             FailureKind::Server => "server_timeout",
                             FailureKind::TrialError => "trial_server_error",
                             FailureKind::Operation => "operation_failure",
+                            FailureKind::CapacityTimeout => "capacity_timeout",
                             FailureKind::SetupTimeout => "setup_timeout",
                             FailureKind::ProvisionalError | FailureKind::Transport => "transport",
                         };

@@ -1218,6 +1218,9 @@ impl SessionManager {
             );
             if server_supports_single_connection {
                 self.notify_capacity_one();
+                if let Some(scheduler) = &self.turn_scheduler {
+                    scheduler.notify_socket_idle();
+                }
             } else {
                 self.notify_capacity_all();
             }
@@ -1884,6 +1887,37 @@ mod tests {
             Vec::new(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn review_round10_closed_receiver_preserves_the_unsent_session_reservation() {
+        let manager = Arc::new(SessionManager::new_pooled(
+            SingleConnectionState::Supported,
+            None,
+            None,
+            PoolOptions::new(1, 2, crate::CongestionControl::Fixed).unwrap(),
+            Duration::from_secs(10),
+            None,
+        ));
+        let session = manager.create_session().unwrap();
+        let id = session.session_id();
+        let (_, receiver) = manager
+            .enqueue_round_trip(id, accounting_packet(id, 1))
+            .unwrap();
+        drop(receiver);
+        assert!(matches!(manager.poll_next_outbound(), OutboundPoll::Pending));
+        assert!(
+            manager
+                .try_create_session_within_window()
+                .unwrap()
+                .is_none(),
+            "skipping a closed receiver released a live initial reservation"
+        );
+        session.complete();
+        assert!(manager
+            .try_create_session_within_window()
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

@@ -142,6 +142,20 @@ query($id:ID!,$after:String) {
 }
 """
 
+DISCUSSION_QUERY = """
+query($owner:String!,$name:String!,$number:Int!,$after:String) {
+  repository(owner:$owner,name:$name) {
+    pullRequest(number:$number) {
+      baseRefOid headRefOid
+      FIELD(first:100,after:$after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id body author { login } }
+      }
+    }
+  }
+}
+"""
+
 
 class GitHub:
     def graphql(self, query, **variables):
@@ -188,9 +202,26 @@ class GitHub:
                 })
             page = pull["reviewThreads"]["pageInfo"]
             if not page["hasNextPage"]:
-                return snapshot
+                break
             require(page["endCursor"] != after, "GitHub pagination did not advance")
             after = page["endCursor"]
+        for field in ("comments", "reviews"):
+            snapshot[field] = []
+            after = None
+            while True:
+                data = self.graphql(DISCUSSION_QUERY.replace("FIELD", field), owner=owner,
+                                    name=name, number=number, after=after)
+                pull = (data.get("repository") or {}).get("pullRequest")
+                require(pull and pull["headRefOid"] == snapshot["head_sha"]
+                        and pull["baseRefOid"] == snapshot["base_sha"],
+                        "PR identity changed during discussion pagination")
+                snapshot[field].extend(pull[field]["nodes"])
+                page = pull[field]["pageInfo"]
+                if not page["hasNextPage"]:
+                    break
+                require(page["endCursor"] != after, "GitHub discussion pagination did not advance")
+                after = page["endCursor"]
+        return snapshot
 
     def resolve(self, thread):
         data = self.graphql("""
@@ -363,6 +394,9 @@ def check_live(snapshot, threads, live):
     for key in ("repository", "pull_request", "base_sha", "head_sha", "actor"):
         require(live.get(key) == snapshot[key], f"GitHub {key} changed; evidence is stale")
     require(live.get("state") == "OPEN", "pull request is no longer open")
+    for field in ("comments", "reviews"):
+        require(isinstance(snapshot.get(field), list) and live.get(field) == snapshot[field],
+                f"GitHub {field} discussion changed after evidence capture")
     current = {t["id"]: t for t in live["threads"]}
     require({key for key, t in current.items() if not t["resolved"]} <= threads.keys(),
             "new or reopened unresolved GitHub feedback has no evidence")

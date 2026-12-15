@@ -4261,7 +4261,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rejected_abort_sequence_never_receives_a_local_error_reply() {
+    async fn review_round10_invalid_abort_sequence_receives_validation_error() {
         check_abort_without_reply(false, 5).await;
     }
 
@@ -4332,6 +4332,13 @@ mod tests {
 
         proxy_task.await.unwrap().unwrap();
         assert_eq!(started.elapsed(), Duration::ZERO);
+        if sequence != 3 {
+            let reply = read_packet(&mut client_stream).await;
+            assert_eq!(
+                AuthenticationReply::status_from_packet(&reply),
+                Some(TacacsAuthenticationStatus::TacPlusAuthenStatusError as u8)
+            );
+        }
         assert_eq!(client_stream.read(&mut [0; 1]).await.unwrap(), 0);
         assert_eq!(completions.load(Ordering::Acquire), 1);
         assert_eq!(
