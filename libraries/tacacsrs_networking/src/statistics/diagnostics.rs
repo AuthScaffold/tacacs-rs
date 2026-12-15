@@ -278,7 +278,13 @@ impl ServerCounters {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(Arc::clone(&scope));
-        Self(Arc::clone(&self.0), Some(scope), self.2.clone(), Arc::clone(&self.3))
+        Self(
+            Arc::clone(&self.0),
+            Some(scope),
+            self.2.clone(),
+            Arc::clone(&self.3),
+            Arc::clone(&self.4),
+        )
     }
 
     pub(crate) fn disconnect_reason(&self, reason: DisconnectReason) {
@@ -369,17 +375,12 @@ impl ServerCounters {
         if packet.header().seq_no != 1 {
             return;
         }
-        let mut snapshot = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let diagnostics = &mut snapshot.diagnostics;
-        let operation = match packet.header().tacacs_type {
-            TacacsType::TacPlusAuthentication => &mut diagnostics.authentication,
-            TacacsType::TacPlusAuthorisation => &mut diagnostics.authorization,
-            TacacsType::TacPlusAccounting => &mut diagnostics.accounting,
+        let requests = match packet.header().tacacs_type {
+            TacacsType::TacPlusAuthentication => &self.4.authentication,
+            TacacsType::TacPlusAuthorisation => &self.4.authorization,
+            TacacsType::TacPlusAccounting => &self.4.accounting,
         };
-        operation.requests = operation.requests.wrapping_add(1);
+        requests.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn single_connect(&self, supported: bool) {

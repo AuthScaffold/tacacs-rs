@@ -208,6 +208,9 @@ impl PreparedServer {
         outcome: tacacsrs_logging::FailureOutcome,
         detail: &dyn std::fmt::Display,
     ) {
+        if fault == tacacsrs_logging::FaultCode::RequestDeadlineElapsed {
+            return;
+        }
         self.last_config_gen.store(config_gen, Ordering::Relaxed);
         if self
             .failure_rollup

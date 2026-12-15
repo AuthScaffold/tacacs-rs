@@ -12,7 +12,7 @@ pub(crate) use diagnostics::{
     CertificateVerificationCode, RevocationEvent, classify_tls_fault, classify_verify_result,
 };
 
-/// A coherent snapshot of counters for one prepared endpoint.
+/// Counters for one prepared endpoint, with independently sampled dispatch counts and gauges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatisticsSnapshot {
     /// Process-local identity of this counter lifetime, independent of routing generations.
@@ -36,6 +36,13 @@ pub struct StatisticsSnapshot {
     pub diagnostics: DiagnosticsSnapshot,
 }
 
+#[derive(Debug, Default)]
+struct DispatchCounts {
+    authentication: AtomicU64,
+    authorization: AtomicU64,
+    accounting: AtomicU64,
+}
+
 /// Shared counters for one immutable prepared endpoint and its connections.
 #[derive(Debug, Clone)]
 pub struct ServerCounters(
@@ -43,6 +50,7 @@ pub struct ServerCounters(
     Option<Arc<diagnostics::ConnectionScope>>,
     Option<Weak<crate::PhysicalSocketBudget>>,
     Arc<Mutex<Vec<Arc<diagnostics::ConnectionScope>>>>,
+    Arc<DispatchCounts>,
 );
 
 impl Default for ServerCounters {
@@ -68,6 +76,7 @@ impl Default for ServerCounters {
             None,
             None,
             Arc::default(),
+            Arc::default(),
         )
     }
 }
@@ -85,6 +94,10 @@ impl ServerCounters {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut snapshot = state.clone();
+        snapshot.diagnostics.authentication.requests =
+            self.4.authentication.load(Ordering::Relaxed);
+        snapshot.diagnostics.authorization.requests = self.4.authorization.load(Ordering::Relaxed);
+        snapshot.diagnostics.accounting.requests = self.4.accounting.load(Ordering::Relaxed);
         self.sample_wire_state(&mut snapshot.diagnostics);
         drop(state);
         if let Some(budget) = self.2.as_ref().and_then(Weak::upgrade) {

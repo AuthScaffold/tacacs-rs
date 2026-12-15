@@ -71,6 +71,8 @@ Local rate pacing uses the captured caller deadline. It does not use the preferr
 
 For example, if local pacing consumes 26 seconds of a 30-second request budget, the caller has four seconds left. A server configured for five seconds still has its own five-second timeout. The caller stops waiting after four seconds, but that expiry does not open the server's circuit. The same rule applies after pacing an interactive continuation.
 
+Each endpoint attempt shares one best-effort timeout across the capacity wait, connection setup, and reply. If capacity and setup take 4.6 seconds of a five-second timeout, the reply has about 0.4 seconds left. Sending does not restart the timer. If the caller's deadline expires first, the agent excludes that expiry from the server's failure rollup.
+
 These limiters pace agent request admissions and continuation turns. An admitted request can make an internal safe retry without a new admission, and connection setup can generate preflight traffic. Treat the configured rates as admission controls, not a strict count of every packet written during retries, handshakes, or probes.
 
 Increasing queue capacity can absorb a short burst. It cannot increase server throughput. Under sustained overload, a larger queue often means clients wait longer before failing.
