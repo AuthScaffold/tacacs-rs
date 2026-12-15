@@ -33,6 +33,9 @@ pub enum Attempt<Value, Error> {
     },
     /// The request cannot succeed on any server. No other server is tried.
     Aborted(Error),
+    /// No alternate has capacity. This attempt was not sent, so a validated
+    /// reply from an earlier attempt still determines the caller's result.
+    NoCapacity(Error),
 }
 
 /// Final result of one local request across all permitted attempts.
@@ -88,6 +91,13 @@ where
         match runner.attempt(attempt_index).await {
             Attempt::Accepted(value) => return FailoverOutcome::Accepted(value),
             Attempt::Aborted(error) => return FailoverOutcome::Aborted(error),
+            Attempt::NoCapacity(error) => {
+                if let Some(reply) = last_rejection {
+                    crate::admission::preserve_validated_reply();
+                    return FailoverOutcome::Rejected(reply);
+                }
+                return FailoverOutcome::Aborted(error);
+            }
             Attempt::Rejected(mut value) => {
                 if plan.retry_after(completed_attempts, AttemptDisposition::ServerError)
                     && runner.can_retry()

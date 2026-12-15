@@ -116,12 +116,6 @@ where
                 Err(error) => {
                     let (category, fault) = crate::upstream::classify_binding_failure(&error);
                     if category == FailureCategory::Overloaded {
-                        if self.purpose == RequestPurpose::Operation {
-                            self.routing.record_local_rejection(
-                                tacacsrs_logging::FaultCode::AdmissionQueueFull,
-                                &format_args!("{error:#}"),
-                            );
-                        }
                         let service_error = ServiceError::new(
                             error.to_string(),
                             FailureFacts::new(
@@ -131,7 +125,7 @@ where
                             ),
                         )
                         .with_runtime_generation(self.routing.generation());
-                        return Attempt::Aborted(service_error);
+                        return Attempt::NoCapacity(service_error);
                     }
                     if self.purpose == RequestPurpose::Operation {
                         self.routing
@@ -227,13 +221,8 @@ where
                         continue;
                     }
                     let disposition = error.disposition();
-                    if self.purpose == RequestPurpose::Operation {
-                        if is_overload {
-                            self.routing.record_local_rejection(
-                                tacacsrs_logging::FaultCode::AdmissionQueueFull,
-                                &error,
-                            );
-                        } else if let Some(disp) = disposition {
+                    if self.purpose == RequestPurpose::Operation && !is_overload {
+                        if let Some(disp) = disposition {
                             let outcome = self.classify_failure_outcome(attempt_index, disp);
                             bound_server.record_failure(
                                 crate::config::PolicyService::ClientApi,
@@ -259,6 +248,7 @@ where
                             error: service_error,
                             disposition,
                         },
+                        None if is_overload => Attempt::NoCapacity(service_error),
                         None => Attempt::Aborted(service_error),
                     };
                 }
@@ -350,7 +340,17 @@ where
                 FailoverOutcome::Accepted(response) | FailoverOutcome::Rejected(response) => {
                     Ok(response)
                 }
-                FailoverOutcome::Failed(error) | FailoverOutcome::Aborted(error) => Err(error),
+                FailoverOutcome::Failed(error) | FailoverOutcome::Aborted(error) => {
+                    if purpose == RequestPurpose::Operation
+                        && error.facts.category() == FailureCategory::Overloaded
+                    {
+                        attempt.routing.record_local_rejection(
+                            tacacsrs_logging::FaultCode::AdmissionQueueFull,
+                            &error.message,
+                        );
+                    }
+                    Err(error)
+                }
                 FailoverOutcome::NoAttempt => Err(ServiceError::new(
                     format!("No TACACS+ server completed the {} request", Operation::NAME),
                     FailureFacts::new(

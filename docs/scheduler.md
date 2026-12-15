@@ -336,6 +336,8 @@ These timeout durations are derived from twice the prepared endpoint connection 
 
 Do not manually replay accounting or authentication requests with unknown outcomes solely because the agent timed out. Check upstream audit or transaction evidence first; repetition can duplicate accounting records or affect authentication lockout state.
 
+If a server returns a validated `ERROR` and a later attempt cannot obtain capacity before sending, the caller receives the saved server reply. The refused wait still contributes to `wire-wait-refusals`, but it does not turn the original operation into a local queue rejection or a `NotSent` result.
+
 ## Connection failures and recovery
 
 Pool growth and endpoint recovery use different backoffs. A failed extra connection need not invalidate healthy siblings. Rejected scale-out dials, early failures of new sockets, and abrupt incumbent losses correlated with scale-out can reduce the effective scale-out connection allowance for about 30 seconds. This is a connection-cap heuristic, not proof that the server or VIP has a particular connection limit. Clean idle EOF alone does not trigger that clamp.
@@ -410,6 +412,8 @@ These queries do not send upstream requests, start recovery trials, or extend ti
 Read changes over time rather than one isolated counter value. Record the runtime generation, counter epoch or discontinuity time, and snapshot time with each sample. Endpoint replacement can reset per-endpoint counters while manager-lifetime admission totals remain.
 
 Connection and wire gauges describe the reported counter epoch. The shared pooled-socket usage also includes other entries and draining generations. If the current epoch shows no connected sockets but `pooled-connections-in-use` is at `shared-max-connections`, existing owners still hold the capacity. A temporary scale-out clamp is a separate ceiling: initial and replacement setup use the shared cap so an empty pool does not wait through that cooldown.
+
+Per-server operation `requests` counts initial packets when the writer starts a transport write. A queued packet withdrawn before that boundary does not count, so an unsent handoff to a sibling does not add a second request. A write can still fail. Compare this counter with completed messages and logical ingress totals rather than treating it as proof of delivery.
 
 | Field or group | How to interpret it |
 | --- | --- |

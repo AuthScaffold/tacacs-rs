@@ -82,12 +82,6 @@ impl ClientSession {
         }
     }
 
-    pub(crate) fn record_request(&self, packet: &Packet) {
-        if let Some(counters) = &self.counters {
-            counters.record_operation_request(packet);
-        }
-    }
-
     pub(crate) fn record_timeout(&self) {
         if let Some(counters) = &self.counters {
             counters.request_timeout();

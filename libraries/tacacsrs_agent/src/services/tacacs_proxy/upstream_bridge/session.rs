@@ -398,7 +398,7 @@ where
                     .chain()
                     .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
                 {
-                    return Attempt::Aborted(error);
+                    return Attempt::NoCapacity(error);
                 }
                 return Attempt::Failed {
                     error: error.context("Failed to open a TACACS+ server session"),
@@ -689,6 +689,12 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                         .chain()
                         .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
                     {
+                        provider.record_local_rejection(
+                            operation,
+                            config_gen,
+                            tacacsrs_logging::FaultCode::AdmissionQueueFull,
+                            &format_args!("{error:#}"),
+                        );
                         GENERIC_ADMISSION_ERROR
                     } else {
                         GENERIC_UPSTREAM_ERROR

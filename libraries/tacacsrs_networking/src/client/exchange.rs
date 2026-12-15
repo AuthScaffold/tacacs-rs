@@ -228,7 +228,6 @@ where
     )
     .map_err(FixedExchangeError::not_sent)?;
 
-    session.record_request(&request);
     let response = session
         .round_trip_until(request, deadline)
         .await

@@ -195,7 +195,6 @@ impl ClientConversation {
             .session
             .as_ref()
             .context("TACACS+ conversation is complete")?;
-        session.record_request(&request);
         let response = session.round_trip_until(request, deadline).await?;
         if let Err(error) = self.state.validate_response(response.header()) {
             session.reject_reply_header().await;

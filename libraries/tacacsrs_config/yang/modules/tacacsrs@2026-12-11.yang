@@ -237,7 +237,7 @@ module tacacsrs {
 
   grouping diagnostic-operation {
     description "Per-server operations in local completion order, not aggregate logical retries.";
-    leaf requests { type yang:counter64; description "First requests accepted for execution, including queued sends."; }
+    leaf requests { type yang:counter64; description "First packets handed to the transport writer. Excludes unsent queue withdrawals and pre-write rejections. A write can still fail."; }
     leaf passed { type yang:counter64; description "Validated terminal success replies."; }
     leaf denied { type yang:counter64; description "Validated authentication failures or authorization denials."; }
     leaf errors { type yang:counter64; description "Other validated terminal replies."; }

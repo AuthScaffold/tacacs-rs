@@ -261,7 +261,9 @@ where
                 Ok(bound) => bound,
                 Err(error) => {
                     let (_, fault) = crate::upstream::classify_binding_failure(&error);
-                    request.record_local_rejection(fault, &format_args!("{error:#}"));
+                    if fault != tacacsrs_logging::FaultCode::AdmissionQueueFull {
+                        request.record_local_rejection(fault, &format_args!("{error:#}"));
+                    }
                     return Err(error);
                 }
             };
@@ -307,10 +309,6 @@ where
                         if request.has_untried() {
                             continue;
                         }
-                        request.record_local_rejection(
-                            tacacsrs_logging::FaultCode::AdmissionQueueFull,
-                            &format_args!("{error:#}"),
-                        );
                     } else {
                         bound_server.record_failure(
                             crate::config::PolicyService::TacacsProxy,

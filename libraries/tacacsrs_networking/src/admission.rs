@@ -1132,6 +1132,21 @@ pub(crate) fn wire_wait_refused() -> bool {
         .unwrap_or(false)
 }
 
+/// A failed alternate can refuse a wait without rejecting the original
+/// operation. Preserve the refusal metric but not a terminal rejection.
+pub(crate) fn preserve_validated_reply() {
+    let _ = CURRENT_ADMISSION_SLOT.try_with(|slot| {
+        let _state = slot
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.phase.load(Ordering::Acquire) == PHASE_SPILL {
+            slot.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
+        }
+    });
+}
+
 /// An actual alternate attempt supersedes the prior refusal. The request
 /// still owns one active charge and may not wait again.
 pub(crate) fn begin_alternate_selection() {
