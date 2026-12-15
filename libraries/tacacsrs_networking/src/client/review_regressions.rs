@@ -1405,6 +1405,15 @@ async fn review_round3_warm_ranking_uses_small_scratch_storage() {
 
 #[tokio::test]
 async fn review_followup_promoted_follower_reenters_admission_after_repopulation() {
+    check_repopulation_admission(false).await;
+}
+
+#[tokio::test]
+async fn review_round15_unused_permit_preserves_the_older_waiter() {
+    check_repopulation_admission(true).await;
+}
+
+async fn check_repopulation_admission(competing: bool) {
     let (client, server) = warm_client().await;
     let (replacement, _peer, _permit) = ready_sibling(&client);
     client.turn_scheduler.clamp_dynamic_max(1);
@@ -1436,7 +1445,7 @@ async fn review_followup_promoted_follower_reenters_admission_after_repopulation
             owner_paused
                 .try_recv()
                 .expect("follower became setup owner");
-            assert_eq!(budget.snapshot().active, 1);
+            let younger = competing.then(|| budget.reserve_queued(deadline));
             assert!(
                 client
                     .shared_connection
@@ -1446,7 +1455,13 @@ async fn review_followup_promoted_follower_reenters_admission_after_repopulation
                     .await
             );
             resume.send(()).unwrap();
-            assert!(futures::poll!(&mut waiting).is_pending());
+            assert!(
+                futures::poll!(&mut waiting).is_pending(),
+                "a newer waiter displaced the setup owner before it committed to a dial"
+            );
+            if let Some(younger) = younger {
+                assert!(matches!(younger, Err(crate::admission::AdmissionError::Full)));
+            }
             assert_eq!(
                 budget.snapshot().queued,
                 1,
@@ -1455,6 +1470,27 @@ async fn review_followup_promoted_follower_reenters_admission_after_repopulation
             assert_eq!(budget.snapshot().active, 0);
         })
         .await;
+    server.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_round15_scale_out_can_refill_to_the_published_clamp() {
+    let (client, server) = warm_client().await;
+    let other = TacacsClient::from_prepared(client.endpoint.clone());
+    let _held = other.turn_scheduler.claim_test_permit().unwrap();
+    let relieved = other.turn_scheduler.claim_test_permit().unwrap();
+    assert_eq!(client.turn_scheduler.clamp_after_capacity_failure(), 3);
+    drop(relieved);
+    let diagnostics = client.endpoint.counters().snapshot().diagnostics;
+    assert_eq!(diagnostics.scale_out_max_connections, Some(3));
+    assert_eq!(diagnostics.pooled_connections_in_use, Some(2));
+    client.maybe_spawn_scale_out();
+    assert_eq!(
+        client.endpoint.socket_budget().connections_in_use(),
+        3,
+        "the published spare slot was frozen until clamp expiry"
+    );
+    assert!(client.turn_scheduler.try_acquire_scale_out_slot().is_none());
     server.abort();
 }
 
