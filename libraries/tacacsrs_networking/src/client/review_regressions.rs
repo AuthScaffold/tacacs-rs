@@ -113,6 +113,22 @@ fn accounting_packet(session_id: u32) -> Packet {
 }
 
 #[tokio::test]
+async fn review_round20_warm_activation_runs_outside_the_pool_turn_lock() {
+    let (client, server) = warm_client().await;
+    let scheduler = client.turn_scheduler.clone();
+    crate::admission::BEFORE_ACTIVATION.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            assert!(
+                scheduler.turn_lock_available(),
+                "admission accounting nested under the turn lock"
+            );
+        })))
+    });
+    let _session = client.open_conversation().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn review_round5_negotiation_followers_keep_fifo_before_new_arrivals() {
     let (client, server) = cold_client(ConnectOptions::default(), true).await;
     let mut owner = client.open_conversation().await.unwrap();

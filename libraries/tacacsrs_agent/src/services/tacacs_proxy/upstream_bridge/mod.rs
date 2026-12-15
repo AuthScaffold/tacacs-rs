@@ -2112,7 +2112,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "Keep both native timeout scenarios and their cleanup in one test."
     )]
-    async fn expired_proxy_round_trip_routes_the_next_request_to_backup() {
+    async fn review_round20_only_endpoint_expiry_routes_the_next_request_to_backup() {
         use crate::config::RequestLimits;
         use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
         use crate::upstream::NetworkUpstreamConnector;
@@ -2232,7 +2232,16 @@ mod tests {
                     ),
                 )
                 .await;
-                let (mut peer, _) = backup.accept().await.unwrap();
+                let (mut peer, _) = tokio::select! {
+                    accepted = backup.accept() => {
+                        assert!(request_timeout > Duration::from_secs(1), "shorter caller budget opened a healthy server circuit");
+                        accepted.unwrap()
+                    }
+                    accepted = primary.accept() => {
+                        assert!(request_timeout < Duration::from_secs(1), "endpoint expiry failed to shift traffic");
+                        accepted.unwrap()
+                    }
+                };
                 let request = read_packet(&mut peer).await;
                 write_authentication_reply(
                     &mut peer,

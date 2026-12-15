@@ -467,6 +467,11 @@ impl ConnectionSlotPermit {
 }
 
 impl TurnScheduler {
+    #[cfg(test)]
+    pub(crate) fn turn_lock_available(&self) -> bool {
+        self.state.try_lock().is_ok()
+    }
+
     pub(crate) fn pool_claim(&self, turn: Option<(OperationKind, u64)>) -> PoolClaim<'_> {
         PoolClaim {
             scheduler: self,

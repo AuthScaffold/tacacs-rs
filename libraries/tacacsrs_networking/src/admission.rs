@@ -428,8 +428,20 @@ struct Limiter {
 
 struct LimiterWaiterGuard<'limiter>(&'limiter Limiter);
 
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_WAITER_DROP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_ACTIVATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 impl Drop for LimiterWaiterGuard<'_> {
     fn drop(&mut self) {
+        #[cfg(test)]
+        BEFORE_WAITER_DROP.with(|hook| {
+            if let Some(check) = hook.take() {
+                check();
+            }
+        });
         let mut state = self
             .0
             .state
@@ -1245,6 +1257,12 @@ pub(crate) fn enter_wire_wait_guard(
 /// Promotes any deferred [`ActivePermit`] in the current task to `WireActive`
 /// once a physical wire or dedicated connection slot is acquired.
 pub fn notify_wire_slot_acquired() {
+    #[cfg(test)]
+    BEFORE_ACTIVATION.with(|hook| {
+        if let Some(check) = hook.take() {
+            check();
+        }
+    });
     let _ = CURRENT_ADMISSION_SLOT.try_with(|slot| slot.mark_wire_active());
 }
 
@@ -1735,6 +1753,54 @@ mod tests {
             ticket.enter_wait(deadline).unwrap();
         }
         assert_eq!(budget.snapshot().queued, 256);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_round20_charged_waiter_is_not_counted_as_pending() {
+        let one = NonZeroU32::new(1).unwrap();
+        let three = NonZeroU32::new(3).unwrap();
+        let limiter = RateLimiter::new(one);
+        let dl = deadline();
+        limiter.acquire(dl).await.unwrap();
+        let mut waiting = Box::pin(limiter.acquire(dl));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        limiter.update(three);
+        let probe = limiter.clone();
+        BEFORE_WAITER_DROP.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                assert_eq!(
+                    probe.try_acquire(dl),
+                    Ok(true),
+                    "the charged waiter hid free burst capacity"
+                );
+            })))
+        });
+        waiting.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_round20_joint_charge_releases_both_waiter_counts_before_unlock() {
+        use crate::routed::OperationKind;
+        let one = NonZeroU32::new(1).unwrap();
+        let limiter = Arc::new(OperationRateLimiter::new([one; 3], one));
+        let op = OperationKind::Accounting;
+        let dl = deadline();
+        limiter.acquire(op, dl).await.unwrap();
+        let mut waiting = Box::pin(limiter.acquire(op, dl));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let probe = limiter.clone();
+        BEFORE_WAITER_DROP.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                let next = RequestDeadline::after(Duration::from_millis(1500)).unwrap();
+                assert_eq!(
+                    probe.try_acquire(op, next),
+                    Ok(false),
+                    "the same admission was counted as both charged and pending"
+                );
+            })))
+        });
+        waiting.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

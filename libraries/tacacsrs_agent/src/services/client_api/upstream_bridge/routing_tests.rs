@@ -1559,14 +1559,12 @@ async fn ordered_retry_request_deadline_expiry_does_not_open_healthy_backup_circ
 }
 
 #[tokio::test(start_paused = true)]
-async fn stalled_first_attempt_after_admission_delay_opens_circuit_while_retry_inner_timeout_spares_backup(
-) {
+async fn review_round20_local_pacing_and_retry_expiry_spare_healthy_routes() {
     use crate::config::{PolicyService, RequestLimits};
     use crate::upstream::OperationRouter;
 
     // Case 1: request_timeout (3s) <= server.timeout (5s) and admission delays attempt 0 by 1s.
-    // Attempt 0's server_deadline must remain anchored at capture (t + 3s == caller_deadline)
-    // so a stalled primary opens its circuit instead of hiding behind a fresh 3s server budget.
+    // Only two seconds remain on the caller's clock when the server starts work.
     let primary = Arc::new(ScriptedConnection {
         enforce_deadline_internally: true,
         accounting_delay: Duration::from_secs(60),
@@ -1622,12 +1620,13 @@ async fn stalled_first_attempt_after_admission_delay_opens_circuit_while_retry_i
     let err = stalled.await.unwrap().unwrap_err();
     assert_eq!(err.facts.category(), tacacsrs_protocol::failure::FailureCategory::Deadline);
 
-    // Primary's circuit must be open, routing the next request to backup:49.
     let next = bridge
-        .execute_accounting_request(accounting())
+        .router
+        .capture_request(OperationKind::Accounting)
+        .bind()
         .await
         .unwrap();
-    assert_eq!(next.server, "backup:49");
+    assert_eq!(next.attempt().server_address(), "primary:49");
 
     // Case 2: On retry (attempt 1), when backup enforces attempt_deadline internally and returns
     // FixedExchangeError wrapping DeadlineElapsed while caller_deadline < server_deadline,
