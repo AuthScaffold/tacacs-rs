@@ -311,6 +311,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_round13_expired_dedicated_turn_does_not_wait_for_shutdown() {
+        let counters = crate::ServerCounters::default();
+        let session = DedicatedSession::new(
+            BoxedTransport::new(PendingShutdown {
+                entered: Arc::default(),
+                dropped: Arc::default(),
+            }),
+            None,
+        );
+        let request = test_packet(
+            session.session_id(),
+            1,
+            TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+            b"request",
+        );
+        let mut conversation = crate::ClientConversation::new(
+            crate::session::ClientSession::dedicated(session).with_counters(counters.clone()),
+        );
+        let deadline = crate::RequestDeadline::after(std::time::Duration::ZERO).unwrap();
+        let mut send = Box::pin(conversation.round_trip_until(request, deadline));
+        assert!(
+            matches!(futures::poll!(&mut send), std::task::Poll::Ready(Err(error)) if error.is::<crate::PacketNotSent>()),
+            "pending teardown masked a proven unsent request"
+        );
+        drop(send);
+        assert_eq!(counters.snapshot().diagnostics.accounting.requests, 0);
+        assert!(conversation.session_id().is_none());
+    }
+
+    #[tokio::test]
     async fn malformed_response_discards_pending_shutdown_without_polling_it() {
         let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));

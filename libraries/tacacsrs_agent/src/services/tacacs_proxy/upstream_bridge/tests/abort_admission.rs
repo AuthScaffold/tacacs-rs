@@ -8,6 +8,94 @@ use crate::upstream::NetworkUpstreamConnector;
 use crate::EnabledServices;
 
 #[tokio::test]
+async fn review_round13_unsent_work_spills_without_waiting_or_replaying() {
+    let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut first = native_server(&primary);
+    first.single_connection = true;
+    first.max_connections = 1;
+    let manager = Arc::new(UpstreamManager::new(
+        vec![first, native_server(&backup)],
+        NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
+        Duration::from_secs(30),
+        RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+    ));
+    let limits = RequestLimits::new(1024, 1)
+        .unwrap()
+        .with_max_queued_requests(0);
+    manager.reload_runtime_policy(
+        RuntimePolicy::new(
+            FailoverStrategy::DeferredFailover,
+            FailoverStrategy::DeferredFailover,
+            OperationPolicies::new(limits, limits, limits),
+            Duration::from_secs(30),
+        )
+        .unwrap(),
+    );
+    let provider = Arc::new(UpstreamConversationProvider::new(OperationRouter::new(
+        manager.clone(),
+        PolicyService::TacacsProxy,
+    )));
+    let launch = |id| {
+        let provider = provider.clone();
+        tokio::spawn(async move {
+            let (mut peer, stream) = tokio::io::duplex(4096);
+            let proxy = tokio::spawn(proxy_multiplexed_connection(
+                stream,
+                Duration::from_secs(30),
+                None,
+                provider,
+            ));
+            write_packet(
+                &mut peer,
+                &test_packet_with_sequence(
+                    TacacsType::TacPlusAccounting,
+                    id,
+                    1,
+                    TacacsFlags::empty(),
+                    vec![1],
+                ),
+            )
+            .await;
+            let reply = read_packet(&mut peer).await;
+            proxy.await.unwrap().unwrap();
+            AccountingReply::from_packet(&reply).unwrap().status
+        })
+    };
+    let first = launch(1);
+    let (mut slow, _) = primary.accept().await.unwrap();
+    let pending = read_packet(&mut slow).await;
+    let second = launch(2);
+    let (mut spare, _) = tokio::time::timeout(Duration::from_secs(2), backup.accept())
+        .await
+        .expect("an unsent request was rejected instead of spilling to the backup")
+        .unwrap();
+    let spilled = read_packet(&mut spare).await;
+    let success = TacacsAccountingStatus::TacPlusAcctStatusSuccess;
+    write_packet(
+        &mut spare,
+        &test_packet(
+            TacacsType::TacPlusAccounting,
+            spilled.header().session_id,
+            accounting_reply_body(success),
+        ),
+    )
+    .await;
+    assert_eq!(second.await.unwrap(), success);
+    assert!(!first.is_finished());
+    write_packet(
+        &mut slow,
+        &test_packet(
+            TacacsType::TacPlusAccounting,
+            pending.header().session_id,
+            accounting_reply_body(success),
+        ),
+    )
+    .await;
+    assert_eq!(first.await.unwrap(), success);
+}
+
+#[tokio::test]
 async fn review_round10_live_alias_reuses_capacity_during_prompt() {
     accounting_during_prompt(false).await;
 }

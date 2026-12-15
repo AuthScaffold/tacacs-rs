@@ -1424,6 +1424,62 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn review_round13_drain_does_not_offer_an_unanswerable_prompt() {
+        let session = FakeProxySession::new(
+            100,
+            vec![test_packet(
+                TacacsType::TacPlusAuthentication,
+                100,
+                authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass),
+            )],
+        )
+        .with_reply_delay(Duration::from_millis(100));
+        let observed = session.received_packets_handle();
+        let provider = Arc::new(FakeConversationProvider::new(vec![session]));
+        provider.max_packet_body_length.store(64, Ordering::Release);
+        let (mut peer, stream) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(proxy_multiplexed_connection(
+            stream,
+            Duration::from_secs(30),
+            None,
+            provider,
+        ));
+        write_packet(
+            &mut peer,
+            &test_packet_with_sequence(
+                TacacsType::TacPlusAuthentication,
+                1,
+                1,
+                TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                b"start".to_vec(),
+            ),
+        )
+        .await;
+        while observed.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let mut header = test_packet_with_sequence(
+            TacacsType::TacPlusAccounting,
+            2,
+            1,
+            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+            vec![1],
+        )
+        .header()
+        .clone();
+        header.length = 100;
+        peer.write_all(&header.to_bytes()).await.unwrap();
+        assert_eq!(read_packet(&mut peer).await.header().session_id, 2);
+        let reply = read_packet(&mut peer).await;
+        assert_eq!(reply.header().session_id, 1);
+        assert_eq!(
+            AuthenticationReply::from_packet(&reply).unwrap().status,
+            TacacsAuthenticationStatus::TacPlusAuthenStatusError
+        );
+        proxy.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn review_round12_oversized_frame_drains_pending_sibling() {
         check_sibling_drain(false).await;
     }

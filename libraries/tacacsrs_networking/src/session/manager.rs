@@ -2676,6 +2676,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_round13_destination_rechecks_on_challenge_and_prompt_completion() {
+        let budget = crate::PhysicalSocketBudget::new(1);
+        let owner = crate::scheduler::TurnScheduler::with_budget(budget.clone(), Arc::default());
+        let other = crate::scheduler::TurnScheduler::with_budget(budget, Arc::default());
+        let _permit = owner.claim_test_permit().unwrap();
+        let manager = Arc::new(SessionManager::new_pooled(
+            SingleConnectionState::Supported,
+            None,
+            None,
+            PoolOptions::default(),
+            Duration::from_secs(5),
+            Some(owner),
+        ));
+        let _busy = manager.create_session().unwrap();
+        let prompt = manager.create_session().unwrap();
+        let id = prompt.session_id();
+        let packet = |seq_no, body: Vec<u8>| {
+            let mut header = accounting_packet(id, seq_no).header().clone();
+            header.tacacs_type = TacacsType::TacPlusAuthentication;
+            header.length = body.len().try_into().unwrap();
+            Packet::new(header, body).unwrap()
+        };
+        let (_, _receiver) = manager
+            .enqueue_round_trip(id, packet(1, vec![1, 1, 1, 1, 0, 0, 0, 0]))
+            .unwrap();
+        let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
+            panic!("expected START")
+        };
+        drop(write);
+        let ticket = other
+            .enqueue(crate::routed::OperationKind::Accounting)
+            .unwrap();
+        ticket.notified().await;
+        let _demand = ticket.request_socket();
+        assert!(manager.yield_capacity(true));
+        manager
+            .send_message_to_session(packet(2, vec![5, 0, 0, 0, 0, 0]))
+            .unwrap();
+        assert!(!manager.yielding_capacity());
+        let challenge_woke = futures::poll!(Box::pin(ticket.notified())).is_ready();
+        drop(prompt);
+        let completion_woke = futures::poll!(Box::pin(ticket.notified())).is_ready();
+        assert_eq!(
+            (challenge_woke, completion_woke),
+            (true, true),
+            "a busy incumbent hid prompt transitions from the other pool"
+        );
+    }
+
+    #[tokio::test]
     async fn review_round9_confirmed_negotiation_wakes_only_the_selected_turn() {
         let scheduler = crate::scheduler::TurnScheduler::new(4, Arc::default());
         let manager = Arc::new(SessionManager::new_pooled(
