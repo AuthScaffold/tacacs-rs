@@ -433,6 +433,20 @@ async fn abort_is_written_before_last_session_closes(single_connect: bool) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn review_round10_no_reply_lane_requires_an_abort() {
+    let (_owner, mut conversation, _peer) = draining_authentication_conversation(true).await;
+    let id = conversation.session_id().unwrap();
+    let ordinary = authentication_packet(id, 3, TacacsFlags::empty(), &[0, 0, 0, 0, 0]);
+    let result =
+        tokio::time::timeout(Duration::from_secs(1), conversation.send_abort(ordinary)).await;
+    assert!(
+        matches!(result, Ok(Err(ref error)) if error.is::<crate::InvalidConversationRequest>()),
+        "ordinary CONTINUE entered the no-reply lane: {result:?}"
+    );
+    assert_eq!(conversation.session_id(), Some(id));
+}
+
+#[tokio::test(start_paused = true)]
 async fn abort_is_written_before_draining_connection_closes() {
     tokio::time::timeout(Duration::from_secs(1), abort_is_written_before_last_session_closes(true))
         .await

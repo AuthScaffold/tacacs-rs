@@ -459,6 +459,86 @@ async fn review_round9_window_diagnostics_require_confirmed_single_connect() {
 }
 
 #[tokio::test]
+async fn review_round10_first_reply_fault_is_joined() {
+    use tokio::io::AsyncWriteExt as _;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TacacsClient::from_prepared(PreparedEndpoint::new(
+        listener.local_addr().unwrap().try_into().unwrap(),
+        PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default(),
+    ));
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert!(matches!(
+            PacketReader::new(None).read_packet(&mut stream).await,
+            PacketReadResult::Success(_)
+        ));
+        stream.write_all(&[0xff; 12]).await.unwrap();
+    });
+    let mut conversation = client.open_conversation().await.unwrap();
+    assert!(conversation
+        .round_trip(accounting_packet(conversation.session_id().unwrap()))
+        .await
+        .is_err());
+    peer.await.unwrap();
+    let error = client
+        .close_and_join(RequestDeadline::after(Duration::from_secs(1)).unwrap())
+        .await
+        .expect_err("first-reply failure escaped driver ownership");
+    assert!(error.is::<crate::connection::failure::ConnectionFailure>());
+}
+
+#[tokio::test]
+async fn review_round10_destination_reclaims_idle_primary_after_live_session_drains() {
+    let (first, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),
+    ))
+    .await;
+    let second = TacacsClient::from_prepared(first.endpoint.clone());
+    let mut held = first.open_conversation().await.unwrap();
+    let mut waiting = Box::pin(second.open_conversation());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    held.round_trip(accounting_packet(held.session_id().unwrap()))
+        .await
+        .unwrap();
+    assert!(futures::poll!(&mut waiting).is_pending());
+    held.complete().await;
+    let mut acquired = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("idle primary starved another destination claimant")
+        .unwrap();
+    acquired
+        .round_trip(accounting_packet(acquired.session_id().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(first.endpoint.socket_budget().connections_in_use(), 1);
+    acquired.complete().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn review_round10_scale_out_does_not_overtake_waiting_setup() {
+    let (first, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),
+    ))
+    .await;
+    let _held = first.open_conversation().await.unwrap();
+    let second = TacacsClient::from_prepared(first.endpoint.clone());
+    let mut waiting = Box::pin(second.open_conversation());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    first.endpoint.socket_budget().set_configured_max(2);
+    assert!(
+        first.turn_scheduler.try_acquire_scale_out_slot().is_none(),
+        "speculative scale-out bypassed registered demand"
+    );
+    drop(waiting);
+    assert!(first.turn_scheduler.try_acquire_scale_out_slot().is_some());
+    server.abort();
+}
+
+#[tokio::test]
 async fn review_round9_protocol_eviction_keeps_the_driver_join_owned() {
     use tokio::io::AsyncWriteExt as _;
 

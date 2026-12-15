@@ -1364,6 +1364,34 @@ async fn review_round4_budget_identity_follows_destination_not_server_name() {
 }
 
 #[tokio::test]
+async fn review_round10_dedicated_entry_neither_clamps_nor_reports_a_pool() {
+    let mut pooled = test_server("192.0.2.1:49");
+    pooled.single_connection = true;
+    pooled.max_connections = 16;
+    let mut dedicated = pooled.clone();
+    dedicated.name = "dedicated".into();
+    dedicated.single_connection = false;
+    dedicated.max_connections = 1;
+    let manager = UpstreamManager::new(
+        vec![dedicated, pooled],
+        Arc::new(FakeConnector::new(HashMap::new())),
+        Duration::from_secs(30),
+        test_health(),
+    );
+    let snapshot = manager.active_snapshot.read().unwrap();
+    let caps: Vec<_> = snapshot
+        .server_set
+        .servers
+        .iter()
+        .map(|s| {
+            let d = s.counters.snapshot().diagnostics;
+            (d.shared_max_connections, d.pooled_connections_in_use)
+        })
+        .collect();
+    assert_eq!(caps, [(None, None), (Some(16), Some(0))]);
+}
+
+#[tokio::test]
 async fn review_round4_same_destination_entries_share_the_lowest_cap() {
     let mut first = test_server("192.0.2.1:49");
     first.shared_secret = Some(tacacsrs_secrets::SecretString::new("fixture-key".into()));

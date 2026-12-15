@@ -7,6 +7,106 @@ use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
 use crate::upstream::NetworkUpstreamConnector;
 use crate::EnabledServices;
 
+#[tokio::test]
+async fn review_round10_live_alias_reuses_capacity_during_prompt() {
+    accounting_during_prompt(false).await;
+}
+
+#[tokio::test]
+async fn review_round10_rename_reuses_capacity_during_prompt() {
+    accounting_during_prompt(true).await;
+}
+
+async fn accounting_during_prompt(rename: bool) {
+    use tacacsrs_config::TacacsPlusServerType;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut auth = native_server(&listener);
+    auth.single_connection = true;
+    auth.max_connections = 1;
+    let mut acct = auth.clone();
+    acct.name = "accounting".into();
+    let servers = if rename {
+        vec![auth]
+    } else {
+        auth.server_type = TacacsPlusServerType::AUTHENTICATION;
+        acct.server_type = TacacsPlusServerType::ACCOUNTING;
+        vec![auth, acct.clone()]
+    };
+    let manager = Arc::new(UpstreamManager::new(
+        servers,
+        NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
+        Duration::from_secs(30),
+        RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+    ));
+    let provider = Arc::new(UpstreamConversationProvider::new(OperationRouter::new(
+        manager.clone(),
+        PolicyService::TacacsProxy,
+    )));
+    let (stream, mut downstream) = tokio::io::duplex(4096);
+    let proxy =
+        tokio::spawn(proxy_multiplexed_connection(stream, Duration::from_secs(30), None, provider));
+    write_packet(
+        &mut downstream,
+        &test_packet_with_sequence(
+            TacacsType::TacPlusAuthentication,
+            1,
+            1,
+            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+            b"start".to_vec(),
+        ),
+    )
+    .await;
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let start = read_packet(&mut peer).await;
+    write_packet(
+        &mut peer,
+        &test_packet_with_sequence(
+            TacacsType::TacPlusAuthentication,
+            start.header().session_id,
+            2,
+            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+            authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass),
+        ),
+    )
+    .await;
+    read_packet(&mut downstream).await;
+    if rename {
+        manager.reload_servers(vec![acct]).await.unwrap();
+    }
+    write_packet(
+        &mut downstream,
+        &test_packet_with_sequence(
+            TacacsType::TacPlusAccounting,
+            2,
+            1,
+            TacacsFlags::empty(),
+            b"record".to_vec(),
+        ),
+    )
+    .await;
+    let request = tokio::time::timeout(Duration::from_secs(2), read_packet(&mut peer))
+        .await
+        .expect("accounting could not use the compatible socket while a login was parked");
+    assert_eq!(request.header().tacacs_type, TacacsType::TacPlusAccounting);
+    write_packet(
+        &mut peer,
+        &test_packet(
+            TacacsType::TacPlusAccounting,
+            request.header().session_id,
+            accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusSuccess),
+        ),
+    )
+    .await;
+    let reply = read_packet(&mut downstream).await;
+    assert_eq!(
+        AccountingReply::from_packet(&reply).unwrap().status,
+        TacacsAccountingStatus::TacPlusAcctStatusSuccess
+    );
+    assert_eq!(reply.header().session_id, 2);
+    drop(downstream);
+    proxy.await.unwrap().unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn review_round8_late_abort_after_native_cleanup_does_not_start_a_new_request() {
     late_abort_after_cleanup(false).await;
