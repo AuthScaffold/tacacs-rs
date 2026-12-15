@@ -1,7 +1,8 @@
 use anyhow::Context;
 
 use crate::body::TacacsBodyTrait;
-use crate::enumerations::TacacsAuthenticationContinueFlags;
+use crate::enumerations::{TacacsAuthenticationContinueFlags, TacacsMinorVersion, TacacsType};
+use crate::header::Header;
 use crate::packet::{Packet, PacketTrait};
 use crate::wire_io::{WireReader, validate_printable_ascii};
 
@@ -57,6 +58,30 @@ impl AuthenticationContinue {
     pub const HEADER_LENGTH: usize = AUTHENTICATION_CONTINUE_MIN_LENGTH;
     /// Largest body: five fixed bytes and two fields with 16-bit lengths.
     pub const MAX_BODY_LENGTH: u32 = 5 + 2 * u16::MAX as u32;
+
+    /// Checks whether this header can describe a client continuation before reading its body.
+    #[must_use]
+    pub fn possible_header(header: &Header) -> bool {
+        header.tacacs_type == TacacsType::TacPlusAuthentication
+            && header.minor_version == TacacsMinorVersion::TacacsPlusMinorVerDefault
+            && (3..u8::MAX).contains(&header.seq_no)
+            && header.seq_no % 2 == 1
+            && (5..=Self::MAX_BODY_LENGTH).contains(&header.length)
+    }
+
+    /// Recognizes ABORT framing without interpreting opaque proxy fields.
+    /// The conversation still checks the expected sequence and session identity.
+    #[must_use]
+    pub fn is_abort(header: &Header, body_or_prefix: &[u8]) -> bool {
+        Self::possible_header(header)
+            && body_or_prefix
+                .get(..Self::HEADER_LENGTH)
+                .and_then(|bytes| bytes.try_into().ok())
+                .and_then(|prefix| Self::flags_from_prefix(prefix, header.length).ok())
+                .is_some_and(|flags| {
+                    flags.contains(TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT)
+                })
+    }
 
     /// Reads flags from a fixed header whose lengths match the declared body.
     ///

@@ -46,22 +46,7 @@ pub(super) struct SessionPacket {
 impl SessionPacket {
     pub(super) fn is_abort(&self) -> bool {
         use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
-        use tacacsrs_protocol::enumerations::{TacacsAuthenticationContinueFlags, TacacsType};
-
-        let header = self.packet.header();
-        if header.tacacs_type != TacacsType::TacPlusAuthentication || header.seq_no < 3 {
-            return false;
-        }
-        self.packet
-            .body()
-            .get(..AuthenticationContinue::HEADER_LENGTH)
-            .and_then(|prefix| prefix.try_into().ok())
-            .and_then(|prefix| {
-                AuthenticationContinue::flags_from_prefix(prefix, header.length).ok()
-            })
-            .is_some_and(|flags| {
-                flags.contains(TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT)
-            })
+        AuthenticationContinue::is_abort(self.packet.header(), self.packet.body())
     }
 }
 

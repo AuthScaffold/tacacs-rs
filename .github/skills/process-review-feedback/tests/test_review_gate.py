@@ -60,6 +60,7 @@ class Evidence:
         self.snapshot = {
             "repository": "example/project", "pull_request": 17, "actor": "operator",
             "base_sha": self.base, "head_sha": self.head, "state": "OPEN",
+            "comments": [], "reviews": [],
             "threads": [{
                 "id": "THREAD-1", "resolved": False,
                 "comments": [
@@ -229,6 +230,8 @@ def test_dirty_tree_or_different_local_head_is_rejected(evidence):
     (lambda s: s.update(head_sha="a" * 40), "head_sha changed"),
     (lambda s: s.update(base_sha="a" * 40), "base_sha changed"),
     (lambda s: s.update(state="CLOSED"), "no longer open"),
+    (lambda s: s["reviews"].append({"id": "REVIEW", "body": "New finding"}), "discussion changed"),
+    (lambda s: s["comments"].append({"id": "COMMENT", "body": "New finding"}), "discussion changed"),
     (lambda s: s["threads"][0]["comments"][0].update(body="Edited finding"), "discussion changed"),
     (lambda s: s["threads"].append({"id": "THREAD-2", "resolved": False, "comments": []}),
      "new or reopened"),

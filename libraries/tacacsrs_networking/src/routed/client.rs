@@ -70,15 +70,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     pub fn with_connector(endpoints: Vec<Endpoint>, connector: Connector) -> Self {
         let connector = Arc::new(connector);
         let runtime = Arc::new(RoutingRuntime::default());
-        let slots = endpoints
-            .into_iter()
-            .map(|endpoint| {
-                let lifecycle =
-                    Arc::new(EndpointLifecycle::for_endpoint(connector.clone(), &endpoint));
-                runtime.register(lifecycle.clone());
-                Arc::new(EndpointSlot::new(endpoint, lifecycle, Arc::downgrade(&runtime)))
-            })
-            .collect();
+        let slots = Self::prepare_slots(endpoints, &[], &connector, &runtime);
         let catalog = Arc::new(Catalog::new(slots));
         runtime.set_initial_catalog(&catalog);
         Self {
@@ -90,6 +82,36 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         }
     }
 
+    fn prepare_slots(
+        endpoints: Vec<Endpoint>,
+        previous: &[Arc<EndpointSlot<Connector>>],
+        connector: &Arc<Connector>,
+        runtime: &Arc<RoutingRuntime<Connector>>,
+    ) -> Vec<Arc<EndpointSlot<Connector>>> {
+        let mut slots: Vec<Arc<EndpointSlot<Connector>>> = Vec::with_capacity(endpoints.len());
+        for endpoint in endpoints {
+            let slot = if let Some(slot) = previous
+                .iter()
+                .find(|s| s.endpoint.same_identity(&endpoint))
+            {
+                Arc::clone(slot)
+            } else if let Some(owner) = slots
+                .iter()
+                .chain(previous)
+                .find(|s| s.endpoint.shares_pool(&endpoint))
+            {
+                Arc::new(owner.alias(endpoint))
+            } else {
+                let lifecycle =
+                    Arc::new(EndpointLifecycle::for_endpoint(connector.clone(), &endpoint));
+                runtime.register(lifecycle.clone());
+                Arc::new(EndpointSlot::new(endpoint, lifecycle, Arc::downgrade(runtime)))
+            };
+            slots.push(slot);
+        }
+        slots
+    }
+
     /// Builds a replacement catalog, retaining state for cloned endpoint identities.
     ///
     /// Each operation starts at the first endpoint in the new order whose
@@ -98,28 +120,8 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     /// moves a healthy server ahead of the current one uses that server.
     #[allow(clippy::unused_async, reason = "Retain the async catalog construction API.")]
     pub async fn with_endpoints(&self, endpoints: Vec<Endpoint>) -> Self {
-        let slots = endpoints
-            .into_iter()
-            .map(|endpoint| {
-                self.catalog
-                    .endpoints
-                    .iter()
-                    .find(|slot| slot.endpoint.same_identity(&endpoint))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        let lifecycle = Arc::new(EndpointLifecycle::for_endpoint(
-                            self.connector.clone(),
-                            &endpoint,
-                        ));
-                        self.runtime.register(lifecycle.clone());
-                        Arc::new(EndpointSlot::new(
-                            endpoint,
-                            lifecycle,
-                            Arc::downgrade(&self.runtime),
-                        ))
-                    })
-            })
-            .collect();
+        let slots =
+            Self::prepare_slots(endpoints, &self.catalog.endpoints, &self.connector, &self.runtime);
         let replacement = Self {
             catalog: Arc::new(Catalog::new(slots)),
             connector: Arc::clone(&self.connector),
@@ -167,7 +169,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 .catalog
                 .endpoints
                 .iter()
-                .any(|new| Arc::ptr_eq(old, new))
+                .any(|new| old.shares_pool(new))
         }) {
             let cached = {
                 let mut state = slot.state();
@@ -220,7 +222,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 .catalog
                 .endpoints
                 .iter()
-                .any(|new| Arc::ptr_eq(old, new))
+                .any(|new| old.shares_pool(new))
         }) {
             let retired_generation = {
                 let mut state = slot.state();

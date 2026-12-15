@@ -168,12 +168,17 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         let admission = Arc::new(AdmissionRegistry::new(&runtime_policy));
         let connect_options = connect_options.with_operation_weights(admission.operation_weights());
         let mut budgets = SocketBudgets::new();
-        let servers = servers
-            .into_iter()
-            .map(|server| {
-                PreparedServer::new(server, connect_options.clone(), &mut budgets).map(Arc::new)
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut prepared = Vec::with_capacity(servers.len());
+        for server in servers {
+            let entry = PreparedServer::new(
+                server,
+                connect_options.clone(),
+                &mut budgets,
+                prepared.iter(),
+            )?;
+            prepared.push(Arc::new(entry));
+        }
+        let servers = prepared;
         let initial_budgets = PreparedServer::apply_committed_socket_caps(&servers)
             .into_iter()
             .map(|(key, budget)| (key, Arc::downgrade(&budget)))

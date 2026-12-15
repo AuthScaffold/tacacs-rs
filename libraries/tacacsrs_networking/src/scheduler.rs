@@ -22,6 +22,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::congestion::{OperationWeights, SharedOperationWeights};
+use crate::connection::MultiplexedConnection;
 use crate::exchange_error::PacketNotSent;
 use crate::routed::OperationKind;
 
@@ -75,6 +76,8 @@ struct SocketBudgetState {
     dynamic_max: usize,
     clamp_until: Option<Instant>,
     schedulers: Vec<Weak<TurnScheduler>>,
+    demand: VecDeque<Arc<Notify>>,
+    members: Vec<Weak<MultiplexedConnection>>,
 }
 
 impl SocketBudgetState {
@@ -135,6 +138,8 @@ impl PhysicalSocketBudget {
                 dynamic_max: cap,
                 clamp_until: None,
                 schedulers: Vec::new(),
+                demand: VecDeque::new(),
+                members: Vec::new(),
             }),
         })
     }
@@ -205,7 +210,9 @@ impl PhysicalSocketBudget {
     pub(crate) fn has_scale_out_headroom(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.refresh_clamp(Instant::now());
-        state.clamp_until.is_none() && state.connections_in_use < state.dynamic_max
+        state.demand.is_empty()
+            && state.clamp_until.is_none()
+            && state.connections_in_use < state.dynamic_max
     }
 
     #[cfg(test)]
@@ -216,8 +223,26 @@ impl PhysicalSocketBudget {
             .connections_in_use
     }
 
-    fn try_claim_permit(self: &Arc<Self>, use_dynamic_cap: bool) -> Option<ConnectionSlotPermit> {
+    pub(crate) fn register_member(&self, connection: &Arc<MultiplexedConnection>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.members.retain(|member| member.strong_count() != 0);
+        state.members.push(Arc::downgrade(connection));
+        if let Some(waiter) = state.demand.front() {
+            waiter.notify_one();
+        }
+    }
+
+    fn try_claim_permit(
+        self: &Arc<Self>,
+        use_dynamic_cap: bool,
+        requester: Option<&Arc<Notify>>,
+    ) -> Option<ConnectionSlotPermit> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(head) = state.demand.front() {
+            if !requester.is_some_and(|request| Arc::ptr_eq(head, request)) {
+                return None;
+            }
+        }
         state.refresh_clamp(Instant::now());
         let limit = if use_dynamic_cap {
             state.dynamic_max
@@ -231,6 +256,61 @@ impl PhysicalSocketBudget {
         Some(ConnectionSlotPermit {
             budget: Arc::clone(self),
         })
+    }
+}
+
+/// Only the elected setup owner for each pool enters destination order.
+/// The same notification belongs to its weighted turn and its socket demand.
+pub(crate) struct SocketDemand<'a> {
+    budget: &'a PhysicalSocketBudget,
+    notify: &'a Arc<Notify>,
+}
+
+impl SocketDemand<'_> {
+    pub(crate) fn reclaim(&self) {
+        let members = {
+            let state = self
+                .budget
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.connections_in_use < state.configured_max
+                || !state
+                    .demand
+                    .front()
+                    .is_some_and(|head| Arc::ptr_eq(head, self.notify))
+            {
+                return;
+            }
+            state
+                .members
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect::<Vec<_>>()
+        };
+        // Never call back into a pool under the destination lock. A socket
+        // remains charged until its transport actually releases its permit.
+        for member in members.iter().rev() {
+            if member.can_create_sessions() && member.retire_for_scale_in() {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for SocketDemand<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state
+            .demand
+            .retain(|entry| !Arc::ptr_eq(entry, self.notify));
+        if let Some(next) = state.demand.front() {
+            next.notify_one();
+        }
     }
 }
 
@@ -379,6 +459,7 @@ impl TurnScheduler {
         self.budget.connections_in_use()
     }
 
+    #[cfg(test)]
     pub(crate) fn has_waiters(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.selected.is_some() || state.queues.iter().any(|q| !q.is_empty())
@@ -429,13 +510,28 @@ impl TurnScheduler {
         }
     }
 
-    /// Fast-path physical connection slot claim when this client has no waiters and endpoint budget is free.
+    pub(crate) fn register_member(&self, connection: &Arc<MultiplexedConnection>) {
+        self.budget.register_member(connection);
+    }
+
+    pub(crate) fn notify_socket_idle(&self) {
+        let state = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(waiter) = state.demand.front() {
+            waiter.notify_one();
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn try_acquire_connection_fast(self: &Arc<Self>) -> Option<ConnectionSlotPermit> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed || state.selected.is_some() || state.queues.iter().any(|q| !q.is_empty()) {
             return None;
         }
-        let permit = self.budget.try_claim_permit(false)?;
+        let permit = self.budget.try_claim_permit(false, None)?;
         drop(state);
         crate::admission::notify_wire_slot_acquired();
         Some(permit)
@@ -451,7 +547,7 @@ impl TurnScheduler {
         {
             return None;
         }
-        self.budget.try_claim_permit(true)
+        self.budget.try_claim_permit(true, None)
     }
 
     /// Reserves a socket for the selected turn without completing that turn.
@@ -475,7 +571,10 @@ impl TurnScheduler {
         if state.selected != Some((operation, ticket)) {
             return Ok(None);
         }
-        let Some(permit) = self.budget.try_claim_permit(false) else {
+        let notify = state.queues[operation.index()]
+            .front()
+            .map(|(_, notify)| notify);
+        let Some(permit) = self.budget.try_claim_permit(false, notify) else {
             return Ok(None);
         };
         crate::admission::notify_wire_slot_acquired();
@@ -596,6 +695,20 @@ impl TurnScheduler {
 }
 
 impl TurnTicket<'_> {
+    pub(crate) fn request_socket(&self) -> SocketDemand<'_> {
+        let budget = &self.scheduler.budget;
+        budget
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .demand
+            .push_back(Arc::clone(&self.notify));
+        SocketDemand {
+            budget,
+            notify: &self.notify,
+        }
+    }
+
     pub(crate) const fn id(&self) -> u64 {
         self.ticket
     }

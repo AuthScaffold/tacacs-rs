@@ -1326,6 +1326,7 @@ async fn stale_failure_does_not_invalidate_a_recovered_connection() {
 #[tokio::test]
 async fn review_round4_budget_identity_follows_destination_not_server_name() {
     let mut original = test_server("192.0.2.1:49");
+    original.single_connection = true;
     original.name = "original".into();
     let state = UpstreamManager::new(
         vec![original.clone()],
@@ -1394,6 +1395,7 @@ async fn review_round10_dedicated_entry_neither_clamps_nor_reports_a_pool() {
 #[tokio::test]
 async fn review_round4_same_destination_entries_share_the_lowest_cap() {
     let mut first = test_server("192.0.2.1:49");
+    first.single_connection = true;
     first.shared_secret = Some(tacacsrs_secrets::SecretString::new("fixture-key".into()));
     first.name = "first".into();
     let mut second = first.clone();
@@ -1440,13 +1442,16 @@ async fn review_round4_same_destination_entries_share_the_lowest_cap() {
 #[tokio::test]
 async fn destination_budget_normalizes_dns_case_but_preserves_routing_context() {
     let mut first = test_server("AAA.EXAMPLE.:49");
+    first.single_connection = true;
     first.shared_secret = Some(tacacsrs_secrets::SecretString::new("fixture-key".into()));
     first.name = "first".into();
     let mut second = test_server("aaa.example.:49");
+    second.single_connection = true;
     second.shared_secret = first.shared_secret.clone();
     second.name = "second".into();
     second.max_connections = 2;
     let mut relative = test_server("aaa.example:49");
+    relative.single_connection = true;
     relative.shared_secret = first.shared_secret.clone();
     relative.name = "relative".into();
     relative.max_connections = 3;
@@ -1486,6 +1491,7 @@ async fn destination_budget_normalizes_dns_case_but_preserves_routing_context() 
 #[tokio::test]
 async fn review_round5_binding_failure_policy_does_not_split_socket_capacity() {
     let mut first = test_server("192.0.2.1:49");
+    first.single_connection = true;
     first.shared_secret = Some(tacacsrs_secrets::SecretString::new("fixture-key".into()));
     first.name = "strict".into();
     first.binding_policy = tacacsrs_config::tacacsrs::BindingPolicy::Strict;

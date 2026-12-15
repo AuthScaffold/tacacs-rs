@@ -148,15 +148,27 @@ impl Default for OperationSlot {
 /// Shared state for one endpoint across catalog publications.
 pub(super) struct EndpointSlot<Connector: EndpointConnector> {
     pub(super) endpoint: Endpoint,
+    pub(super) operations: [OperationSlot; 3],
+    pool: Arc<TransportPool<Connector>>,
+}
+
+/// Connection state is shared across compatible routes; circuits belong to the route.
+pub(super) struct TransportPool<Connector: EndpointConnector> {
     state: Mutex<EndpointState<Connector::Connection>>,
     pub(super) connect_lock: tokio::sync::Mutex<()>,
     // Route commits check these fences without acquiring endpoint locks while
     // holding several transport-origin locks. All writes hold the state lock.
     generation: AtomicU64,
     failed_generation: AtomicU64,
-    pub(super) operations: [OperationSlot; 3],
     pub(super) lifecycle: Arc<EndpointLifecycle<Connector>>,
     runtime: Weak<RoutingRuntime<Connector>>,
+}
+
+impl<Connector: EndpointConnector> std::ops::Deref for EndpointSlot<Connector> {
+    type Target = TransportPool<Connector>;
+    fn deref(&self) -> &Self::Target {
+        &self.pool
+    }
 }
 
 impl<Connector: EndpointConnector> EndpointSlot<Connector> {
@@ -167,14 +179,28 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
     ) -> Self {
         Self {
             endpoint,
-            state: Mutex::new(EndpointState::default()),
-            connect_lock: tokio::sync::Mutex::new(()),
-            generation: AtomicU64::new(0),
-            failed_generation: AtomicU64::new(u64::MAX),
-            lifecycle,
             operations: std::array::from_fn(|_| OperationSlot::default()),
-            runtime,
+            pool: Arc::new(TransportPool {
+                state: Mutex::new(EndpointState::default()),
+                connect_lock: tokio::sync::Mutex::new(()),
+                generation: AtomicU64::new(0),
+                failed_generation: AtomicU64::new(u64::MAX),
+                lifecycle,
+                runtime,
+            }),
         }
+    }
+
+    pub(super) fn alias(&self, endpoint: Endpoint) -> Self {
+        Self {
+            endpoint,
+            operations: std::array::from_fn(|_| OperationSlot::default()),
+            pool: Arc::clone(&self.pool),
+        }
+    }
+
+    pub(super) fn shares_pool(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pool, &other.pool)
     }
 
     pub(super) fn runtime(&self) -> Option<Arc<RoutingRuntime<Connector>>> {
@@ -524,7 +550,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
     }
 }
 
-impl<Connector: EndpointConnector> Drop for EndpointSlot<Connector> {
+impl<Connector: EndpointConnector> Drop for TransportPool<Connector> {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.upgrade() {
             runtime.discard_idle(&self.lifecycle);

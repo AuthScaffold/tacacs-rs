@@ -1376,20 +1376,20 @@ async fn review_regression_cap_refresh_survives_other_observer() {
 async fn review_regression_fast_path_cannot_overtake_registered_turn() {
     let (client, server) = warm_client().await;
     let lock = client.shared_connection.lock_for_test().await;
-    let mut fast =
+    let mut first =
         Box::pin(client.create_session_for_operation(OperationKind::Accounting, None, None));
-    assert!(futures::poll!(&mut fast).is_pending());
-    let older = client
-        .turn_scheduler
-        .enqueue(OperationKind::Authorization)
-        .unwrap();
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(client.turn_scheduler.has_waiters(), "the first caller bypassed registration");
+    let mut later =
+        Box::pin(client.create_session_for_operation(OperationKind::Authorization, None, None));
+    assert!(futures::poll!(&mut later).is_pending());
     drop(lock);
     assert!(
-        futures::poll!(&mut fast).is_pending(),
-        "fast caller overtook the registered authorization turn"
+        futures::poll!(&mut later).is_pending(),
+        "a later caller overtook the registered accounting turn"
     );
-    drop(older);
-    drop(fast);
+    let _first = first.await.unwrap();
+    let _later = later.await.unwrap();
     server.abort();
 }
 

@@ -61,19 +61,13 @@ impl Drop for PreparedServer {
 }
 
 impl PreparedServer {
-    pub(super) fn new(
+    pub(super) fn new<'a>(
         server: Arc<TacacsPlusServer>,
         options: PrepareOptions,
         budgets: &mut SocketBudgets,
+        candidates: impl Iterator<Item = &'a Arc<Self>>,
     ) -> anyhow::Result<Self> {
-        let mut prepared = tacacsrs_config::prepare::prepare_endpoint(&server, options)?;
-        let budget = budgets
-            .entry(SocketBudgetKey::from(&prepared))
-            .or_insert_with(|| prepared.socket_budget())
-            .clone();
-        prepared = prepared.with_shared_socket_budget(budget);
-        let counters = prepared.counters();
-        let client_certificate_sha256 = prepared.client_certificate_sha256();
+        let prepared = tacacsrs_config::prepare::prepare_endpoint(&server, options)?;
         let operations = [
             (OperationKind::Authentication, TacacsPlusServerType::AUTHENTICATION),
             (OperationKind::Authorization, TacacsPlusServerType::AUTHORIZATION),
@@ -83,7 +77,37 @@ impl PreparedServer {
         .filter_map(|(operation, capability)| {
             server.supports_server_type(capability).then_some(operation)
         });
-        let endpoint = Endpoint::new(&server.name, prepared, operations);
+        let endpoint = if prepared.single_connection() {
+            let budget = budgets
+                .entry(SocketBudgetKey::from(&prepared))
+                .or_insert_with(|| prepared.socket_budget())
+                .clone();
+            // Compare the complete materialized configuration, including credentials.
+            // Only routing metadata and the destination-wide cap may differ.
+            let mut comparable = server.as_ref().clone();
+            let compatible = candidates
+                .filter(|candidate| {
+                    Arc::ptr_eq(&budget, &candidate.endpoint.prepared().socket_budget())
+                })
+                .find(|candidate| {
+                    comparable.name.clone_from(&candidate.server.name);
+                    comparable.server_type = candidate.server.server_type;
+                    comparable.max_connections = candidate.server.max_connections;
+                    &comparable == candidate.server.as_ref()
+                });
+            match compatible {
+                Some(owner) => owner.endpoint.pool_alias(&server.name, operations),
+                None => Endpoint::new(
+                    &server.name,
+                    prepared.with_shared_socket_budget(budget),
+                    operations,
+                ),
+            }
+        } else {
+            Endpoint::new(&server.name, prepared, operations)
+        };
+        let counters = endpoint.prepared().counters();
+        let client_certificate_sha256 = endpoint.prepared().client_certificate_sha256();
         let log_identity = Arc::clone(endpoint.prepared().log_identity());
         Ok(Self {
             server,
@@ -104,7 +128,10 @@ impl PreparedServer {
         > = HashMap::new();
         for server in servers {
             let endpoint = server.endpoint.prepared();
-            let cap = endpoint.pool_options().max_connections().get();
+            if !endpoint.single_connection() {
+                continue;
+            }
+            let cap = server.server.max_connections;
             grouped
                 .entry(SocketBudgetKey::from(endpoint))
                 .and_modify(|(_, minimum)| *minimum = (*minimum).min(cap))

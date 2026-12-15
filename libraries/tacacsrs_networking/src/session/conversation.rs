@@ -2,6 +2,7 @@
 
 use anyhow::Context;
 use tacacsrs_logging::{FaultClassified, FaultCode};
+use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
 use tacacsrs_protocol::conversation::ConversationState;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
@@ -97,6 +98,12 @@ impl ClientConversation {
     /// shared connection returns [`crate::PacketNotSent`]. If the transport
     /// cannot confirm an accepted write, this call returns a separate error.
     pub async fn send_abort(&mut self, request: Packet) -> anyhow::Result<()> {
+        if !AuthenticationContinue::is_abort(request.header(), request.body()) {
+            return Err(InvalidConversationRequest(anyhow::anyhow!(
+                "Only an authentication CONTINUE with the ABORT flag can use the no-reply lane"
+            ))
+            .into());
+        }
         self.state
             .validate_request(request.header())
             .map_err(InvalidConversationRequest)?;

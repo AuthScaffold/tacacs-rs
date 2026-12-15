@@ -95,6 +95,39 @@ impl Endpoint {
         Arc::clone(&self.inputs.identity)
     }
 
+    /// Creates a distinct logical route to this endpoint's existing transport pool.
+    ///
+    /// Only the name and eligible operations change. Credentials, wire policy,
+    /// connection counters and the physical capacity coordinator stay with the pool.
+    #[must_use]
+    pub fn pool_alias(
+        &self,
+        name: &str,
+        operations: impl IntoIterator<Item = OperationKind>,
+    ) -> Self {
+        let mut eligible = [false; 3];
+        for operation in operations {
+            eligible[operation.index()] = true;
+        }
+        let prepared = self
+            .prepared()
+            .clone()
+            .with_server_name(name)
+            .with_supports_accounting(eligible[OperationKind::Accounting.index()]);
+        Self {
+            inputs: Arc::new(EndpointInputs {
+                identity: self.identity(),
+                name: name.to_owned(),
+                prepared,
+                operations: eligible,
+            }),
+        }
+    }
+
+    pub(super) fn shares_pool(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inputs.identity, &other.inputs.identity)
+    }
+
     /// Reports whether both endpoints share one prepared routing identity.
     #[must_use]
     pub fn same_identity(&self, other: &Self) -> bool {
@@ -220,7 +253,8 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
     pub(super) fn is_active_anywhere(&self, index: usize) -> bool {
         self.routes
             .iter()
-            .any(|route| route.active_index() == Some(index))
+            .filter_map(OperationRoute::active_index)
+            .any(|active| self.endpoints[active].shares_pool(&self.endpoints[index]))
     }
 }
 

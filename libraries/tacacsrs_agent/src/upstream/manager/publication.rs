@@ -151,7 +151,13 @@ impl NativePreparation {
                 .cloned();
             let slot = match reusable {
                 Some(slot) => Ok(slot),
-                None => PreparedServer::new(server, options.clone(), &mut budgets).map(Arc::new),
+                None => PreparedServer::new(
+                    server,
+                    options.clone(),
+                    &mut budgets,
+                    self.prepared_servers.iter().chain(baseline),
+                )
+                .map(Arc::new),
             };
             match slot {
                 Ok(slot) => self.prepared_servers.push(slot),

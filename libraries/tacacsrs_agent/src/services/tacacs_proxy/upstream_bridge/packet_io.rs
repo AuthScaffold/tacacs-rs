@@ -12,7 +12,6 @@ use tacacsrs_networking::{DecodedFrame, FrameDecoder, FramePolicy};
 use tacacsrs_networking::{PacketWriteResult, PacketWriter};
 use tacacsrs_protocol::packet::Packet;
 use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
-use tacacsrs_protocol::enumerations::{TacacsAuthenticationContinueFlags, TacacsType};
 use tacacsrs_protocol::header::Header;
 use tacacsrs_secrets::SecretBytes;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
@@ -132,11 +131,7 @@ where
     ///
     /// The caller must close the connection afterward; the remaining body is unread.
     pub(super) async fn oversized_is_abort(&mut self, header: &Header) -> anyhow::Result<bool> {
-        if header.tacacs_type != TacacsType::TacPlusAuthentication
-            || header.seq_no < 3
-            || header.length < u32::try_from(AuthenticationContinue::HEADER_LENGTH)?
-            || header.length > AuthenticationContinue::MAX_BODY_LENGTH
-        {
+        if !AuthenticationContinue::possible_header(header) {
             return Ok(false);
         }
         let mut prefix = [0; AuthenticationContinue::HEADER_LENGTH];
@@ -150,9 +145,7 @@ where
         if let Some(key) = &self.rejection_key {
             Packet::deobfuscate_prefix(header, &mut prefix, key.expose_secret())?;
         }
-        Ok(AuthenticationContinue::flags_from_prefix(&prefix, header.length).is_ok_and(|flags| {
-            flags.contains(TacacsAuthenticationContinueFlags::TAC_PLUS_CONTINUE_FLAG_ABORT)
-        }))
+        Ok(AuthenticationContinue::is_abort(header, &prefix))
     }
 
     fn poll_read_frame_once(

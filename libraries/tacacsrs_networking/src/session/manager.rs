@@ -1166,6 +1166,9 @@ impl SessionManager {
             state.live_sessions == 0 && state.active_writes == 0
         };
         if should_wake_close {
+            if let Some(scheduler) = &self.turn_scheduler {
+                scheduler.notify_socket_idle();
+            }
             self.write_notify.notify_waiters();
             self.close_notify.notify_waiters();
         }
@@ -1401,6 +1404,9 @@ impl SessionManager {
         }
 
         if became_empty {
+            if let Some(scheduler) = &self.turn_scheduler {
+                scheduler.notify_socket_idle();
+            }
             let conn_state = *self.connection_state();
             if conn_state == SingleConnectionState::Negotiating {
                 self.negotiation_aborted.store(true, Ordering::Release);
@@ -1725,6 +1731,9 @@ impl SessionManager {
         self.write_notify.notify_one();
         self.notify_capacity_one();
         if should_signal_close {
+            if let Some(scheduler) = &self.turn_scheduler {
+                scheduler.notify_socket_idle();
+            }
             let conn_state = *self.connection_state();
             if !self.can_accept_new_sessions.load(Ordering::Acquire)
                 || conn_state == SingleConnectionState::NotSupported

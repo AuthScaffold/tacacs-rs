@@ -193,29 +193,14 @@ impl TacacsClient {
     }
 
     /// Acquires setup capacity or a session from a concurrently restored pool.
-    async fn acquire_connection_slot<'client>(
-        &'client self,
-        operation: OperationKind,
+    async fn acquire_connection_slot(
+        &self,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
-        turn: &mut Option<TurnTicket<'client>>,
-        wait_guard: &mut Option<crate::admission::WireWaitGuard>,
+        ticket: &TurnTicket<'_>,
     ) -> anyhow::Result<ConnectionSlotAcquisition> {
-        if self.single_connection_state() == SingleConnectionState::NotSupported {
-            return Ok(ConnectionSlotAcquisition::Dedicated);
-        }
-        if turn.is_none() {
-            if let Some(permit) = self.turn_scheduler.try_acquire_connection_fast() {
-                return Ok(ConnectionSlotAcquisition::Permit(permit));
-            }
-        }
-        crate::admission::WireWaitGuard::enter_or_resume(wait_guard, deadline)?;
-        if turn.is_none() {
-            *turn = Some(self.turn_scheduler.enqueue(operation)?);
-        }
-        let ticket = turn
-            .as_ref()
-            .expect("a contended setup has a registered turn");
+        let operation = ticket.operation();
+        let demand = ticket.request_socket();
         loop {
             let notified = ticket.notified();
             tokio::pin!(notified);
@@ -266,6 +251,8 @@ impl TacacsClient {
                 .try_claim_connection_for_turn(operation, ticket.id())?
             {
                 return Ok(ConnectionSlotAcquisition::Permit(permit));
+            } else {
+                demand.reclaim();
             }
             match deadline {
                 Some(deadline) => {
@@ -353,7 +340,7 @@ impl TacacsClient {
                         wedge_timeout,
                         Some(Arc::clone(&turn_scheduler)),
                     ));
-                    conn.run(transport);
+                    shared_connection.start_driver(&conn, transport)?;
                     let published = shared_connection
                         .publish_scale_out_if_current(
                             expected_generation,
@@ -373,6 +360,7 @@ impl TacacsClient {
                     turn_scheduler.wake_selected_waiter();
 
                     if published {
+                        turn_scheduler.register_member(&conn);
                         // 1. Spawn at most ONE sleeping periodic scale-in pruner per pool (never hot-spinning!).
                         let start_pruner = {
                             let scale =
@@ -513,7 +501,8 @@ impl TacacsClient {
         }
 
         let mut session_wait_guard: Option<crate::admission::WireWaitGuard> = None;
-        let mut turn_ticket: Option<TurnTicket<'_>> = None;
+        let turn = self.turn_scheduler.enqueue(operation)?;
+        let ticket = &turn;
 
         loop {
             self.lifecycle.ensure_open()?;
@@ -530,13 +519,16 @@ impl TacacsClient {
                     return Ok(ClientSession::dedicated(session));
                 }
                 SingleConnectionState::Supported => {
-                    if turn_ticket.is_some() || !self.turn_scheduler.has_waiters() {
+                    let notified = ticket.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.turn_scheduler.is_turn(operation, ticket.id())? {
                         match self
                             .shared_connection
                             .acquire_pooled_session(
-                                &self.turn_scheduler.pool_claim(
-                                    turn_ticket.as_ref().map(|ticket| (operation, ticket.id())),
-                                ),
+                                &self
+                                    .turn_scheduler
+                                    .pool_claim(Some((operation, ticket.id()))),
                                 |last| self.update_state_after_shared_connection_rejection(last),
                             )
                             .await
@@ -545,9 +537,7 @@ impl TacacsClient {
                                 session,
                                 should_scale_out,
                             } => {
-                                if let Some(ticket) = &turn_ticket {
-                                    self.turn_scheduler.finish_turn(ticket);
-                                }
+                                self.turn_scheduler.finish_turn(ticket);
                                 if should_scale_out {
                                     self.maybe_spawn_scale_out();
                                 }
@@ -569,78 +559,15 @@ impl TacacsClient {
                             &mut session_wait_guard,
                             deadline,
                         )?;
-                        if turn_ticket.is_none() {
-                            turn_ticket = Some(self.turn_scheduler.enqueue(operation)?);
-                        }
-                        let ticket = turn_ticket.as_ref().expect("a pool waiter has a turn");
-                        let waited = loop {
-                            let notified = ticket.notified();
-                            tokio::pin!(notified);
-                            notified.as_mut().enable();
-                            self.lifecycle.ensure_open()?;
-                            self.check_recorded_transport_failure(observation)?;
-                            if self.single_connection_state() != SingleConnectionState::Supported {
-                                break None;
+                        match deadline {
+                            Some(deadline) => {
+                                deadline.run(&mut notified).await.map_err(|elapsed| {
+                                    PacketNotSent::from_source(elapsed.fault_code(), elapsed)
+                                })?
                             }
-                            if self
-                                .turn_scheduler
-                                .is_turn(ticket.operation(), ticket.id())?
-                            {
-                                match self
-                                    .shared_connection
-                                    .acquire_pooled_session(
-                                        &self
-                                            .turn_scheduler
-                                            .pool_claim(Some((ticket.operation(), ticket.id()))),
-                                        |last| {
-                                            self.update_state_after_shared_connection_rejection(
-                                                last,
-                                            );
-                                        },
-                                    )
-                                    .await
-                                {
-                                    PooledAcquire::Acquired {
-                                        session,
-                                        should_scale_out,
-                                    } => {
-                                        self.turn_scheduler.finish_turn(ticket);
-                                        if should_scale_out {
-                                            self.maybe_spawn_scale_out();
-                                        }
-                                        break Some(ClientSession::shared(session));
-                                    }
-                                    PooledAcquire::Busy { should_scale_out } => {
-                                        if should_scale_out {
-                                            self.maybe_spawn_scale_out();
-                                        }
-                                    }
-                                    PooledAcquire::Empty => {
-                                        break None;
-                                    }
-                                }
-                            }
-                            match deadline {
-                                Some(deadline) => {
-                                    if let Err(elapsed) = deadline.run(&mut notified).await {
-                                        return Err(PacketNotSent::from_source(
-                                            elapsed.fault_code(),
-                                            elapsed,
-                                        )
-                                        .into());
-                                    }
-                                }
-                                None => notified.await,
-                            }
-                        };
-                        if let Some(session) = waited {
-                            return Ok(session);
+                            None => notified.await,
                         }
-                        if self.single_connection_state() != SingleConnectionState::Initial
-                            && self.shared_connection.live_pooled_count() > 0
-                        {
-                            continue;
-                        }
+                        continue;
                     }
                 }
                 SingleConnectionState::Negotiating => {
@@ -655,9 +582,6 @@ impl TacacsClient {
                         &mut session_wait_guard,
                         deadline,
                     )?;
-                    if turn_ticket.is_none() {
-                        turn_ticket = Some(self.turn_scheduler.enqueue(operation)?);
-                    }
                     self.single_connection_state
                         .wait_for_negotiation(id, || self.lifecycle.ensure_open(), deadline)
                         .await?;
@@ -681,11 +605,6 @@ impl TacacsClient {
                             continue;
                         }
                         SingleConnectionState::Initial | SingleConnectionState::Supported => {
-                            if turn_ticket.is_none() {
-                                turn_ticket = Some(self.turn_scheduler.enqueue(operation)?);
-                            }
-                            let ticket =
-                                turn_ticket.as_ref().expect("setup owns a registered turn");
                             let setup = if self.turn_scheduler.is_turn(operation, ticket.id())? {
                                 PoolSetupGuard::try_acquire(
                                     &self.pool_tasks,
@@ -724,9 +643,6 @@ impl TacacsClient {
                 }
             };
             let Some((attempt, owner, fast_permit, _setup_guard)) = acquisition else {
-                let ticket = turn_ticket
-                    .as_ref()
-                    .expect("a deferred setup owner has a turn");
                 match deadline {
                     Some(deadline) => deadline.run(ticket.notified()).await?,
                     None => ticket.notified().await,
@@ -739,9 +655,6 @@ impl TacacsClient {
                     &mut session_wait_guard,
                     deadline,
                 )?;
-                if turn_ticket.is_none() {
-                    turn_ticket = Some(self.turn_scheduler.enqueue(operation)?);
-                }
                 attempt
                     .wait(
                         || self.lifecycle.ensure_open().is_ok(),
@@ -778,16 +691,14 @@ impl TacacsClient {
                 if let PooledAcquire::Acquired { session, .. } = self
                     .shared_connection
                     .acquire_pooled_session(
-                        &self.turn_scheduler.pool_claim(
-                            turn_ticket.as_ref().map(|ticket| (operation, ticket.id())),
-                        ),
+                        &self
+                            .turn_scheduler
+                            .pool_claim(Some((operation, ticket.id()))),
                         |last| self.update_state_after_shared_connection_rejection(last),
                     )
                     .await
                 {
-                    if let Some(ticket) = &turn_ticket {
-                        self.turn_scheduler.finish_turn(ticket);
-                    }
+                    self.turn_scheduler.finish_turn(ticket);
                     return Ok(ClientSession::shared(session));
                 }
             }
@@ -805,13 +716,7 @@ impl TacacsClient {
                 Some(permit) => permit,
                 None => {
                     match self
-                        .acquire_connection_slot(
-                            operation,
-                            deadline,
-                            observation,
-                            &mut turn_ticket,
-                            &mut session_wait_guard,
-                        )
+                        .acquire_connection_slot(deadline, observation, ticket)
                         .await?
                     {
                         ConnectionSlotAcquisition::Permit(permit) => permit,
@@ -871,9 +776,7 @@ impl TacacsClient {
                 origin,
                 Some(replacement_dial_guard),
             )?;
-            if let Some(ticket) = &turn_ticket {
-                self.turn_scheduler.finish_turn(ticket);
-            }
+            self.turn_scheduler.finish_turn(ticket);
             return Ok(session);
         }
     }
@@ -965,7 +868,9 @@ impl TacacsClient {
             Some(Arc::clone(&self.turn_scheduler)),
         ));
         let session = connection.create_session().map(ClientSession::shared)?;
-        connection.run(transport);
+        self.shared_connection
+            .start_driver(&connection, transport)?;
+        self.turn_scheduler.register_member(&connection);
         Ok(session)
     }
 

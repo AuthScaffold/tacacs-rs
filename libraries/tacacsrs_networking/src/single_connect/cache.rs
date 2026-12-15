@@ -31,11 +31,14 @@ const MAX_NEGOTIATION_SCALE_OUT_VETO: Duration = Duration::from_secs(2);
 
 /// RAII guard tracking an in-progress replacement dial/negotiation so dying draining sockets
 /// in `retiring` never poison the active pool epoch while replacement setup is running.
-pub(crate) struct ReplacementDialGuard(Arc<SharedConnectionCache>);
+pub(crate) struct ReplacementDialGuard(Weak<SharedConnectionCache>);
 
 impl Drop for ReplacementDialGuard {
     fn drop(&mut self) {
-        let mut meta = self.0.lock_meta();
+        let Some(cache) = self.0.upgrade() else {
+            return;
+        };
+        let mut meta = cache.lock_meta();
         meta.in_flight_replacement_dials = meta.in_flight_replacement_dials.saturating_sub(1);
     }
 }
@@ -102,6 +105,7 @@ struct PoolMeta {
     generation: u64,
     confirmed_epoch: u64,
     live_mirrors: Vec<Weak<MultiplexedConnection>>,
+    starting: Vec<Arc<MultiplexedConnection>>,
     retiring: Vec<Arc<MultiplexedConnection>>,
     joined_failure: Option<anyhow::Error>,
     in_flight_replacement_dials: usize,
@@ -113,6 +117,17 @@ struct PoolMeta {
 }
 
 impl PoolMeta {
+    fn finish_start(&mut self, connection: &Arc<MultiplexedConnection>) {
+        self.starting
+            .retain(|pending| !Arc::ptr_eq(pending, connection));
+    }
+
+    fn retire_starting(&mut self) {
+        while let Some(connection) = self.starting.pop() {
+            self.retain_retiring(connection);
+        }
+    }
+
     fn finish_sibling_dial(&mut self, repopulate_claimed: bool) {
         self.in_flight_sibling_dials = self.in_flight_sibling_dials.saturating_sub(1);
         if !repopulate_claimed && self.in_flight_sibling_dials == 0 {
@@ -127,6 +142,7 @@ impl PoolMeta {
     }
 
     fn retain_retiring(&mut self, connection: Arc<MultiplexedConnection>) {
+        self.finish_start(&connection);
         self.reap_finished();
         connection.disable_new_sessions();
         if !self
@@ -140,8 +156,8 @@ impl PoolMeta {
 
     fn reap_finished(&mut self) {
         let failure = &mut self.joined_failure;
-        self.retiring
-            .retain(|connection| match connection.try_join_finished() {
+        for members in [&mut self.starting, &mut self.retiring] {
+            members.retain(|connection| match connection.try_join_finished() {
                 Some(result) => {
                     if let Err(error) = result {
                         record_failure(failure, error);
@@ -150,6 +166,7 @@ impl PoolMeta {
                 }
                 None => true,
             });
+        }
     }
 
     fn preserve_epoch_on_dial(&mut self) -> bool {
@@ -189,7 +206,21 @@ impl SharedConnectionCache {
 
     pub(crate) fn begin_replacement_dial(self: &Arc<Self>) -> ReplacementDialGuard {
         self.lock_meta().in_flight_replacement_dials += 1;
-        ReplacementDialGuard(Arc::clone(self))
+        ReplacementDialGuard(Arc::downgrade(self))
+    }
+
+    /// Owns the driver before spawning it. Publication only changes eligibility.
+    pub(crate) fn start_driver(
+        &self,
+        connection: &Arc<MultiplexedConnection>,
+        transport: crate::transport::BoxedTransport,
+    ) -> anyhow::Result<()> {
+        let mut meta = self.lock_meta();
+        anyhow::ensure!(!meta.closed, "The TACACS+ connection pool is closed");
+        meta.reap_finished();
+        meta.starting.push(Arc::clone(connection));
+        connection.run(transport);
+        Ok(())
     }
 
     pub(crate) fn begin_sibling_dial(
@@ -379,6 +410,7 @@ impl SharedConnectionCache {
         {
             let mut meta = self.lock_meta();
             meta.closed = true;
+            meta.retire_starting();
             meta.confirmed_epoch = 0;
             meta.generation = meta.generation.wrapping_add(1);
             meta.live_mirrors.clear();
@@ -644,6 +676,7 @@ impl SharedConnectionCache {
             self.transport_epoch.invalidate();
         }
         let mut meta = self.lock_meta();
+        meta.retire_starting();
         meta.generation = meta.generation.wrapping_add(1);
         meta.confirmed_epoch = 0;
         meta.lru_repopulate_tokens = 0;
@@ -822,6 +855,7 @@ impl SharedConnectionCache {
                 }
                 match settle() {
                     Some(true) => {
+                        meta.finish_start(connection);
                         origin.confirm_shared();
                         *self
                             .transport_failure
@@ -908,6 +942,7 @@ impl SharedConnectionCache {
                         .unwrap_or_default();
                 }
                 meta.last_scale_out_published_at = Some(Instant::now());
+                meta.finish_start(&connection);
                 slots.push(Arc::clone(&connection));
                 meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
                 for member in slots.iter() {

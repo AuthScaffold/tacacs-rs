@@ -18,7 +18,7 @@
 //! [`SingleConnectionState::Initial`]: crate::single_connect::SingleConnectionState::Initial
 //! [`SingleConnectionState::NotSupported`]: crate::single_connect::SingleConnectionState::NotSupported
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::connection::MultiplexedConnection;
 use crate::single_connect::cache::{ReplacementDialGuard, SharedConnectionCache};
@@ -26,7 +26,7 @@ use crate::single_connect::{NegotiationState, SingleConnectFlag};
 
 /// One-shot capability publication owned by a negotiating [`MultiplexedConnection`].
 pub(crate) struct FirstReplyPublication {
-    shared_connection: Arc<SharedConnectionCache>,
+    shared_connection: Weak<SharedConnectionCache>,
     cache_generation: u64,
     state: Arc<NegotiationState>,
     epoch: u64,
@@ -53,7 +53,7 @@ impl FirstReplyPublication {
         let epoch = state.begin(origin)?;
         Some(Self {
             cache_generation: shared_connection.generation(),
-            shared_connection,
+            shared_connection: Arc::downgrade(&shared_connection),
             state,
             epoch,
             _replacement_dial: None,
@@ -76,8 +76,10 @@ impl FirstReplyPublication {
     ) {
         let supported = flag == SingleConnectFlag::Set;
 
-        let accepted = self
-            .shared_connection
+        let Some(cache) = self.shared_connection.upgrade() else {
+            return;
+        };
+        let accepted = cache
             .publish_if_current(self.cache_generation, connection, || {
                 let mut settled = false;
                 self.state.settle(self.epoch, supported, || settled = true);
