@@ -77,6 +77,7 @@ enum RefSlotPhase {
 
 #[derive(Clone, Debug)]
 struct RefSlot {
+    dispatched: bool,
     phase: RefSlotPhase,
     expired: bool,
 }
@@ -99,10 +100,8 @@ impl RefBudgetState {
                 .filter(|s| {
                     matches!(
                         s.phase,
-                        RefSlotPhase::NoWaitTicket
-                            | RefSlotPhase::WireActivePermit
-                            | RefSlotPhase::ContinuationPermit
-                    )
+                        RefSlotPhase::WireActivePermit | RefSlotPhase::ContinuationPermit
+                    ) && s.dispatched
                 })
                 .count(),
         )
@@ -251,6 +250,7 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                     {
                         state.slots.push(RefSlot {
                             phase: RefSlotPhase::NoWaitTicket,
+                            dispatched: false,
                             expired: false,
                         });
                     } else if state.queued_count() >= state.queued_limit {
@@ -258,6 +258,7 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                     } else {
                         state.slots.push(RefSlot {
                             phase: RefSlotPhase::QueuedTicket,
+                            dispatched: false,
                             expired: false,
                         });
                     }
@@ -269,6 +270,7 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                 } else if !state.closed {
                     state.slots.push(RefSlot {
                         phase: RefSlotPhase::ContinuationPermit,
+                        dispatched: true,
                         expired: false,
                     });
                 }
@@ -312,6 +314,7 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                         state.slots.remove(idx);
                     } else if state.slots[idx].phase == RefSlotPhase::QueuedPermit {
                         state.slots[idx].phase = RefSlotPhase::WireActivePermit;
+                        state.slots[idx].dispatched = true;
                     }
                 } else if state.closed {
                     state.slots.remove(idx);
@@ -325,13 +328,12 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                     }
                 }
             }
-            BudgetTransition::PermitMarkWireActive { idx } => match state.slots[idx].phase {
-                RefSlotPhase::QueuedPermit => {
+            BudgetTransition::PermitMarkWireActive { idx } => {
+                state.slots[idx].dispatched = true;
+                if state.slots[idx].phase == RefSlotPhase::QueuedPermit {
                     state.slots[idx].phase = RefSlotPhase::WireActivePermit;
                 }
-                RefSlotPhase::WireActivePermit | RefSlotPhase::ContinuationPermit => {}
-                _ => unreachable!(),
-            },
+            }
             BudgetTransition::DropSlot { idx } => {
                 state.slots.remove(idx);
             }

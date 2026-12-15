@@ -2697,7 +2697,15 @@ mod tests {
         }
         permit
             .scope_wire_activation(async {
-                let reserved = manager.try_create_session_within_window().unwrap().unwrap();
+                let scheduler = crate::scheduler::TurnScheduler::new(1, Arc::default());
+                let turn = scheduler
+                    .enqueue(crate::routed::OperationKind::Accounting)
+                    .unwrap();
+                let reserved = scheduler
+                    .pool_claim(Some(&turn))
+                    .reserve(|| manager.try_create_session_within_window())
+                    .unwrap()
+                    .unwrap();
                 manager.start_probe_for_test();
                 let id = reserved.session_id();
                 let (_, _reply) = manager

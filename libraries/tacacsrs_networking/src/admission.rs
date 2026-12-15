@@ -620,6 +620,24 @@ struct QueueBudgetState {
     queue_full_rejections: u64,
 }
 
+impl QueueBudgetState {
+    fn remove(&mut self, slot: &RequestAdmissionSlot) -> Option<Arc<RequestAdmissionSlot>> {
+        if !slot.listed.swap(false, Ordering::Relaxed) {
+            return None;
+        }
+        let index = self
+            .arrivals
+            .iter()
+            .position(|entry| std::ptr::eq(entry.as_ptr(), slot))?;
+        self.arrivals.remove(index);
+        if index == 0 {
+            self.arrivals.front().and_then(std::sync::Weak::upgrade)
+        } else {
+            None
+        }
+    }
+}
+
 struct QueueBudgetInner {
     state: Mutex<QueueBudgetState>,
     wait_expiries: AtomicU64,
@@ -740,9 +758,12 @@ impl OperationQueueBudget {
         if state.closed {
             return Err(AdmissionError::Closed);
         }
-        let phase = if !force_queued && state.queued_limit == 0 && state.queued == 0 {
-            state.active += 1;
-            PHASE_WIRE_ACTIVE
+        let phase = if !force_queued
+            && state.queued_limit == 0
+            && state.queued == 0
+            && state.arrivals.is_empty()
+        {
+            PHASE_DISPATCHING
         } else {
             if state.queued >= state.queued_limit {
                 state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
@@ -754,6 +775,7 @@ impl OperationQueueBudget {
         let slot = Arc::new(RequestAdmissionSlot {
             budget: Arc::clone(&self.0),
             continuation: false,
+            listed: (phase == PHASE_QUEUED).into(),
             ready: Notify::new(),
             deadline,
             active_wait_deadline: Mutex::new((phase == PHASE_QUEUED).then_some(deadline)),
@@ -767,7 +789,6 @@ impl OperationQueueBudget {
         Ok(QueueTicket {
             slot,
             consumed: false,
-            registered: phase == PHASE_QUEUED,
         })
     }
 
@@ -795,6 +816,7 @@ impl OperationQueueBudget {
             slot: Arc::new(RequestAdmissionSlot {
                 budget: Arc::clone(&self.0),
                 continuation: true,
+                listed: false.into(),
                 ready: Notify::new(),
                 deadline,
                 active_wait_deadline: Mutex::new(None),
@@ -825,10 +847,10 @@ impl tacacsrs_logging::FaultClassified for QueueFullError {
     }
 }
 
+const PHASE_DISPATCHING: u8 = 0;
 const PHASE_QUEUED: u8 = 1;
 const PHASE_WIRE_ACTIVE: u8 = 2;
 const PHASE_RELEASED: u8 = 3;
-const PHASE_REJECTED_FULL: u8 = 4;
 // An admitted request may still select another endpoint, but cannot join
 // another wait queue after its first wire-capacity rejection.
 const PHASE_SPILL: u8 = 5;
@@ -837,6 +859,7 @@ const PHASE_SELECTING_ALTERNATE: u8 = 6;
 struct RequestAdmissionSlot {
     budget: Arc<QueueBudgetInner>,
     continuation: bool,
+    listed: std::sync::atomic::AtomicBool,
     ready: Notify,
     deadline: RequestDeadline,
     /// Stage-specific wait deadline (e.g. shorter per-server timeout) active only while `PHASE_QUEUED`,
@@ -890,24 +913,30 @@ impl RequestAdmissionSlot {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effective);
                 Ok(())
             }
-            PHASE_WIRE_ACTIVE => {
+            PHASE_DISPATCHING | PHASE_WIRE_ACTIVE => {
                 if state.closed {
-                    state.active -= 1;
-                    self.phase.store(PHASE_RELEASED, Ordering::Release);
+                    drop(state);
+                    self.release();
                     return Err(AdmissionError::Closed);
                 }
+                let dispatched = self.phase.load(Ordering::Relaxed) == PHASE_WIRE_ACTIVE;
                 if state.queued >= state.queued_limit {
                     if wire_barrier {
+                        if !dispatched {
+                            state.active += 1;
+                        }
                         state.wire_wait_refusals = state.wire_wait_refusals.wrapping_add(1);
                         self.phase.store(PHASE_SPILL, Ordering::Release);
                         return Err(AdmissionError::Full);
                     }
-                    state.active -= 1;
                     state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
-                    self.phase.store(PHASE_REJECTED_FULL, Ordering::Release);
+                    drop(state);
+                    self.release();
                     return Err(AdmissionError::Full);
                 }
-                state.active -= 1;
+                if dispatched {
+                    state.active -= 1;
+                }
                 state.queued += 1;
                 self.phase.store(PHASE_QUEUED, Ordering::Release);
                 drop(state);
@@ -921,7 +950,7 @@ impl RequestAdmissionSlot {
                 self.phase.store(PHASE_SPILL, Ordering::Release);
                 Err(AdmissionError::Full)
             }
-            PHASE_REJECTED_FULL | PHASE_SPILL => Err(AdmissionError::Full),
+            PHASE_SPILL => Err(AdmissionError::Full),
             _ => Err(AdmissionError::Closed),
         }
     }
@@ -991,7 +1020,9 @@ impl RequestAdmissionSlot {
 
     fn mark_wire_active(&self) {
         let cur = self.phase.load(Ordering::Acquire);
-        if matches!(cur, PHASE_WIRE_ACTIVE | PHASE_RELEASED | PHASE_REJECTED_FULL) {
+        if cur == PHASE_RELEASED
+            || (cur == PHASE_WIRE_ACTIVE && !self.listed.load(Ordering::Relaxed))
+        {
             return;
         }
         *self
@@ -1018,12 +1049,21 @@ impl RequestAdmissionSlot {
                 state.active += 1;
                 self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
             }
+            PHASE_DISPATCHING => {
+                state.active += 1;
+                self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
+            }
             _ => {}
+        }
+        let next = state.remove(self);
+        drop(state);
+        if let Some(next) = next {
+            next.ready.notify_one();
         }
     }
 
     fn release(&self) {
-        if matches!(self.phase.load(Ordering::Acquire), PHASE_RELEASED | PHASE_REJECTED_FULL) {
+        if self.phase.load(Ordering::Acquire) == PHASE_RELEASED {
             return;
         }
         let wait_deadline = self
@@ -1043,6 +1083,7 @@ impl RequestAdmissionSlot {
                 state.active -= 1;
                 self.phase.store(PHASE_RELEASED, Ordering::Release);
             }
+            PHASE_DISPATCHING => self.phase.store(PHASE_RELEASED, Ordering::Release),
             PHASE_WIRE_ACTIVE | PHASE_SELECTING_ALTERNATE => {
                 state.active -= 1;
                 self.phase.store(PHASE_RELEASED, Ordering::Release);
@@ -1055,6 +1096,11 @@ impl RequestAdmissionSlot {
                 self.phase.store(PHASE_RELEASED, Ordering::Release);
             }
             _ => {}
+        }
+        let next = state.remove(self);
+        drop(state);
+        if let Some(next) = next {
+            next.ready.notify_one();
         }
     }
 }
@@ -1236,7 +1282,6 @@ pub fn notify_wire_slot_acquired() {
 pub struct QueueTicket {
     slot: Arc<RequestAdmissionSlot>,
     consumed: bool,
-    registered: bool,
 }
 
 impl QueueTicket {
@@ -1248,7 +1293,7 @@ impl QueueTicket {
         let slot = &self.slot;
         loop {
             {
-                let state = slot
+                let mut state = slot
                     .budget
                     .state
                     .lock()
@@ -1256,13 +1301,17 @@ impl QueueTicket {
                 if state.closed {
                     return Err(AdmissionError::Closed);
                 }
-                if !self.registered
+                if state.arrivals.is_empty()
                     || state
                         .arrivals
                         .front()
                         .is_some_and(|first| first.as_ptr() == Arc::as_ptr(slot))
                 {
                     return Ok(());
+                }
+                if !slot.listed.load(Ordering::Relaxed) {
+                    state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
+                    return Err(AdmissionError::Full);
                 }
             }
             deadline
@@ -1329,36 +1378,8 @@ impl QueueTicket {
 
 impl Drop for QueueTicket {
     fn drop(&mut self) {
-        let next = if self.registered {
-            let mut state = self
-                .slot
-                .budget
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let arrivals = &mut state.arrivals;
-            match arrivals
-                .iter()
-                .position(|entry| entry.as_ptr() == Arc::as_ptr(&self.slot))
-            {
-                Some(0) => {
-                    arrivals.pop_front();
-                    arrivals.front().and_then(std::sync::Weak::upgrade)
-                }
-                Some(index) => {
-                    arrivals.remove(index);
-                    None
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
         if !self.consumed {
             self.slot.release();
-        }
-        if let Some(slot) = next {
-            slot.ready.notify_one();
         }
     }
 }
@@ -1370,7 +1391,7 @@ pub struct ActivePermit {
 }
 
 impl ActivePermit {
-    /// Enters bounded wire waiting after rate admission, retaining the original arrival rank.
+    /// Enters bounded wire waiting after rate admission.
     ///
     /// Call [`Self::mark_wire_active`] after acquiring capacity, or drop the permit
     /// to release its reservation. Pinned continuation permits bypass this queue.
@@ -1759,6 +1780,45 @@ mod tests {
         tokio::task::yield_now().await;
         limiter.close();
         assert_eq!(closed_waiter.await.unwrap(), Err(AdmissionError::Closed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arrival_order_survives_pacing_until_dispatch_or_cancellation() {
+        let dl = deadline();
+        for cancel in [false, true] {
+            let budget = OperationQueueBudget::new(2);
+            let first = budget
+                .reserve(dl)
+                .unwrap()
+                .finish_rate_admission(dl)
+                .unwrap();
+            let second = budget.reserve(dl).unwrap();
+            let mut waiting = std::pin::pin!(second.wait_for_front(dl));
+            assert!(futures::poll!(&mut waiting).is_pending());
+            if cancel {
+                drop(first);
+            } else {
+                first.mark_wire_active();
+                assert_eq!(budget.snapshot().active, 1);
+                assert!(futures::poll!(&mut waiting).is_ready());
+                continue;
+            }
+            waiting.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn no_wait_arrivals_only_count_active_after_dispatch() {
+        let dl = deadline();
+        let budget = OperationQueueBudget::new(0);
+        let first = budget.reserve(dl).unwrap();
+        assert_eq!(budget.snapshot().active, 0);
+        let first = first.finish_rate_admission(dl).unwrap();
+        assert_eq!(budget.snapshot().active, 0);
+        first.mark_wire_active();
+        let _second = budget.reserve(dl).unwrap();
+        assert_eq!(budget.snapshot().active, 1);
+        assert_eq!(budget.snapshot().queued, 0);
     }
 
     #[tokio::test(start_paused = true)]

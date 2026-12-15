@@ -57,7 +57,7 @@ Authentication, authorization, and accounting each have a `max-queued-requests` 
 
 With a positive limit, each initial request takes a queue place on arrival. If all places are occupied, the agent rejects the request immediately. This includes requests the proxy has accepted but whose tasks have not started yet. For example, with a limit of two, the first two arrivals own both places even if the runtime polls the second task first.
 
-Only the first request in each operation FIFO can compete for rate tokens. After rate admission, the request keeps its queue charge through routing and any wait for upstream capacity. Starting a transport connection or reserving a session changes that charge from `queued` to `active`. The next request does not need to wait for the previous request's reply.
+Only the first request in each operation FIFO can compete for rate tokens. It keeps its place through routing and any wait for upstream capacity. Starting a transport connection or reserving a session changes that charge from `queued` to `active` and wakes the next arrival. The next request does not need to wait for the previous request's reply.
 
 With queue space available, the agent waits for the preferred pool within the endpoint and caller deadlines. A slow reply alone does not divert the next request. When a shorter endpoint deadline expires, failover can shift traffic for that operation. The retry policy determines whether the current request can try another server.
 

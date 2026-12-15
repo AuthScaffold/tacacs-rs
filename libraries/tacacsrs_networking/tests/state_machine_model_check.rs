@@ -185,7 +185,6 @@ impl Model for AdmissionModel {
         match action {
             AdmissionAction::Arrive(i) => {
                 if self.queued_limit == 0 && !self.overbook {
-                    next.active_gauge += 1;
                     next.reqs[i] = ReqPhase::NoWait;
                 } else if s.queued_gauge < self.queued_limit || self.overbook {
                     next.queued_gauge += 1;
@@ -198,6 +197,9 @@ impl Model for AdmissionModel {
                 }
             }
             AdmissionAction::ClaimColdSetupOwner(i) => {
+                if s.reqs[i] == ReqPhase::NoWait {
+                    next.active_gauge += 1;
+                }
                 next.setup_in_progress = true;
                 next.reqs[i] = ReqPhase::SetupOwner;
             }
@@ -229,12 +231,12 @@ impl Model for AdmissionModel {
                 next.reqs[i] = ReqPhase::WireActive;
             }
             AdmissionAction::DispatchImmediate(i) => {
+                next.active_gauge += 1;
                 next.wire_in_use += 1;
                 next.reqs[i] = ReqPhase::WireActive;
             }
             AdmissionAction::RefuseWait(i) => {
                 next.saw_contention_reject = true;
-                next.active_gauge -= 1;
                 next.reqs[i] = ReqPhase::Released;
             }
             AdmissionAction::PromoteQueuedToWire(i) => {
@@ -299,7 +301,9 @@ impl Model for AdmissionModel {
                     let live = s
                         .reqs
                         .iter()
-                        .filter(|p| !matches!(p, ReqPhase::Idle | ReqPhase::Released))
+                        .filter(|p| {
+                            !matches!(p, ReqPhase::Idle | ReqPhase::Released | ReqPhase::NoWait)
+                        })
                         .count();
                     usize::from(s.active_gauge + s.queued_gauge) == live
                         && s.reqs.iter().enumerate().all(|(id, phase)| {

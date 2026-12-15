@@ -1102,7 +1102,9 @@ async fn captured_request_keeps_policy_while_admission_waits() {
         state.reload_runtime_policy(policy(1024, 2, 3));
         let captured = state.capture_request(service, OperationKind::Authentication);
         let first = captured.admit(1).await.unwrap();
+        first.mark_wire_active();
         let second = captured.admit(1).await.unwrap();
+        second.mark_wire_active();
         let waiting = captured.admit(768);
         tokio::pin!(waiting);
         std::future::poll_fn(|context| {
