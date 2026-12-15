@@ -300,6 +300,28 @@ async fn complete_conversation<Conversation: ProxyConversation>(
     let _completed = cleanup_deadline.run(conversation.complete()).await;
 }
 
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn review_round14_cleanup_never_extends_caller_or_server_deadline() {
+    for caller_first in [false, true] {
+        let mut conversation =
+            super::tests::FakeProxySession::new(1, vec![]).with_stalled_complete();
+        let start = Instant::now();
+        let short = RequestDeadline::after(Duration::from_millis(5)).unwrap();
+        let long = RequestDeadline::after(Duration::from_secs(2)).unwrap();
+        let (caller, server) = if caller_first {
+            (short, long)
+        } else {
+            (long, short)
+        };
+        complete_conversation(&mut conversation, caller, server).await;
+        assert!(
+            start.elapsed() <= Duration::from_millis(5),
+            "cleanup renewed the shorter deadline"
+        );
+    }
+}
+
 struct FirstReply<Conversation> {
     packet: Packet,
     kind: FirstReplyKind<Conversation>,

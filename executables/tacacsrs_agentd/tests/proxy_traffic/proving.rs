@@ -253,9 +253,19 @@ async fn proving_zero_queue_overload_shedding_and_mixed_ipc_proxy_conservation()
     .await;
     let baseline_fds = daemon.fd_count();
 
-    // Inject 50ms processing delay so concurrent 16-client bursts exceed the 1x6 wire window
-    // and exercise atomic `max-queued-requests = 0` overload shedding without poisoning primary!
-    primary.set_plan(Arc::new(|_| Fault::Delay(Duration::from_millis(50))));
+    // Both peers record the same unique synthetic request IDs. This wave
+    // uses PAP, so each accepted operation should produce exactly one packet.
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for (peer, fault) in [
+        (&primary, Fault::Delay(Duration::from_millis(50))),
+        (&backup, Fault::None),
+    ] {
+        let received = received.clone();
+        peer.set_plan(Arc::new(move |request| {
+            received.lock().unwrap().push(request.user.clone());
+            fault
+        }));
+    }
     let proxy_burst = Traffic {
         clients: 12,
         operations_per_client: 20,
@@ -273,15 +283,37 @@ async fn proving_zero_queue_overload_shedding_and_mixed_ipc_proxy_conservation()
         ipc_ok > 0 && ipc_shed > 0,
         "expected partial shed under max-queued-requests=0: ok={ipc_ok}, shed={ipc_shed}"
     );
-    assert_eq!(
-        backup.received_total(),
-        0,
-        "local queue-full shedding must never open primary circuits or fail over to backup"
-    );
+    let spilled = backup.received_total();
+    assert!(primary.received_total() > 0 && spilled > 0, "both endpoints must carry load");
+    assert_eq!(tally.transport_errors(), 0);
+    let mut ids = std::mem::take(&mut *received.lock().unwrap());
+    assert_eq!(ids.len() as u64, tally.successes() + ipc_ok as u64);
+    ids.sort_unstable();
+    assert!(ids.windows(2).all(|pair| pair[0] != pair[1]), "a request was replayed");
+    let stats = fetch_operational_stats(&daemon).await;
+    let admission =
+        &stats["ietf-system-tacacs-plus:tacacs-plus"]["tacacsrs:local-ingress"]["admission"];
+    let reported: u64 = admission
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|op| op["capacity-spillovers"].as_str())
+        .map(|value| value.parse::<u64>().unwrap())
+        .sum();
+    assert_eq!(reported, spilled, "successful overflow dispatches must be observable");
 
     // Live-reload policy to restore queue headroom (`max-queued-requests = 128`) and clear delay:
     // 100% of mixed IPC + proxy traffic must now succeed!
     primary.set_plan(upstream::healthy());
+    backup.set_plan(upstream::healthy());
+    let before = primary.received_total();
+    for kind in Kind::ALL {
+        assert!(succeeded(
+            &single_request(daemon.port, kind, &format!("{USER_PREFIX}after/{kind:?}")).await
+        ));
+    }
+    assert_eq!(primary.received_total(), before + 3, "spillover changed primary preference");
+    assert_eq!(backup.received_total(), spilled);
     let buffered_policy = fast_recovery(serde_json::json!({
         "authentication": { "weight": 4, "max-queued-requests": 128, "request-timeout-seconds": 10 },
         "authorization": { "weight": 2, "max-queued-requests": 128, "request-timeout-seconds": 10 },

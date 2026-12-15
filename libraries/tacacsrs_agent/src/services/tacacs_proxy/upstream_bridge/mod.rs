@@ -629,7 +629,7 @@ mod tests {
     use tacacsrs_networking::retry::FailoverPlan;
 
     #[derive(Default)]
-    struct FakeProxySession {
+    pub(super) struct FakeProxySession {
         complete: AtomicBool,
         received_packets: Arc<Mutex<Vec<Packet>>>,
         replies: Mutex<VecDeque<Packet>>,
@@ -644,7 +644,7 @@ mod tests {
     }
 
     impl FakeProxySession {
-        fn new(session_id: u32, replies: Vec<Packet>) -> Self {
+        pub(super) fn new(session_id: u32, replies: Vec<Packet>) -> Self {
             Self {
                 complete: AtomicBool::new(false),
                 received_packets: Arc::default(),
@@ -670,7 +670,7 @@ mod tests {
             self
         }
 
-        fn with_stalled_complete(mut self) -> Self {
+        pub(super) fn with_stalled_complete(mut self) -> Self {
             self.stall_complete = true;
             self
         }
