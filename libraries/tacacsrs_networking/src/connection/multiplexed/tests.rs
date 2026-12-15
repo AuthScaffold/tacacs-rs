@@ -328,6 +328,23 @@ fn request(session_id: u32) -> Packet {
     conversation_packet(session_id, 1)
 }
 
+#[tokio::test]
+async fn review_round21_closed_writer_does_not_count_an_unaccepted_request() {
+    let counters = crate::ServerCounters::default();
+    let conn =
+        Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, Some(counters.clone())));
+    let session = crate::session::ClientSession::shared(conn.create_session().unwrap())
+        .with_counters(counters.clone());
+    let mut conversation = ClientConversation::new(session);
+    conn.session_manager.mark_writer_closed();
+    let error = conversation
+        .round_trip(request(conversation.session_id().unwrap()))
+        .await
+        .unwrap_err();
+    assert!(error.is::<PacketNotSent>());
+    assert_eq!(counters.snapshot().diagnostics.authorization.requests, 0);
+}
+
 fn reply(session_id: u32) -> Packet {
     Packet::new(
         Header {

@@ -8,6 +8,121 @@ use crate::upstream::NetworkUpstreamConnector;
 use crate::EnabledServices;
 
 #[tokio::test]
+async fn review_round21_backup_overload_preserves_validated_error_on_both_surfaces() {
+    use tacacsrs_protocol::operations::{AccountingOperation, AccountingResponseStatus};
+    use crate::services::client_api::UpstreamBridge;
+
+    let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut second = native_server(&backup);
+    second.single_connection = true;
+    second.max_connections = 1;
+    let manager = Arc::new(UpstreamManager::new(
+        vec![native_server(&primary), second],
+        NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
+        Duration::from_secs(30),
+        RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY | EnabledServices::CLIENT_API),
+    ));
+    let limits = RequestLimits::new(1024, 1)
+        .unwrap()
+        .with_max_queued_requests(0);
+    manager.reload_runtime_policy(
+        RuntimePolicy::new(
+            FailoverStrategy::OrderedSafeRetry,
+            FailoverStrategy::OrderedSafeRetry,
+            OperationPolicies::new(limits, limits, limits),
+            Duration::from_secs(30),
+        )
+        .unwrap(),
+    );
+    let provider = Arc::new(UpstreamConversationProvider::new(OperationRouter::new(
+        manager.clone(),
+        PolicyService::TacacsProxy,
+    )));
+    let launch = |id| {
+        let provider = provider.clone();
+        tokio::spawn(async move {
+            let (mut peer, stream) = tokio::io::duplex(4096);
+            let proxy = tokio::spawn(proxy_multiplexed_connection(
+                stream,
+                Duration::from_secs(5),
+                None,
+                provider,
+            ));
+            write_packet(
+                &mut peer,
+                &test_packet_with_sequence(
+                    TacacsType::TacPlusAccounting,
+                    id,
+                    1,
+                    TacacsFlags::empty(),
+                    vec![1],
+                ),
+            )
+            .await;
+            let reply = read_packet(&mut peer).await;
+            proxy.await.unwrap().unwrap();
+            reply
+        })
+    };
+    let rejection = accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusError);
+    let reject = async || {
+        let (mut peer, _) = primary.accept().await.unwrap();
+        let request = read_packet(&mut peer).await;
+        write_packet(
+            &mut peer,
+            &test_packet(
+                TacacsType::TacPlusAccounting,
+                request.header().session_id,
+                rejection.clone(),
+            ),
+        )
+        .await;
+    };
+    let held = launch(1);
+    reject().await;
+    let (mut slow, _) = backup.accept().await.unwrap();
+    let pending = read_packet(&mut slow).await;
+    let proxy = launch(2);
+    reject().await;
+    let reply = proxy.await.unwrap();
+    let bridge = UpstreamBridge::new(manager.clone());
+    let (response, ()) = tokio::join!(
+        bridge.execute_accounting_request(AccountingOperation {
+            user: "test".into(),
+            port: "tty".into(),
+            remote_address: String::new(),
+            command: "show".into(),
+            command_arguments: Vec::new(),
+        }),
+        reject()
+    );
+    write_packet(
+        &mut slow,
+        &test_packet(
+            TacacsType::TacPlusAccounting,
+            pending.header().session_id,
+            accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusSuccess),
+        ),
+    )
+    .await;
+    held.await.unwrap();
+    let stats = manager.statistics().local_ingress.unwrap();
+    assert_eq!(
+        (
+            reply.body() == rejection,
+            response
+                .as_ref()
+                .is_ok_and(|r| r.status == AccountingResponseStatus::Error),
+            stats.admission[2].queue_full_rejections,
+            stats.admission[2].wire_wait_refusals
+        ),
+        (true, true, 0, 2),
+        "local backup pressure replaced a validated upstream reply"
+    );
+}
+
+#[tokio::test]
 async fn review_round13_unsent_work_spills_without_waiting_or_replaying() {
     let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
