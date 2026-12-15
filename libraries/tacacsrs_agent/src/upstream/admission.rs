@@ -287,7 +287,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rate_wait_expiry_is_counted_and_releases_the_queued_slot() {
+    async fn review_round17_predicted_rate_rejection_is_not_a_wait_expiry() {
         let limits = RequestLimits::new(1024, 4)
             .unwrap()
             .with_max_packets_per_second(1)
@@ -306,14 +306,17 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert!(matches!(
-            registry
-                .acquire(OperationKind::Accounting, Duration::from_millis(100))
-                .await,
-            Err(AdmissionError::CapacityTimeout { .. }),
-        ));
+        let start = tokio::time::Instant::now();
+        let Err(error) = registry
+            .acquire(OperationKind::Accounting, Duration::from_millis(100))
+            .await
+        else {
+            panic!("the next token cannot arrive before the deadline")
+        };
+        assert_eq!(start.elapsed(), Duration::ZERO);
         let snapshot = &registry.statistics()[2];
-        assert_eq!(snapshot.wait_expiries, 1);
+        assert_eq!(snapshot.wait_expiries, 0);
+        assert_eq!(error.into_service_error().facts.category(), FailureCategory::Overloaded);
         assert_eq!(snapshot.active, 0);
         assert_eq!(snapshot.queued, 0);
     }
@@ -620,7 +623,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn continuation_rate_wait_expiry_increments_wait_expiries_and_releases_active() {
+    async fn review_round17_infeasible_continuation_does_not_count_an_elapsed_wait() {
         let auth = RequestLimits::new(1024, 4)
             .unwrap()
             .with_max_packets_per_second(1)
@@ -643,18 +646,16 @@ mod tests {
         );
 
         let short = RequestDeadline::after(Duration::from_millis(100)).unwrap();
-        assert!(matches!(
-            registry
-                .admit_continuation(
-                    OperationKind::Authentication,
-                    short,
-                    Duration::from_millis(100)
-                )
-                .await,
-            Err(AdmissionError::CapacityTimeout { .. })
-        ));
+        let Err(error) = registry
+            .admit_continuation(OperationKind::Authentication, short, Duration::from_millis(100))
+            .await
+        else {
+            panic!("continuation exceeded its rate allowance")
+        };
+        assert!(short.check().is_ok());
         let stats = &registry.statistics()[OperationKind::Authentication.index()];
-        assert_eq!(stats.wait_expiries, 1);
+        assert_eq!(stats.wait_expiries, 0);
+        assert_eq!(error.into_service_error().facts.category(), FailureCategory::Overloaded);
         assert_eq!(stats.active, 0);
         assert_eq!(stats.queued, 0);
     }

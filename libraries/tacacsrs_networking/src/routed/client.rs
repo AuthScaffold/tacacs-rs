@@ -5286,6 +5286,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_round17_failed_alternate_binding_is_not_a_queue_rejection() {
+        let client = distinct_pair();
+        *client.connector.refused_host.lock().unwrap() = Some("127.0.0.2".into());
+        let request = client.request(OperationKind::Accounting);
+        let budget = crate::admission::OperationQueueBudget::new(0);
+        let deadline = crate::RequestDeadline::after(HOLD).unwrap();
+        let permit = budget
+            .reserve(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
+        permit
+            .scope_wire_activation(async {
+                let primary = request.bind(HOLD).await.unwrap();
+                assert_eq!(primary.endpoint().name(), "primary");
+                assert!(crate::admission::enter_wire_wait_guard(Some(deadline.into())).is_err());
+                drop(primary);
+                let error = request
+                    .bind(HOLD)
+                    .await
+                    .err()
+                    .expect("backup refused connection");
+                assert!(error.to_string().contains("No TACACS+ server is available"));
+            })
+            .await;
+        drop(permit);
+        assert_eq!(budget.snapshot().active, 0);
+        assert_eq!(
+            budget.snapshot().queue_full_rejections,
+            0,
+            "a failed alternate binding was attributed to the primary queue"
+        );
+        assert_eq!(budget.snapshot().capacity_spillovers, 0);
+    }
+
+    #[tokio::test]
     async fn max_queued_zero_rejects_followers_contending_on_connect_lock_and_recovery_trial() {
         use crate::admission::{OperationQueueBudget, QueueFullError};
 
