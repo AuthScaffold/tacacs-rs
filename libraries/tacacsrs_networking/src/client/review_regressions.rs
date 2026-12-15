@@ -1474,6 +1474,48 @@ async fn check_repopulation_admission(competing: bool) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn review_round16_correlated_loss_does_not_count_the_evicted_permit() {
+    let (client, server) = warm_client().await;
+    let primary = client.shared_connection.current().await.unwrap();
+    let mut held = client.open_conversation().await.unwrap();
+    let (observed, reached) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    client.pool_tasks.lock().unwrap().scale_out_result_pause = Some((observed, resumed));
+    client.maybe_spawn_scale_out();
+    reached.await.unwrap();
+    // Publish the loss while the driver still owns both halves, then allow
+    // the sibling to finish publication before the old transport is dropped.
+    client
+        .shared_connection
+        .record_connection_failure(&primary, &primary.transport_origin());
+    resume.send(()).unwrap();
+    while client.pool_tasks.lock().unwrap().dialling {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(client.shared_connection.live_pooled_count(), 1);
+    assert_eq!(client.endpoint.socket_budget().connections_in_use(), 2);
+    held.complete().await;
+    primary.wait_driver_exited().await;
+    assert_eq!(client.endpoint.socket_budget().connections_in_use(), 1);
+    client.maybe_spawn_scale_out();
+    assert_eq!(
+        client.endpoint.socket_budget().connections_in_use(),
+        1,
+        "the evicted socket inflated the cooldown ceiling and caused another dial"
+    );
+    assert_eq!(
+        client
+            .endpoint
+            .counters()
+            .snapshot()
+            .diagnostics
+            .scale_out_max_connections,
+        Some(1)
+    );
+    server.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn review_round15_scale_out_can_refill_to_the_published_clamp() {
     let (client, server) = warm_client().await;
     let other = TacacsClient::from_prepared(client.endpoint.clone());
