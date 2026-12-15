@@ -103,20 +103,6 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         self.prompt_idle_timeout
     }
 
-    pub(crate) fn attempt_server_deadline(
-        &self,
-        attempt_index: usize,
-        bound: &BoundServer<Connector>,
-    ) -> RequestDeadline {
-        let server_budget = ExecutionBudget::new(self.budget.total(), None);
-        let turn = if attempt_index == 0 {
-            server_budget.start_turn_at(self.initial_turn.started_at())
-        } else {
-            server_budget.start_turn()
-        };
-        turn.deadline().capped(bound.timeout_duration())
-    }
-
     pub(crate) fn generation(&self) -> u64 {
         self.runtime.generation
     }
@@ -347,6 +333,11 @@ impl<Connector: EndpointConnector> BoundServer<Connector> {
     /// Returns the timeout configured on the selected upstream server.
     pub(crate) fn timeout_duration(&self) -> Duration {
         self.server().timeout_duration()
+    }
+
+    pub(crate) fn server_deadline(&self) -> RequestDeadline {
+        RequestDeadline::after(self.timeout_duration())
+            .expect("a u16 server timeout fits the monotonic clock")
     }
 }
 

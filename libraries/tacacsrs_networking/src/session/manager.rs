@@ -731,7 +731,6 @@ impl SessionManager {
                 _reservation: reservation,
             },
         );
-        crate::admission::notify_wire_slot_acquired();
         session_id
     }
 

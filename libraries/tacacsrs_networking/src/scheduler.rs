@@ -400,7 +400,12 @@ impl PoolClaim<'_> {
         if state.selected != self.turn {
             return Ok(None);
         }
-        reserve()
+        let reserved = reserve()?;
+        drop(state);
+        if reserved.is_some() {
+            crate::admission::notify_wire_slot_acquired();
+        }
+        Ok(reserved)
     }
 }
 

@@ -228,7 +228,7 @@ module tacacsrs {
     leaf single-connect { type boolean; description "Observed first-reply single-connect agreement. Absent before observation."; }
     leaf wire-in-flight { type uint64; description "Unanswered TACACS+ requests currently in flight on this connection, including orphaned requests."; }
     leaf orphaned-in-flight { type uint64; description "Unanswered TACACS+ requests on this connection whose local caller timed out or cancelled after transmission."; }
-    leaf effective-window { type uint64; description "Current effective new-session concurrency window on this connection; absent for dedicated connections."; }
+    leaf effective-window { type uint64; description "Current new-session concurrency window. Absent until single-connect is confirmed and for dedicated connections. Zero indicates a temporary pause to release capacity to another pool."; }
     leaf tls-enabled { type boolean; description "Whether this established transport uses TLS."; }
     leaf tls-version { type string; description "Negotiated TLS version. Absent for cleartext connections."; }
     leaf tls-cipher { type string; description "Negotiated cipher suite, never key material."; }

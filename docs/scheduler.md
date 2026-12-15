@@ -69,6 +69,8 @@ Rate admission charges the operation and aggregate buckets together. A request r
 
 Local rate pacing uses the captured caller deadline. It does not use the preferred server's connection timeout: an initial request has not selected a server yet, and an interactive continuation may be pinned to another server. Once rate pacing completes, its stage deadline no longer contributes to wait-expiry diagnostics.
 
+For example, if local pacing consumes 26 seconds of a 30-second request budget, the caller has four seconds left. A server configured for five seconds still has its own five-second timeout. The caller stops waiting after four seconds, but that expiry does not open the server's circuit. The same rule applies after pacing an interactive continuation.
+
 These limiters pace agent request admissions and continuation turns. An admitted request can make an internal safe retry without a new admission, and connection setup can generate preflight traffic. Treat the configured rates as admission controls, not a strict count of every packet written during retries, handshakes, or probes.
 
 Increasing queue capacity can absorb a short burst. It cannot increase server throughput. Under sustained overload, a larger queue often means clients wait longer before failing.

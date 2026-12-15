@@ -115,19 +115,26 @@ impl OperationRateLimiter {
             return Ok(());
         }
         let local = &self.operations[operation.index()].0;
-        let _local_waiter = Self::register_waiter(local)?;
+        let mut local_waiter = Self::register_waiter(local)?;
         let _local_turn = deadline
             .run(local.queue.lock())
             .await
             .map_err(|_| AdmissionError::Expired)?;
         loop {
-            self.wait_for_capacity(operation, deadline, false).await?;
-            let _aggregate_waiter = Self::register_waiter(&self.aggregate.0)?;
+            self.wait_for_capacity(operation, deadline, None).await?;
+            let mut aggregate_waiter = Self::register_waiter(&self.aggregate.0)?;
             let _aggregate_turn = deadline
                 .run(self.aggregate.0.queue.lock())
                 .await
                 .map_err(|_| AdmissionError::Expired)?;
-            if self.wait_for_capacity(operation, deadline, true).await? {
+            if self
+                .wait_for_capacity(
+                    operation,
+                    deadline,
+                    Some((&mut local_waiter, &mut aggregate_waiter)),
+                )
+                .await?
+            {
                 return Ok(());
             }
         }
@@ -139,14 +146,14 @@ impl OperationRateLimiter {
             return Err(AdmissionError::Closed);
         }
         state.waiters += 1;
-        Ok(LimiterWaiterGuard(limiter))
+        Ok(LimiterWaiterGuard(Some(limiter)))
     }
 
     async fn wait_for_capacity(
         &self,
         operation: OperationKind,
         deadline: RequestDeadline,
-        has_aggregate_turn: bool,
+        mut turns: Option<(&mut LimiterWaiterGuard<'_>, &mut LimiterWaiterGuard<'_>)>,
     ) -> Result<bool, AdmissionError> {
         let local = &self.operations[operation.index()].0;
         loop {
@@ -169,12 +176,7 @@ impl OperationRateLimiter {
                 }
                 let now = Instant::now();
                 let local_wait = operation.token_wait(now);
-                let wait = if !has_aggregate_turn {
-                    if local_wait.is_zero() {
-                        return Ok(true);
-                    }
-                    local_wait
-                } else {
+                let wait = if let Some((local_turn, aggregate_turn)) = turns.as_mut() {
                     if !local_wait.is_zero() {
                         return Ok(false);
                     }
@@ -182,9 +184,16 @@ impl OperationRateLimiter {
                     if global_wait.is_zero() {
                         operation.used += TOKEN_COST;
                         aggregate.used += TOKEN_COST;
+                        local_turn.charged(&mut operation);
+                        aggregate_turn.charged(&mut aggregate);
                         return Ok(true);
                     }
                     global_wait
+                } else {
+                    if local_wait.is_zero() {
+                        return Ok(true);
+                    }
+                    local_wait
                 };
                 (now, wait)
             };

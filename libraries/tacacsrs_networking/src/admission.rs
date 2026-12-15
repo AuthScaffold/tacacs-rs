@@ -426,7 +426,16 @@ struct Limiter {
     changed: Notify,
 }
 
-struct LimiterWaiterGuard<'limiter>(&'limiter Limiter);
+struct LimiterWaiterGuard<'limiter>(Option<&'limiter Limiter>);
+
+impl LimiterWaiterGuard<'_> {
+    // Commit the token and remove its pending demand under the same lock.
+    // Drop only owns the cancellation path after this point.
+    fn charged(&mut self, state: &mut BucketState) {
+        state.waiters -= 1;
+        self.0 = None;
+    }
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -442,8 +451,10 @@ impl Drop for LimiterWaiterGuard<'_> {
                 check();
             }
         });
-        let mut state = self
-            .0
+        let Some(limiter) = self.0 else {
+            return;
+        };
+        let mut state = limiter
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -557,7 +568,7 @@ impl RateLimiter {
             }
             state.waiters += 1;
         }
-        let _waiter_guard = LimiterWaiterGuard(&self.0);
+        let mut waiter = LimiterWaiterGuard(Some(&self.0));
         let _turn = deadline
             .run(self.0.queue.lock())
             .await
@@ -577,7 +588,10 @@ impl RateLimiter {
                 }
                 deadline.check().map_err(|_| AdmissionError::Expired)?;
                 match state.try_take(Instant::now()) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        waiter.charged(&mut state);
+                        return Ok(());
+                    }
                     Err(wait) => wait,
                 }
             };

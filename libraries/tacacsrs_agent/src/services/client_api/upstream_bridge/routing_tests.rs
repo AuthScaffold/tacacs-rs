@@ -998,7 +998,7 @@ async fn expired_upstream_attempt_routes_the_next_request_to_backup() {
     )));
     let limits = RequestLimits::new(1024, 1)
         .unwrap()
-        .with_request_timeout(Duration::from_secs(1))
+        .with_request_timeout(Duration::from_secs(6))
         .unwrap();
     let policy = RuntimePolicy::new(
         FailoverStrategy::default(),

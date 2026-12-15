@@ -164,9 +164,7 @@ where
                     disposition: AttemptDisposition::NotSent,
                 };
             }
-            let server_deadline = self
-                .routing
-                .attempt_server_deadline(attempt_index, &bound_server);
+            let server_deadline = bound_server.server_deadline();
             let response = bound_server
                 .run_exchange_deadlines(
                     deadline,

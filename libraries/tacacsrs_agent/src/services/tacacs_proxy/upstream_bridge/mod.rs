@@ -903,7 +903,6 @@ mod tests {
             &self,
             _request: &Self::Request,
             _caller_deadline: tacacsrs_networking::RequestDeadline,
-            _server_deadline: tacacsrs_networking::RequestDeadline,
         ) -> anyhow::Result<Self::Conversation> {
             self.opened.fetch_add(1, Ordering::AcqRel);
             self.conversations
@@ -1310,11 +1309,7 @@ mod tests {
         for abort in [false, true] {
             let routing = provider.capture_request(operation);
             let mut conversation = provider
-                .open_conversation(
-                    &routing,
-                    provider.deadline(&routing),
-                    provider.deadline(&routing),
-                )
+                .open_conversation(&routing, provider.deadline(&routing))
                 .await
                 .unwrap();
             let request = test_packet_with_sequence(
@@ -4141,7 +4136,6 @@ mod tests {
                 &self,
                 _request: &Self::Request,
                 _caller_deadline: tacacsrs_networking::RequestDeadline,
-                _server_deadline: tacacsrs_networking::RequestDeadline,
             ) -> anyhow::Result<Self::Conversation> {
                 self.sessions
                     .lock()
@@ -5760,7 +5754,6 @@ mod tests {
                 &self,
                 _request: &Self::Request,
                 _caller_deadline: tacacsrs_networking::RequestDeadline,
-                _server_deadline: tacacsrs_networking::RequestDeadline,
             ) -> anyhow::Result<Self::Conversation> {
                 self.sessions
                     .lock()

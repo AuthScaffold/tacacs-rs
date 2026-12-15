@@ -100,14 +100,6 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
         self.lease.prompt_idle_timeout()
     }
 
-    pub(crate) fn attempt_server_deadline(
-        &self,
-        attempt_index: usize,
-        bound: &BoundServer<Connector>,
-    ) -> tacacsrs_networking::RequestDeadline {
-        self.lease.attempt_server_deadline(attempt_index, bound)
-    }
-
     pub(crate) fn failover_plan(&self) -> FailoverPlan {
         self.lease.failover_plan()
     }

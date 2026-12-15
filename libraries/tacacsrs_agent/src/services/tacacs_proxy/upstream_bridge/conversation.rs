@@ -27,6 +27,10 @@ pub(super) trait ProxyConversation: Send + Sync {
     async fn send_abort(&mut self, packet: Packet) -> anyhow::Result<()>;
     async fn complete(&mut self);
     fn set_deadlines(&mut self, _caller: RequestDeadline, _server: RequestDeadline) {}
+    fn begin_continuation(&mut self, _caller: RequestDeadline) {}
+    fn server_deadline(&self, caller: RequestDeadline) -> RequestDeadline {
+        caller
+    }
     fn report_outcome(&self, _outcome: AttemptOutcome) {}
     fn record_server_failure(
         &self,
@@ -85,17 +89,14 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
         &self,
         request: &Self::Request,
         caller_deadline: RequestDeadline,
-        server_deadline: RequestDeadline,
     ) -> anyhow::Result<Self::Conversation>;
     async fn open_conversation_attempt(
         &self,
         request: &Self::Request,
         _attempt_index: usize,
         caller_deadline: RequestDeadline,
-        server_deadline: RequestDeadline,
     ) -> anyhow::Result<Self::Conversation> {
-        self.open_conversation(request, caller_deadline, server_deadline)
-            .await
+        self.open_conversation(request, caller_deadline).await
     }
     async fn admit(
         &self,
@@ -241,9 +242,8 @@ where
         &self,
         request: &Self::Request,
         caller_deadline: RequestDeadline,
-        server_deadline: RequestDeadline,
     ) -> anyhow::Result<Self::Conversation> {
-        self.open_conversation_attempt(request, 0, caller_deadline, server_deadline)
+        self.open_conversation_attempt(request, 0, caller_deadline)
             .await
     }
 
@@ -252,12 +252,11 @@ where
         request: &Self::Request,
         attempt_index: usize,
         caller_deadline: RequestDeadline,
-        server_deadline: RequestDeadline,
     ) -> anyhow::Result<Self::Conversation> {
         use tacacsrs_networking::retry::AttemptDisposition;
 
         let mut rebound_after_cancel = false;
-        let (bound_server, conversation) = loop {
+        let (bound_server, conversation, server_deadline) = loop {
             let bound_server = match request.bind().await {
                 Ok(bound) => bound,
                 Err(error) => {
@@ -266,7 +265,7 @@ where
                     return Err(error);
                 }
             };
-            let attempt_server_deadline = server_deadline.capped(bound_server.timeout_duration());
+            let attempt_server_deadline = bound_server.server_deadline();
             let will_retry_not_sent = request
                 .failover_plan()
                 .retry_after(attempt_index + 1, AttemptDisposition::NotSent)
@@ -290,7 +289,9 @@ where
                 )
                 .await
             {
-                Ok(Ok(conversation)) => break (bound_server, conversation),
+                Ok(Ok(conversation)) => {
+                    break (bound_server, conversation, attempt_server_deadline)
+                }
                 Ok(Err(error))
                     if !rebound_after_cancel
                         && tacacsrs_networking::routed::is_anyhow_setup_cancelled(&error)
@@ -411,14 +412,11 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
     }
 
     async fn round_trip(&mut self, packet: Packet) -> anyhow::Result<Packet> {
-        let round_trip_server_deadline = self
-            .server_deadline
-            .capped(self.bound_server.timeout_duration());
         let conversation = &mut self.conversation;
         self.bound_server
             .run_exchange_deadlines(
                 self.caller_deadline,
-                round_trip_server_deadline,
+                self.server_deadline,
                 classify_anyhow_exchange_error,
                 |deadline| conversation.round_trip_until(packet, deadline),
             )
@@ -426,14 +424,11 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
     }
 
     async fn send_abort(&mut self, packet: Packet) -> anyhow::Result<()> {
-        let abort_server_deadline = self
-            .server_deadline
-            .capped(self.bound_server.timeout_duration());
         let conversation = &mut self.conversation;
         self.bound_server
             .run_exchange_deadlines(
                 self.caller_deadline,
-                abort_server_deadline,
+                self.server_deadline,
                 classify_anyhow_exchange_error,
                 |_| conversation.send_abort(packet),
             )
@@ -451,6 +446,14 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
     fn set_deadlines(&mut self, caller: RequestDeadline, server: RequestDeadline) {
         self.caller_deadline = caller;
         self.server_deadline = server;
+    }
+
+    fn server_deadline(&self, _caller: RequestDeadline) -> RequestDeadline {
+        self.server_deadline
+    }
+
+    fn begin_continuation(&mut self, caller: RequestDeadline) {
+        self.set_deadlines(caller, self.bound_server.server_deadline());
     }
 
     fn report_outcome(&self, outcome: AttemptOutcome) {
@@ -509,7 +512,11 @@ mod tests {
                 endpoint.port(),
             )
             .with_single_connection(true)
-            .with_timeout(60)
+            .with_timeout(if server_first {
+                10
+            } else {
+                20
+            })
             .with_tls13_epsk_psk_only("test-client", vec![7; 32])
             .build();
             let manager = Arc::new(UpstreamManager::new(
@@ -526,12 +533,12 @@ mod tests {
             let request = provider.capture_request(OperationKind::Accounting);
             let early = RequestDeadline::after(Duration::from_secs(10)).unwrap();
             let late = RequestDeadline::after(Duration::from_secs(20)).unwrap();
-            let (caller_deadline, server_deadline) = if server_first {
-                (late, early)
+            let caller_deadline = if server_first {
+                late
             } else {
-                (early, late)
+                early
             };
-            let opening = provider.open_conversation(&request, caller_deadline, server_deadline);
+            let opening = provider.open_conversation(&request, caller_deadline);
             tokio::pin!(opening);
             let mut peer = tokio::select! {
                 result = &mut opening => panic!("unexpected setup result: {}", result.is_ok()),
@@ -545,7 +552,7 @@ mod tests {
             };
 
             tokio::time::pause();
-            tokio::time::advance(early.remaining()).await;
+            tokio::time::advance(early.remaining() + Duration::from_secs(1)).await;
             let error = opening
                 .await
                 .err()
