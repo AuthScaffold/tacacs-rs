@@ -261,7 +261,13 @@ fn ingress_text(output: &mut String, ingress: &Value) -> std::fmt::Result {
     if let Some(pools) = ingress["admission"].as_array() {
         for pool in pools {
             writeln!(output, "  Admission {}:", scalar(&pool["operation"]))?;
-            for field in ["active", "queued", "queue-full-rejections", "wait-expiries"] {
+            for field in [
+                "active",
+                "queued",
+                "queue-full-rejections",
+                "capacity-spillovers",
+                "wait-expiries",
+            ] {
                 row(output, &format!("  {field}"), &pool[field])?;
             }
         }
@@ -357,7 +363,7 @@ mod tests {
                 ],
                 "admission":[{
                     "operation":"authentication", "active":"1", "queued":"2",
-                    "queue-full-rejections":"4", "wait-expiries":"5"
+                    "queue-full-rejections":"4", "capacity-spillovers":"6", "wait-expiries":"5"
                 }]
             }
         }});
@@ -373,6 +379,7 @@ mod tests {
         assert!(text.contains("downstream-write-failures: 10"));
         assert!(text.contains("Admission authentication:"));
         assert!(text.contains("queue-full-rejections: 4"));
+        assert!(text.contains("capacity-spillovers: 6"));
         assert!(text.contains("wait-expiries: 5"));
         assert!(text.contains("No configured servers."));
         assert_eq!(

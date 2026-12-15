@@ -283,20 +283,9 @@ async fn complete_conversation<Conversation: ProxyConversation>(
     caller_deadline: RequestDeadline,
     server_deadline: RequestDeadline,
 ) {
-    // Always preserve at least 250ms for clean TLS close_notify / TCP FIN teardown
-    // even when caller_deadline or server_deadline just expired.
-    let min_grace = Duration::from_millis(250);
-    let cleanup_deadline = if caller_deadline.remaining() < min_grace {
-        RequestDeadline::after(min_grace).unwrap_or(caller_deadline)
-    } else {
-        caller_deadline
-    };
-    let cleanup_server = if server_deadline.remaining() < min_grace {
-        RequestDeadline::after(min_grace).unwrap_or(server_deadline)
-    } else {
-        server_deadline
-    };
-    conversation.set_deadlines(cleanup_deadline, cleanup_server);
+    let cleanup_deadline =
+        tacacsrs_networking::ExchangeDeadline::earliest(caller_deadline, server_deadline);
+    conversation.set_deadlines(caller_deadline, server_deadline);
     let _completed = cleanup_deadline.run(conversation.complete()).await;
 }
 

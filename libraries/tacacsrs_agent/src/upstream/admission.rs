@@ -69,6 +69,7 @@ impl AdmissionRegistry {
                     active: snapshot.active,
                     queued: snapshot.queued,
                     queue_full_rejections: snapshot.queue_full_rejections,
+                    capacity_spillovers: snapshot.capacity_spillovers,
                     wait_expiries: snapshot.wait_expiries,
                 }
             })

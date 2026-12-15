@@ -24,6 +24,8 @@ pub struct AdmissionSnapshot {
     pub queued: u64,
     /// Reservations rejected because the pending queue reached its configured limit.
     pub queue_full_rejections: u64,
+    /// Admitted requests that obtained setup or session capacity after a refused wire wait.
+    pub capacity_spillovers: u64,
     /// Admission attempts and queued waits whose deadline expired before admission.
     pub wait_expiries: u64,
 }
@@ -93,6 +95,7 @@ impl AdmissionPool {
         AdmissionSnapshot {
             active: u64::try_from(state.active).unwrap_or(u64::MAX),
             queued: u64::try_from(state.pending.len()).unwrap_or(u64::MAX),
+            capacity_spillovers: 0,
             queue_full_rejections: state.queue_full_rejections,
             wait_expiries: self.0.wait_expiries.load(Ordering::Relaxed),
         }
@@ -575,6 +578,7 @@ impl RateLimiter {
 }
 
 struct QueueBudgetState {
+    capacity_spillovers: u64,
     queued_limit: usize,
     closed: bool,
     active: usize,
@@ -612,6 +616,7 @@ impl OperationQueueBudget {
     pub fn new(queued_limit: usize) -> Self {
         Self(Arc::new(QueueBudgetInner {
             state: Mutex::new(QueueBudgetState {
+                capacity_spillovers: 0,
                 queued_limit,
                 closed: false,
                 active: 0,
@@ -635,6 +640,7 @@ impl OperationQueueBudget {
         AdmissionSnapshot {
             active: u64::try_from(state.active).unwrap_or(u64::MAX),
             queued: u64::try_from(state.queued).unwrap_or(u64::MAX),
+            capacity_spillovers: state.capacity_spillovers,
             queue_full_rejections: state.queue_full_rejections,
             wait_expiries: self.0.wait_expiries.load(Ordering::Relaxed),
         }
@@ -969,7 +975,10 @@ impl RequestAdmissionSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match self.phase.load(Ordering::Acquire) {
-            PHASE_OPTIMISTIC_ACTIVE | PHASE_SPILL => {
+            phase @ (PHASE_OPTIMISTIC_ACTIVE | PHASE_SPILL) => {
+                if phase == PHASE_SPILL {
+                    state.capacity_spillovers = state.capacity_spillovers.wrapping_add(1);
+                }
                 state.pending.remove(&self.seq);
                 self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
             }
@@ -1287,6 +1296,7 @@ mod tests {
         let queued = pool.reserve(deadline()).unwrap();
         assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
         let full = AdmissionSnapshot {
+            capacity_spillovers: 0,
             active: 2,
             queued: 1,
             queue_full_rejections: 1,
@@ -1299,6 +1309,7 @@ mod tests {
         pool.update(0, 0);
         drop((queued, first, second));
         let cleaned = AdmissionSnapshot {
+            capacity_spillovers: 0,
             active: 0,
             queued: 0,
             queue_full_rejections: 2,
@@ -1352,6 +1363,7 @@ mod tests {
             AdmissionSnapshot {
                 active: 0,
                 queued: 0,
+                capacity_spillovers: 0,
                 queue_full_rejections: 0,
                 wait_expiries: 5,
             }
@@ -1629,6 +1641,7 @@ mod tests {
             .await;
         drop(permit);
         assert_eq!(budget.snapshot().active, 0);
+        assert_eq!(budget.snapshot().capacity_spillovers, 1);
         assert_eq!(budget.snapshot().queue_full_rejections, 0);
     }
 

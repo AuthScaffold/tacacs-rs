@@ -545,6 +545,7 @@ impl StateMachineTest for QueueBudgetMachine {
     ) {
         let expected_queued = u64::try_from(ref_state.queued_count()).unwrap();
         let expected = AdmissionSnapshot {
+            capacity_spillovers: 0,
             active: ref_state.active_count(),
             queued: expected_queued,
             queue_full_rejections: ref_state.rejections,

@@ -59,6 +59,8 @@ Queue admission also preserves the order of earlier reservations that have not y
 
 Holding a lazy factory lock or a recovery-trial gate does not itself activate a wire request. Before actual setup or session admission, that request retains its arrival claim across both rate and wire stages. This distinction matters with very small queue budgets: a later metadata waiter can be rejected before the earlier request starts socket I/O.
 
+With queue space available, the agent waits for the preferred pool within the endpoint and caller deadlines. A slow reply alone does not divert the next request. When a shorter endpoint deadline expires, failover can shift traffic for that operation. The retry policy determines whether the current request can try another server.
+
 With `max-queued-requests = 0`, a request can proceed without a contention wait, including owning an initial setup. If an admitted request cannot wait for a busy upstream, the agent can try an untried eligible server before sending the packet. This also applies with deferred failover: selecting a different server before transmission is not a replay. The request keeps its original deadline and rate charge, and cannot take another waiting slot during spillover. If all eligible servers require a wait, the agent returns overload. A request rejected at initial ingress or while waiting for a rate token never reaches server selection.
 
 Packet rate and concurrency are independent controls. A token bucket allows a burst of up to one second's configured rate, then paces further admissions. The default per-operation rates are 128 packets/s for authentication, 256 for authorization, and 512 for accounting; the shared upstream rate is 512 packets/s. Passing one limiter does not bypass the other. A wait can fail early if its estimated token availability is already beyond its deadline.
@@ -158,7 +160,7 @@ Oversized frames are rejected before admission, routing, or upstream scheduling.
 
 The size limit still applies to ABORT. An oversized ABORT is not forwarded, so the upstream server may retain its own session until expiry. The rejection rollup counts the size violation, while the local request counter records cancellation of the live login. These measurements describe different events.
 
-After an oversized header, the proxy stops reading new requests and ends parked prompts because it cannot reach the next frame safely. It keeps writing sibling replies while inspecting the prefix. Even if the prefix is incomplete, other accepted exchanges can finish within their existing deadlines before the connection closes. If a challenge is still queued when input stops, the writer sends a local ERROR instead of asking for input it cannot read. The proxy releases the conversation without generating an upstream ABORT. A failed downstream write can still prevent delivery. For other framing errors, the proxy cancels unclaimed exchanges and lets an already started reply finish within its deadline.
+After an oversized header, the proxy stops reading new requests and ends parked prompts because it cannot reach the next frame safely. It keeps writing sibling replies while inspecting the prefix. Even if the prefix is incomplete, other accepted exchanges can finish within their existing deadlines before the connection closes. If a challenge is still queued when input stops, the writer sends a local ERROR instead of asking for input it cannot read. The replacement uses the challenge's validated even sequence number and a fixed ASCII message. The proxy releases the conversation without generating an upstream ABORT. A failed downstream write can still prevent delivery. For other framing errors, the proxy cancels unclaimed exchanges and lets an already started reply finish within its deadline.
 
 ### One login, multiple uses of a credit
 
@@ -408,6 +410,7 @@ Connection and wire gauges describe the reported counter epoch. The shared poole
 | `tacacsrs:local-ingress.admission[].queued` | Requests charged to the operation's waiting budget |
 | Admission `active` | Optimistic reservations and active work, including setup; it is not a count of packets at the server |
 | `queue-full-rejections` | Cumulative local queue-cap rejections; inspect its increase over an interval |
+| `capacity-spillovers` | Requests that obtained setup or session capacity after a refused wire wait. This counts capacity acquisition, not successful replies. |
 | `wait-expiries` | Admission or wire waits that expired; a ticket records expiry once even across retry stages |
 | `connecting`, `connected` | Transport establishment and open-connection gauges for this counter epoch |
 | `expected-replies` | Unanswered requests for this counter epoch; inspect its connection rows for detail |

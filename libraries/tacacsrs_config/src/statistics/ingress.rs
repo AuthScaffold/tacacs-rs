@@ -71,6 +71,9 @@ pub struct AdmissionStatistics {
     /// Requests rejected because the FIFO concurrency queue was full.
     #[serde(serialize_with = "counter64")]
     pub queue_full_rejections: u64,
+    /// Admitted requests that obtained alternate capacity after a refused wire wait.
+    #[serde(serialize_with = "counter64")]
+    pub capacity_spillovers: u64,
     /// Admission concurrency or rate-limit waits that expired before admission.
     #[serde(serialize_with = "counter64")]
     pub wait_expiries: u64,
