@@ -355,15 +355,87 @@ impl Drop for SocketDemand<'_> {
     }
 }
 
+/// The queue owns ordering. Selection is provisional until capacity is
+/// reserved: cancellation and unsuccessful probes spend no dispatch weight.
+#[derive(Debug)]
+struct DispatchQueue<T> {
+    next_ticket: u64,
+    wrr: SmoothWrr,
+    lanes: [VecDeque<(u64, T)>; 3],
+    selected: Option<(OperationKind, u64)>,
+    after_dispatch: SmoothWrr,
+}
+
+impl<T> DispatchQueue<T> {
+    fn new() -> Self {
+        Self {
+            next_ticket: 1,
+            wrr: SmoothWrr::default(),
+            lanes: std::array::from_fn(|_| VecDeque::with_capacity(1)),
+            selected: None,
+            after_dispatch: SmoothWrr::default(),
+        }
+    }
+
+    fn push(&mut self, op: OperationKind, item: T) -> u64 {
+        let id = self.next_ticket;
+        self.next_ticket = id.wrapping_add(1);
+        self.lanes[op.index()].push_back((id, item));
+        id
+    }
+
+    fn select(&mut self, weights: OperationWeights) -> Option<(OperationKind, u64)> {
+        if self.selected.is_none() {
+            self.after_dispatch = self.wrr;
+            let ready = self.lanes.each_ref().map(|lane| !lane.is_empty());
+            let op = self.after_dispatch.select(ready, weights)?;
+            self.selected = Some((op, self.lanes[op.index()].front()?.0));
+        }
+        self.selected
+    }
+
+    fn dispatch(&mut self, op: OperationKind, id: u64) -> Option<T> {
+        if self.selected != Some((op, id)) {
+            return None;
+        }
+        self.wrr = self.after_dispatch;
+        self.selected = None;
+        self.lanes[op.index()].pop_front().map(|(_, item)| item)
+    }
+
+    fn cancel(&mut self, op: OperationKind, id: u64) -> bool {
+        let lane = &mut self.lanes[op.index()];
+        if self.selected == Some((op, id)) {
+            self.selected = None;
+            lane.pop_front();
+            return true;
+        }
+        if let Some(index) = lane.iter().position(|(ticket, _)| *ticket == id) {
+            lane.remove(index);
+        }
+        false
+    }
+}
+
 #[derive(Debug)]
 struct TurnState {
     closed: bool,
-    next_ticket: u64,
-    wrr: SmoothWrr,
     weights: Arc<SharedOperationWeights>,
-    queues: [VecDeque<(u64, Arc<Notify>)>; 3],
+    queue: DispatchQueue<Arc<Notify>>,
     available_notifiers: Vec<Arc<Notify>>,
-    selected: Option<(OperationKind, u64)>,
+}
+
+impl TurnState {
+    fn select(&mut self) -> Option<(OperationKind, u64)> {
+        self.queue.select(self.weights.load())
+    }
+
+    fn next_wakeup(&mut self) -> Option<Arc<Notify>> {
+        let (op, _) = self.select()?;
+        self.queue.lanes[op.index()]
+            .front()
+            .map(|(_, notify)| Arc::clone(notify))
+    }
 }
 
 /// Per-[`crate::TacacsClient`] Smooth WRR turn coordinator backed by a shared [`PhysicalSocketBudget`].
@@ -376,7 +448,7 @@ pub(crate) struct TurnScheduler {
 /// Checks turn eligibility in the same critical section as the session reservation.
 pub(crate) struct PoolClaim<'a> {
     scheduler: &'a TurnScheduler,
-    turn: Option<(OperationKind, u64)>,
+    turn: Option<&'a TurnTicket<'a>>,
 }
 
 impl PoolClaim<'_> {
@@ -396,12 +468,22 @@ impl PoolClaim<'_> {
             )
             .into());
         }
-        TurnScheduler::ensure_selected_state_locked(&mut state);
-        if state.selected != self.turn {
+        if state.select() != self.turn.map(|turn| (turn.operation, turn.ticket)) {
             return Ok(None);
         }
         let reserved = reserve()?;
+        let next = if let (Some(_), Some(turn)) = (&reserved, self.turn) {
+            state.queue.dispatch(turn.operation, turn.ticket);
+            turn.active
+                .store(false, std::sync::atomic::Ordering::Release);
+            state.next_wakeup()
+        } else {
+            None
+        };
         drop(state);
+        if let Some(notify) = next {
+            notify.notify_one();
+        }
         if reserved.is_some() {
             crate::admission::notify_wire_slot_acquired();
         }
@@ -461,14 +543,6 @@ impl ConnectionSlotPermit {
         let surviving = state.connections_in_use - state.evicted_in_use;
         state.clamp(surviving, Instant::now());
     }
-
-    fn select_and_clone_notify_locked(state: &mut TurnState) -> Option<Arc<Notify>> {
-        TurnScheduler::ensure_selected_state_locked(state);
-        let (op, ticket) = state.selected?;
-        state.queues[op.index()]
-            .iter()
-            .find_map(|(t, n)| (*t == ticket).then(|| Arc::clone(n)))
-    }
 }
 
 impl TurnScheduler {
@@ -477,7 +551,7 @@ impl TurnScheduler {
         self.state.try_lock().is_ok()
     }
 
-    pub(crate) fn pool_claim(&self, turn: Option<(OperationKind, u64)>) -> PoolClaim<'_> {
+    pub(crate) fn pool_claim<'a>(&'a self, turn: Option<&'a TurnTicket<'a>>) -> PoolClaim<'a> {
         PoolClaim {
             scheduler: self,
             turn,
@@ -492,12 +566,9 @@ impl TurnScheduler {
             budget: Arc::clone(&budget),
             state: Mutex::new(TurnState {
                 closed: false,
-                next_ticket: 1,
-                wrr: SmoothWrr::default(),
                 weights,
-                queues: std::array::from_fn(|_| VecDeque::with_capacity(1)),
+                queue: DispatchQueue::new(),
                 available_notifiers: vec![Arc::new(Notify::new())],
-                selected: None,
             }),
         });
         budget.register_scheduler(&sched);
@@ -536,14 +607,14 @@ impl TurnScheduler {
     #[cfg(test)]
     pub(crate) fn has_waiters(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.selected.is_some() || state.queues.iter().any(|q| !q.is_empty())
+        state.queue.lanes.iter().any(|q| !q.is_empty())
     }
 
     /// Wakes only the single currently selected Smooth WRR turn holder (`O(1)` wakeup).
     pub(crate) fn wake_selected_waiter(&self) {
         let notify = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            ConnectionSlotPermit::select_and_clone_notify_locked(&mut state)
+            state.next_wakeup()
         };
         if let Some(notify) = notify {
             notify.notify_one();
@@ -555,7 +626,8 @@ impl TurnScheduler {
         let all: Vec<Arc<Notify>> = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state
-                .queues
+                .queue
+                .lanes
                 .iter()
                 .flat_map(|q| q.iter().map(|(_, n)| Arc::clone(n)))
                 .collect()
@@ -570,9 +642,9 @@ impl TurnScheduler {
         let all: Vec<Arc<Notify>> = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.closed = true;
-            state.selected = None;
+            state.queue.selected = None;
             let mut notifications = Vec::new();
-            for queue in &mut state.queues {
+            for queue in &mut state.queue.lanes {
                 for (_, notify) in queue.drain(..) {
                     notifications.push(notify);
                 }
@@ -636,11 +708,10 @@ impl TurnScheduler {
             )
             .into());
         }
-        Self::ensure_selected_state_locked(&mut state);
-        if state.selected != Some((operation, ticket)) {
+        if state.select() != Some((operation, ticket)) {
             return Ok(None);
         }
-        let notify = state.queues[operation.index()]
+        let notify = state.queue.lanes[operation.index()]
             .front()
             .map(|(_, notify)| notify);
         Ok(self.budget.try_claim_permit(false, notify))
@@ -655,17 +726,14 @@ impl TurnScheduler {
             )
             .into());
         }
-        let ticket = state.next_ticket;
-        state.next_ticket = state.next_ticket.wrapping_add(1);
         // Reuse storage only after the previous ticket and all outstanding
         // wakeups have released it. Registration and ordering are identical.
         let notify = state
             .available_notifiers
             .pop()
             .unwrap_or_else(|| Arc::new(Notify::new()));
-        state.queues[operation.index()].push_back((ticket, Arc::clone(&notify)));
-        Self::ensure_selected_state_locked(&mut state);
-        if state.selected == Some((operation, ticket)) {
+        let ticket = state.queue.push(operation, Arc::clone(&notify));
+        if state.select() == Some((operation, ticket)) {
             notify.notify_one();
         }
         Ok(TurnTicket {
@@ -687,8 +755,7 @@ impl TurnScheduler {
             )
             .into());
         }
-        Self::ensure_selected_state_locked(&mut state);
-        Ok(state.selected == Some((operation, ticket)))
+        Ok(state.select() == Some((operation, ticket)))
     }
 
     /// Marks the active SWRR turn complete and wakes only the next selected waiter (`O(1)`).
@@ -701,59 +768,25 @@ impl TurnScheduler {
         }
         let next_notify = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            Self::consume_turn_locked(&mut state, ticket.operation, ticket.ticket);
-            ConnectionSlotPermit::select_and_clone_notify_locked(&mut state)
+            if state
+                .queue
+                .dispatch(ticket.operation, ticket.ticket)
+                .is_none()
+            {
+                state.queue.cancel(ticket.operation, ticket.ticket);
+            }
+            state.next_wakeup()
         };
         if let Some(notify) = next_notify {
             notify.notify_one();
         }
     }
 
-    fn ensure_selected_state_locked(state: &mut TurnState) {
-        if let Some((op, ticket)) = state.selected {
-            if state.queues[op.index()].front().map(|(t, _)| *t) == Some(ticket) {
-                return;
-            }
-            state.selected = None;
-        }
-        let non_empty = [
-            !state.queues[0].is_empty(),
-            !state.queues[1].is_empty(),
-            !state.queues[2].is_empty(),
-        ];
-        let weights = state.weights.load();
-        if let Some(chosen) = state.wrr.select(non_empty, weights) {
-            if let Some(&(front, _)) = state.queues[chosen.index()].front() {
-                state.selected = Some((chosen, front));
-            }
-        }
-    }
-
-    fn consume_turn_locked(state: &mut TurnState, operation: OperationKind, ticket: u64) {
-        if state.selected == Some((operation, ticket)) {
-            state.selected = None;
-        }
-        let queue = &mut state.queues[operation.index()];
-        if queue.front().map(|(t, _)| *t) == Some(ticket) {
-            queue.pop_front();
-        } else if let Some(pos) = queue.iter().position(|(t, _)| *t == ticket) {
-            queue.remove(pos);
-        }
-    }
-
     fn cancel_ticket(&self, operation: OperationKind, ticket: u64) {
         let next_notify = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let was_selected = state.selected == Some((operation, ticket));
-            if was_selected {
-                state.selected = None;
-            }
-            let queue = &mut state.queues[operation.index()];
-            if let Some(pos) = queue.iter().position(|(t, _)| *t == ticket) {
-                queue.remove(pos);
-            }
-            if was_selected {
-                ConnectionSlotPermit::select_and_clone_notify_locked(&mut state)
+            if state.queue.cancel(operation, ticket) {
+                state.next_wakeup()
             } else {
                 None
             }
@@ -815,6 +848,39 @@ impl Drop for TurnTicket<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cancellations_and_failed_probes_do_not_spend_dispatch_weight() {
+        let scheduler = TurnScheduler::new(1, Arc::default());
+        let mut lanes = OperationKind::ALL.map(|op| {
+            (0..32)
+                .map(|_| scheduler.enqueue(op).unwrap())
+                .collect::<VecDeque<_>>()
+        });
+        let mut counts = [0; 3];
+        // The first ticket was selected before the other lanes arrived.
+        drop(lanes[0].pop_front());
+        for _ in 0..14 {
+            let selected = lanes
+                .iter()
+                .position(|lane| {
+                    let head = lane.front().unwrap();
+                    scheduler.is_turn(head.operation(), head.id()).unwrap()
+                })
+                .unwrap();
+            let cancelled = lanes[selected].pop_front().unwrap();
+            let claim = scheduler.pool_claim(Some(&cancelled));
+            assert!(claim.reserve::<()>(|| Ok(None)).unwrap().is_none());
+            drop(cancelled);
+            let next = lanes[selected].pop_front().unwrap();
+            let claim = scheduler.pool_claim(Some(&next));
+            assert_eq!(claim.reserve(|| Ok(Some(1))).unwrap(), Some(1));
+            assert!(!scheduler.is_turn(next.operation(), next.id()).unwrap());
+            assert_eq!(claim.reserve(|| Ok(Some(2))).unwrap(), None);
+            counts[selected] += 1;
+        }
+        assert_eq!(counts, [8, 4, 2]);
+    }
+
     proptest::proptest! {
         #[test]
         fn production_setup_turns_and_shared_permits_follow_fifo(
@@ -859,7 +925,7 @@ mod tests {
                                 if action == 2 {
                                     let scheduler = &schedulers[tickets[index].0];
                                     let selected = scheduler.is_turn(ticket.operation(), ticket.id()).unwrap();
-                                    let claimed = scheduler.pool_claim(Some((ticket.operation(), ticket.id())))
+                                    let claimed = scheduler.pool_claim(Some(&ticket))
                                         .reserve(|| Ok(Some(()))).unwrap().is_some();
                                     assert_eq!(claimed, selected);
                                     scheduler.finish_turn(&ticket);

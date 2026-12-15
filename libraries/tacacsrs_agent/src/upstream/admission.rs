@@ -46,11 +46,12 @@ impl AdmissionRegistry {
             let limits = policy.limits(operation);
             OperationQueueBudget::new(limits.max_queued_requests())
         });
+        let weights = Arc::new(SharedOperationWeights::new(policy.operation_weights()));
         let rates = OperationRateLimiter::new(
             OperationKind::ALL.map(|operation| policy.limits(operation).max_packets_per_second()),
             policy.max_upstream_packets_per_second(),
-        );
-        let weights = Arc::new(SharedOperationWeights::new(policy.operation_weights()));
+        )
+        .with_weights(Arc::clone(&weights));
         Self {
             operations,
             rate_limit_rejections: Default::default(),
@@ -141,6 +142,10 @@ impl AdmissionRegistry {
         wait_timeout: Duration,
     ) -> Result<AdmissionPermit, AdmissionError> {
         let wait_deadline = deadline.capped(wait_timeout);
+        ticket
+            .wait_for_front(wait_deadline)
+            .await
+            .map_err(|error| map_wait_error(error, wait_timeout))?;
         let fast = self
             .rates
             .try_acquire(operation, wait_deadline)

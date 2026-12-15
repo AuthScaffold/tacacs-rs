@@ -592,27 +592,15 @@ mod tests {
             .unwrap()
             .finish_rate_admission(deadline)
             .unwrap();
-        let later = budget
-            .reserve(deadline)
-            .unwrap()
-            .finish_rate_admission(deadline)
-            .unwrap();
         let mut owner =
             Box::pin(earlier.scope_wire_activation(client.bind(OperationKind::Accounting, HOLD)));
         assert!(futures::poll!(&mut owner).is_pending());
         assert_eq!(sockets.connections_in_use(), 0);
         assert_eq!(counters.snapshot().connection_opens, 0);
-        let error = later
-            .scope_wire_activation(client.bind(OperationKind::Accounting, HOLD))
-            .await
-            .err()
-            .unwrap();
-        assert!(error
-            .chain()
-            .any(|cause| cause.is::<crate::admission::QueueFullError>()));
+        assert!(matches!(budget.reserve(deadline), Err(crate::admission::AdmissionError::Full)));
         drop(owner.await.unwrap());
         assert_eq!(sockets.connections_in_use(), 0);
-        drop((earlier, later));
+        drop(earlier);
         assert_eq!(budget.snapshot().active, 0);
         client.close_and_join(deadline).await.unwrap();
     }
@@ -638,11 +626,6 @@ mod tests {
             .unwrap()
             .finish_rate_admission(deadline)
             .unwrap();
-        let follower = budget
-            .reserve(deadline)
-            .unwrap()
-            .finish_rate_admission(deadline)
-            .unwrap();
         let mut owner_bind =
             Box::pin(owner.scope_wire_activation(client.bind(OperationKind::Accounting, HOLD)));
         assert!(futures::poll!(&mut owner_bind).is_pending());
@@ -651,6 +634,11 @@ mod tests {
             crate::PacketReader::new(None).read_packet(&mut peer).await,
             crate::PacketReadResult::Success(_)
         ));
+        let follower = budget
+            .reserve(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
         {
             let mut follower_bind = Box::pin(
                 follower.scope_wire_activation(client.bind(OperationKind::Accounting, HOLD)),

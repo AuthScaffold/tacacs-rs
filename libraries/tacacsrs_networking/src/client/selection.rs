@@ -489,9 +489,7 @@ impl TacacsClient {
                         match self
                             .shared_connection
                             .acquire_pooled_session(
-                                &self
-                                    .turn_scheduler
-                                    .pool_claim(Some((operation, ticket.id()))),
+                                &self.turn_scheduler.pool_claim(Some(ticket)),
                                 |last| self.update_state_after_shared_connection_rejection(last),
                             )
                             .await
@@ -500,7 +498,6 @@ impl TacacsClient {
                                 session,
                                 should_scale_out,
                             } => {
-                                self.turn_scheduler.finish_turn(ticket);
                                 if should_scale_out {
                                     self.maybe_spawn_scale_out();
                                 }
@@ -656,15 +653,11 @@ impl TacacsClient {
             if self.single_connection_state() == SingleConnectionState::Supported {
                 if let PooledAcquire::Acquired { session, .. } = self
                     .shared_connection
-                    .acquire_pooled_session(
-                        &self
-                            .turn_scheduler
-                            .pool_claim(Some((operation, ticket.id()))),
-                        |last| self.update_state_after_shared_connection_rejection(last),
-                    )
+                    .acquire_pooled_session(&self.turn_scheduler.pool_claim(Some(ticket)), |last| {
+                        self.update_state_after_shared_connection_rejection(last)
+                    })
                     .await
                 {
-                    self.turn_scheduler.finish_turn(ticket);
                     return Ok(ClientSession::shared(session));
                 }
             }

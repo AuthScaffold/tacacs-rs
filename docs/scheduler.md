@@ -29,11 +29,16 @@ The diagram shows the normal agent path. A request may wait at several stages, b
 
 ```mermaid
 flowchart TD
-    Client["Client API or raw proxy request"] --> Admit["Reserve operation admission"]
-    Admit --> Rates["Pass operation and aggregate rate limiters"]
+    Client["Client API or raw proxy request"] --> Auth["Authentication FIFO"]
+    Client --> Author["Authorization FIFO"]
+    Client --> Acct["Accounting FIFO"]
+    Auth --> Rates["Check operation and aggregate rate limits"]
+    Author --> Rates
+    Acct --> Rates
     Rates --> Route["Choose an eligible upstream server"]
     Route --> Mode{"Server connection mode"}
-    Mode -- "Single-connect" --> Pool["Choose or establish a pooled connection"]
+    Mode -- "Single-connect" --> Pool["Weighted scheduler reserves capacity on a ready connection"]
+    Capacity["Connection pool and per-socket credits"] --> Pool
     Mode -- "Dedicated" --> Dedicated["Establish a connection for this conversation"]
     Pool --> Queues["Queue packet in the connection driver"]
     Queues --> Writer["Writer claims a reply credit and writes"]
@@ -41,10 +46,7 @@ flowchart TD
     Writer --> Reply["Read and validate reply"]
     Exchange --> Reply
     Reply --> Result["Deliver result or authentication challenge"]
-    Rates -. "Must wait" .-> Wait["Charge the bounded operation queue"]
-    Route -. "Must wait" .-> Wait
-    Pool -. "Must wait" .-> Wait
-    Wait --> Stop["Reject if full; stop if deadline expires"]
+    Reply -. "Return credit" .-> Capacity
 ```
 
 The writer pulls a packet only when its lane is eligible. It does not write an unlimited backlog into TCP or TLS buffers and then discover that the server cannot keep up. A reply wakes eligible waiting work; tasks sleep on notifications or timers while nothing can progress.
@@ -53,11 +55,9 @@ The writer pulls a packet only when its lane is eligible. It does not write an u
 
 Authentication, authorization, and accounting each have a `max-queued-requests` budget, shared by IPC and proxy traffic. The default is 256 per operation. This bounds requests waiting inside the agent; it does not reserve 256 requests of service capacity on the server.
 
-An initial reservation can optimistically proceed while capacity appears available. Before that request actually waits for a rate token or upstream capacity, it must enter the bounded queue. This transition prevents a burst of optimistic reservations from bypassing the queue limit. A caller actively establishing the shared upstream owner is distinguished from followers waiting for that setup.
+With a positive limit, each initial request takes a queue place on arrival. If all places are occupied, the agent rejects the request immediately. This includes requests the proxy has accepted but whose tasks have not started yet. For example, with a limit of two, the first two arrivals own both places even if the runtime polls the second task first.
 
-Queue admission also preserves the order of earlier reservations that have not yet reached their next admission check. A later caller can therefore be rejected while the `queued` gauge is below the configured limit: an earlier optimistic reservation still has the first claim on that waiting space. The queue limit is a ceiling, not a guarantee that every apparently empty place can be assigned to a later arrival. Creating a lazy connection owner does not release an existing queue reservation; actual transport setup or session acquisition does.
-
-Holding a lazy factory lock or a recovery-trial gate does not itself activate a wire request. Before actual setup or session admission, that request retains its arrival claim across both rate and wire stages. This distinction matters with very small queue budgets: a later metadata waiter can be rejected before the earlier request starts socket I/O.
+Only the first request in each operation FIFO can compete for rate tokens. After rate admission, the request keeps its queue charge through routing and any wait for upstream capacity. Starting a transport connection or reserving a session changes that charge from `queued` to `active`. The next request does not need to wait for the previous request's reply.
 
 With queue space available, the agent waits for the preferred pool within the endpoint and caller deadlines. A slow reply alone does not divert the next request. When a shorter endpoint deadline expires, failover can shift traffic for that operation. The retry policy determines whether the current request can try another server.
 
@@ -65,7 +65,7 @@ With `max-queued-requests = 0`, a request can proceed without a contention wait,
 
 Packet rate and concurrency are independent controls. A token bucket allows a burst of up to one second's configured rate, then paces further admissions. The default per-operation rates are 128 packets/s for authentication, 256 for authorization, and 512 for accounting; the shared upstream rate is 512 packets/s. Passing one limiter does not bypass the other. If the next tokens cannot arrive before the deadline, the agent rejects the request as overloaded (`ADMISSION_RATE_LIMITED`). This early rejection does not increment `wait-expiries`. An actual deadline expiry reports `REQUEST_DEADLINE_ELAPSED`.
 
-Rate admission charges the operation and aggregate buckets together. A request rejected, cancelled, or expired while waiting for rate admission consumes neither token. An operation waiting for its own rate allowance does not reserve aggregate tokens or prevent another eligible operation from proceeding. After rate admission succeeds, later routing or transport failure does not refund the tokens.
+Rate admission charges the operation and aggregate buckets together. When several operations compete for the aggregate rate, the scheduler shares tokens according to their configured weights. An operation waiting for its own rate allowance does not reserve aggregate tokens or prevent another eligible operation from proceeding. A request rejected, cancelled, or expired while waiting for rate admission consumes neither token. After rate admission succeeds, later routing or transport failure does not refund the tokens.
 
 Local rate pacing uses the captured caller deadline. It does not use the preferred server's connection timeout: an initial request has not selected a server yet, and an interactive continuation may be pinned to another server. Once rate pacing completes, its stage deadline no longer contributes to wait-expiry diagnostics.
 
@@ -81,7 +81,7 @@ Increasing queue capacity can absorb a short burst. It cannot increase server th
 
 ### Sharing turns fairly
 
-Every initial request for a pooled connection takes a turn, even when a warm socket has free capacity. The pool uses **smooth weighted round-robin** to choose among authentication, authorization, and accounting queues with default weights `4:2:1`. Within each operation lane, callers wait in arrival order. Registration alone does not consume a waiting slot if the request can proceed immediately.
+Every initial request for a pooled connection takes a turn, even when a warm socket has free capacity. The pool uses **smooth weighted round-robin** to choose among authentication, authorization, and accounting queues with default weights `4:2:1`. Within each operation lane, callers wait in arrival order. The scheduler only spends a dispatch turn when it obtains capacity. A cancelled request or unsuccessful capacity check does not consume the operation's share.
 
 The scheduler checks the selected turn again when it reserves a session. For example, if accounting registers first and then waits for the pool lock, a later authentication request cannot take that turn. The weights decide the next selection after the current turn ends.
 

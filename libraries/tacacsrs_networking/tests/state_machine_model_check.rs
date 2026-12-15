@@ -3,10 +3,9 @@
 //!
 //! 1. [`AdmissionModel`]: Verifies safety (`Property::always`), temporal liveness
 //!    (`Property::eventually`), and non-vacuity (`Property::sometimes`) across
-//!    `OptimisticActive -> SetupOwner / Queued -> WireActive -> Released`, including
-//!    `queued_limit == 0` contention rejection, setup election separately from a
-//!    destination-shared socket claim, and backup failover re-queueing. An elected
-//!    owner leaves `pending_wire` only when committing a socket permit to a dial.
+//!    bounded FIFO admission, zero-queue contention rejection, setup election
+//!    separately from a destination-shared socket claim, and backup failover
+//!    re-queueing. An elected owner keeps its place until it commits to a dial.
 //!    The handoff model separately covers speculative permit release. An external
 //!    generation can hold that permit until a separate release transition.
 //! 2. [`WireCreditModel`]: Verifies the configured client request bound
@@ -49,8 +48,6 @@
 //! Runtime task results and cancellation are exercised by `review_round9_*`,
 //! `review_round10_*` and `connection/task.rs`, not by abstract join actions.
 
-use std::collections::BTreeSet;
-
 use stateright::{Checker, Model, Property};
 
 #[path = "state_machine_model_check/pool_failure.rs"]
@@ -59,16 +56,14 @@ mod pool_failure;
 mod destination;
 
 // ============================================================================
-// Model 1: RequestAdmissionSlot + Cold-Setup Owner Rank + Wire Contention
+// Model 1: Bounded admission, FIFO dispatch and wire contention
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ReqPhase {
     Idle,
-    BuggySnapshotImmediate,
-    OptimisticActive,
+    NoWait,
     SetupOwner,
-    WaitingSetupPermit,
     Queued,
     WireActive,
     Released,
@@ -83,12 +78,10 @@ struct AdmissionState {
     wire_in_use: u8,
     active_gauge: u8,
     queued_gauge: u8,
-    parked_waiters: u8,
-    next_seq: u8,
-    pending_wire: BTreeSet<u8>,
+    fifo: Vec<usize>,
     saw_contention_reject: bool,
+    retried: bool,
     saw_queued_behind_setup: bool,
-    req_seqs: [u8; 3],
     reqs: [ReqPhase; 3],
 }
 
@@ -97,13 +90,11 @@ enum AdmissionAction {
     Arrive(usize),
     ClaimColdSetupOwner(usize),
     AcquireSetupPermit(usize),
-    WaitForSetupPermit(usize),
     CancelSetup(usize),
     ReleaseExternalSocket,
     FinishColdSetup(usize),
-    AcquireWireFast(usize),
-    EnterContendedWait(usize),
-    DropOptimistic(usize),
+    DispatchImmediate(usize),
+    RefuseWait(usize),
     PromoteQueuedToWire(usize),
     CancelQueued(usize),
     CompleteWire(usize),
@@ -113,8 +104,8 @@ enum AdmissionAction {
 struct AdmissionModel {
     queued_limit: u8,
     wire_capacity: u8,
-    buggy_snapshot_mode: bool,
-    buggy_setup_owner_in_pending_wire: bool,
+    overbook: bool,
+    overtake: bool,
 }
 
 impl Model for AdmissionModel {
@@ -132,12 +123,10 @@ impl Model for AdmissionModel {
                 wire_in_use: 0,
                 active_gauge: 0,
                 queued_gauge: 0,
-                parked_waiters: 0,
-                next_seq: 1,
-                pending_wire: BTreeSet::new(),
+                fifo: Vec::new(),
                 saw_contention_reject: false,
+                retried: false,
                 saw_queued_behind_setup: false,
-                req_seqs: [0; 3],
                 reqs: [ReqPhase::Idle; 3],
             })
             .collect()
@@ -150,55 +139,39 @@ impl Model for AdmissionModel {
         for i in 0..state.reqs.len() {
             match state.reqs[i] {
                 ReqPhase::Idle => actions.push(AdmissionAction::Arrive(i)),
-                ReqPhase::BuggySnapshotImmediate => {
-                    if !state.cold_transport
-                        && state.wire_in_use < self.wire_capacity
-                        && state.parked_waiters == 0
+                ReqPhase::NoWait => {
+                    if state.cold_transport
+                        && !state.setup_in_progress
+                        && !state.external_socket_held
                     {
-                        actions.push(AdmissionAction::AcquireWireFast(i));
-                    } else {
-                        actions.push(AdmissionAction::EnterContendedWait(i));
-                    }
-                }
-                ReqPhase::OptimisticActive => {
-                    if state.cold_transport && !state.setup_in_progress {
                         actions.push(AdmissionAction::ClaimColdSetupOwner(i));
-                    } else if !state.cold_transport
-                        && state.wire_in_use < self.wire_capacity
-                        && state.parked_waiters == 0
-                    {
-                        actions.push(AdmissionAction::AcquireWireFast(i));
+                    } else if !state.cold_transport && state.wire_in_use < self.wire_capacity {
+                        actions.push(AdmissionAction::DispatchImmediate(i));
+                    } else {
+                        actions.push(AdmissionAction::RefuseWait(i));
                     }
-                    if state.setup_in_progress || !state.cold_transport {
-                        actions.push(AdmissionAction::EnterContendedWait(i));
-                    }
-                    actions.push(AdmissionAction::DropOptimistic(i));
                 }
                 ReqPhase::SetupOwner => {
                     if state.setup_has_permit {
                         actions.push(AdmissionAction::FinishColdSetup(i));
                     } else if !state.external_socket_held {
                         actions.push(AdmissionAction::AcquireSetupPermit(i));
-                    } else {
-                        actions.push(AdmissionAction::WaitForSetupPermit(i));
-                    }
-                    actions.push(AdmissionAction::CancelSetup(i));
-                }
-                ReqPhase::WaitingSetupPermit => {
-                    if !state.external_socket_held {
-                        actions.push(AdmissionAction::AcquireSetupPermit(i));
                     }
                     actions.push(AdmissionAction::CancelSetup(i));
                 }
                 ReqPhase::Queued => {
-                    if !state.cold_transport && state.wire_in_use < self.wire_capacity {
-                        actions.push(AdmissionAction::PromoteQueuedToWire(i));
+                    if state.fifo.first() == Some(&i) || self.overtake {
+                        if state.cold_transport && !state.setup_in_progress {
+                            actions.push(AdmissionAction::ClaimColdSetupOwner(i));
+                        } else if !state.cold_transport && state.wire_in_use < self.wire_capacity {
+                            actions.push(AdmissionAction::PromoteQueuedToWire(i));
+                        }
                     }
                     actions.push(AdmissionAction::CancelQueued(i));
                 }
                 ReqPhase::WireActive => {
                     actions.push(AdmissionAction::CompleteWire(i));
-                    if !self.buggy_snapshot_mode {
+                    if !state.retried {
                         actions.push(AdmissionAction::FailoverIntoContendedBackup(i));
                     }
                 }
@@ -211,31 +184,16 @@ impl Model for AdmissionModel {
         let mut next = s.clone();
         match action {
             AdmissionAction::Arrive(i) => {
-                let seq = next.next_seq;
-                next.next_seq += 1;
-                next.req_seqs[i] = seq;
-                if self.buggy_snapshot_mode {
-                    let immediate =
-                        !s.cold_transport || (!s.setup_in_progress && s.parked_waiters == 0);
-                    if immediate {
-                        next.active_gauge += 1;
-                        next.reqs[i] = ReqPhase::BuggySnapshotImmediate;
-                    } else if s.queued_gauge < self.queued_limit {
-                        next.queued_gauge += 1;
-                        next.reqs[i] = ReqPhase::Queued;
-                    } else {
-                        next.reqs[i] = ReqPhase::Released;
-                    }
-                } else if s.queued_gauge == 0 {
+                if self.queued_limit == 0 && !self.overbook {
                     next.active_gauge += 1;
-                    next.pending_wire.insert(seq);
-                    next.reqs[i] = ReqPhase::OptimisticActive;
-                } else if s.queued_gauge < self.queued_limit {
+                    next.reqs[i] = ReqPhase::NoWait;
+                } else if s.queued_gauge < self.queued_limit || self.overbook {
                     next.queued_gauge += 1;
-                    next.parked_waiters += 1;
-                    next.pending_wire.insert(seq);
+                    next.fifo.push(i);
+                    next.saw_queued_behind_setup |= s.setup_in_progress;
                     next.reqs[i] = ReqPhase::Queued;
                 } else {
+                    next.saw_contention_reject = true;
                     next.reqs[i] = ReqPhase::Released;
                 }
             }
@@ -245,36 +203,16 @@ impl Model for AdmissionModel {
             }
             AdmissionAction::AcquireSetupPermit(i) => {
                 next.setup_has_permit = true;
-                if !self.buggy_setup_owner_in_pending_wire {
-                    next.pending_wire.remove(&next.req_seqs[i]);
-                }
-                if s.reqs[i] == ReqPhase::WaitingSetupPermit {
+                if next.fifo.contains(&i) {
+                    next.fifo.retain(|&id| id != i);
                     next.queued_gauge -= 1;
-                    next.parked_waiters -= 1;
                     next.active_gauge += 1;
-                }
-                next.reqs[i] = ReqPhase::SetupOwner;
-            }
-            AdmissionAction::WaitForSetupPermit(i) => {
-                let rank =
-                    u8::try_from(next.pending_wire.range(..=next.req_seqs[i]).count()).unwrap();
-                next.active_gauge -= 1;
-                if s.queued_gauge < self.queued_limit && rank <= self.queued_limit {
-                    next.queued_gauge += 1;
-                    next.parked_waiters += 1;
-                    next.reqs[i] = ReqPhase::WaitingSetupPermit;
-                } else {
-                    next.pending_wire.remove(&next.req_seqs[i]);
-                    next.setup_in_progress = false;
-                    next.saw_contention_reject = true;
-                    next.reqs[i] = ReqPhase::Released;
                 }
             }
             AdmissionAction::CancelSetup(i) => {
-                next.pending_wire.remove(&next.req_seqs[i]);
-                if s.reqs[i] == ReqPhase::WaitingSetupPermit {
+                if next.fifo.contains(&i) {
+                    next.fifo.retain(|&id| id != i);
                     next.queued_gauge -= 1;
-                    next.parked_waiters -= 1;
                 } else {
                     next.active_gauge -= 1;
                 }
@@ -286,82 +224,45 @@ impl Model for AdmissionModel {
             AdmissionAction::FinishColdSetup(i) => {
                 next.cold_transport = false;
                 next.setup_in_progress = false;
-                next.pending_wire.remove(&next.req_seqs[i]);
+                next.setup_has_permit = false;
                 next.wire_in_use += 1;
                 next.reqs[i] = ReqPhase::WireActive;
             }
-            AdmissionAction::AcquireWireFast(i) => {
-                next.pending_wire.remove(&next.req_seqs[i]);
+            AdmissionAction::DispatchImmediate(i) => {
                 next.wire_in_use += 1;
                 next.reqs[i] = ReqPhase::WireActive;
             }
-            AdmissionAction::EnterContendedWait(i) => {
-                let seq = next.req_seqs[i];
-                if s.reqs[i] == ReqPhase::BuggySnapshotImmediate {
-                    next.parked_waiters += 1;
-                    next.reqs[i] = ReqPhase::Queued;
-                } else {
-                    next.pending_wire.insert(seq);
-                    let rank = u8::try_from(next.pending_wire.range(..=seq).count()).unwrap();
-                    if s.queued_gauge < self.queued_limit && rank <= self.queued_limit {
-                        next.active_gauge -= 1;
-                        next.queued_gauge += 1;
-                        next.parked_waiters += 1;
-                        if s.setup_in_progress {
-                            next.saw_queued_behind_setup = true;
-                        }
-                        next.reqs[i] = ReqPhase::Queued;
-                    } else {
-                        next.pending_wire.remove(&seq);
-                        next.active_gauge -= 1;
-                        next.saw_contention_reject = true;
-                        next.reqs[i] = ReqPhase::Released;
-                    }
-                }
-            }
-            AdmissionAction::DropOptimistic(i) => {
-                next.pending_wire.remove(&next.req_seqs[i]);
+            AdmissionAction::RefuseWait(i) => {
+                next.saw_contention_reject = true;
                 next.active_gauge -= 1;
                 next.reqs[i] = ReqPhase::Released;
             }
             AdmissionAction::PromoteQueuedToWire(i) => {
-                next.pending_wire.remove(&next.req_seqs[i]);
+                next.fifo.retain(|&id| id != i);
                 next.wire_in_use += 1;
-                if !self.buggy_snapshot_mode {
-                    next.queued_gauge -= 1;
-                    next.active_gauge += 1;
-                }
-                next.parked_waiters = next.parked_waiters.saturating_sub(1);
+                next.queued_gauge -= 1;
+                next.active_gauge += 1;
                 next.reqs[i] = ReqPhase::WireActive;
             }
             AdmissionAction::CancelQueued(i) => {
-                next.pending_wire.remove(&next.req_seqs[i]);
-                if self.buggy_snapshot_mode {
-                    next.active_gauge = next.active_gauge.saturating_sub(1);
-                } else {
-                    next.queued_gauge -= 1;
-                }
-                next.parked_waiters = next.parked_waiters.saturating_sub(1);
+                next.fifo.retain(|&id| id != i);
+                next.queued_gauge -= 1;
                 next.reqs[i] = ReqPhase::Released;
             }
             AdmissionAction::CompleteWire(i) => {
-                next.pending_wire.remove(&next.req_seqs[i]);
                 next.wire_in_use -= 1;
                 next.active_gauge -= 1;
                 next.reqs[i] = ReqPhase::Released;
             }
             AdmissionAction::FailoverIntoContendedBackup(i) => {
-                let seq = next.req_seqs[i];
                 next.wire_in_use -= 1;
-                next.pending_wire.insert(seq);
-                let rank = u8::try_from(next.pending_wire.range(..=seq).count()).unwrap();
-                if s.queued_gauge < self.queued_limit && rank <= self.queued_limit {
+                next.retried = true;
+                if s.queued_gauge < self.queued_limit {
                     next.active_gauge -= 1;
                     next.queued_gauge += 1;
-                    next.parked_waiters += 1;
+                    next.fifo.push(i);
                     next.reqs[i] = ReqPhase::Queued;
                 } else {
-                    next.pending_wire.remove(&seq);
                     next.active_gauge -= 1;
                     next.saw_contention_reject = true;
                     next.reqs[i] = ReqPhase::Released;
@@ -376,7 +277,8 @@ impl Model for AdmissionModel {
             Property::<Self>::always(
                 "parked waiters bounded by max-queued-requests",
                 |model, s| {
-                    s.queued_gauge <= model.queued_limit && s.parked_waiters <= model.queued_limit
+                    s.queued_gauge <= model.queued_limit
+                        && s.fifo.len() == usize::from(s.queued_gauge)
                 },
             ),
             Property::<Self>::always("wire_in_use bounded by physical capacity", |model, s| {
@@ -390,34 +292,23 @@ impl Model for AdmissionModel {
                 s.wire_in_use == wire && s.wire_in_use <= model.wire_capacity
             }),
         ];
-        if !self.buggy_snapshot_mode {
+        if !self.overbook {
             props.push(Property::<Self>::always(
                 "exact active and queued gauge conservation",
                 |_, s| {
-                    let active = u8::try_from(
-                        s.reqs
-                            .iter()
-                            .filter(|&&p| {
-                                matches!(
-                                    p,
-                                    ReqPhase::OptimisticActive
-                                        | ReqPhase::SetupOwner
-                                        | ReqPhase::WireActive
-                                )
-                            })
-                            .count(),
-                    )
-                    .unwrap();
-                    let queued = u8::try_from(
-                        s.reqs
-                            .iter()
-                            .filter(|&&p| {
-                                matches!(p, ReqPhase::Queued | ReqPhase::WaitingSetupPermit)
-                            })
-                            .count(),
-                    )
-                    .unwrap();
-                    s.active_gauge == active && s.queued_gauge == queued
+                    let live = s
+                        .reqs
+                        .iter()
+                        .filter(|p| !matches!(p, ReqPhase::Idle | ReqPhase::Released))
+                        .count();
+                    usize::from(s.active_gauge + s.queued_gauge) == live
+                        && s.reqs.iter().enumerate().all(|(id, phase)| {
+                            s.fifo.contains(&id)
+                                == (*phase == ReqPhase::Queued
+                                    || (*phase == ReqPhase::SetupOwner
+                                        && !s.setup_has_permit
+                                        && s.queued_gauge != 0))
+                        })
                 },
             ));
             props.push(Property::<Self>::always(
@@ -425,12 +316,12 @@ impl Model for AdmissionModel {
                 |_, s| !(s.external_socket_held && s.setup_has_permit),
             ));
             props.push(Property::<Self>::always(
-                "a setup waiter retains its arrival claim",
+                "only the FIFO head can own pending setup",
                 |_, s| {
-                    s.reqs.iter().enumerate().all(|(i, phase)| {
-                        *phase != ReqPhase::WaitingSetupPermit
-                            || s.pending_wire.contains(&s.req_seqs[i])
-                    })
+                    s.fifo
+                        .iter()
+                        .skip(1)
+                        .all(|&id| s.reqs[id] != ReqPhase::SetupOwner)
                 },
             ));
             props.push(Property::<Self>::eventually(
@@ -449,7 +340,7 @@ impl Model for AdmissionModel {
             if self.queued_limit >= 1 {
                 props.push(Property::<Self>::sometimes(
                     "witness: elected owner waits for another generation's socket",
-                    |_, s| s.external_socket_held && s.reqs.contains(&ReqPhase::WaitingSetupPermit),
+                    |_, s| s.external_socket_held && s.setup_in_progress,
                 ));
                 props.push(Property::<Self>::sometimes(
                     "witness: waiter queues behind active cold-setup owner",
@@ -462,13 +353,13 @@ impl Model for AdmissionModel {
 }
 
 #[test]
-fn stateright_proves_admission_queue_safety_liveness_and_catches_snapshot_and_setup_rank_bugs() {
+fn bounded_fifo_detects_overbooking_and_setup_overtaking() {
     for queued_limit in 0..=2 {
         let checker = AdmissionModel {
             queued_limit,
             wire_capacity: 1,
-            buggy_snapshot_mode: false,
-            buggy_setup_owner_in_pending_wire: false,
+            overbook: false,
+            overtake: false,
         }
         .checker()
         .spawn_bfs()
@@ -477,56 +368,27 @@ fn stateright_proves_admission_queue_safety_liveness_and_catches_snapshot_and_se
         assert!(checker.unique_state_count() > 40);
     }
 
-    // Negative mutation A: pre-fix `has_immediate_capacity` snapshot violates `queued_limit == 0`!
     let buggy = AdmissionModel {
         queued_limit: 0,
         wire_capacity: 1,
-        buggy_snapshot_mode: true,
-        buggy_setup_owner_in_pending_wire: false,
+        overbook: true,
+        overtake: false,
     }
     .checker()
     .spawn_bfs()
     .join();
     buggy.assert_any_discovery("parked waiters bounded by max-queued-requests");
 
-    // Negative mutation B (Finding #6): keeping cold-setup owner in `pending_wire` makes queueing
-    // a single waiter behind cold setup impossible (`rank == 2 > 1`) when `queued_limit == 1`!
-    let buggy_setup_rank = AdmissionModel {
-        queued_limit: 1,
+    let overtaking = AdmissionModel {
+        queued_limit: 2,
         wire_capacity: 1,
-        buggy_snapshot_mode: false,
-        buggy_setup_owner_in_pending_wire: true,
+        overbook: false,
+        overtake: true,
     }
     .checker()
     .spawn_bfs()
     .join();
-    // Request 0 arrives (`seq=1`), Request 1 arrives (`seq=2`), Request 0 claims a setup permit (`seq=1`
-    // kept in `pending_wire`!), then Request 1 tries to wait and gets rejected (`rank=2 > 1`)!
-    // Verify that in the fixed model, `[Arrive(0), Arrive(1), ClaimColdSetupOwner(0), AcquireSetupPermit(0), EnterContendedWait(1)]`
-    // results in `queued_gauge == 1`, whereas in `buggy_setup_owner_in_pending_wire` it rejects!
-    let s0 = &buggy_setup_rank.model().init_states()[0];
-    let s1 = buggy_setup_rank
-        .model()
-        .next_state(s0, AdmissionAction::Arrive(0))
-        .unwrap();
-    let s2 = buggy_setup_rank
-        .model()
-        .next_state(&s1, AdmissionAction::Arrive(1))
-        .unwrap();
-    let s3 = buggy_setup_rank
-        .model()
-        .next_state(&s2, AdmissionAction::ClaimColdSetupOwner(0))
-        .unwrap();
-    let s4_buggy = buggy_setup_rank
-        .model()
-        .next_state(&s3, AdmissionAction::AcquireSetupPermit(0))
-        .and_then(|state| {
-            buggy_setup_rank
-                .model()
-                .next_state(&state, AdmissionAction::EnterContendedWait(1))
-        })
-        .unwrap();
-    assert_eq!(s4_buggy.queued_gauge, 0, "buggy setup-owner rank falsely rejected waiter");
+    overtaking.assert_any_discovery("only the FIFO head can own pending setup");
 }
 
 // ============================================================================
