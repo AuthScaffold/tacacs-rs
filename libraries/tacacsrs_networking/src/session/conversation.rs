@@ -156,6 +156,11 @@ impl ClientConversation {
             .validate_request(request.header())
             .map_err(InvalidConversationRequest)?;
         let deadline = deadline.into();
+        if let Err(elapsed) = deadline.check() {
+            self.state.complete();
+            drop(self.session.take());
+            return Err(crate::PacketNotSent::from_source(elapsed.fault_code(), elapsed).into());
+        }
         let result = self.round_trip_inner(request, Some(deadline)).await;
         if result.is_err() {
             if let Some(elapsed) = result
@@ -173,7 +178,10 @@ impl ClientConversation {
                     }
                 }
             }
-            self.complete().await;
+            // Dedicated teardown runs under its own drop guard. Awaiting it here
+            // could replace a classified exchange failure with an outer timeout.
+            self.state.complete();
+            drop(self.session.take());
         }
         result
     }

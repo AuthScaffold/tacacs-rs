@@ -222,6 +222,12 @@ where
                 }
                 Err(error) => {
                     let is_overload = error.is_local_overload();
+                    if is_overload
+                        && self.purpose == RequestPurpose::Operation
+                        && self.routing.has_untried()
+                    {
+                        continue;
+                    }
                     let disposition = error.disposition();
                     if self.purpose == RequestPurpose::Operation {
                         if is_overload {

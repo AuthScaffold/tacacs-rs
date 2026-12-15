@@ -785,6 +785,9 @@ const PHASE_QUEUED: u8 = 1;
 const PHASE_WIRE_ACTIVE: u8 = 2;
 const PHASE_RELEASED: u8 = 3;
 const PHASE_REJECTED_FULL: u8 = 4;
+// An admitted request may still select another endpoint, but cannot join
+// another wait queue after its first wire-capacity rejection.
+const PHASE_SPILL: u8 = 5;
 
 struct RequestAdmissionSlot {
     budget: Arc<QueueBudgetInner>,
@@ -862,6 +865,10 @@ impl RequestAdmissionSlot {
                 };
                 if full || arrival_rank > state.queued_limit {
                     state.pending.remove(&self.seq);
+                    if wire_barrier {
+                        self.phase.store(PHASE_SPILL, Ordering::Release);
+                        return Err(AdmissionError::Full);
+                    }
                     state.active -= 1;
                     state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
                     self.phase.store(PHASE_REJECTED_FULL, Ordering::Release);
@@ -877,7 +884,7 @@ impl RequestAdmissionSlot {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effective);
                 Ok(())
             }
-            PHASE_REJECTED_FULL => Err(AdmissionError::Full),
+            PHASE_REJECTED_FULL | PHASE_SPILL => Err(AdmissionError::Full),
             _ => Err(AdmissionError::Closed),
         }
     }
@@ -962,7 +969,7 @@ impl RequestAdmissionSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match self.phase.load(Ordering::Acquire) {
-            PHASE_OPTIMISTIC_ACTIVE => {
+            PHASE_OPTIMISTIC_ACTIVE | PHASE_SPILL => {
                 state.pending.remove(&self.seq);
                 self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
             }
@@ -993,6 +1000,11 @@ impl RequestAdmissionSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.pending.remove(&self.seq);
         match self.phase.load(Ordering::Acquire) {
+            PHASE_SPILL => {
+                state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
+                state.active -= 1;
+                self.phase.store(PHASE_RELEASED, Ordering::Release);
+            }
             PHASE_OPTIMISTIC_ACTIVE | PHASE_WIRE_ACTIVE => {
                 state.active -= 1;
                 self.phase.store(PHASE_RELEASED, Ordering::Release);
@@ -1594,6 +1606,30 @@ mod tests {
         tokio::task::yield_now().await;
         limiter.close();
         assert_eq!(closed_waiter.await.unwrap(), Err(AdmissionError::Closed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_round13_spill_keeps_one_active_charge_and_cannot_queue_again() {
+        let budget = OperationQueueBudget::new(0);
+        let deadline = deadline();
+        let permit = budget
+            .reserve(deadline)
+            .unwrap()
+            .finish_rate_admission(deadline)
+            .unwrap();
+        permit
+            .scope_wire_activation(async {
+                assert!(enter_wire_wait_guard(Some(deadline.into())).is_err());
+                assert_eq!(budget.snapshot().active, 1);
+                assert_eq!(budget.snapshot().queued, 0);
+                assert_eq!(budget.snapshot().queue_full_rejections, 0);
+                assert!(enter_wire_wait_guard(Some(deadline.into())).is_err());
+                notify_wire_slot_acquired();
+            })
+            .await;
+        drop(permit);
+        assert_eq!(budget.snapshot().active, 0);
+        assert_eq!(budget.snapshot().queue_full_rejections, 0);
     }
 
     #[tokio::test(start_paused = true)]

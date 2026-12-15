@@ -455,6 +455,17 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                             error.kind,
                             super::endpoint::AcquireFailureKind::AdmissionRejected
                         ) {
+                            if error
+                                .source
+                                .chain()
+                                .any(|cause| cause.is::<crate::admission::QueueFullError>())
+                            {
+                                request
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .setup_wait_error = Some(error.source);
+                                continue;
+                            }
                             return Err(error.source);
                         }
                         if matches!(
@@ -811,6 +822,7 @@ mod tests {
         assert!(error
             .chain()
             .any(|cause| cause.is::<crate::admission::QueueFullError>()));
+        drop(permit);
         assert_eq!(budget.snapshot().queue_full_rejections, 1);
         assert_eq!(counters.snapshot().connection_opens, 0);
         assert!(

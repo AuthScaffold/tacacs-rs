@@ -24,6 +24,8 @@ enum Owner {
 struct State {
     owner: Owner,
     pinned: bool,
+    retry_pending: bool,
+    retry_ready: bool,
     waiting: bool,
     registered: bool,
     closed: bool,
@@ -34,6 +36,7 @@ struct State {
 enum Step {
     Request,
     FinishPrompt,
+    WakeOwner,
     Drain,
     Release,
     Reserve,
@@ -49,6 +52,7 @@ enum Step {
 enum Mutation {
     None,
     NoHandoff,
+    LostPromptWake,
     LateRegistration,
     Bypass,
 }
@@ -61,6 +65,8 @@ impl Model for Mutation {
         vec![State {
             owner: Owner::First,
             pinned: true,
+            retry_pending: false,
+            retry_ready: false,
             waiting: false,
             registered: false,
             closed: false,
@@ -72,9 +78,14 @@ impl Model for Mutation {
         if s.pinned {
             actions.push(Step::FinishPrompt);
         }
+        if s.retry_pending {
+            actions.push(Step::WakeOwner);
+        }
         match s.owner {
             Owner::First if !s.waiting => actions.push(Step::Request),
-            Owner::First if *self != Self::NoHandoff => actions.push(Step::Drain),
+            Owner::First if !s.pinned && s.retry_ready && *self != Self::NoHandoff => {
+                actions.push(Step::Drain)
+            }
             Owner::Draining if !s.pinned => actions.push(Step::Release),
             Owner::Free => {
                 actions.push(Step::Reserve);
@@ -100,8 +111,18 @@ impl Model for Mutation {
     fn next_state(&self, s: &State, action: Step) -> Option<State> {
         let mut next = s.clone();
         match action {
-            Step::Request => next.waiting = true,
-            Step::FinishPrompt => next.pinned = false,
+            Step::Request => {
+                next.waiting = true;
+                next.retry_ready = !s.pinned;
+            }
+            Step::FinishPrompt => {
+                next.pinned = false;
+                next.retry_pending = s.waiting && *self != Self::LostPromptWake;
+            }
+            Step::WakeOwner => {
+                next.retry_pending = false;
+                next.retry_ready = true;
+            }
             Step::Drain => next.owner = Owner::Draining,
             Step::Release => next.owner = Owner::Free,
             Step::ScaleOut => {
@@ -133,7 +154,7 @@ impl Model for Mutation {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
             Property::always("pinned socket retained", |_, s: &State| {
-                !s.pinned || matches!(s.owner, Owner::First | Owner::Draining)
+                !s.pinned || s.owner == Owner::First
             }),
             Property::always("demand precedes growth", |_, s: &State| !s.overtaken),
             Property::always("driver owned through join", |_, s: &State| {
@@ -157,6 +178,7 @@ fn destination_demand_survives_persistent_holder_and_early_driver_exit() {
         .assert_properties();
     for (mutation, property) in [
         (Mutation::NoHandoff, "handoff and join"),
+        (Mutation::LostPromptWake, "handoff and join"),
         (Mutation::LateRegistration, "driver owned through join"),
         (Mutation::Bypass, "demand precedes growth"),
     ] {
@@ -181,6 +203,7 @@ struct Contention {
     demand: Demand,
     paused_prompt: bool,
     parked: bool,
+    pause_sibling: bool,
     renewed: bool,
     wake_pending: bool,
     notified: bool,
@@ -194,6 +217,7 @@ struct Contention {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Handoff {
     PausePrompt,
+    PauseSibling,
     ParkPrompt,
     Renew,
     Notify,
@@ -209,6 +233,7 @@ enum Handoff {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HandoffModel {
     Correct,
+    LostChallengeWake,
     PauseParked,
     LostWake,
     IrreversiblePause,
@@ -225,6 +250,7 @@ impl Model for HandoffModel {
             demand: Demand::Waiting,
             paused_prompt: false,
             parked: false,
+            pause_sibling: false,
             renewed: false,
             wake_pending: false,
             notified: false,
@@ -246,7 +272,7 @@ impl Model for HandoffModel {
         if s.wake_pending {
             actions.push(Handoff::Notify);
         }
-        if !s.sibling_idle {
+        if !s.sibling_idle && (!s.parked || s.pause_sibling || s.demand != Demand::Waiting) {
             actions.push(Handoff::FinishSibling);
         }
         if s.sibling_retiring && !s.permit_free && s.demand != Demand::Granted {
@@ -254,6 +280,9 @@ impl Model for HandoffModel {
         }
         if s.demand == Demand::Waiting {
             actions.extend([Handoff::Cancel, Handoff::RestoreBusyPool]);
+            if s.parked && !s.sibling_idle && s.notified && !s.pause_sibling {
+                actions.push(Handoff::PauseSibling);
+            }
             if !s.paused_prompt && !s.sibling_idle && (!s.parked || *self == Self::PauseParked) {
                 actions.push(Handoff::PausePrompt);
             }
@@ -280,12 +309,18 @@ impl Model for HandoffModel {
                 next.demand = Demand::Waiting;
                 next.head_held = true;
                 next.renewed = true;
-                next.notified = s.sibling_idle;
+                next.notified = s.sibling_idle || s.parked;
             }
             Handoff::ParkPrompt => {
                 next.parked = true;
+                if s.paused_prompt {
+                    next.wake_pending = *self != Self::LostChallengeWake;
+                } else {
+                    next.notified = true;
+                }
                 next.paused_prompt = false;
             }
+            Handoff::PauseSibling => next.pause_sibling = true,
             Handoff::Notify => {
                 next.wake_pending = false;
                 next.notified = *self != Self::LostWake;
@@ -309,6 +344,7 @@ impl Model for HandoffModel {
                 next.head_held =
                     next.demand == Demand::RestoredBusy && *self == Self::HoldRestoredTurn;
                 next.paused_prompt &= *self == Self::IrreversiblePause;
+                next.pause_sibling = false;
                 next.permit_free &= next.demand != Demand::Granted;
             }
             Handoff::UseIncumbent => next.incumbent_admitted = true,
@@ -318,6 +354,17 @@ impl Model for HandoffModel {
 
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
+            Property::always(
+                "busy sibling can be paused after a challenge",
+                |_, s: &Contention| {
+                    !s.parked
+                        || !s.head_held
+                        || s.sibling_idle
+                        || s.pause_sibling
+                        || s.wake_pending
+                        || s.notified
+                },
+            ),
             Property::always("destination head follows demand", |_, s: &Contention| {
                 s.head_held == (s.demand == Demand::Waiting)
             }),
@@ -356,6 +403,7 @@ fn reversible_demand_rechecks_idle_siblings_and_releases_restored_turns() {
         .assert_properties();
     for (mutation, property) in [
         (HandoffModel::IrreversiblePause, "pause has a current owner"),
+        (HandoffModel::LostChallengeWake, "busy sibling can be paused after a challenge"),
         (HandoffModel::PauseParked, "parked window stays available"),
         (HandoffModel::LostWake, "an idle sibling is reclaimable"),
         (HandoffModel::IgnoreSibling, "an idle sibling is reclaimable"),

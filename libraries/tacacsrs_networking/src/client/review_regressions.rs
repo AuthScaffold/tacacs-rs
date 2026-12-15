@@ -1579,6 +1579,7 @@ async fn review_regression_probe_rtt_respects_zero_queue_admission() {
     assert!(error
         .chain()
         .any(|cause| cause.is::<crate::admission::QueueFullError>()));
+    drop(permit);
     assert_eq!(budget.snapshot().queue_full_rejections, 1);
     server.abort();
 }

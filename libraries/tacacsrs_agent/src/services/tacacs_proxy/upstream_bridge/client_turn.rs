@@ -333,6 +333,16 @@ pub(super) struct ClientTurnOpener {
 }
 
 impl ClientTurnOpener {
+    pub(super) fn read_loop_stopped(&self) -> bool {
+        matches!(
+            self.shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .state,
+            TurnState::ReadLoopStopped
+        )
+    }
+
     pub(super) fn open(self) {
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(shared.state, TurnState::Closed) {

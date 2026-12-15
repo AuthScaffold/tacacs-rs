@@ -303,6 +303,9 @@ where
                         .chain()
                         .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
                     {
+                        if request.has_untried() {
+                            continue;
+                        }
                         request.record_local_rejection(
                             tacacsrs_logging::FaultCode::AdmissionQueueFull,
                             &format_args!("{error:#}"),

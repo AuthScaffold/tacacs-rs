@@ -59,7 +59,7 @@ Queue admission also preserves the order of earlier reservations that have not y
 
 Holding a lazy factory lock or a recovery-trial gate does not itself activate a wire request. Before actual setup or session admission, that request retains its arrival claim across both rate and wire stages. This distinction matters with very small queue budgets: a later metadata waiter can be rejected before the earlier request starts socket I/O.
 
-With `max-queued-requests = 0`, a request can proceed without a contention wait, including owning an initial setup. If it needs to queue behind another request, the agent rejects it locally. A full queue produces overload; it does not send the rejected request to another server to evade the local limit.
+With `max-queued-requests = 0`, a request can proceed without a contention wait, including owning an initial setup. If an admitted request cannot wait for a busy upstream, the agent can try an untried eligible server before sending the packet. This also applies with deferred failover: selecting a different server before transmission is not a replay. The request keeps its original deadline and rate charge, and cannot take another waiting slot during spillover. If all eligible servers require a wait, the agent returns overload. A request rejected at initial ingress or while waiting for a rate token never reaches server selection.
 
 Packet rate and concurrency are independent controls. A token bucket allows a burst of up to one second's configured rate, then paces further admissions. The default per-operation rates are 128 packets/s for authentication, 256 for authorization, and 512 for accounting; the shared upstream rate is 512 packets/s. Passing one limiter does not bypass the other. A wait can fail early if its estimated token availability is already beyond its deadline.
 
@@ -118,7 +118,7 @@ For example, with a cap of one, accounting can use a compatible connection while
 
 If the waiting request is cancelled, expires, or finds that its own pool has recovered, the coordinator lifts the pause and releases the request's position in the destination queue. Waiting for a window on a recovered pool does not reserve the next socket for that pool.
 
-If requests expire during this handoff, check for parked prompts and entries with incompatible settings before raising the cap. A long-lived prompt can keep the only socket occupied. The agent cannot move the prompt to a different server or exceed the limit. It keeps the remaining window available to compatible traffic while the prompt waits for input, even if another pool repeatedly asks for a socket.
+If requests expire during this handoff, check for parked prompts and entries with incompatible settings before raising the cap. A long-lived prompt can keep the only socket occupied. The agent cannot move the prompt to a different server or exceed the limit. It keeps the remaining window available to compatible traffic while the prompt waits for input, even if another pool repeatedly asks for a socket. When a paused socket receives a challenge, the coordinator checks other sockets. When the prompt ends, the coordinator can try that socket again even if other exchanges remain active.
 
 Establishing and draining pool sockets retain permits, so removing a socket from the selectable pool does not immediately make its permit reusable. This accounting continues across reloads and overlapping generations. Each connection still has its own in-flight window and latency controller. Two connections with 48 ordinary request credits each provide up to 96 ordinary credits in total; throughput still depends on latency, upstream capacity, and the agent's shared rate limits.
 
@@ -158,7 +158,7 @@ Oversized frames are rejected before admission, routing, or upstream scheduling.
 
 The size limit still applies to ABORT. An oversized ABORT is not forwarded, so the upstream server may retain its own session until expiry. The rejection rollup counts the size violation, while the local request counter records cancellation of the live login. These measurements describe different events.
 
-After an oversized header, the proxy stops reading new requests and ends parked prompts because it cannot reach the next frame safely. It keeps writing sibling replies while inspecting the prefix. Even if the prefix is incomplete, other accepted exchanges can finish within their existing deadlines before the connection closes. A failed downstream write can still prevent delivery. For other framing errors, the proxy cancels unclaimed exchanges and lets an already started reply finish within its deadline.
+After an oversized header, the proxy stops reading new requests and ends parked prompts because it cannot reach the next frame safely. It keeps writing sibling replies while inspecting the prefix. Even if the prefix is incomplete, other accepted exchanges can finish within their existing deadlines before the connection closes. If a challenge is still queued when input stops, the writer sends a local ERROR instead of asking for input it cannot read. The proxy releases the conversation without generating an upstream ABORT. A failed downstream write can still prevent delivery. For other framing errors, the proxy cancels unclaimed exchanges and lets an already started reply finish within its deadline.
 
 ### One login, multiple uses of a credit
 
@@ -322,7 +322,7 @@ These timeout durations are derived from twice the prepared endpoint connection 
 
 | Outcome | Meaning | Retry behavior |
 | --- | --- | --- |
-| Local queue full | The agent has no room for the required wait | Return overload; do not use upstream failover to bypass admission |
+| Local queue full | The agent has no room for the required wait | Reject before rate admission, or try another eligible server for already admitted, unsent work |
 | Proven `NotSent` | No request transmission occurred | A safe retry may use a healthy sibling or another endpoint, subject to the retry path and remaining deadline |
 | Valid server `ERROR` | The server reported that it could not complete the operation | The configured failover strategy decides whether to try another endpoint |
 | `OutcomeUnknown` or invalid upstream reply | The server may have acted on the request | Do not replay automatically |
@@ -413,7 +413,7 @@ Connection and wire gauges describe the reported counter epoch. The shared poole
 | `expected-replies` | Unanswered requests for this counter epoch; inspect its connection rows for detail |
 | `connection[].wire-in-flight` | Unanswered requests on that pooled socket, including orphans |
 | `connection[].orphaned-in-flight` | The orphan subset; do not add it to `wire-in-flight` again |
-| `connection[].effective-window` | The last published adaptive new-session window; orphan occupancy can reduce usable headroom further |
+| `connection[].effective-window` | Current initial-request window. Zero means a destination handoff pause. Fixed and adaptive windows are always positive; an absent value means no confirmed pooled window. Orphans consume headroom. |
 | `configured-max-connections` | This entry's configured pooled-socket limit |
 | `shared-max-connections` | Lowest configured limit shared by entries for this destination and routing context |
 | `scale-out-max-connections` | Additional-socket ceiling after any temporary rejection clamp; it can be below existing usage |
@@ -451,7 +451,7 @@ Use the symptom table to narrow the cause. A symptom can have more than one expl
 | Queue rejections rise during bursts | The operation's waiting budget is full; compare offered traffic, rates, queue occupancy and completions | Reduce burst sources or retry amplification. Increase queue capacity only if the added wait fits deadlines and memory limits |
 | Requests wait while wire occupancy is low | Rate pacing, shared setup, a recovery trial, or a draining connection can block progress before transmission | Check rates, `connecting`, mode, recovery-trial state and reconnect blockers before raising the wire limit |
 | Wire occupancy stays near the configured ceiling, throughput is flat, RTT is high | The window may be too small for the path, or the server may be saturated | Compare completion rate and total latency at controlled window sizes; retain increases only if useful throughput improves |
-| `effective-window` shrinks repeatedly | Adaptive control observes latency inflation | Compare server processing, network RTT and a fixed-mode baseline. Do not equate every shrink with a server failure |
+| A positive `effective-window` shrinks repeatedly | Adaptive control observes latency inflation | Compare server processing, network RTT and a fixed-mode baseline. For zero, check competing pools at the same destination instead. |
 | A window briefly reaches two | A `ProbeRtt` interval can be normal | Observe whether the window recovers. Persistent low values under sustained demand need investigation, including orphan headroom and sample timing |
 | Many password prompts remain open but accounting succeeds | Parked conversations have released their reply credits | No corrective action is needed solely because the conversation count exceeds the wire window |
 | `orphaned-in-flight` rises | Callers expire or cancel after dispatch while replies remain outstanding | Check end-to-end timeout budgets, server dependencies and transport loss. Do not recycle credits or replay unknown outcomes to force progress |

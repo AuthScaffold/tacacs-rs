@@ -232,6 +232,7 @@ impl Error for PacketDispatchError {
 #[derive(Debug)]
 struct ManagerState {
     yielding_capacity: bool,
+    retry_yield_after_prompt: bool,
     window_confirmed: bool,
     #[cfg(test)]
     queued_removal_visits: usize,
@@ -435,6 +436,7 @@ impl SessionManager {
             express_scan_visits: std::sync::atomic::AtomicUsize::new(0),
             state: Mutex::new(ManagerState {
                 yielding_capacity: false,
+                retry_yield_after_prompt: false,
                 window_confirmed,
                 #[cfg(test)]
                 queued_removal_visits: 0,
@@ -673,7 +675,11 @@ impl SessionManager {
                 .values()
                 .any(|route| route.answered && matches!(route.phase, RoutePhase::Idle))
         {
+            state.retry_yield_after_prompt = true;
             return false;
+        }
+        if paused {
+            state.retry_yield_after_prompt = false;
         }
         state.yielding_capacity = paused;
         self.publish_wire_state(&state);
@@ -742,7 +748,7 @@ impl SessionManager {
             OutboundLane::Initial
         };
         let (reply, receiver) = oneshot::channel();
-        let ticket = {
+        let (ticket, recheck_destination) = {
             let mut state = self.lock_state();
             if state.writer_closed {
                 return Err(PacketNotSent::new(
@@ -778,8 +784,15 @@ impl SessionManager {
                     state.initial_queue.push_back((session_id, next_ticket));
                 }
             }
-            next_ticket
+            let recheck = lane == OutboundLane::Express
+                && std::mem::take(&mut state.retry_yield_after_prompt);
+            (next_ticket, recheck)
         };
+        if recheck_destination {
+            if let Some(scheduler) = &self.turn_scheduler {
+                scheduler.notify_socket_idle();
+            }
+        }
         self.write_notify.notify_one();
         Ok((ticket, receiver))
     }
@@ -791,7 +804,7 @@ impl SessionManager {
         packet: Packet,
     ) -> anyhow::Result<oneshot::Receiver<()>> {
         let (abort_written, receiver) = oneshot::channel();
-        {
+        let recheck_destination = {
             let mut guard = self.lock_state();
             let state = &mut *guard;
             if state.writer_closed {
@@ -819,6 +832,12 @@ impl SessionManager {
                 abort_written,
             };
             state.abort_queue.push_back((session_id, ticket));
+            std::mem::take(&mut state.retry_yield_after_prompt)
+        };
+        if recheck_destination {
+            if let Some(scheduler) = &self.turn_scheduler {
+                scheduler.notify_socket_idle();
+            }
         }
         self.write_notify.notify_one();
         Ok(receiver)
@@ -1358,6 +1377,7 @@ impl SessionManager {
     }
 
     pub(crate) fn remove_session(&self, session_id: u32) {
+        let mut recheck_destination = false;
         let mut notify_cap = false;
         let mut notify_write = false;
         let mut wake_wedge = false;
@@ -1372,6 +1392,7 @@ impl SessionManager {
             route.session_closed = true;
             match &route.phase {
                 RoutePhase::Idle => {
+                    let answered = route.answered;
                     if !route.answered {
                         state.unstarted_sessions = state.unstarted_sessions.saturating_sub(1);
                     }
@@ -1379,6 +1400,9 @@ impl SessionManager {
                         state.live_sessions = state.live_sessions.saturating_sub(1);
                     }
                     state.routes.remove(&session_id);
+                    if answered {
+                        recheck_destination = std::mem::take(&mut state.retry_yield_after_prompt);
+                    }
                     notify_cap = true;
                     state.live_sessions == 0 && state.active_writes == 0
                 }
@@ -1447,10 +1471,12 @@ impl SessionManager {
             tracing::trace!(session_id = %correlation, "Removed multiplexed TACACS+ session");
         }
 
-        if became_empty {
+        if became_empty || recheck_destination {
             if let Some(scheduler) = &self.turn_scheduler {
                 scheduler.notify_socket_idle();
             }
+        }
+        if became_empty {
             let conn_state = *self.connection_state();
             if conn_state == SingleConnectionState::Negotiating {
                 self.negotiation_aborted.store(true, Ordering::Release);
@@ -1690,6 +1716,7 @@ impl SessionManager {
         let session_id = packet.header().session_id;
         let now = Instant::now();
         let mut should_signal_close = false;
+        let mut recheck_destination = false;
         let reply_tx = {
             let mut guard = self.lock_state();
             let state = &mut *guard;
@@ -1727,6 +1754,8 @@ impl SessionManager {
                         )
                     {
                         state.yielding_capacity = false;
+                        state.retry_yield_after_prompt = true;
+                        recheck_destination = true;
                     }
                     if closed_session {
                         let _ = state.remove_route(session_id);
@@ -1783,10 +1812,12 @@ impl SessionManager {
 
         self.write_notify.notify_one();
         self.notify_capacity_one();
-        if should_signal_close {
+        if should_signal_close || recheck_destination {
             if let Some(scheduler) = &self.turn_scheduler {
                 scheduler.notify_socket_idle();
             }
+        }
+        if should_signal_close {
             let conn_state = *self.connection_state();
             if !self.can_accept_new_sessions.load(Ordering::Acquire)
                 || conn_state == SingleConnectionState::NotSupported
