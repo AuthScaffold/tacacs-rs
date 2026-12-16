@@ -245,7 +245,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         Fut: std::future::Future<Output = Result<Output, Error>>,
     {
         let exec_deadline = ExchangeDeadline::earliest(caller_deadline, server_deadline);
-        exec_deadline.check()?;
+        // Arm before run() checks expiry: setup and submission share one server deadline.
         let mut observation = self.observe_failure(server_deadline);
         observation.server_authoritative = exec_deadline.server_deadline().is_some();
         // Drop the bounded exchange before consuming or dropping its observer.

@@ -955,6 +955,7 @@ enum Observation {
     Unbound,
     Pending(Arc<SetupProgress>),
     Transport(TransportOrigin),
+    Reserved(TransportOrigin),
     Session(TransportOrigin),
     Unsent(TransportOrigin),
 }
@@ -968,9 +969,9 @@ pub enum TransportPhase {
     Abandoned,
     /// The transport is available or negotiating. A reserved session may still await submission.
     Connected,
-    /// The exchange holds an open session and has entered the operation phase.
+    /// Packet submission has begun and delivery cannot yet be ruled out.
     Session,
-    /// A queued packet was withdrawn before the writer claimed it.
+    /// The writer rejected the packet or it was withdrawn before the writer claimed it.
     Unsent,
 }
 
@@ -1011,7 +1012,10 @@ impl TransportObservation {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Observation::Session(origin) | Observation::Unsent(origin) = &*state {
+            if let Observation::Reserved(origin)
+            | Observation::Session(origin)
+            | Observation::Unsent(origin) = &*state
+            {
                 *state = Observation::Transport(origin.clone());
             }
         }
@@ -1032,10 +1036,12 @@ impl TransportObservation {
                     origin,
                 })
             }
-            Observation::Transport(origin) => Some(ObservedTransport {
-                origin: origin.clone(),
-                phase: TransportPhase::Connected,
-            }),
+            Observation::Transport(origin) | Observation::Reserved(origin) => {
+                Some(ObservedTransport {
+                    origin: origin.clone(),
+                    phase: TransportPhase::Connected,
+                })
+            }
             Observation::Session(origin) => Some(ObservedTransport {
                 origin: origin.clone(),
                 phase: TransportPhase::Session,
@@ -1047,13 +1053,23 @@ impl TransportObservation {
         }
     }
 
-    /// A warm reservation cannot have sent anything until packet submission begins.
+    pub(crate) fn awaiting_submission(&self) -> bool {
+        matches!(
+            *self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Observation::Reserved(_)
+        )
+    }
+
+    /// A reservation seals the transport identity before packet submission begins.
     pub(crate) fn submitted(&self) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Observation::Transport(origin) = &*state {
+        if let Observation::Reserved(origin) = &*state {
             *state = Observation::Session(origin.clone());
         }
     }
@@ -1082,19 +1098,25 @@ impl TransportObservation {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         anyhow::ensure!(
-            !matches!(*state, Observation::Session(_) | Observation::Unsent(_)),
+            !matches!(
+                *state,
+                Observation::Reserved(_) | Observation::Session(_) | Observation::Unsent(_)
+            ),
             "Transport observation is already bound to a session"
         );
         *state = setup;
         Ok(())
     }
 
-    pub(crate) fn session(&self, mut origin: TransportOrigin) -> anyhow::Result<()> {
+    pub(crate) fn reserve_session(&self, mut origin: TransportOrigin) -> anyhow::Result<()> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Observation::Session(previous) | Observation::Unsent(previous) = &*state {
+        if let Observation::Reserved(previous)
+        | Observation::Session(previous)
+        | Observation::Unsent(previous) = &*state
+        {
             anyhow::ensure!(
                 previous.same_source(&origin),
                 "Transport observation cannot be rebound to a different session transport"
@@ -1105,7 +1127,7 @@ impl TransportObservation {
                     origin.progress = setup.origin().and_then(|started| started.progress.clone());
                 }
             }
-            *state = Observation::Session(origin);
+            *state = Observation::Reserved(origin);
         }
         Ok(())
     }
@@ -1158,14 +1180,16 @@ mod tests {
             crate::FixedExchangeError::invalid_reply(anyhow::anyhow!("invalid reply")),
         ] {
             let observation = TransportObservation::default();
-            observation.session(first.clone()).unwrap();
+            observation.reserve_session(first.clone()).unwrap();
+            observation.submitted();
             observation.retry_not_sent(&failure);
-            assert!(observation.session(sibling.clone()).is_err());
+            assert!(observation.reserve_session(sibling.clone()).is_err());
             assert!(observation.observed().unwrap().origin.same_source(&first));
         }
 
         let observation = TransportObservation::default();
-        observation.session(first.clone()).unwrap();
+        observation.reserve_session(first.clone()).unwrap();
+        observation.submitted();
         let failure = crate::FixedExchangeError::from_round_trip(
             crate::PacketNotSent::new(
                 tacacsrs_logging::FaultCode::ConnClosedMidFlight,
@@ -1178,7 +1202,8 @@ mod tests {
         assert_eq!(unsent.phase, TransportPhase::Connected);
         assert!(unsent.origin.same_source(&first));
         observation.transport(sibling.clone()).unwrap();
-        observation.session(sibling.clone()).unwrap();
+        observation.reserve_session(sibling.clone()).unwrap();
+        observation.submitted();
         let observed = observation.observed().unwrap();
         assert_eq!(observed.phase, TransportPhase::Session);
         assert!(observed.origin.same_source(&sibling));

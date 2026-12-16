@@ -96,9 +96,9 @@ The three `admission` rows describe shared scheduling work. A *gauge* records th
 | --- | --- |
 | `queued` | Waiting places charged to this operation, including retries that must wait |
 | `active` | Active work, including connection setup and admitted continuation turns |
-| `queue-full-rejections` | Terminal queue-capacity rejections |
+| `queue-full-rejections` | Requests rejected because the operation had no waiting place, including retries that could not wait for a weighted turn |
 | `capacity-spillovers` | Requests that selected an alternate for capacity, counted at most once each |
-| `wire-wait-refusals` | Requests refused an upstream capacity wait, even if another result determines the final response |
+| `wire-wait-refusals` | Requests refused a wait for a weighted retry turn or upstream capacity, even if another result determines the final response |
 | `rate-limit-rejections` | Requests or continuations whose next allowance could not arrive in time |
 | `wait-expiries` | Admission or upstream capacity waits that actually expired, recorded once per ticket |
 

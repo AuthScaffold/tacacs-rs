@@ -130,7 +130,17 @@ async fn review_round20_warm_activation_runs_outside_the_pool_turn_lock() {
 
 #[tokio::test]
 async fn closed_reserved_socket_reenters_paid_fifo_for_a_live_sibling() {
+    retry_after_member_loss(false).await;
+}
+
+#[tokio::test]
+async fn unsent_discovery_reenters_paid_fifo_before_single_connect_confirmation() {
+    retry_after_member_loss(true).await;
+}
+
+async fn retry_after_member_loss(discovery: bool) {
     use std::num::NonZeroU32;
+    use std::sync::Arc;
 
     use crate::admission::{DispatchScheduler, notify_wire_slot_acquired};
     use crate::routed::{Endpoint, RoutedClient};
@@ -145,6 +155,41 @@ async fn closed_reserved_socket_reenters_paid_fifo_for_a_live_sibling() {
     let exchange = operation().exchange().unwrap();
     client.execute(&exchange).await.unwrap();
     let primary = client.shared_connection.current().await.unwrap();
+    let _slot = client.turn_scheduler.try_acquire_scale_out_slot().unwrap();
+    let (stream, peer) = tokio::io::duplex(64);
+    let cache = &client.shared_connection;
+    let origin = cache.begin_sibling_transport().unwrap();
+    let sibling = Arc::new(crate::connection::MultiplexedConnection::new_scale_out(
+        None,
+        None,
+        crate::PacketBodyLimit::default(),
+        None,
+        Arc::downgrade(cache),
+        Arc::downgrade(&client.single_connection_state),
+        origin.clone(),
+        crate::PoolOptions::default(),
+        timeout,
+        None,
+    ));
+    let (reader, writer) = tokio::io::split(stream);
+    sibling.run_with_halves(reader, writer);
+    let publish = || async {
+        let mut dial = cache.begin_sibling_dial(&origin);
+        assert!(
+            cache
+                .publish_scale_out_if_current(
+                    cache.generation(),
+                    Arc::clone(&sibling),
+                    &client.endpoint.socket_budget(),
+                    &mut dial,
+                    || {}
+                )
+                .await
+        );
+    };
+    if discovery {
+        publish().await;
+    }
     let rate = NonZeroU32::new(1).unwrap();
     let scheduler = DispatchScheduler::new([rate; 3], rate);
     let deadline = RequestDeadline::after(timeout).unwrap();
@@ -163,17 +208,20 @@ async fn closed_reserved_socket_reenters_paid_fifo_for_a_live_sibling() {
                 .unwrap()
                 .unwrap();
             notify_wire_slot_acquired();
-            let (sibling, _peer, _slot) = ready_sibling(client);
-            client
-                .shared_connection
-                .publish_if_current(client.shared_connection.generation(), &sibling, || Some(true))
-                .await;
-            server.abort();
-            let _ = server.await;
-            tokio::time::timeout(timeout, primary.wait_driver_exited())
+            let (failed, survivor) = if discovery {
+                assert_eq!(sibling.pool_selection_metrics().load, 1);
+                assert!(origin.shared_epoch().is_none());
+                drop(peer);
+                (&sibling, &primary)
+            } else {
+                publish().await;
+                server.abort();
+                (&primary, &sibling)
+            };
+            tokio::time::timeout(timeout, failed.wait_driver_exited())
                 .await
                 .unwrap();
-            assert!(primary.transport_origin().is_isolated_member_failure());
+            assert!(failed.transport_origin().is_isolated_member_failure());
             let failure = first
                 .run_exchange_deadlines(
                     deadline,
@@ -196,9 +244,148 @@ async fn closed_reserved_socket_reenters_paid_fifo_for_a_live_sibling() {
                 .unwrap()
                 .unwrap();
             assert_eq!(replacement.index(), 0);
-            assert_eq!(sibling.pool_selection_metrics().load, 1);
+            assert_eq!(survivor.pool_selection_metrics().load, 1);
+            if discovery {
+                replacement
+                    .attempt()
+                    .execute_classified_until(&exchange, deadline)
+                    .await
+                    .unwrap();
+            }
         })
         .await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn cold_and_dedicated_grants_remain_unsent_until_submission() {
+    for pooled in [false, true] {
+        for server_first in [false, true] {
+            check_pre_submission_expiry(pooled, server_first).await;
+        }
+    }
+}
+
+async fn check_pre_submission_expiry(pooled: bool, server_first: bool) {
+    use crate::routed::{Endpoint, EndpointAttempt as _, RoutedClient};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = PreparedEndpoint::new(
+        listener.local_addr().unwrap().try_into().unwrap(),
+        PreparedTransport::Tcp,
+        pooled,
+        None,
+        ConnectOptions::default(),
+    );
+    let op = OperationKind::Accounting;
+    let routed = RoutedClient::new(vec![Endpoint::new("only", endpoint, [op])]);
+    let timeout = Duration::from_secs(5);
+    let caller = RequestDeadline::after(timeout).unwrap();
+    let permit = OperationQueueBudget::new(1)
+        .reserve(caller)
+        .unwrap()
+        .into_dispatch_permit(caller)
+        .unwrap();
+    let bound = permit
+        .scope_wire_activation(routed.bind(op, timeout))
+        .await
+        .unwrap();
+    let mut conversation = bound
+        .attempt()
+        .open_conversation_for(op, caller.into())
+        .await
+        .unwrap();
+    let (peer, _) = listener.accept().await.unwrap();
+    let expired = RequestDeadline::at(tokio::time::Instant::now());
+    let (caller, server) = if server_first {
+        (caller, expired)
+    } else {
+        (expired, caller)
+    };
+    let packet = accounting_packet(conversation.session_id().unwrap());
+    let result = bound
+        .run_exchange_deadlines(
+            caller,
+            server,
+            crate::routed::classify_anyhow_exchange_error,
+            |dl| conversation.round_trip_until(packet, dl),
+        )
+        .await;
+    assert_eq!(result.unwrap_err().is_server_authoritative(), server_first);
+    assert_eq!(
+        bound.attempt().observed_transport().unwrap().phase,
+        crate::TransportPhase::Connected
+    );
+    assert_eq!(routed.circuit_open("only", op), Some(server_first));
+    let snapshot = routed.endpoint_diagnostics(timeout).next().unwrap();
+    assert!(snapshot.operations[op.index()].recent_failure.is_none());
+    assert_eq!(peer.try_read(&mut [0; 12]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    conversation.complete().await;
+}
+
+#[tokio::test]
+async fn typed_exchange_expiring_after_setup_is_not_sent() {
+    let (client, server) = cold_client(ConnectOptions::default(), true).await;
+    let observation = crate::TransportObservation::default();
+    let super::DispatchCapacity::Granted(grant) =
+        client.try_dispatch_session(&observation).await.unwrap()
+    else {
+        panic!("expected a cold setup grant");
+    };
+    let deadline = RequestDeadline::after(Duration::from_secs(5)).unwrap();
+    let session = client
+        .open_grant(grant, deadline.into(), &observation)
+        .await
+        .unwrap();
+    let expired = RequestDeadline::at(tokio::time::Instant::now());
+    let failure =
+        super::execute_session_until(session, &operation().exchange().unwrap(), expired.into())
+            .await
+            .unwrap_err();
+    assert_eq!(failure.transmission_state(), crate::TransmissionState::NotSent);
+    assert_eq!(observation.observed().unwrap().phase, crate::TransportPhase::Connected);
+    server.abort();
+}
+
+#[tokio::test]
+async fn cold_and_dedicated_writes_are_no_longer_unsent_when_the_peer_receives_them() {
+    use crate::routed::{Endpoint, EndpointAttempt as _, RoutedClient};
+
+    for pooled in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = PreparedEndpoint::new(
+            listener.local_addr().unwrap().try_into().unwrap(),
+            PreparedTransport::Tcp,
+            pooled,
+            None,
+            ConnectOptions::default(),
+        );
+        let op = OperationKind::Accounting;
+        let routed = RoutedClient::new(vec![Endpoint::new("only", endpoint, [op])]);
+        let timeout = Duration::from_secs(5);
+        let deadline = RequestDeadline::after(timeout).unwrap();
+        let bound = routed.bind(op, timeout).await.unwrap();
+        let mut conversation = bound
+            .attempt()
+            .open_conversation_for(op, deadline.into())
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let packet = accounting_packet(conversation.session_id().unwrap());
+        let mut exchange = Box::pin(conversation.round_trip_until(packet, deadline));
+        let reader = PacketReader::new(None);
+        tokio::select! {
+            result = &mut exchange => panic!("exchange finished without a reply: {result:?}"),
+            packet = reader.read_packet(&mut peer) => assert!(matches!(packet, PacketReadResult::Success(_))),
+        }
+        drop(peer);
+        let failure = exchange.await.unwrap_err();
+        assert!(!failure.is::<crate::PacketNotSent>());
+        assert_eq!(
+            bound.attempt().observed_transport().unwrap().phase,
+            crate::TransportPhase::Session
+        );
+    }
 }
 
 #[tokio::test]

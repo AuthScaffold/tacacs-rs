@@ -498,9 +498,9 @@ impl TacacsClient {
                 if should_scale_out {
                     self.maybe_spawn_scale_out();
                 }
-                let session =
+                let mut session =
                     ClientSession::shared(session).with_counters(self.endpoint.counters());
-                observation.transport(session.transport_origin())?;
+                session.observe(observation)?;
                 Ok(DispatchCapacity::Granted(DispatchGrant::Shared(session)))
             }
             PooledAcquire::Busy { should_scale_out } => {
@@ -549,10 +549,7 @@ impl TacacsClient {
         deadline.check()?;
         self.lifecycle.ensure_open()?;
         let mut session = match grant {
-            DispatchGrant::Shared(mut session) => {
-                session.observe_reservation(observation);
-                return Ok(session);
-            }
+            DispatchGrant::Shared(session) => return Ok(session),
             DispatchGrant::Dedicated => ClientSession::dedicated(
                 self.create_fresh_dedicated_session(Some(deadline), Some(observation))
                     .await?,

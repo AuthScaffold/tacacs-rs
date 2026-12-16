@@ -18,18 +18,17 @@ enum ClientSessionInner {
 }
 
 impl ClientSession {
-    pub(crate) fn observe_reservation(&mut self, observation: &crate::TransportObservation) {
-        if let ClientSessionInner::Shared(session) = &mut self.inner {
-            session.observation = Some(observation.clone());
-        }
-    }
-
     pub(crate) fn observe(
         &mut self,
         observation: &crate::TransportObservation,
     ) -> anyhow::Result<()> {
-        observation.session(self.transport_origin())?;
-        self.observe_reservation(observation);
+        observation.reserve_session(self.transport_origin())?;
+        match &mut self.inner {
+            ClientSessionInner::Shared(session) => session.observation = Some(observation.clone()),
+            ClientSessionInner::Dedicated { session } => {
+                session.observation = Some(observation.clone())
+            }
+        }
         Ok(())
     }
 
@@ -122,6 +121,18 @@ impl ClientSession {
                     };
                     match deadline.run(io).await {
                         Ok(result) => result,
+                        Err(elapsed)
+                            if session
+                                .observation
+                                .as_ref()
+                                .is_some_and(crate::TransportObservation::awaiting_submission) =>
+                        {
+                            Err(crate::PacketNotSent::from_source(
+                                tacacsrs_logging::FaultClassified::fault_code(&elapsed),
+                                elapsed,
+                            )
+                            .into())
+                        }
                         Err(elapsed) => Err(elapsed.into()),
                     }
                 }

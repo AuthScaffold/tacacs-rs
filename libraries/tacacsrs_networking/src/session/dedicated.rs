@@ -46,6 +46,7 @@ impl Drop for DedicatedTeardownGuard {
 }
 
 pub(crate) struct DedicatedSession {
+    pub(super) observation: Option<crate::TransportObservation>,
     connection: Mutex<Option<BoxedDedicatedConnection>>,
     session_id: u32,
     expected_response_sequence: Mutex<Option<u8>>,
@@ -67,6 +68,7 @@ impl DedicatedSession {
         endpoint_identity: Option<std::sync::Arc<tacacsrs_logging::EndpointLogIdentity>>,
     ) -> Self {
         Self {
+            observation: None,
             counters: transport.counters(),
             connection: Mutex::new(Some(DedicatedConnection::new_with_limit(
                 transport,
@@ -110,7 +112,12 @@ impl DedicatedSession {
         let write_result = {
             let mut connection = self.connection.lock().await;
             match connection.as_mut() {
-                Some(connection) => connection.write_packet(packet).await,
+                Some(connection) => {
+                    if let Some(observation) = &self.observation {
+                        observation.submitted();
+                    }
+                    connection.write_packet(packet).await
+                }
                 None => Err(anyhow::anyhow!("dedicated TACACS+ session is already complete")),
             }
         };

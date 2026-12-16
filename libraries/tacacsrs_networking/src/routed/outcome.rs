@@ -249,8 +249,14 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
                 self.fail(state.revision, origin, FailureKind::Operation);
             }
             ObservedOutcome::TransportFailure => {
+                // A discovery packet can lose its socket before the first
+                // reply confirms single-connect on that pool member.
                 if observed.phase == crate::TransportPhase::Unsent
-                    && origin.shared_epoch().is_some()
+                    && origin.raw_epoch().is_some()
+                    && self.client.catalog.endpoints[self.index]
+                        .endpoint
+                        .prepared()
+                        .single_connection()
                     && crate::admission::current_slot_deadline().is_some()
                 {
                     // The next bind competes in the paid retry FIFO. Normal
