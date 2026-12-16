@@ -116,6 +116,12 @@ module: tacacsrs
 
 The tree shows the split between the two configuration resources. Everything under `tacacs-plus` describes upstream servers and can change with each source snapshot. The `local-services` and `runtime-policy` containers sit beside `tacacs-plus` under `/sys:system` and describe the local daemon, so the agent loads and reloads them separately. The operator view of these resources is in [configuration sources](configuration.md#configuration-sources) and [runtime policy](configuration.md#runtime-policy).
 
+### Where scheduling settings belong
+
+The parent of a leaf determines the resource it controls. `local-services/max-connections` limits downstream listener connections. The `tacacsrs:max-connections` augmentation on a server entry instead limits pooled sockets to an upstream destination. The normal and retry queues share `runtime-policy/<operation>/max-queued-requests`, and the sibling `weight` controls the operation's relative share of dispatch turns.
+
+The configured wire ceiling is an input. The current `effective-window`, `wire-in-flight`, and `orphaned-in-flight` values are observations under a connection's diagnostics. Do not copy the operational report into a configuration file. The [configuration and diagnosis article](scheduling/operations.md) shows how to compare configured settings with runtime state.
+
 ## Three-layer processing model
 
 The crate separates parsing and runtime preparation into three layers.

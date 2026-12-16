@@ -1,0 +1,120 @@
+# Latency, throughput, and the adaptive window
+
+The throughput of a TACACS+ connection depends on the duration of an exchange and the number of exchanges that the client allows to overlap. A client that waits for each reply before sending the next request can complete at most ten exchanges per second when each reply takes 100 ms. This limit applies even if the server has sufficient processing capacity to handle thousands of requests per second. During much of the interval between transmission and receipt of a reply, the server may be available to process other requests from the same client.
+
+Single-connect allows the client to overlap exchanges from independent sessions on an established connection. The extent to which this improves throughput depends on where the time is spent. If most of the delay is attributable to network propagation, the client can use the interval during which one packet is in transit to submit work from other sessions. If the server is already processing requests at its sustainable rate, additional packets must wait for earlier work to finish. In the latter case, increasing concurrency principally increases the duration of each exchange and the number of requests exposed to a connection failure.
+
+The objective of the adaptive controller is to maintain enough outstanding work to use the available capacity without allowing a persistent increase in delay to consume the clients' execution budgets. TACACS+ replies disclose neither the server's processing capacity nor the length of its internal queues. The controller must infer the effect of concurrency from the timing of replies and the number of exchanges completed over the same interval. It makes this estimate independently for each pooled connection because two connections to the same address can reach different servers.
+
+## Relationship between occupancy and throughput
+
+An exchange occupies a [wire credit](conversations.md) from the time the writer claims its request until the reader matches its reply. For a stable workload in which each request receives a reply, let *L* denote the mean number of occupied credits, *λ* the mean completion rate in exchanges per second, and *W* the mean duration of an exchange in seconds. [Little's law](https://doi.org/10.1287/opre.9.3.383) relates these quantities:
+
+*L* = *λ* × *W*
+
+The relationship follows from two ways of accounting for the time credits are occupied. Over a sufficiently long observation interval, adding the duration of every exchange gives the total number of credit-seconds consumed. Dividing that total by the length of the interval gives the mean number of occupied credits. The same total can be obtained by multiplying the number of completed exchanges by their mean duration, provided the contribution from exchanges crossing the observation boundaries is negligible. Dividing by the interval again gives the completion rate multiplied by the mean duration.
+
+For example, at 1,000 exchanges per second and a mean duration of 10 ms, each second of traffic consumes 1,000 × 0.010 = 10 credit-seconds. The connection therefore has ten outstanding packets on average. Increasing the duration to 100 ms at the same completion rate requires an average of 100 outstanding packets. Figure 1 plots this requirement against the ordinary ceiling of a single connection with the default credit settings.
+
+![At 1,000 exchanges per second, mean occupancy grows from 10 at 10 ms to 100 at 100 ms. The line crosses a single socket's 48-credit ordinary ceiling at 48 ms.](../_static/scheduling/latency-and-occupancy.svg)
+
+*Figure 1. The solid line shows the occupancy needed to sustain 1,000 exchanges per second. The dashed line marks a fixed ordinary ceiling of 48 on one socket. The calculation assumes stable demand and sufficient server capacity.*
+
+At 48 ms the two lines meet. Sustaining the target would occupy every ordinary credit on average, leaving no room for variation in the arrival rate or reply times. To the right of that point, even a continuously full socket falls short. The calculation isolates the effect of the credit limit. Admitting 1,000 new requests per second would also require higher rate allowances than the agent supplies by default.
+
+For capacity planning, the same relationship can be rearranged to estimate a completion rate from a known window. With all 48 ordinary credits in use and a constant exchange time of 0.100 seconds, one socket could sustain 48 / 0.100 = 480 exchanges per second. Two equivalent sockets could sustain about 960 if the backend scales and latency stays constant. With an aggregate admission rate of 512 per second, the agent would exhaust its initial burst allowance before it could sustain that rate of new work. The operation-specific allowance may impose a lower limit still.
+
+For sockets with different response times, estimate each socket separately and sum the rates. Do not multiply by the configured maximum number of connections if the pool has opened only one. Equally, do not equate packets per second with completed logins per second. A challenge and a continuation require two request/reply exchanges, and a retry can add traffic without admitting another client request.
+
+## Measurements on a pooled connection
+
+The client measures **round-trip time (RTT)** from writer dispatch to the matching reply. The interval includes local write delay, network travel in both directions, server processing, and any waiting along that path. It excludes time spent in the global FIFO before dispatch. A rise in user-visible latency with stable exchange times may therefore point to local waiting.
+
+The pool compares recent RTT estimates when ranking connections. The controller also compares each connection with its own timing under light load. For example, two connections with a recent RTT of 100 ms can rank equally even if one normally takes 100 ms and the other has slowed from 10 ms. Only the second shows an increase relative to its baseline.
+
+| Observation | Question | Use |
+| --- | --- | --- |
+| Smoothed RTT | How quickly has this socket answered recently? | Rank sockets in the same pool |
+| Low-occupancy RTT baseline | How quickly can this path answer with little work outstanding? | Estimate additional delay under load |
+| Outstanding count at dispatch | Was the window in use when this request started? | Distinguish meaningful pressure from sparse demand |
+| Completions during the exchange | How much other work finished while this request occupied a credit? | Estimate useful concurrency |
+
+Smoothed RTT uses an exponentially weighted moving average: an ordinary update gives the previous estimate seven eighths of the weight and the new sample one eighth. Low-occupancy outliers can be capped before the update. Late replies to abandoned requests update the socket's ranking estimate separately, rather than contributing a normal control sample.
+
+The baseline estimates the duration of an exchange when little other work is outstanding. Continually replacing it with the recent average would cause sustained queueing to raise the reference against which the controller detects queueing. The controller therefore treats increases and decreases differently. A faster sample at any occupancy can lower the estimate, but only exchanges dispatched with at most two packets outstanding refresh the aging minima used to raise it. The controller keeps four rotating groups of minimum samples, each spanning 2.5 seconds. After a gap of at least two seconds between samples, a reply for a request sent alone can reinitialize the timing estimates to account for a change during the idle period.
+
+### Limits of client-side queue estimates
+
+A server may have a worker queue, an output queue of completed replies, and a separate delayed-reply queue. The client sees a request leave and a reply return. It cannot tell how much of the interval the packet spent in any one queue. A matching reply reduces the client's outstanding count regardless of which server queue was involved.
+
+The [analysis of a specific `tac_plus-ng` revision](../design/upstream-routing.md#client-wire-window-and-server-queues) illustrates the distinction. Its 64-packet limit applies separately to two output-side queues. It does not imply a universal limit of 64 open sessions, workers, or unanswered requests. Similarly, successfully completing a burst of 100 requests does not establish that 100 replies occupied a server queue at once.
+
+## Window adjustment from groups of replies
+
+The adaptive window, called `cwnd` in the code, limits **new-session packets on one socket**. The window starts at the ordinary ceiling, which defaults to 48 after reserving continuation headroom. Its normal minimum is four or the ordinary ceiling if smaller. When the ceiling is four or less, there is no ordinary adjustment range.
+
+The controller evaluates groups of replies called *cohorts*. A cohort normally contains as many replies as the current window, with a minimum of four samples and a maximum of 64. Grouping reduces the influence of a single slow exchange. It also allows the controller to distinguish a lightly used connection with short response times from one that sustains those response times while most of its credits are occupied. The second observation provides stronger evidence that the connection could benefit from a larger window. Figure 2 shows how the controller combines utilization and delay, and where it temporarily suspends ordinary adjustment to refresh the baseline.
+
+```mermaid
+flowchart TD
+    R["Match a reply and update timing"] --> P{"Need a low-load sample?"}
+    P -->|Yes| Probe["Temporarily reduce the window and sample"]
+    Probe --> Restore["Restore the saved window"]
+    P -->|No| C{"Cohort complete?"}
+    C -->|No| Wait["Wait for more replies"]
+    C -->|Yes| Q{"Mean delay above both thresholds?"}
+    Q -->|No| Util{"Window sufficiently used?"}
+    Util -->|Yes| Grow["Grow toward the configured ceiling"]
+    Util -->|No| Hold["Keep the window"]
+    Q -->|Yes| Estimate["Estimate useful concurrency"]
+    Estimate --> Adjust["Move partway toward the target"]
+    Adjust --> Check["Check the next cohort for a path change"]
+```
+
+*Figure 2. A temporary measurement probe and an ordinary load adjustment have different purposes. The probe restores a saved window; ordinary adjustments change the working window.*
+
+The controller requires an increase in mean RTT of both more than 5 ms and more than 35% above the baseline before it treats the cohort as evidence of congestion. The absolute threshold limits the effect of small timing variations on short paths, where a change from 1 ms to 2 ms doubles the measured delay. The relative threshold serves the complementary purpose on a long path: a change from 100 ms to 106 ms exceeds the absolute threshold but represents only a 6% increase. If either threshold is unmet, the controller can grow the window when at least half the samples were dispatched with at least half the window occupied. It adds two credits below a window of 24 and one thereafter, up to the ordinary ceiling.
+
+When the mean exceeds both thresholds, the controller estimates how many exchanges could sustain the observed completion rate if the additional delay were removed. For a single observed exchange, let *C* be the number of completions on the connection during that exchange, *R* its observed RTT, and *B* the baseline RTT in the same units. The observed completion rate is *C* / *R*. Multiplying that rate by *B* gives the estimated occupancy at the baseline delay. The controller rounds the result up to a whole number of credits, denoted by *U*:
+
+*U* = ⌈*C* × *B* / *R*⌉
+
+Two different thresholds enter this calculation. The 35% test applies to the mean of the entire cohort and determines whether to adjust for congestion. An individual sample can contribute an estimate when its RTT exceeds the baseline by more than 25% and more than 5 ms, and at least one exchange completed during the interval. The controller uses the largest qualifying estimate in the cohort, falling back to three quarters of the current window rounded down if none qualifies. It adds two credits of headroom and applies the configured bounds. Because the measured rate may change as the load falls, the controller moves approximately halfway toward the target and limits a single reduction to half the previous window, subject to integer rounding.
+
+For example, assume a window of 32, a baseline of 10 ms, and a cohort mean of 40 ms. If the largest qualifying estimate comes from 32 completions during 40 ms, the estimate is `32 × 10 / 40 = 8`. Adding two credits gives a target of ten. Moving halfway from 32 to ten produces a window of 21. The controller can then measure how much of the delay persists at the lower concurrency.
+
+### Separating a slower path from queueing
+
+If reducing concurrency lowers exchange time, waiting under load is a plausible explanation. If nearly every exchange remains uniformly slower after a substantial reduction, the old baseline may no longer represent the path. The controller checks for that pattern after a reduction of at least 20%. It allows older, higher-occupancy work to drain before comparing the next group with the earlier observations.
+
+The controller accepts a change in baseline only when the new cohort satisfies three conditions. Its minimum must exceed twice the previous long-term estimate, its maximum must be at most 1.35 times its minimum, and its minimum must remain at least 85% of the preceding slow cohort's maximum. Together these conditions describe a substantial, consistent increase that persists even after the reduction in concurrency. The controller can then use the new minimum as its baseline and restore the earlier window. The same pattern could result from a change in a backend dependency, so the test cannot identify which part of the path changed.
+
+## Baseline sampling under sustained load
+
+Sustained demand can prevent the controller from observing the very condition it uses as a reference. Each time a reply frees a credit, another request can occupy it before the number of outstanding packets falls to two. After ten seconds without a low-occupancy sample, a subsequent reply can trigger a brief measurement period called `ProbeRtt`. The controller saves the working window and temporarily restricts new-session traffic to two credits. Figure 3 shows how this restriction allows existing work to drain without cancelling any exchange. The measurement applies to TACACS+ exchanges; TCP continues to control transmission of the underlying byte stream.
+
+```mermaid
+sequenceDiagram
+    participant C as Controller
+    participant W as Writer
+    participant S as Server
+    C->>W: Save current window and limit new work to two
+    S-->>W: Earlier replies drain outstanding work
+    W->>S: Send at low occupancy
+    S-->>W: Return a qualifying sample
+    W-->>C: Report timing and occupancy at send
+    Note over C,W: Two qualifying samples or the probe deadline
+    C->>W: Restore saved window and wake waiting work
+```
+
+*Figure 3. Earlier work drains naturally. The controller never cancels packets to force the outstanding count down to two.*
+
+The probe seeks two samples dispatched at an occupancy of two or less. Its deadline is three times the estimated baseline, bounded to 50–250 ms. The writer can observe that deadline and restore capacity even if no new reply arrives. The pool uses the saved window for its packing threshold so that the measurement itself does not look like a reason to open more sockets.
+
+An existing reservation survives window shrinkage. If two packets are outstanding and a third session has already been reserved when the window falls to two, the third remains active and the writer holds its packet. A new caller must respect the smaller window. The reservation does not become a second queued request or a reason to replay the packet on another server.
+
+## Comparing adaptive and fixed operation
+
+Setting `tacacsrs:congestion-control` to `fixed` disables window adjustment and probes. It retains credit accounting, headroom for continuations, per-socket timing for ranking, the pool limit, and the agent's rate controls. This makes fixed mode a useful comparison when testing whether adaptation helps a particular workload.
+
+The relevant comparison holds the workload, connection limit, hard window, and token rates constant while varying the control mode. A reduction in outstanding packets accompanied by shorter exchange times and unchanged throughput is consistent with the removal of queueing delay. If throughput also falls, the smaller window may have left capacity unused. The [operations guide](operations.md#controlled-comparisons-of-scheduling-policy) describes how to evaluate these outcomes alongside abandoned requests and connection churn. The numerical thresholds in the [controller implementation and tests](../../libraries/tacacsrs_networking/src/congestion.rs) are implementation choices rather than additional configuration settings.

@@ -204,7 +204,9 @@ Connect preflight accepts `disabled` or `accounting-watchdog`. The `TACACSD_POLI
 | `MAX_QUEUED_REQUESTS` | `256` | `256` | `256` |
 | `MAX_PACKETS_PER_SECOND` | `128` | `256` | `512` |
 
-`WEIGHT` (`1..=1024`) sets each operation's share of upstream scheduling turns. `MAX_QUEUED_REQUESTS` bounds waiting requests independently for each operation and accepts unsigned 32-bit values including zero. Zero permits no waiting. Overload at ingress or during rate admission ends the request locally. If an admitted request cannot wait for upstream capacity, the agent can try another eligible server before transmission without taking another waiting slot. Listener connection limits are independent.
+`WEIGHT` (`1..=1024`) sets each operation's relative share of the shared scheduler. `MAX_QUEUED_REQUESTS` accepts unsigned 32-bit values and bounds the operation's normal and retry queues together. Zero permits immediate dispatch only. Listener limits are independent.
+
+Redis priority determines server order. A busy preferred pool can spill work to another eligible server without changing that order. If all eligible pools are busy, the request can wait in the global queue. The [dispatch study](scheduling/dispatch.md) explains how retry priority, rate allowance, and server availability interact.
 
 ### Loopback registration variables
 

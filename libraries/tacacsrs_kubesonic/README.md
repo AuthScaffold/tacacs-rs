@@ -173,7 +173,7 @@ The `TACACSD_POLICY_AUTHENTICATION_`, `TACACSD_POLICY_AUTHORIZATION_`, and `TACA
 | `MAX_QUEUED_REQUESTS` | `256` | `256` | `256` |
 | `MAX_PACKETS_PER_SECOND` | `128` | `256` | `512` |
 
-`WEIGHT` (`1..=1024`) sets each operation's work-conserving smooth weighted round-robin share on upstream server wire pools, while `MAX_QUEUED_REQUESTS` accepts unsigned 32-bit values including zero for immediate dispatch only. Queue capacity defaults to 256 per operation. A full queue returns local overload without upstream I/O or failover, and does not change listener connection limits or packet rate protections.
+`WEIGHT` (`1..=1024`) sets each operation's relative share of global dispatch opportunities. `MAX_QUEUED_REQUESTS` accepts unsigned 32-bit values including zero for immediate dispatch only. The default of 256 waiting places per operation covers its normal and retry FIFOs together. A busy pool can cause spillover to another eligible server; a full ingress queue causes local rejection. See [scheduler configuration and diagnosis](../../docs/scheduling/operations.md).
 
 Body length cannot exceed the protocol maximum. Both services default to `ordered-safe-retry`; `deferred-failover` permits one attempt. A validated `ERROR` permits safe retry without closing the reusable upstream connection. Completed execution on an alternative changes that operation's preference; an all-error request leaves preference unchanged. A denial remains final, and unknown outcomes and challenged authentication sessions are not replayed.
 

@@ -52,6 +52,7 @@ The [Installation](docs/install.md) and [Quick start](docs/quickstart.md) chapte
 | [Standards](docs/standards.md) | RFCs and YANG modules, with implementation status |
 | [Configuration](docs/configuration.md) | YANG JSON configuration, TLS credentials, revocation, and runtime policy |
 | [Agent daemon](docs/agent.md) | `tacacsrs-agentd` options, IPC API, raw proxy, failover, health, and deployment |
+| [Upstream scheduling](docs/scheduler.md) | How the agent shares capacity, adapts to latency, retries safely, and recovers from failures |
 | [tacon CLI](docs/tacon.md) | Connection modes, AAA commands, and batch execution |
 | [YANG](docs/yang.md) | Configuration crate, parsing API, and code generation |
 | [SONiC](docs/sonic.md) and [KubeSONiC](docs/kubesonic.md) | ConfigDB integration, switch deployment, containers, and the Bash plugin |

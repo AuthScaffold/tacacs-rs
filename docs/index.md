@@ -46,7 +46,9 @@ tacon -s tacacs-server:49 --shared-secret "$TACACS_SHARED_SECRET" \
 | Send a first request and run the agent | [Quick start](quickstart.md) |
 | Write a server configuration with TLS credentials | [Configuration](configuration.md) |
 | Deploy and operate the agent daemon | [Agent daemon](agent.md) |
-| Understand scheduling, self-tuning, and overload recovery | [Upstream scheduling and congestion control](scheduler.md) |
+| Follow a request from the shared queues to an upstream reply | [Upstream scheduling and congestion control](scheduler.md) |
+| Diagnose a burst, a shrinking window, or a failover | [Configuration, diagnosis, and tuning](scheduling/operations.md) |
+| Reproduce overload, cancellation, and recovery in a test environment | [Verification of the scheduling design](scheduling/verification.md) |
 | Move `pam_tacplus` or `audisp-tacplus` to TLS | [Legacy TACACS+ clients](legacy-clients.md) |
 | Run on a SONiC switch or in KubeSONiC | [SONiC](sonic.md) and [KubeSONiC](kubesonic.md) |
 | Diagnose a failed request or startup | [Errors and debug](errors.md) |

@@ -2,7 +2,7 @@
 
 This chapter explains how TACACS-rs reports problems and how you find their cause. It covers log output and verbosity, the error facts that the local IPC API returns, the difference between a TACACS+ denial and a failure, the exit codes of the command-line tools, the health states of the agent, and the statistics that help you debug a server. The last section lists common symptoms with their likely causes and the checks that confirm them.
 
-For queue growth, window changes, orphaned requests, or connection-pool churn, use the [scheduler troubleshooting guide](scheduler.md#troubleshooting).
+For queue growth, window changes, orphaned requests, or connection-pool churn, use the [scheduler troubleshooting guide](scheduling/operations.md#troubleshooting).
 
 ## Structured JSON logging and verbosity
 
@@ -82,13 +82,17 @@ If the agent cannot produce a TACACS+ reply, the local IPC API returns a `Servic
 
 The agent advises a retry only when the request was not sent and the category is `Unavailable`, `Overloaded`, `Deadline`, or `Transport`. A request with delivery `OutcomeUnknown` is never retriable, because a replay could duplicate an accounting record or affect lockout state. The text form of an error is the message followed by `via <server>` when a server is known.
 
-Admission errors appear before any upstream I/O, and their messages name the cause directly:
+The following messages identify local admission decisions. A refusal to wait can also occur on a later attempt, so use the final delivery facts to decide whether replay is safe.
 
 - "The TACACS+ request admission queue is full" (`Overloaded`)
+- "The packet rate limit prevents admission before the deadline" (`Overloaded`)
 - "TACACS+ request body length ... exceeds the configured maximum of ..." (`InvalidRequest`)
 - "No request capacity became available within ..." (`Deadline`)
 - "No configured TACACS+ server supports ...; waiting for initial configuration" (`Unavailable`)
+- "No TACACS+ server is currently available for ..." (`Unavailable`)
 - "The TACACS+ service is closed" (`Cancelled`)
+
+The two `Unavailable` messages distinguish missing operation support from a route that currently cannot connect. In the latter case, check `cold-reconnect-blocked-by` and the remaining delay. When a bound attempt runs out of caller time, `ingress.deadline.elapsed` and `ingress.deadline.summary` identify the selected endpoint without reporting a server failure. Neither event proves delivery.
 
 If the client cannot reach the agent at all, the error comes from the client side. The IPC client reports "Failed to connect to IPC Unix domain socket ..." for a connect failure. A failure during a call reports that the RPC failed at the IPC transport and treats the outcome as unknown.
 

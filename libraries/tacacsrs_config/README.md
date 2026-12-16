@@ -226,9 +226,7 @@ For the raw generated model without validation, use `parse_root_json` with the `
 
 ## Runtime Policy Resource
 
-The project module defines `tacacsrs:runtime-policy` as a system-level YANG augmentation.
-It specifies local-service failover strategies, recovery seconds, and per-operation body and concurrency limits.
-It is separate from the ordered upstream server resource.
+The project module defines `tacacsrs:runtime-policy` as a system-level YANG augmentation. It specifies local-service failover strategies, recovery timing, and per-operation body limits, waiting capacity, scheduling weights, and rate allowances. The ordered upstream server list is a separate resource.
 
 `policy::parse_runtime_policy` parses the module-qualified RFC 7951 resource and rejects unknown fields and invalid ranges.
 The generated `tacacsrs::RuntimePolicy` retains absent operation containers as `None`.
@@ -237,7 +235,7 @@ Consumers use their generated defaults when preparing runtime behavior without c
 
 The YANG defaults are 30 recovery seconds, 60 unused-connection retention seconds, ordered safe retry for both local services, `connect-preflight` set to `disabled`, work-conserving scheduler weights of `4`, `2`, and `1` for authentication, authorization, and accounting, and 256 pending queued requests per operation. Authentication defaults to a 4096-byte body limit, while authorization and accounting default to 16384 bytes. The runtime derives these defaults from generated types rather than independent constants.
 
-Each operation's `max-queued-requests` accepts unsigned 32-bit values, including zero to permit only immediate dispatch when wire and burst capacity are free, while `weight` accepts `1..=1024` for smooth weighted round-robin scheduling across upstream server wire pools (`tacacsrs:max-connections` default 4, `tacacsrs:max-in-flight-per-connection` default 56, `tacacsrs:congestion-control` default `adaptive`).
+Each operation's `max-queued-requests` accepts unsigned 32-bit values, including zero for immediate dispatch only. The normal and retry queues share this limit. `weight` accepts `1..=1024` and controls the operation's relative share of global dispatch opportunities. The server leaves `tacacsrs:max-connections`, `tacacsrs:max-in-flight-per-connection`, and `tacacsrs:congestion-control` default to `4`, `56`, and `adaptive`. The [scheduler guide](../../docs/scheduler.md) explains how these limits interact.
 
 `upstream-connection-idle-timeout-seconds` is an unsigned 32-bit value. It applies only when no operation prefers the server and no session or binding holds its connection. Zero requests immediate unused eviction. Live updates recalculate pending idle deadlines from the original unused-since instant. Validated request-level `ERROR` replies permit safe retry without closing reusable connections; preference changes only after completed execution on an alternative. See [agent failover](../../docs/agent.md#failover-behavior) for selection and recovery.
 
