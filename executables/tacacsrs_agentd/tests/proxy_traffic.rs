@@ -1063,6 +1063,7 @@ async fn broken_upstream_run(upstream: &Upstream, fault: Fault, config: Option<s
         .await
         .assert_all_succeeded(warm.total());
     let baseline_fds = daemon.fd_count();
+    let baseline_connections = upstream.open_connections();
 
     upstream.set_plan(Arc::new(move |request| {
         if request.index % 4 == 1 {
@@ -1092,7 +1093,16 @@ async fn broken_upstream_run(upstream: &Upstream, fault: Fault, config: Option<s
 
     upstream.set_plan(upstream::healthy());
     assert_recovers(daemon.port, false).await;
-    // A single-connect upstream connection may stay open, so allow slack.
+    // A burst can leave three extra pooled sockets. The pruner checks every
+    // five seconds and retires sockets after 15 idle seconds. Keep the same
+    // descriptor bound, but let an expanded pool reach its first eligible pass.
+    if upstream.mode() == SingleConnect::Accept && fault != Fault::Hang {
+        wait_until("idle upstream scale-in", || {
+            upstream.open_connections() <= baseline_connections + 2
+                || daemon.fd_count() <= baseline_fds + 2
+        })
+        .await;
+    }
     daemon.wait_fds_at_most(baseline_fds + 2).await;
     if fault == Fault::Hang && upstream.mode() == SingleConnect::Accept {
         // The server still holds the hung sessions. The shared connection pool stays usable.
