@@ -35,7 +35,9 @@ pub(crate) const fn classify_admission_fault(error: &AdmissionError) -> FaultCod
         AdmissionError::CapacityTimeout { .. } => FaultCode::RequestDeadlineElapsed,
         AdmissionError::RateLimited => FaultCode::AdmissionRateLimited,
         AdmissionError::Full => FaultCode::AdmissionQueueFull,
-        AdmissionError::NoEligibleServer { .. } => FaultCode::NoEligibleServer,
+        AdmissionError::NoEligibleServer { .. } | AdmissionError::Unavailable { .. } => {
+            FaultCode::NoEligibleServer
+        }
     }
 }
 

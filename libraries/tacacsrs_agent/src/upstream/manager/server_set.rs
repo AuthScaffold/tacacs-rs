@@ -122,6 +122,9 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         if runtime.server_set.client.eligible_count(operation) == 0 {
             return Err(AdmissionError::NoEligibleServer { operation });
         }
+        if !self.request.has_untried() {
+            return Err(AdmissionError::Unavailable { operation });
+        }
         runtime.admission.reserve(operation, deadline)
     }
 

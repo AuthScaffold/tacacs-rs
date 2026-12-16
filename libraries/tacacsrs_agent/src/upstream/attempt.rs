@@ -16,6 +16,8 @@ pub(crate) fn classify_binding_failure(
             crate::upstream::AdmissionError::Full
             | crate::upstream::AdmissionError::RateLimited => FailureCategory::Overloaded,
             crate::upstream::AdmissionError::Closed => FailureCategory::Cancelled,
+            crate::upstream::AdmissionError::NoEligibleServer { .. }
+            | crate::upstream::AdmissionError::Unavailable { .. } => FailureCategory::Unavailable,
             _ => FailureCategory::Deadline,
         };
         return (category, fault);

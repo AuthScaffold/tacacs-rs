@@ -25,16 +25,25 @@ A conversation and an outstanding request are particularly easy to confuse. Afte
 
 ### A request's path
 
-The agent has three global first-in, first-out (FIFO) queues. The Client API and the raw proxy use the same queues. A single scheduler pulls work from them when a server can accept it. If a server disconnects, waiting requests stay in place. Only work already assigned to a connection needs a delivery decision.
+Each operation has two first-in, first-out (FIFO) queues: one for new requests and one for safe retries. The Client API and the raw proxy share these six queues. A single scheduler pulls work from them when a server can accept it. If a server disconnects, waiting requests stay in place. Only work already assigned to a connection needs a delivery decision.
 
 ```mermaid
 flowchart TD
-    Client["Client API and raw proxy"] --> Auth["Authentication FIFO"]
-    Client --> Author["Authorization FIFO"]
-    Client --> Acct["Accounting FIFO"]
-    Auth --> Scheduler["Weighted scheduler"]
-    Author --> Scheduler
-    Acct --> Scheduler
+    Client["Client API and raw proxy"] --> Auth["Authentication: normal"]
+    Client --> Author["Authorization: normal"]
+    Client --> Acct["Accounting: normal"]
+    Retry["Safe retry"] --> RA["Authentication: retry"]
+    Retry --> RZ["Authorization: retry"]
+    Retry --> RC["Accounting: retry"]
+    Auth --> A["Authentication candidate"]
+    RA --> A
+    Author --> Z["Authorization candidate"]
+    RZ --> Z
+    Acct --> C1["Accounting candidate"]
+    RC --> C1
+    A --> Scheduler["Weighted scheduler"]
+    Z --> Scheduler
+    C1 --> Scheduler
     Rates["Operation and aggregate tokens"] --> Scheduler
     Scheduler --> Preferred["Preferred server"]
     Scheduler -->|Preferred pool busy| Backup["Next eligible server"]
@@ -52,11 +61,15 @@ The writer pulls a packet only when its lane is eligible. It does not write an u
 
 ## Admission: keeping waiting work bounded
 
-Authentication, authorization, and accounting each have a `max-queued-requests` budget, shared by IPC and proxy traffic. The default is 256 per operation. This bounds requests waiting inside the agent; it does not reserve 256 requests of service capacity on the server.
+Authentication, authorization, and accounting each have a `max-queued-requests` budget, shared by IPC and proxy traffic. The default is 256 waiting requests per operation, shared between its normal and retry queues. This bounds requests waiting inside the agent; it does not reserve 256 requests of service capacity on the server.
 
 With a positive limit, each initial request takes a queue place on arrival. If all places are occupied, the agent rejects the request immediately. This includes requests the proxy has accepted but whose tasks have not started yet. For example, with a limit of two, the first two arrivals own both places even if the runtime polls the second task first.
 
-Only the first request in each operation FIFO can compete for rate tokens. It keeps its place through routing and any wait for upstream capacity. Starting a transport connection or reserving a session changes that charge from `queued` to `active` and wakes the next arrival. The next request does not need to wait for the previous request's reply.
+The scheduler checks the first live request in each queue. A ready retry takes precedence over new work of the same operation. If the retry cannot proceed, the scheduler considers the normal queue head instead. The scheduler never rotates a blocked request to the back or searches for a younger request that fits. Starting a transport connection or reserving a session changes the waiting charge from `queued` to `active` and wakes the next arrival.
+
+For example, suppose the first authorization retry can use only server B, which is busy. The second retry could use server C, but must wait behind the first. A new authorization request can use C immediately. This deliberate head-of-line blocking keeps the selection work independent of queue depth.
+
+Each request keeps its original end-to-end deadline across retries. The scheduler discards expired entries as they reach the front. Cancelling a request releases its place immediately without searching the queue. If no server supports the operation or all remaining servers are unavailable, for example during reconnect backoff, the agent can fail immediately instead of waiting for the deadline. A busy pool or a connection still being established can become ready, so those requests may wait.
 
 The agent checks eligible servers in preference order. If a pool has no free reply credits or is negotiating single-connect, the agent checks the next server immediately, even when the global queue has space. A busy server remains eligible for later requests. Using a backup for capacity does not by itself change the preferred server.
 
@@ -92,7 +105,7 @@ Direct library clients have no agent scheduler. They use a local weighted queue 
 
 If all three lanes remain busy, those weights aim to give authentication four selection opportunities for every two authorization opportunities and one accounting opportunity. The scheduler distributes the opportunities rather than sending four authentication requests as a mandatory batch. If only accounting has work, accounting can use all available opportunities: it is not restricted to one seventh of the capacity.
 
-Weights control selection opportunities, not guaranteed completion rates or response times. A safe retry competes for another dispatch opportunity but keeps the request's original rate charge. A pinned authentication continuation competes for rate allowance under the authentication weight and uses its existing connection. It does not wait behind initial requests for a new session.
+Weights control selection opportunities, not guaranteed completion rates or response times. A safe retry joins the tail of its operation's retry queue, competes for another weighted dispatch opportunity, and keeps the original rate charge. A pinned authentication continuation uses its existing connection and observes both rate limits without joining either queue. This lets a login finish even when new requests are waiting for capacity.
 
 ## Single-connect and dedicated mode
 

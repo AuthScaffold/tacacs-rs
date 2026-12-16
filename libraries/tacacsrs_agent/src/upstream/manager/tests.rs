@@ -898,9 +898,14 @@ async fn shutdown_wakes_admission_and_rejects_reload_and_captured_routes() {
         .unwrap(),
     );
     let lease = state.capture_request(PolicyService::ClientApi, OperationKind::Accounting);
-    let _active = lease.admit(1).await.unwrap();
-    let _bound = state.bind_request(&lease).await.unwrap();
-    let pending = lease.admit(1);
+    let active = lease.admit(1).await.unwrap();
+    let _bound = active
+        .scope_wire_activation(state.bind_request(&lease))
+        .await
+        .unwrap();
+    let next = state.capture_request(PolicyService::ClientApi, OperationKind::Accounting);
+    let _front = next.reserve(1).unwrap();
+    let pending = next.admit(1);
     tokio::pin!(pending);
     std::future::poll_fn(|context| {
         assert!(std::future::Future::poll(pending.as_mut(), context).is_pending());
@@ -1120,7 +1125,9 @@ async fn captured_request_keeps_policy_while_admission_waits() {
             .unwrap();
         let waiting = async {
             let permit = captured.admit(768).await.unwrap();
-            let bound = state.bind_request(&captured).await?;
+            let bound = permit
+                .scope_wire_activation(state.bind_request(&captured))
+                .await?;
             Ok::<_, anyhow::Error>((permit, bound))
         };
         tokio::pin!(waiting);
@@ -1144,6 +1151,7 @@ async fn captured_request_keeps_policy_while_admission_waits() {
             Err(AdmissionError::BodyTooLarge { maximum: 512, .. })
         ));
         captured.validate_body_length(768).unwrap();
+        assert!(matches!(current.admit(1).await, Err(AdmissionError::Full)));
 
         drop((first, second));
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -1152,10 +1160,13 @@ async fn captured_request_keeps_policy_while_admission_waits() {
         tokio::time::advance(Duration::from_secs(1)).await;
         let replacement = state.bind_request(&current).await.unwrap();
         assert_eq!(replacement.attempt().server_address(), "server-b:49");
-        assert!(matches!(current.admit(1).await, Err(AdmissionError::Full)));
         drop(retained_permit);
         tokio::time::advance(Duration::from_secs(1)).await;
-        current.admit(1).await.unwrap();
+        state
+            .capture_request(service, OperationKind::Authentication)
+            .admit(1)
+            .await
+            .unwrap();
     }
 }
 
@@ -1205,10 +1216,12 @@ async fn captured_lease_admission_outlives_manager() {
             .unwrap();
         let waiting = async {
             let permit = captured.admit(1).await.unwrap();
-            captured
-                .runtime
-                .admission
-                .dispatch(captured.operation, captured.deadline(), async { Ok(()) })
+            permit
+                .scope_wire_activation(captured.runtime.admission.dispatch(
+                    captured.operation,
+                    captured.deadline(),
+                    async { Ok(()) },
+                ))
                 .await?;
             Ok::<_, anyhow::Error>(permit)
         };
@@ -1755,6 +1768,32 @@ async fn reload_drops_removed_or_modified_cached_connection() {
     assert_eq!(bound.attempt().server_address(), second.address);
     assert_eq!(connector.connect_attempts_for(&first.address).await, 2);
     assert!(!first.usable.load(Ordering::Relaxed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn known_backoff_rejects_arrivals_without_waiting_behind_a_queue_head() {
+    use crate::config::PolicyService;
+    use crate::upstream::AdmissionError;
+
+    let connector = Arc::new(FakeConnector::new(HashMap::new()));
+    let manager = UpstreamManager::new(
+        vec![test_server("server-a:49")],
+        connector.clone() as Arc<UpstreamConnector>,
+        Duration::from_secs(30),
+        test_health(),
+    );
+    let request = || manager.capture_request(PolicyService::ClientApi, OperationKind::Accounting);
+    let first = request();
+    let permit = first.admit(1).await.unwrap();
+    let _queued = request().reserve(1).unwrap();
+    assert!(permit
+        .scope_wire_activation(manager.bind_request(&first))
+        .await
+        .is_err());
+    let now = tokio::time::Instant::now();
+    assert!(matches!(request().admit(1).await, Err(AdmissionError::Unavailable { .. })));
+    assert_eq!(now.elapsed(), Duration::ZERO);
+    assert_eq!(connector.connect_attempts_for("server-a:49").await, 1);
 }
 
 #[tokio::test]

@@ -56,6 +56,13 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         let observation = self
             .publication
             .begin_attempt(runtime.availability_generation);
+        // Eligibility may have changed while this request waited for the FIFO head.
+        if !lease.request.has_untried() {
+            return Err(crate::upstream::AdmissionError::Unavailable {
+                operation: lease.operation,
+            }
+            .into());
+        }
         let probe = lease
             .request
             .bind(runtime.runtime_policy.failover_recovery_interval());

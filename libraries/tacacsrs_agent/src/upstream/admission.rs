@@ -4,9 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tacacsrs_networking::admission::{
-    AdmissionError as PoolError, DispatchScheduler, OperationQueueBudget, QueueTicket,
-};
+use tacacsrs_networking::admission::{AdmissionError as PoolError, DispatchScheduler, QueueTicket};
 use tacacsrs_networking::{RequestDeadline, SharedOperationWeights};
 use tacacsrs_protocol::failure::{DeliveryState, FailureCategory, FailureFacts, FailurePhase};
 use tacacsrs_protocol::failure::ServiceError;
@@ -18,7 +16,6 @@ use super::OperationKind;
 
 /// Shared operation queue budgets, packet rate limiters, and live scheduler weights retained across routing generations.
 pub(crate) struct AdmissionRegistry {
-    operations: [OperationQueueBudget; 3],
     rate_limit_rejections: [AtomicU64; 3],
     scheduler: DispatchScheduler,
     weights: Arc<SharedOperationWeights>,
@@ -35,25 +32,22 @@ fn map_wait_error(error: PoolError, wait_timeout: Duration) -> AdmissionError {
 
 impl AdmissionRegistry {
     pub(crate) fn close(&self) {
-        for operation in &self.operations {
-            operation.close();
-        }
         self.scheduler.close();
     }
 
     pub(crate) fn new(policy: &RuntimePolicy) -> Self {
-        let operations = OperationKind::ALL.map(|operation| {
-            let limits = policy.limits(operation);
-            OperationQueueBudget::new(limits.max_queued_requests())
-        });
         let weights = Arc::new(SharedOperationWeights::new(policy.operation_weights()));
         let scheduler = DispatchScheduler::new(
             OperationKind::ALL.map(|operation| policy.limits(operation).max_packets_per_second()),
             policy.max_upstream_packets_per_second(),
         )
         .with_weights(Arc::clone(&weights));
+        for operation in OperationKind::ALL {
+            scheduler
+                .queue(operation)
+                .update(policy.limits(operation).max_queued_requests());
+        }
         Self {
-            operations,
             rate_limit_rejections: Default::default(),
             scheduler,
             weights,
@@ -68,7 +62,7 @@ impl AdmissionRegistry {
         OperationKind::ALL
             .into_iter()
             .map(|operation| {
-                let snapshot = self.operations[operation.index()].snapshot();
+                let snapshot = self.scheduler.queue(operation).snapshot();
                 tacacsrs_config::AdmissionStatistics {
                     operation: operation.name(),
                     active: snapshot.active,
@@ -87,7 +81,9 @@ impl AdmissionRegistry {
     pub(crate) fn update(&self, policy: &RuntimePolicy) {
         for operation in OperationKind::ALL {
             let limits = policy.limits(operation);
-            self.operations[operation.index()].update(limits.max_queued_requests());
+            self.scheduler
+                .queue(operation)
+                .update(limits.max_queued_requests());
         }
         self.scheduler.update(
             OperationKind::ALL.map(|operation| policy.limits(operation).max_packets_per_second()),
@@ -118,7 +114,8 @@ impl AdmissionRegistry {
         let permit = self
             .admit_reserved(reservation, deadline, wait_timeout)
             .await?;
-        self.dispatch(operation, deadline, async { Ok(()) })
+        permit
+            .scope_wire_activation(self.dispatch(operation, deadline, async { Ok(()) }))
             .await
             .map_err(|error| error.downcast::<AdmissionError>().unwrap())?;
         permit.mark_wire_active();
@@ -159,7 +156,7 @@ impl AdmissionRegistry {
         deadline: RequestDeadline,
         probe: impl std::future::Future<Output = anyhow::Result<T>>,
     ) -> anyhow::Result<T> {
-        let queue = &self.operations[operation.index()];
+        let queue = self.scheduler.queue(operation);
         let allow_wait = queue.allows_waiting();
         match self
             .scheduler
@@ -193,11 +190,16 @@ impl AdmissionRegistry {
         wait_timeout: Duration,
     ) -> Result<AdmissionPermit, AdmissionError> {
         let wait_deadline = deadline.capped(wait_timeout);
-        let index = operation.index();
-        let permit = self.operations[index]
+        let permit = self
+            .scheduler
+            .queue(operation)
             .acquire_continuation(wait_deadline)
             .map_err(|error| map_wait_error(error, wait_timeout))?;
-        if let Err(error) = self.scheduler.acquire(operation, wait_deadline).await {
+        if let Err(error) = self
+            .scheduler
+            .acquire_pinned(operation, wait_deadline)
+            .await
+        {
             if matches!(error, PoolError::Expired) {
                 permit.record_expiry();
             }
@@ -211,7 +213,8 @@ impl AdmissionRegistry {
         operation: OperationKind,
         deadline: RequestDeadline,
     ) -> Result<QueueTicket, AdmissionError> {
-        self.operations[operation.index()]
+        self.scheduler
+            .queue(operation)
             .reserve(deadline)
             .map_err(|error| map_wait_error(error, Duration::ZERO))
     }
@@ -222,7 +225,8 @@ impl AdmissionRegistry {
         operation: OperationKind,
         deadline: RequestDeadline,
     ) -> Result<QueueTicket, AdmissionError> {
-        self.operations[operation.index()]
+        self.scheduler
+            .queue(operation)
             .reserve_queued(deadline)
             .map_err(|error| map_wait_error(error, Duration::ZERO))
     }
@@ -237,6 +241,7 @@ pub(crate) enum AdmissionError {
     RateLimited,
     Full,
     NoEligibleServer { operation: OperationKind },
+    Unavailable { operation: OperationKind },
 }
 
 impl std::fmt::Display for AdmissionError {
@@ -259,6 +264,11 @@ impl std::fmt::Display for AdmissionError {
                 "No configured TACACS+ server supports {}; waiting for initial configuration",
                 operation.name()
             ),
+            Self::Unavailable { operation } => write!(
+                formatter,
+                "No TACACS+ server is currently available for {}",
+                operation.name()
+            ),
         }
     }
 }
@@ -273,7 +283,9 @@ impl AdmissionError {
             Self::BodyTooLarge { .. } => FailureCategory::InvalidRequest,
             Self::CapacityTimeout { .. } => FailureCategory::Deadline,
             Self::Full | Self::RateLimited => FailureCategory::Overloaded,
-            Self::NoEligibleServer { .. } => FailureCategory::Unavailable,
+            Self::NoEligibleServer { .. } | Self::Unavailable { .. } => {
+                FailureCategory::Unavailable
+            }
         };
         ServiceError::new(
             self.to_string(),
