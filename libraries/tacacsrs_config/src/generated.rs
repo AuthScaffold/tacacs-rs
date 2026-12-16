@@ -1879,7 +1879,8 @@ pub mod tacacsrs {
         /// If an admitted request cannot wait for upstream capacity, it can
         /// try an untried eligible server before transmission. The request
         /// cannot enter another waiting queue on later attempts.
-        /// Pinned authentication CONTINUE and ABORT packets bypass this queue.
+        /// Authentication CONTINUE packets share the normal authentication
+        /// queue and retain their original session. Valid ABORT packets bypass admission.
         /// Reducing this limit retains existing waiters and rejects new waiters
         /// until the pending count drops below the new limit.
         #[serde(rename = "max-queued-requests")]
@@ -1947,7 +1948,8 @@ pub mod tacacsrs {
         /// If an admitted request cannot wait for upstream capacity, it can
         /// try an untried eligible server before transmission. The request
         /// cannot enter another waiting queue on later attempts.
-        /// Pinned authentication CONTINUE and ABORT packets bypass this queue.
+        /// Authentication CONTINUE packets share the normal authentication
+        /// queue and retain their original session. Valid ABORT packets bypass admission.
         /// Reducing this limit retains existing waiters and rejects new waiters
         /// until the pending count drops below the new limit.
         #[serde(rename = "max-queued-requests")]
@@ -2007,7 +2009,8 @@ pub mod tacacsrs {
         /// If an admitted request cannot wait for upstream capacity, it can
         /// try an untried eligible server before transmission. The request
         /// cannot enter another waiting queue on later attempts.
-        /// Pinned authentication CONTINUE and ABORT packets bypass this queue.
+        /// Authentication CONTINUE packets share the normal authentication
+        /// queue and retain their original session. Valid ABORT packets bypass admission.
         /// Reducing this limit retains existing waiters and rejects new waiters
         /// until the pending count drops below the new limit.
         #[serde(rename = "max-queued-requests")]

@@ -2,7 +2,7 @@
 //!
 //! Validates first-principles behavior across:
 //! - Archetype A: Synthetic per-connection unanswered-request limit and timeout orphan storms.
-//! - Archetype B: Worker-limited stop-reading servers, express `CONTINUE` priority, and pre-send `NotSent` failover.
+//! - Archetype B: Worker-limited stop-reading servers, `CONTINUE` headroom, and pre-send `NotSent` failover.
 //! - Archetype C: Hard active-connection limits isolating scale-out rejections without poisoning siblings.
 //! - Archetype D: Spurious mid-flight `RST` recovery with zero 30-second cold outage + exponential dead-peer backoff.
 //! - Archetype E: Work-conserving full window utilization when idle + `4:2:1` Smooth WRR under contention.
@@ -462,7 +462,7 @@ async fn archetype_a_synthetic_unanswered_limit_and_orphan_timeout_storm() {
 /// Archetype B: Worker-limited server that stops `read()`ing when `N = 8` workers are active.
 /// Verifies:
 /// 1. Adaptive congestion clamps `cwnd` and multi-round `ASCII` `CONTINUE` (`seq_no = 3`)
-///    uses reserved express slots so interactive logins never deadlock behind `seq_no = 1` floods.
+///    can use reserved credits while initial requests fill the ordinary window.
 /// 2. Pre-send deadline expiry on a saturated primary returns `TransmissionState::NotSent`
 ///    so `RoutedClient` fails over cleanly to a fast backup instead of locking in `OutcomeUnknown`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -752,7 +752,7 @@ async fn archetype_b_stop_reading_worker_limit_express_continue_and_presend_fail
     while let Some(res) = continues.join_next().await {
         let seq = res
             .expect("continue join")
-            .expect("ASCII CONTINUE must complete via express lane without deadlocking");
+            .expect("ASCII CONTINUE must complete on the original connection");
         assert_eq!(seq, 4);
     }
     while let Some(res) = flood.join_next().await {

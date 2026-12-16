@@ -4,7 +4,7 @@
 //! 1. [`OperationQueueBudget`] + [`QueueTicket`] + [`ActivePermit`] (`admission`):
 //!    Executes randomized sequences of immediate dispatch attempts, bounded FIFO reservations,
 //!    rate-wait barriers, wire-wait admission, task-local wire-slot
-//!    promotions (`notify_wire_slot_acquired`), continuation bypasses, live `queued_limit`
+//!    promotions (`notify_wire_slot_acquired`), live `queued_limit`
 //!    updates, out-of-order drops, expiry, and closure. Verifies exact gauge conservation
 //!    (`active`, `queued`, `queue_full_rejections`, `wait_expiries`) after every step,
 //!    plus zero leaked gauges on teardown. Refused wire waits terminate in this model.
@@ -72,7 +72,6 @@ enum RefSlotPhase {
     QueuedTicket,
     QueuedPermit,
     WireActivePermit,
-    ContinuationPermit,
 }
 
 #[derive(Clone, Debug)]
@@ -97,12 +96,7 @@ impl RefBudgetState {
         u64::try_from(
             self.slots
                 .iter()
-                .filter(|s| {
-                    matches!(
-                        s.phase,
-                        RefSlotPhase::WireActivePermit | RefSlotPhase::ContinuationPermit
-                    ) && s.dispatched
-                })
+                .filter(|s| s.phase == RefSlotPhase::WireActivePermit && s.dispatched)
                 .count(),
         )
         .unwrap()
@@ -120,7 +114,6 @@ impl RefBudgetState {
 enum BudgetTransition {
     Reserve { expired: bool },
     ReserveQueued { expired: bool },
-    AcquireContinuation { expired: bool },
     TicketEnterRateWait { idx: usize, expired: bool },
     FinishRateAdmission { idx: usize, expired: bool },
     PermitMarkWireActive { idx: usize },
@@ -156,9 +149,6 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                 .boxed(),
             any::<bool>()
                 .prop_map(|expired| BudgetTransition::ReserveQueued { expired })
-                .boxed(),
-            any::<bool>()
-                .prop_map(|expired| BudgetTransition::AcquireContinuation { expired })
                 .boxed(),
             (0_usize..=4)
                 .prop_map(|new_limit| BudgetTransition::UpdateLimit { new_limit })
@@ -226,12 +216,7 @@ impl ReferenceStateMachine for QueueBudgetMachine {
             }
             BudgetTransition::PermitMarkWireActive { idx } => {
                 state.slots.get(idx).is_some_and(|s| {
-                    matches!(
-                        s.phase,
-                        RefSlotPhase::QueuedPermit
-                            | RefSlotPhase::WireActivePermit
-                            | RefSlotPhase::ContinuationPermit
-                    )
+                    matches!(s.phase, RefSlotPhase::QueuedPermit | RefSlotPhase::WireActivePermit)
                 })
             }
             _ => true,
@@ -262,17 +247,6 @@ impl ReferenceStateMachine for QueueBudgetMachine {
                             expired: false,
                         });
                     }
-                }
-            }
-            BudgetTransition::AcquireContinuation { expired } => {
-                if expired {
-                    state.expiries += 1;
-                } else if !state.closed {
-                    state.slots.push(RefSlot {
-                        phase: RefSlotPhase::ContinuationPermit,
-                        dispatched: true,
-                        expired: false,
-                    });
                 }
             }
             BudgetTransition::TicketEnterRateWait { idx, expired } => {
@@ -393,11 +367,6 @@ impl StateMachineTest for QueueBudgetMachine {
             BudgetTransition::ReserveQueued { expired } => {
                 if let Ok(ticket) = sut.budget.reserve_queued(make_deadline(expired)) {
                     sut.handles.push(LiveHandle::Ticket(ticket));
-                }
-            }
-            BudgetTransition::AcquireContinuation { expired } => {
-                if let Ok(permit) = sut.budget.acquire_continuation(make_deadline(expired)) {
-                    sut.handles.push(LiveHandle::Permit(permit));
                 }
             }
             BudgetTransition::TicketEnterRateWait { idx, expired } => {

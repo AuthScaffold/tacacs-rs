@@ -186,7 +186,7 @@ flowchart TD
     start(["bind_attempt(operation)"]) --> p1
     subgraph p1["Pass 1: scheduled recovery"]
         r1["Check circuit state in configuration order<br/>(in memory, no network I/O)"] --> r2{"Circuit open and<br/>recovery interval elapsed?"}
-        r2 -- "yes" --> r3{"try_begin_recovery<br/>wins the trial?"}
+        r2 -- "yes" --> r3{"Trial available?"}
     end
     r3 -- "yes" --> acquire
     r2 -- "no, next endpoint" --> r1
@@ -199,7 +199,7 @@ flowchart TD
     a2 -- "no, next endpoint" --> a1
     p2 -- "no candidate" --> p3
     subgraph p3["Pass 3: last resort"]
-        l1["Start at active position, wrap around"] --> l2{"try_begin_recovery<br/>with zero interval?"}
+        l1["Start at active position, wrap around"] --> l2{"Open circuit with<br/>trial available?"}
     end
     l2 -- "yes" --> acquire
     l2 -- "no, trial active" --> l1
@@ -209,7 +209,9 @@ flowchart TD
     wait -- "yes" --> park["Wait for the trial to finish<br/>or the endpoint to close"] --> start
     wait -- "no" --> none(["No endpoint: request fails"])
     acquire["Probe an eligible endpoint"] --> result{"Acquire result"}
-    result -- "grant" --> bound(["Record attempt and return binding"])
+    result -- "grant" --> claim{"Ordinary route or<br/>trial claim succeeds?"}
+    claim -- "yes" --> bound(["Record attempt and return binding"])
+    claim -- "no" --> next
     result -- "busy" --> busy["Register capacity notification"] --> next
     result -- "backoff or cooldown" --> skip["Skip this endpoint"]
     result -- "connect error" --> fail["note_connect_failure:<br/>open circuits, start backoff"]
@@ -231,7 +233,7 @@ Last resort overrides the circuit and nothing else. It has these permissions and
 - It cannot choose an endpoint already examined in this scan. A busy endpoint can participate in a later scan if the request has not used it.
 - It cannot claim a circuit whose trial is active. If that trial belongs to another request, this request can wait for the trial, as the next paragraph describes.
 
-When last resort skips an endpoint, the request drops its trial permit. Dropping the permit releases the trial without restarting the circuit's recovery interval. The debug message `Using open-circuit server as last resort` records the trial claim before acquisition. It does not establish that the agent sent a packet.
+For both recovery passes, the agent checks trial eligibility before probing the pool and claims the trial against the observed circuit revision once it has capacity. A busy probe leaves the revision unchanged, allowing a login already waiting at a prompt to complete its recovery trial. A successful new claim supersedes that login's authority to update the circuit. The debug message `Using open-circuit server as last resort` records consideration of the endpoint before acquisition. It does not establish that the agent sent a packet.
 
 If every pass fails and one or more untried endpoints have a trial in progress, the request waits for any of those trials to end or an endpoint to close. The request then selects again within its original deadline. Shutdown wakes waiting requests. An endpoint that reaches its retirement cutoff no longer counts as a candidate for replay.
 
@@ -261,7 +263,7 @@ A probe-based alternative is deferred until the cost proves to be a problem in p
 
 Before it opens a new connection, the slot asks `EndpointHealth::begin_connect` for permission. The health state refuses the attempt during reconnect backoff after an actual connection failure, and during refresh cooldown after an aggregate-failure replacement. A refused attempt is a skip, not a failure, so it does not extend the backoff. An allowed attempt increments the generation and clears the previous generation's failure evidence.
 
-The agent polls a cold factory once. If it needs asynchronous work, such as WATCHDOG preflight, the pool registers a task with its lifecycle and returns a capacity notification. The pool publishes success or records a generation-fenced establishment failure independently of the initiating request. The owner releases the lock before waking observers. A request can use an alternative during setup without aborting the original factory.
+The agent polls a cold factory once. If it needs asynchronous work, such as WATCHDOG preflight, the pool registers a task with its lifecycle and returns a capacity notification. The pool publishes success or records a generation-fenced establishment failure independently of the initiating request. The owner releases the lock before waking observers. A request can use an alternative during setup without aborting the original factory. If setup finishes without a binding and no route prefers the pool, the configured idle timeout starts at publication.
 
 The agent's [six FIFO heads](../scheduling/dispatch.md) compete for session or setup grants. Probing a busy pool does not reserve a new waiting place on that server. A ready native client can supply a reserved session, a setup owner with a physical socket permit, or a dedicated grant.
 

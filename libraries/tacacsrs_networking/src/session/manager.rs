@@ -994,10 +994,8 @@ impl SessionManager {
 
     /// Polls for the next outbound packet permitted by the connection's wire window.
     ///
-    /// Express packets (`CONTINUE` and `ABORT`) always take priority and may use
-    /// up to `hard_in_flight_limit` (`ABORT` expects no reply and is never blocked
-    /// by `wire_in_flight`). Initial packets (`START`) are pulled only while
-    /// `wire_in_flight < effective_window`.
+    /// The oldest eligible ticket wins. Continuations may use reserved credits
+    /// when initial packets are blocked. An abort needs no reply credit.
     pub(crate) fn poll_next_outbound(&self) -> OutboundPoll<'_> {
         let mut guard = self.lock_state();
         let state = &mut *guard;
@@ -1016,29 +1014,24 @@ impl SessionManager {
             self.publish_wire_state(state);
         }
 
-        // 1. Express lane: ABORTs always send (requiring zero reply credit) without reordering
-        // blocked CONTINUEs; CONTINUEs send when wire_in_flight < hard_limit.
-        let mut express_found = None;
-        let mut express_sid = 0_u32;
-        let mut express_is_abort = false;
+        let mut outbound = OutboundPoll::Pending;
         loop {
-            let abort_first = state.abort_queue.front().is_some_and(|&(_, abort)| {
-                state.wire_in_flight >= hard_limit
-                    || state
-                        .express_queue
-                        .front()
-                        .is_none_or(|&(_, continuation)| {
-                            continuation.wrapping_sub(abort) < (1_u64 << 63)
-                        })
-            });
-            let next = if abort_first {
-                state.abort_queue.pop_front()
-            } else if state.wire_in_flight < hard_limit {
-                state.express_queue.pop_front()
-            } else {
-                None
-            };
-            let Some((session_id, ticket)) = next else {
+            // Compare ticket ages so FIFO order survives the counter wrapping.
+            let oldest = [
+                (state.wire_in_flight < effective_wire_limit, &mut state.initial_queue),
+                (state.wire_in_flight < hard_limit, &mut state.express_queue),
+                (true, &mut state.abort_queue),
+            ]
+            .into_iter()
+            .filter_map(|(eligible, queue)| {
+                if !eligible {
+                    return None;
+                }
+                let (_, ticket) = *queue.front()?;
+                Some((state.next_ticket.wrapping_sub(ticket), queue))
+            })
+            .max_by_key(|(age, _)| *age);
+            let Some((session_id, ticket)) = oldest.and_then(|(_, queue)| queue.pop_front()) else {
                 break;
             };
             #[cfg(test)]
@@ -1059,12 +1052,13 @@ impl SessionManager {
                 } => {
                     route.phase = RoutePhase::AbortWriting;
                     state.active_writes += 1;
-                    express_sid = session_id;
-                    express_is_abort = true;
-                    express_found = Some(PulledOutbound {
-                        packet,
-                        abort_written: Some(abort_written),
-                    });
+                    outbound = OutboundPoll::Ready(
+                        PulledOutbound {
+                            packet,
+                            abort_written: Some(abort_written),
+                        },
+                        ActiveWriteGuard(self, session_id, true),
+                    );
                     break;
                 }
                 RoutePhase::Queued {
@@ -1072,12 +1066,17 @@ impl SessionManager {
                     expected,
                     packet,
                     reply,
-                    ..
+                    lane,
                 } => {
+                    if lane == OutboundLane::Initial {
+                        state.queued_initial_live = state.queued_initial_live.saturating_sub(1);
+                    }
                     if reply.is_closed() {
                         if closed_session {
                             state.live_sessions = state.live_sessions.saturating_sub(1);
                             state.routes.remove(&session_id);
+                        } else if !route.answered {
+                            state.unstarted_sessions += 1;
                         }
                         continue;
                     }
@@ -1093,13 +1092,14 @@ impl SessionManager {
                     };
                     state.wire_in_flight = in_flight_at_send;
                     state.active_writes += 1;
-                    express_sid = session_id;
-                    express_is_abort = false;
                     self.publish_wire_state(state);
-                    express_found = Some(PulledOutbound {
-                        packet,
-                        abort_written: None,
-                    });
+                    outbound = OutboundPoll::Ready(
+                        PulledOutbound {
+                            packet,
+                            abort_written: None,
+                        },
+                        ActiveWriteGuard(self, session_id, false),
+                    );
                     break;
                 }
                 other => {
@@ -1108,77 +1108,13 @@ impl SessionManager {
             }
         }
 
-        let outbound = if let Some(pulled) = express_found {
-            OutboundPoll::Ready(pulled, ActiveWriteGuard(self, express_sid, express_is_abort))
-        } else {
-            // 2. Initial lane: enforce the adaptive window and configured request-credit limit.
-            let mut initial_found = None;
-            let mut initial_sid = 0_u32;
-            if state.wire_in_flight < effective_wire_limit {
-                while let Some((session_id, ticket)) = state.initial_queue.pop_front() {
-                    let matches_ticket = matches!(
-                        state.routes.get(&session_id).map(|r| &r.phase),
-                        Some(RoutePhase::Queued { ticket: t, .. }) if *t == ticket
-                    );
-                    if !matches_ticket {
-                        continue;
-                    }
-                    state.queued_initial_live = state.queued_initial_live.saturating_sub(1);
-                    let in_flight_next = state.wire_in_flight + 1;
-                    let delivered_at_send = state.delivered_total;
-                    let route = state.routes.get_mut(&session_id).expect("checked above");
-                    let closed_session = route.session_closed;
-                    let RoutePhase::Queued {
-                        ticket,
-                        expected,
-                        packet,
-                        reply,
-                        ..
-                    } = std::mem::replace(&mut route.phase, RoutePhase::Idle)
-                    else {
-                        unreachable!()
-                    };
-                    if reply.is_closed() {
-                        if closed_session {
-                            state.live_sessions = state.live_sessions.saturating_sub(1);
-                            state.routes.remove(&session_id);
-                        } else if !route.answered {
-                            state.unstarted_sessions += 1;
-                        }
-                        continue;
-                    }
-                    route.phase = RoutePhase::InFlight {
-                        ticket,
-                        sent_at: Instant::now(),
-                        in_flight_at_send: in_flight_next,
-                        delivered_at_send,
-                        expected,
-                        reply,
-                    };
-                    state.wire_in_flight = in_flight_next;
-                    state.active_writes += 1;
-                    initial_sid = session_id;
-                    self.publish_wire_state(state);
-                    initial_found = Some(PulledOutbound {
-                        packet,
-                        abort_written: None,
-                    });
-                    break;
-                }
-            }
-
-            if let Some(pulled) = initial_found {
-                OutboundPoll::Ready(pulled, ActiveWriteGuard(self, initial_sid, false))
-            } else if state.live_sessions == 0
-                && state.active_writes == 0
-                && (!self.can_accept_new_sessions.load(Ordering::Acquire)
-                    || *self.connection_state() == SingleConnectionState::NotSupported)
-            {
-                OutboundPoll::Close
-            } else {
-                OutboundPoll::Pending
-            }
-        };
+        if state.live_sessions == 0
+            && state.active_writes == 0
+            && (!self.can_accept_new_sessions.load(Ordering::Acquire)
+                || *self.connection_state() == SingleConnectionState::NotSupported)
+        {
+            outbound = OutboundPoll::Close;
+        }
         drop(guard);
         if window_recovered {
             self.notify_capacity_one();
@@ -2522,6 +2458,26 @@ mod tests {
         };
         assert_eq!(pulled2.packet.header().session_id, id2);
         drop(guard2);
+    }
+
+    #[tokio::test]
+    async fn writer_preserves_order_of_eligible_initial_and_continuation_packets() {
+        let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
+        manager.lock_state().next_ticket = u64::MAX;
+        let first = manager.create_session().unwrap();
+        let second = manager.create_session().unwrap();
+        let (_, _initial) = manager
+            .enqueue_round_trip(first.session_id(), accounting_packet(first.session_id(), 1))
+            .unwrap();
+        let (_, _continuation) = manager
+            .enqueue_round_trip(second.session_id(), accounting_packet(second.session_id(), 3))
+            .unwrap();
+        for id in [first.session_id(), second.session_id()] {
+            let OutboundPoll::Ready(packet, _guard) = manager.poll_next_outbound() else {
+                panic!("both packets have credit");
+            };
+            assert_eq!(packet.packet.header().session_id, id);
+        }
     }
 
     #[tokio::test]

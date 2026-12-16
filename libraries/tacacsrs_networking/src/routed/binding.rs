@@ -159,6 +159,10 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         }
     }
 
+    pub(super) fn claim_recovery(&mut self) -> bool {
+        self.report.claim_recovery()
+    }
+
     /// Arms failure reporting with the deadline that bounds upstream I/O.
     ///
     /// Do not keep the observation armed during downstream waits.

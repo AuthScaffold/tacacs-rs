@@ -16,10 +16,9 @@ The order in which the writer sends packets matters because initial requests and
 flowchart TB
     I["Initial packet for a reserved session"] --> G{"Below ordinary window?"}
     C["Pinned CONTINUE"] --> H{"Below hard limit?"}
-    A["Validated ABORT"] --> X["Eligible express work"]
-    H -->|Yes| X
-    G -->|Yes| W["Writer selects eligible express work first"]
-    X --> W
+    A["Validated ABORT"] --> W["Writer selects the oldest eligible packet"]
+    H -->|Yes| W
+    G -->|Yes| W
     W --> P["Write one complete packet"]
     P --> R{"Reply expected?"}
     R -->|Yes| M["Match reply and release credit"]
@@ -28,7 +27,7 @@ flowchart TB
 
 *Figure 1. The connection writer decides when an assigned packet can go onto the wire. These queues contain work already assigned to a session, not a second server backlog for initial request selection.*
 
-Both eligibility checks in Figure 1 use the same count of outstanding packets. An initial packet requires that count to be below the ordinary window, whereas a `CONTINUE` that expects a reply can proceed up to the hard limit. A valid `ABORT` ends the conversation without requesting a reply and therefore needs no credit. The writer gives eligible continuations and aborts priority over initial packets, preserving their relative arrival order when both are eligible. Keeping aborts separately accessible also permits the writer to select an abort while the hard limit prevents another continuation. This priority applies at packet boundaries; it cannot interrupt a write already in progress or force a peer to read from its socket.
+Both eligibility checks in Figure 1 use the same count of outstanding packets. An initial packet requires that count to be below the ordinary window, whereas a `CONTINUE` that expects a reply can proceed up to the hard limit. A valid `ABORT` ends the conversation without requesting a reply and therefore needs no credit. The writer compares the arrival order of eligible packets on this socket. A continuation cannot overtake an earlier initial packet while both have credit. Once the ordinary window fills, a continuation can use the remaining headroom. An abort remains eligible even at the hard limit.
 
 ### Calculating continuation headroom
 
@@ -46,7 +45,7 @@ At the default hard limit of 56, the writer stops starting new sessions when the
 
 ## Credit lifetime during authentication
 
-Figure 2 traces a login that requires one password prompt. The sequence numbers identify successive turns in the authentication conversation. The accounting exchange interleaved between `GETPASS` and `CONTINUE` has its own session identifier and sequence, so it can complete without advancing the login or occupying a credit on the login's behalf.
+The raw proxy forwards an interactive ASCII login as a sequence of TACACS+ exchanges. The upstream server issues the challenge and interprets the response. The proxy preserves that conversation across `GETUSER`, `GETPASS`, and `GETDATA` challenges; it does not collect the answers locally and submit a separate PAP request. Figure 2 traces a login that requires one password prompt. The accounting exchange interleaved between `GETPASS` and `CONTINUE` has its own session identifier and sequence, so it can complete without advancing the login.
 
 ```mermaid
 sequenceDiagram
@@ -62,7 +61,10 @@ sequenceDiagram
     P->>A: Accounting on another session
     A-->>P: Accounting reply
     U->>P: CONTINUE, sequence 3
-    P->>A: CONTINUE, new credit on A1
+    Note over P: Wait in authentication FIFO
+    Note over P: Grant turn and release FIFO head
+    Note over P,A: Wait for A1 writer and credit if needed
+    P->>A: CONTINUE, same upstream session
     A-->>P: PASS or FAIL, sequence 4
     P-->>U: Final decision
 ```
@@ -71,7 +73,9 @@ sequenceDiagram
 
 The proxy opens the next client turn after writing the prompt. While the prompt is open, the login retains a downstream session and its upstream connection affinity, but it holds neither an active upstream turn nor a reply credit. The prompt idle limit defaults to 120 seconds per challenge. This wait pauses the active execution budget; it does not extend the lifetime of the captured credentials.
 
-When the client responds, the proxy checks the continuation's sequence and session, obtains rate allowance, and resumes the conversation on A1. The packet bypasses the new-session FIFOs. Otherwise, initial requests waiting for A1 could prevent an existing login from releasing resources. If A1 fails, a different socket cannot resume that conversation, even if the socket belongs to the same server.
+When the client responds, the proxy resumes the remaining active execution budget and validates the continuation against the expected session and sequence number. The [normal authentication queue](dispatch.md#admission-of-ascii-authentication-continuations) determines when the response receives a turn. The socket's reserved credits apply only after that grant. At this point the continuation counts as active work even if the writer on A1 has yet to claim a credit. A subsequent login can receive a grant on A2 while the continuation waits on A1.
+
+When the writer sends the continuation, it uses the upstream session identifier assigned to the original `START` and the next sequence number, 3 in Figure 2. If A1 fails, even another socket to the same server cannot resume the conversation. The proxy ends the login without replaying the answer. This restriction applies even if the writer can establish that it never transmitted the continuation.
 
 The [parked-login fixture](../../libraries/tacacsrs_networking/tests/upstream_archetypes.rs) holds 80 prompts on one upstream connection while accounting progresses. The raw proxy separately defaults to 64 sessions on **one downstream connection**. The two numbers describe different sides of the agent.
 

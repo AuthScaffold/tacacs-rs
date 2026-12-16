@@ -119,6 +119,25 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
         }
     }
 
+    pub(super) fn claim_recovery(&mut self) -> bool {
+        let Some(state) = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        else {
+            return false;
+        };
+        let circuit = &self.client.catalog.endpoints[self.index]
+            .operation(self.operation)
+            .circuit;
+        let Some(permit) = circuit.claim_recovery(state.revision) else {
+            return false;
+        };
+        state.revision = permit.revision();
+        state.trial = Some(permit);
+        true
+    }
+
     pub(super) fn setup_failed(&self) -> bool {
         self.attempt
             .observed_transport()

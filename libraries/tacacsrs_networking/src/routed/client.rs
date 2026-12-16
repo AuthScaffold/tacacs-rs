@@ -9,7 +9,7 @@ use super::{Endpoint, EndpointAttempt, EndpointConnector, NativeConnector, Opera
 use super::binding::BoundEndpoint;
 use super::catalog::Catalog;
 use super::circuit::RecoveryPermit;
-use super::endpoint::{Acquisition, CachedConnection, EndpointSlot};
+use super::endpoint::{AcquireFailure, AcquireFailureKind, Acquisition, CachedConnection, EndpointSlot};
 use super::lifecycle::{EndpointLifecycle, RoutingRuntime};
 use super::request::{AttemptState, RoutedRequest};
 
@@ -440,26 +440,33 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     continue;
                 };
                 let circuit = &slot.operation(operation).circuit;
-                let (recovery, revision) = match pass {
-                    SelectionPass::ScheduledRecovery => {
-                        let Some(permit) = circuit.try_begin_recovery(recovery_interval) else {
+                let trial_interval = match pass {
+                    SelectionPass::ScheduledRecovery => Some(recovery_interval),
+                    SelectionPass::Available => None,
+                    SelectionPass::LastResort => Some(Duration::ZERO),
+                };
+                // A busy probe must not fence an earlier trial waiting at a prompt.
+                let probe = crate::admission::dispatching()
+                    || crate::admission::current_slot_deadline().is_some();
+                let (recovery, revision) = match trial_interval {
+                    Some(interval) if !probe => {
+                        let Some(permit) = circuit.try_begin_recovery(interval) else {
                             continue;
                         };
                         let revision = permit.revision();
                         (Some(permit), revision)
                     }
-                    SelectionPass::Available => {
-                        let Some(revision) = circuit.closed_revision() else {
+                    Some(interval) => {
+                        let Some(revision) = circuit.recovery_revision(interval) else {
                             continue;
                         };
                         (None, revision)
                     }
-                    SelectionPass::LastResort => {
-                        let Some(permit) = circuit.try_begin_recovery(Duration::ZERO) else {
+                    None => {
+                        let Some(revision) = circuit.closed_revision() else {
                             continue;
                         };
-                        let revision = permit.revision();
-                        (Some(permit), revision)
+                        (None, revision)
                     }
                 };
                 attempted.push(index);
@@ -483,7 +490,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 };
                 match acquired {
                     Ok(Acquisition::Ready(cached)) => {
-                        let binding = self.binding(
+                        let mut binding = self.binding(
                             index,
                             operation,
                             cached,
@@ -494,13 +501,42 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         if let Some(deadline) = crate::admission::current_slot_deadline() {
                             deadline.check()?;
                             if let Some(native) = binding.attempt().native_attempt() {
-                                if let Some(changed) = native.try_dispatch().await? {
-                                    // Skip only for this scan. No packet went to the busy
-                                    // endpoint, so it remains eligible after a wakeup.
-                                    capacity.push(changed);
-                                    continue;
+                                match native.try_dispatch().await {
+                                    Ok(None) => {}
+                                    Ok(Some(changed)) => {
+                                        capacity.push(changed);
+                                        continue;
+                                    }
+                                    Err(source) => {
+                                        deadline.check()?;
+                                        self.runtime.ensure_open()?;
+                                        record_attempt();
+                                        if let Some(observed) = native.observed_transport() {
+                                            self.note_connect_failure(
+                                                index,
+                                                operation,
+                                                AcquireFailure {
+                                                    generation: binding.connection_generation(),
+                                                    source,
+                                                    kind: AcquireFailureKind::Cached(
+                                                        observed.origin,
+                                                    ),
+                                                },
+                                                revision,
+                                                &request,
+                                            );
+                                        } else if super::is_anyhow_setup_cancelled(&source)
+                                            && binding.allow_rebind_after_setup_cancel()
+                                        {
+                                            capacity.push(Box::pin(std::future::ready(())));
+                                        }
+                                        continue;
+                                    }
                                 }
                             }
+                        }
+                        if probe && trial_interval.is_some() && !binding.claim_recovery() {
+                            continue;
                         }
                         record_attempt();
                         if !capacity.is_empty() {
@@ -1022,6 +1058,99 @@ mod tests {
             )],
             connector,
         )
+    }
+
+    #[tokio::test]
+    async fn retired_native_owner_does_not_abort_the_dispatch_scan() {
+        let endpoints = ["127.0.0.1", "127.0.0.2"].map(|host| {
+            Endpoint::new(
+                host,
+                PreparedEndpoint::new(
+                    crate::ServerAddress::new(host, 49).unwrap(),
+                    crate::PreparedTransport::Tcp,
+                    true,
+                    None,
+                    ConnectOptions::default(),
+                ),
+                OperationKind::ALL,
+            )
+        });
+        let client = RoutedClient::new(endpoints.into());
+        let op = OperationKind::Authorization;
+        let primary = client.bind(op, HOLD).await.unwrap();
+        primary.cached_connection().close();
+        let deadline = crate::RequestDeadline::after(HOLD).unwrap();
+        let permit = crate::admission::OperationQueueBudget::new(1)
+            .reserve(deadline)
+            .unwrap()
+            .into_dispatch_permit(deadline)
+            .unwrap();
+        let backup = permit
+            .scope_wire_activation(client.bind(op, HOLD))
+            .await
+            .unwrap();
+        assert_eq!(backup.index(), 1);
+        assert_eq!(client.circuit_open("127.0.0.1", op), Some(false));
+    }
+
+    fn blocked_factory_pair() -> RoutedClient<ControlledConnector> {
+        let pair = distinct_pair();
+        RoutedClient::with_connector(
+            pair.catalog
+                .endpoints
+                .iter()
+                .map(|slot| slot.endpoint.clone())
+                .collect(),
+            ControlledConnector {
+                block_first: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn busy_factory_does_not_supersede_a_challenged_recovery_trial() {
+        let client = blocked_factory_pair();
+        let op = OperationKind::Authentication;
+        let circuit = &client.catalog.endpoints[0].operation(op).circuit;
+        circuit.open();
+        let mut trial = circuit.try_begin_recovery(Duration::ZERO).unwrap();
+        trial.release_admission();
+        let rate = std::num::NonZeroU32::new(1).unwrap();
+        let scheduler = crate::admission::DispatchScheduler::new([rate; 3], rate);
+        let deadline = crate::RequestDeadline::after(HOLD).unwrap();
+        let backup = scheduler
+            .dispatch(op, deadline, true, client.bind(op, Duration::ZERO))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(backup.index(), 1);
+        client.connector.release.notify_one();
+        assert!(trial.succeed().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unleased_background_backup_expires_after_idle_timeout() {
+        let client = blocked_factory_pair();
+        client.set_idle_timeout(Duration::from_secs(5)).unwrap();
+        let rate = std::num::NonZeroU32::new(1).unwrap();
+        let scheduler = crate::admission::DispatchScheduler::new([rate; 3], rate);
+        let op = OperationKind::Accounting;
+        let deadline = crate::RequestDeadline::after(HOLD).unwrap();
+        let mut request =
+            Box::pin(scheduler.dispatch(op, deadline, true, client.bind_excluding(op, HOLD, &[0])));
+        assert!(futures::poll!(&mut request).is_pending());
+        drop(request);
+        client.connector.release.notify_one();
+        tokio::task::yield_now().await;
+        let backup = &client.catalog.endpoints[1];
+        assert!(backup.state().connection.is_some());
+        assert!(backup.state().unused_since.is_some());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(backup.state().connection.is_some());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(backup.state().connection.is_none());
     }
 
     #[tokio::test]

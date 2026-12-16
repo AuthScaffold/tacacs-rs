@@ -100,24 +100,34 @@ impl AdmissionRegistry {
     ) -> Result<AdmissionPermit, AdmissionError> {
         let deadline = RequestDeadline::after(wait_timeout)
             .map_err(|_| AdmissionError::CapacityTimeout { wait_timeout })?;
-        self.acquire_until(operation, deadline, wait_timeout).await
+        self.admit_continuation(operation, deadline, wait_timeout)
+            .await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn acquire_until(
+    pub(crate) async fn admit_continuation(
         &self,
         operation: OperationKind,
         deadline: RequestDeadline,
         wait_timeout: Duration,
     ) -> Result<AdmissionPermit, AdmissionError> {
+        let deadline = deadline.capped(wait_timeout);
         let reservation = self.reserve(operation, deadline)?;
         let permit = self
             .admit_reserved(reservation, deadline, wait_timeout)
             .await?;
+        // A continuation already owns its session. Its turn needs no route lookup.
+        let queue = self.scheduler.queue(operation);
         permit
-            .scope_wire_activation(self.dispatch(operation, deadline, async { Ok(()) }))
-            .await
-            .map_err(|error| error.downcast::<AdmissionError>().unwrap())?;
+            .scope_wire_activation(async {
+                self.scheduler
+                    .acquire(operation, deadline)
+                    .await
+                    .map_err(|error| {
+                        queue.record_dispatch_error(error);
+                        self.rate_error(operation, error, wait_timeout)
+                    })
+            })
+            .await?;
         permit.mark_wire_active();
         Ok(permit)
     }
@@ -179,33 +189,6 @@ impl AdmissionRegistry {
                     .into())
             }
         }
-    }
-
-    /// Admits a pinned authentication continuation (`seq_no >= 3`) bypassing `max_queued_requests`
-    /// while still enforcing packet rate limits.
-    pub(crate) async fn admit_continuation(
-        &self,
-        operation: OperationKind,
-        deadline: RequestDeadline,
-        wait_timeout: Duration,
-    ) -> Result<AdmissionPermit, AdmissionError> {
-        let wait_deadline = deadline.capped(wait_timeout);
-        let permit = self
-            .scheduler
-            .queue(operation)
-            .acquire_continuation(wait_deadline)
-            .map_err(|error| map_wait_error(error, wait_timeout))?;
-        if let Err(error) = self
-            .scheduler
-            .acquire_pinned(operation, wait_deadline)
-            .await
-        {
-            if matches!(error, PoolError::Expired) {
-                permit.record_expiry();
-            }
-            return Err(self.rate_error(operation, error, wait_timeout));
-        }
-        Ok(permit)
     }
 
     pub(crate) fn reserve(
@@ -407,7 +390,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn pending_admission_is_bounded_by_queue_capacity_while_continuations_bypass_queue() {
+    async fn continuation_shares_the_normal_authentication_queue_limit() {
         let registry =
             Arc::new(AdmissionRegistry::new(&policy_with_authentication_queue(1024, 1, 1)));
         let _active = registry
@@ -433,27 +416,43 @@ mod tests {
             "excess requests must fail instead of adding an unbounded waiter"
         );
 
-        // Pinned authentication CONTINUE bypasses queue_limit even while `waiting` holds the 1 queue slot.
         let cont_deadline = RequestDeadline::after(Duration::from_secs(5)).unwrap();
-        let cont = {
-            let registry = Arc::clone(&registry);
-            tokio::spawn(async move {
-                registry
-                    .admit_continuation(
-                        OperationKind::Authentication,
-                        cont_deadline,
-                        Duration::from_secs(5),
-                    )
-                    .await
-            })
-        };
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(2)).await;
-        let _waiting_permit = waiting.await.unwrap().expect("queued waiter admitted");
-        let _cont_permit = cont
+        assert!(matches!(
+            registry
+                .admit_continuation(
+                    OperationKind::Authentication,
+                    cont_deadline,
+                    cont_deadline.remaining()
+                )
+                .await,
+            Err(AdmissionError::Full)
+        ));
+        waiting.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn continuation_waits_behind_a_reserved_login_without_blocking_accounting() {
+        let registry = AdmissionRegistry::new(&policy_with_authentication_queue(1024, 2, 10));
+        let op = OperationKind::Authentication;
+        let deadline = RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let login = registry.reserve(op, deadline).unwrap();
+        let continuation = registry.admit_continuation(op, deadline, deadline.remaining());
+        tokio::pin!(continuation);
+        tokio::select! {
+            biased;
+            _ = &mut continuation => panic!("continuation overtook the login"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(registry.statistics()[op.index()].queued, 2);
+        registry
+            .acquire(OperationKind::Accounting, deadline.remaining())
             .await
-            .unwrap()
-            .expect("continuation bypasses queue_limit");
+            .unwrap();
+        drop(login);
+        let permit = continuation.await.unwrap();
+        assert_eq!(registry.statistics()[op.index()].queued, 0);
+        assert_eq!(registry.statistics()[op.index()].active, 1);
+        drop(permit);
     }
 
     #[tokio::test(start_paused = true)]

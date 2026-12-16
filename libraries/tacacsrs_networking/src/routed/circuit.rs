@@ -175,16 +175,29 @@ impl OperationCircuit {
         self.changed.notify_waiters();
     }
 
+    pub(super) fn recovery_revision(&self, interval: Duration) -> Option<u64> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!state.recovery_trial_active && state.opened_at?.elapsed() >= interval)
+            .then_some(state.revision)
+    }
+
     pub(super) fn try_begin_recovery(
         self: &Arc<Self>,
         recovery_interval: Duration,
     ) -> Option<RecoveryPermit> {
+        let revision = self.recovery_revision(recovery_interval)?;
+        self.claim_recovery(revision)
+    }
+
+    pub(super) fn claim_recovery(self: &Arc<Self>, revision: u64) -> Option<RecoveryPermit> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let opened_at = state.opened_at?;
-        if state.recovery_trial_active || opened_at.elapsed() < recovery_interval {
+        if state.recovery_trial_active || state.opened_at.is_none() || state.revision != revision {
             return None;
         }
         state.revision = state.revision.wrapping_add(1);

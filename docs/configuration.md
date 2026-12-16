@@ -496,7 +496,7 @@ Each operation container (`authentication`, `authorization`, and `accounting`) s
 | `prompt-idle-timeout-seconds` | `120` (authentication only) | Maximum idle wait for one downstream `CONTINUE` packet after a server challenge reply, without consuming `request-timeout-seconds`. |
 | `max-body-length` | `4096` for authentication, `16384` for authorization and accounting | Largest request body. The value must not exceed `max-packet-body-length`. |
 | `weight` | `4` for authentication, `2` for authorization, `1` for accounting | Relative share (`1..=1024`) of the agent's weighted dispatch turns when multiple operations are eligible. A class can use unused opportunities. |
-| `max-queued-requests` | `256` | Waiting places shared by this operation's normal and retry FIFOs across both interfaces. Zero permits no waiting. Pinned `CONTINUE` and `ABORT` packets bypass these queues. |
+| `max-queued-requests` | `256` | Waiting places shared by this operation's normal and retry FIFOs across both interfaces. Zero permits no waiting. `CONTINUE` joins the normal authentication queue. Valid `ABORT` packets bypass admission. |
 | `max-packets-per-second` | `128` for authentication, `256` for authorization, `512` for accounting | Steady upstream packet rate for the operation. |
 
 Set the physical limits in each server entry. `tacacsrs:max-connections` accepts `1..=256` and defaults to `4`. Single-connect entries for the same configured network destination and local routing constraints share the lowest cap. Dedicated sockets do not consume that allowance.

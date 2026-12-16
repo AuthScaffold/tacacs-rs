@@ -203,7 +203,7 @@ impl Wake for Head {
     }
 }
 
-/// A shared dispatcher for operation FIFO heads and pinned turns.
+/// A shared dispatcher for operation FIFO heads.
 ///
 /// The dispatcher never holds the state lock while polling a transport.
 /// A poll that returns pending releases the turn before the task sleeps.
@@ -334,66 +334,21 @@ impl DispatchScheduler {
             .map(|result| result.is_some())
     }
 
-    /// Paces a pinned turn without putting it behind a new session waiting
-    /// for the connection the pinned conversation already owns.
-    ///
-    /// # Errors
-    /// Returns an error on closure, expiry or infeasible pacing.
-    pub async fn acquire_pinned(
-        &self,
-        operation: OperationKind,
-        deadline: RequestDeadline,
-    ) -> Result<(), AdmissionError> {
-        let index = operation.index();
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let wait = {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                deadline.check().map_err(|_| AdmissionError::Expired)?;
-                if state.closed {
-                    return Err(AdmissionError::Closed);
-                }
-                let now = Instant::now();
-                let wait = state.local[index]
-                    .token_wait(now)
-                    .max(state.aggregate.token_wait(now));
-                if wait.is_zero() && !state.polling {
-                    state.local[index].used += TOKEN_COST;
-                    state.aggregate.used += TOKEN_COST;
-                    return Ok(());
-                }
-                wait
-            };
-            if wait >= deadline.remaining() {
-                return Err(AdmissionError::RateLimited);
-            }
-            deadline
-                .run(async {
-                    tokio::select! {
-                        () = tokio::time::sleep(wait), if !wait.is_zero() => {}
-                        () = &mut changed => {}
-                    }
-                })
-                .await
-                .map_err(|_| AdmissionError::Expired)?;
-        }
-    }
-
     /// Waits for both limits, preserving FIFO order among eligible admissions.
     ///
     /// # Errors
-    /// Returns [`AdmissionError::Closed`] after closure, [`AdmissionError::Expired`]
+    /// Returns [`AdmissionError::Full`] if waiting is prohibited, [`AdmissionError::Closed`] after closure, [`AdmissionError::Expired`]
     /// at expiry, or [`AdmissionError::RateLimited`] if tokens cannot arrive in time.
     pub async fn acquire(
         &self,
         operation: OperationKind,
         deadline: RequestDeadline,
     ) -> Result<(), AdmissionError> {
-        self.dispatch(operation, deadline, true, async { Ok::<_, std::convert::Infallible>(()) })
-            .await
-            .map(|_| ())
+        self.dispatch(operation, deadline, self.queue(operation).allows_waiting(), async {
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Polls a capacity probe and charges both buckets on the first grant for a request.
@@ -741,7 +696,7 @@ mod tests {
         drop(middle);
         drop(cancelled);
         assert!(futures::poll!(&mut tail).is_pending());
-        scheduler.acquire_pinned(op, dl).await.unwrap();
+        scheduler.acquire(op, dl).await.unwrap();
         tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(front.await, Err(AdmissionError::Expired));
         tail.await.unwrap().unwrap();

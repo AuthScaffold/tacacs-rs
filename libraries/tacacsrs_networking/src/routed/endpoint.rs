@@ -206,41 +206,43 @@ impl<Connector: EndpointConnector> TransportPool<Connector> {
             return;
         }
         state.completed_connect_attempts = state.completed_connect_attempts.wrapping_add(1);
-        match result {
+        let failure = match result {
             Ok(pending) => {
                 state.connection = Some(CachedConnection {
                     generation,
                     connection: pending.adopt(),
                 });
                 state.cancel_idle();
+                None
             }
             Err(error) => {
                 state
                     .health
                     .transport_failure(generation, recovery_interval);
-                drop(state);
-                if let Some(runtime) = self.runtime.upgrade() {
-                    let retained = runtime.with_catalogs(|catalogs| {
-                        catalogs.live().rev().find_map(|catalog| {
-                            catalog
-                                .endpoints
-                                .iter()
-                                .find(|slot| std::ptr::eq(slot.pool.as_ref(), self))
-                                .cloned()
-                        })
-                    });
-                    if let Some(slot) = retained {
-                        slot.note_factory_failure(
-                            &runtime,
-                            operation,
-                            generation,
-                            recovery_interval,
-                        );
-                    }
-                }
-                tracing::debug!(server.name = %self.lifecycle.endpoint_name, error = %error,
-                        "Upstream pool setup did not complete");
+                Some(error)
             }
+        };
+        drop(state);
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
+        let retained = runtime.with_catalogs(|catalogs| {
+            catalogs.live().rev().find_map(|catalog| {
+                catalog
+                    .endpoints
+                    .iter()
+                    .find(|slot| std::ptr::eq(slot.pool.as_ref(), self))
+                    .cloned()
+            })
+        });
+        if let Some(error) = failure {
+            if let Some(slot) = retained {
+                slot.note_factory_failure(&runtime, operation, generation, recovery_interval);
+            }
+            tracing::debug!(server.name = %self.lifecycle.endpoint_name, error = %error,
+                    "Upstream pool setup did not complete");
+        } else if let Some(slot) = retained {
+            slot.schedule_unused(None, false);
         }
     }
 }

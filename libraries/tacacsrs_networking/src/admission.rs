@@ -814,7 +814,6 @@ impl OperationQueueBudget {
         };
         let slot = Arc::new_cyclic(|owner| RequestAdmissionSlot {
             budget: Arc::clone(&self.0),
-            continuation: false,
             initial: (phase == PHASE_QUEUED)
                 .then(|| dispatch::Head::new(deadline, false, owner.clone())),
             deadline,
@@ -830,41 +829,6 @@ impl OperationQueueBudget {
         Ok(QueueTicket {
             slot,
             consumed: false,
-        })
-    }
-
-    /// Claims an `active` execution gauge directly for a pinned continuation (`seq_no >= 3`)
-    /// without entering or checking `queued_limit`.
-    ///
-    /// # Errors
-    /// Returns [`AdmissionError::Closed`] when closed or [`AdmissionError::Expired`] if `deadline` elapsed.
-    pub fn acquire_continuation(
-        &self,
-        deadline: RequestDeadline,
-    ) -> Result<ActivePermit, AdmissionError> {
-        deadline.check().map_err(|_| self.0.record_expiry())?;
-        let mut state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.closed {
-            return Err(AdmissionError::Closed);
-        }
-        state.active += 1;
-        drop(state);
-        Ok(ActivePermit {
-            slot: Arc::new(RequestAdmissionSlot {
-                budget: Arc::clone(&self.0),
-                continuation: true,
-                initial: None,
-                deadline,
-                active_wait_deadline: Mutex::new(None),
-                phase: AtomicU8::new(PHASE_WIRE_ACTIVE),
-                expired_recorded: std::sync::atomic::AtomicBool::new(false),
-                spill_recorded: std::sync::atomic::AtomicBool::new(false),
-                charged: false.into(),
-            }),
         })
     }
 }
@@ -899,7 +863,6 @@ const PHASE_SELECTING_ALTERNATE: u8 = 6;
 
 struct RequestAdmissionSlot {
     budget: Arc<QueueBudgetInner>,
-    continuation: bool,
     initial: Option<Arc<dispatch::Head>>,
     deadline: RequestDeadline,
     /// Stage-specific wait deadline (e.g. shorter per-server timeout) active only while `PHASE_QUEUED`,
@@ -1458,16 +1421,13 @@ impl ActivePermit {
     /// Enters bounded wire waiting after rate admission.
     ///
     /// Call [`Self::mark_wire_active`] after acquiring capacity, or drop the permit
-    /// to release its reservation. Pinned continuation permits bypass this queue.
+    /// to release its reservation.
     ///
     /// # Errors
     /// Initial requests return [`AdmissionError::Full`], [`AdmissionError::Closed`],
     /// or [`AdmissionError::Expired`]. A shorter stage expiry leaves a live caller's
     /// permit available for a backup attempt.
     pub fn enter_wire_wait(&self, stage_deadline: RequestDeadline) -> Result<(), AdmissionError> {
-        if self.slot.continuation {
-            return Ok(());
-        }
         self.slot.enter_wait(Some(stage_deadline), true)
     }
 
@@ -1476,19 +1436,10 @@ impl ActivePermit {
         self.slot.mark_wire_active();
     }
 
-    /// Records a wait expiry once on this permit's operation budget.
-    pub fn record_expiry(&self) {
-        let _ = self.slot.record_expiry();
-    }
-
     /// Scopes this permit's admission slot around `future` so upstream contention
     /// barriers and [`notify_wire_slot_acquired`] enforce exact queue bounds.
     pub async fn scope_wire_activation<F: Future>(&self, future: F) -> F::Output {
-        if self.slot.continuation {
-            future.await
-        } else {
-            ADMISSION.scope(Some(Arc::clone(&self.slot)), future).await
-        }
+        ADMISSION.scope(Some(Arc::clone(&self.slot)), future).await
     }
 }
 

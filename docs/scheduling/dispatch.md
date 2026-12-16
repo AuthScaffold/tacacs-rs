@@ -76,10 +76,13 @@ flowchart TD
     Time -->|Yes| Sleep["Wait for time or a policy change"]
     Time -->|No| Reject["Return a local error"]
     Sleep --> H
-    Select --> Probe["Poll the route for a grant"]
+    Select --> Pinned{"Existing ASCII session?"}
+    Pinned -->|No| Probe["Poll the route for a grant"]
+    Pinned -->|Yes| Commit
     Probe -->|Busy| Park["Wait for capacity if allowed"]
     Park --> H
     Probe -->|Granted| Commit["Advance weights and charge any unpaid tokens"]
+    Commit --> Release["Release the FIFO head"]
 ```
 
 *Figure 3. Checking the buckets does not spend their tokens. The successful grant is the point at which the scheduler accounts for work.*
@@ -90,7 +93,13 @@ A safe retry competes for another weighted turn because it requires another allo
 
 Direct library clients have no agent scheduler. They use a local weighted queue when competing for a pooled connection. An agent request with a grant uses its reserved session or socket directly, without joining that queue.
 
-Pinned authentication continuations already have a destination. They use the two rate buckets separately from these six FIFOs so that a new login waiting for a free socket cannot prevent an existing login from finishing. A validated `ABORT` has different rules because it expects no reply. The [wire protocol study](conversations.md) explains that distinction.
+### Admission of ASCII authentication continuations
+
+An ordinary ASCII `CONTINUE` answers a challenge in an existing session. It joins the normal authentication FIFO behind earlier arrivals and requires a new weighted turn and one token from each rate bucket. A retry of an initial packet, by comparison, retains the charge for the original attempt. The distinction follows from the protocol: a continuation begins another exchange within the login, while a retry repeats an exchange that the previous server could not complete.
+
+Figure 3 shows where the two dispatch paths diverge. A new login needs a session or a setup grant before it can leave the FIFO. A continuation already has a session, so the scheduler grants its turn without probing any pool or waiting for a reply credit. The grant releases the FIFO head. The proxy then submits the packet to the [writer on the original connection](conversations.md#credit-lifetime-during-authentication), where it may wait for a credit while the scheduler considers the next login.
+
+Head-of-line blocking can therefore occur in one direction. An earlier login waiting for capacity on every eligible server can delay a continuation, even if its original connection has room. Once the continuation has received its turn, a stalled writer cannot hold the global FIFO head. Both waits consume the login's remaining active time. A full queue or an expired deadline can end the login; neither permits the proxy to transfer the response to another connection. A valid `ABORT` ends the conversation without requesting a reply and bypasses admission.
 
 ## Waiting, expiry, and cancellation
 
