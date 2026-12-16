@@ -239,6 +239,13 @@ impl Drop for WaitingHead<'_> {
             .lanes
             .retire(&self.head);
         drop(state);
+        if self.head.paid {
+            if let Some(owner) = self.head.owner.upgrade() {
+                if owner.phase.load(Ordering::Acquire) == super::PHASE_QUEUED {
+                    owner.unwind_aborted_or_expired_wait();
+                }
+            }
+        }
         if let Some(next) = next {
             next.wake.notify_one();
         }
@@ -523,30 +530,36 @@ impl DispatchScheduler {
             if let Some(next) = selection {
                 ticket.head.runnable.store(false, Ordering::Release);
                 let result = probe.as_mut().poll(&mut Context::from_waker(&waker));
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.polling = false;
-                ticket.polling = false;
-                if result.is_ready() {
-                    deadline.check().map_err(|_| AdmissionError::Expired)?;
-                }
-                if let Poll::Ready(result) = result {
-                    if result.is_ok() {
-                        state.selection = next;
-                        if !ticket.head.paid {
-                            state.local[index].used += TOKEN_COST;
-                            state.aggregate.used += TOKEN_COST;
-                            let _ = super::with_slot(|slot| {
-                                slot.charged.store(true, Ordering::Release);
-                            });
+                {
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.polling = false;
+                    ticket.polling = false;
+                    if let Poll::Ready(result) = result {
+                        deadline.check().map_err(|_| AdmissionError::Expired)?;
+                        if result.is_ok() {
+                            state.selection = next;
+                            if !ticket.head.paid {
+                                state.local[index].used += TOKEN_COST;
+                                state.aggregate.used += TOKEN_COST;
+                                let _ = super::with_slot(|slot| {
+                                    slot.charged.store(true, Ordering::Release);
+                                });
+                            }
                         }
+                        return Ok(result);
                     }
-                    return Ok(result);
                 }
                 if !allow_wait {
                     return Err(AdmissionError::Full);
                 }
-                drop(state);
+                // A probe may wake itself before returning Pending. Give the
+                // other ready heads a turn instead of repolling in a tight loop.
+                let repoll = ticket.head.runnable.swap(false, Ordering::AcqRel);
                 self.changed.notify_waiters();
+                if repoll {
+                    tokio::task::yield_now().await;
+                    ticket.head.runnable.store(true, Ordering::Release);
+                }
                 continue;
             }
             if !wait.is_zero() && wait >= deadline.remaining() {
@@ -620,6 +633,54 @@ mod tests {
             })
             .await;
         permit
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_self_waking_retry_yields_to_normal_work() {
+        let rate = NonZeroU32::new(10).unwrap();
+        let scheduler = DispatchScheduler::new([rate; 3], rate);
+        let op = OperationKind::Accounting;
+        let deadline = RequestDeadline::after(Duration::from_secs(30)).unwrap();
+        let permit = dispatched(&scheduler, op, deadline).await;
+        let mut polls = 0;
+        let probe = std::future::poll_fn(|cx| {
+            polls += 1;
+            if polls == 1 {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok::<_, ()>(()))
+            }
+        });
+        let mut retry =
+            Box::pin(permit.scope_wire_activation(scheduler.dispatch(op, deadline, true, probe)));
+        assert!(futures::poll!(&mut retry).is_pending());
+        assert_eq!(scheduler.try_acquire(op, deadline), Ok(true));
+        retry.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_retry_frees_capacity_while_the_original_permit_is_alive() {
+        let rate = NonZeroU32::new(10).unwrap();
+        let scheduler = DispatchScheduler::new([rate; 3], rate);
+        let op = OperationKind::Accounting;
+        let deadline = RequestDeadline::after(Duration::from_secs(30)).unwrap();
+        let queue = scheduler.queue(op);
+        queue.update(1);
+        let permit = dispatched(&scheduler, op, deadline).await;
+        let mut retry = Box::pin(permit.scope_wire_activation(scheduler.dispatch(
+            op,
+            deadline,
+            true,
+            std::future::pending::<Result<(), ()>>(),
+        )));
+        assert!(futures::poll!(&mut retry).is_pending());
+        assert_eq!(queue.snapshot().queued, 1);
+        drop(retry);
+        assert_eq!(queue.snapshot().queued, 0);
+        let _next = queue.reserve(deadline).unwrap();
+        drop(permit);
+        assert_eq!(queue.snapshot().active, 0);
     }
 
     #[tokio::test(start_paused = true)]
