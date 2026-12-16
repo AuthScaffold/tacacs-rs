@@ -119,6 +119,7 @@ impl SocketBudgetState {
 #[derive(Debug)]
 pub struct PhysicalSocketBudget {
     state: Mutex<SocketBudgetState>,
+    dispatch_demand: Arc<Notify>,
 }
 
 pub(crate) struct SocketBudgetSnapshot {
@@ -133,6 +134,7 @@ impl PhysicalSocketBudget {
     pub fn new(max_connections: usize) -> Arc<Self> {
         let cap = max_connections.clamp(1, usize::from(crate::MAX_CONNECTIONS_PER_SERVER_LIMIT));
         Arc::new(Self {
+            dispatch_demand: Arc::default(),
             state: Mutex::new(SocketBudgetState {
                 connections_in_use: 0,
                 evicted_in_use: 0,
@@ -344,10 +346,19 @@ impl Drop for SocketDemand<'_> {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        state
+        let Some(index) = state
             .demand
-            .retain(|entry| !Arc::ptr_eq(entry, self.notify));
-        let next = state.demand.front().cloned();
+            .iter()
+            .position(|entry| Arc::ptr_eq(entry, self.notify))
+        else {
+            return;
+        };
+        state.demand.remove(index);
+        let next = state
+            .demand
+            .front()
+            .filter(|next| index == 0 && !Arc::ptr_eq(next, self.notify))
+            .cloned();
         drop(state);
         if let Some(next) = next {
             next.notify_one();
@@ -617,13 +628,16 @@ impl TurnScheduler {
     }
 
     pub(crate) fn try_dispatch_socket(&self) -> Option<ConnectionSlotPermit> {
-        self.budget.try_claim_permit(false, None)
+        // The global scheduler chooses the operation. All its heads represent
+        // the same destination demand, even when one wakes before its peers.
+        self.budget
+            .try_claim_permit(false, Some(&self.budget.dispatch_demand))
     }
 
     /// Only request a handoff if the route scan found no other ready pool.
     pub(crate) async fn wait_for_socket(&self, changed: tokio::sync::futures::OwnedNotified) {
-        let notify = Arc::new(Notify::new());
-        let mut demand = self.request_socket(&notify);
+        let notify = &self.budget.dispatch_demand;
+        let mut demand = self.request_socket(notify);
         demand.reclaim();
         tokio::select! {
             () = changed => {}
@@ -877,6 +891,27 @@ impl Drop for TurnTicket<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_returned_socket_is_claimable_before_other_global_waiters_repoll() {
+        let budget = PhysicalSocketBudget::new(1);
+        let a = TurnScheduler::with_budget(budget.clone(), Arc::default());
+        let b = TurnScheduler::with_budget(budget.clone(), Arc::default());
+        let held = a.try_dispatch_socket().unwrap();
+        let mut first = Box::pin(a.wait_for_socket(a.capacity_changed()));
+        let mut second = Box::pin(b.wait_for_socket(b.capacity_changed()));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(held);
+        first.await;
+        let granted = a
+            .try_dispatch_socket()
+            .expect("the other head cannot block the winner");
+        assert!(b.try_dispatch_socket().is_none());
+        second.await;
+        drop(granted);
+        assert!(b.try_dispatch_socket().is_some());
+    }
 
     #[test]
     fn cancellations_and_failed_probes_do_not_spend_dispatch_weight() {

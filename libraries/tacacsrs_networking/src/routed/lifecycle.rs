@@ -142,57 +142,76 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         (state.closed || remaining.is_some_and(|time| time.is_zero()), remaining)
     }
 
+    pub(super) fn factory(
+        self: &Arc<Self>,
+        endpoint: PreparedEndpoint,
+        operation: OperationKind,
+    ) -> impl std::future::Future<Output = anyhow::Result<PendingConnection<Connector>>> + Send + 'static
+    {
+        let owner = Arc::downgrade(self);
+        let connector = Arc::clone(&self.connector);
+        async move {
+            if let Some(owner) = owner.upgrade() {
+                owner.reap_unused_connections().await;
+            }
+            let connection = connector.connect(endpoint, operation).await?;
+            let Some(owner) = owner.upgrade() else {
+                connector.close(&connection);
+                anyhow::bail!("The TACACS+ endpoint owner was dropped");
+            };
+            {
+                let mut state = owner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.closed {
+                    drop(state);
+                    connector.close(&connection);
+                    anyhow::bail!("The TACACS+ endpoint is retired");
+                }
+                state.runtime = Some(tokio::runtime::Handle::current());
+                state.connections.push(connection.clone());
+            }
+            let pending = PendingConnection {
+                owner,
+                connection,
+                adopted: false,
+            };
+            pending.owner.ensure_open()?;
+            Ok(pending)
+        }
+    }
+
+    pub(super) fn spawn_setup(
+        &self,
+        setup: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) -> anyhow::Result<Arc<DriverTask>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure!(
+            !state.closed && state.cutoff.is_none_or(|deadline| deadline.check().is_ok()),
+            "The TACACS+ endpoint is retired"
+        );
+        state.setups.retain(|task| !task.is_finished());
+        state.runtime = Some(tokio::runtime::Handle::current());
+        let task = Arc::new(DriverTask::spawn(setup));
+        state.setups.push(task.clone());
+        Ok(task)
+    }
+
     pub(super) async fn connect(
         self: &Arc<Self>,
         endpoint: PreparedEndpoint,
         operation: OperationKind,
     ) -> anyhow::Result<PendingConnection<Connector>> {
-        self.reap_unused_connections().await;
         let (sender, receiver) = oneshot::channel();
-        let task = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ensure!(
-                !state.closed && state.cutoff.is_none_or(|deadline| deadline.check().is_ok()),
-                "The TACACS+ endpoint is retired"
-            );
-            state.setups.retain(|task| !task.is_finished());
-            state.runtime = Some(tokio::runtime::Handle::current());
-            let owner = Arc::downgrade(self);
-            let connector = Arc::clone(&self.connector);
-            let task =
-                Arc::new(DriverTask::spawn(crate::admission::with_setup_admission(async move {
-                    let result =
-                        connector
-                            .connect(endpoint, operation)
-                            .await
-                            .and_then(|connection| {
-                                let Some(owner) = owner.upgrade() else {
-                                    connector.close(&connection);
-                                    anyhow::bail!("The TACACS+ endpoint owner was dropped");
-                                };
-                                let mut state = owner
-                                    .state
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                state.connections.push(connection.clone());
-                                drop(state);
-                                let pending = PendingConnection {
-                                    owner,
-                                    connection,
-                                    adopted: false,
-                                };
-                                pending.owner.ensure_open()?;
-                                Ok(pending)
-                            });
-                    let _delivered = sender.send(result);
-                    Ok(())
-                })));
-            state.setups.push(task.clone());
-            task
-        };
+        let factory = self.factory(endpoint, operation);
+        let task = self.spawn_setup(crate::admission::with_setup_admission(async move {
+            let _delivered = sender.send(factory.await);
+            Ok(())
+        }))?;
         let _setup = SetupGuard(task);
         let connection = receiver
             .await

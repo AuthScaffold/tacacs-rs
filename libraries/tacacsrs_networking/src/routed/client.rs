@@ -1025,6 +1025,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_factory_is_skipped_and_publishes_without_the_initiating_request() {
+        let endpoints = ["primary", "backup"].map(|name| {
+            Endpoint::new(
+                name,
+                PreparedEndpoint::new(
+                    crate::ServerAddress::new(name, 49).unwrap(),
+                    crate::PreparedTransport::Tcp,
+                    false,
+                    None,
+                    ConnectOptions::default(),
+                ),
+                OperationKind::ALL,
+            )
+        });
+        let client = RoutedClient::with_connector(
+            endpoints.into(),
+            ControlledConnector {
+                block_first: true,
+                ..Default::default()
+            },
+        );
+        let rate = std::num::NonZeroU32::new(1).unwrap();
+        let scheduler = crate::admission::DispatchScheduler::new([rate; 3], rate);
+        let op = OperationKind::Accounting;
+        let deadline = crate::RequestDeadline::after(Duration::from_secs(2)).unwrap();
+        {
+            let request = client.request(op);
+            let backup = scheduler
+                .dispatch(op, deadline, true, request.bind(HOLD))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(backup.index(), 1);
+        }
+        client.connector.release.notify_one();
+        // The primary must publish without the first request, even though
+        // the backup just spent the last aggregate token.
+        let preferred = deadline.run(client.bind(op, HOLD)).await.unwrap().unwrap();
+        assert_eq!(preferred.index(), 0);
+        assert_eq!(*preferred.cached_connection().as_ref(), 1);
+        assert_eq!(client.connector.attempts.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
     async fn discarded_replacement_releases_speculative_lifecycle() {
         let client = controlled_client(ControlledConnector::default());
         let endpoint = Endpoint::new(

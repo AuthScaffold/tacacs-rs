@@ -189,8 +189,7 @@ impl DispatchScheduler {
             head: Arc::new(Head {
                 runnable: AtomicBool::new(true),
                 wake: Notify::new(),
-                paid: super::CURRENT_ADMISSION_SLOT
-                    .try_with(|slot| slot.charged.load(Ordering::Acquire))
+                paid: super::with_slot(|slot| slot.charged.load(Ordering::Acquire))
                     .unwrap_or(false),
             }),
             polling: false,
@@ -201,6 +200,7 @@ impl DispatchScheduler {
             .heads[index]
             .push_back(ticket.head.clone());
         let waker = Waker::from(ticket.head.clone());
+        let probe = super::DISPATCHING.scope((), probe);
         tokio::pin!(probe);
         loop {
             let changed = self.changed.notified();
@@ -253,24 +253,25 @@ impl DispatchScheduler {
                         if !ticket.head.paid {
                             state.local[index].used += TOKEN_COST;
                             state.aggregate.used += TOKEN_COST;
-                            let _ = super::CURRENT_ADMISSION_SLOT.try_with(|slot| {
+                            let _ = super::with_slot(|slot| {
                                 slot.charged.store(true, Ordering::Release);
                             });
                         }
                     }
                     return Ok(result);
                 }
+                if !allow_wait {
+                    return Err(AdmissionError::Full);
+                }
                 drop(state);
                 self.changed.notify_waiters();
                 continue;
             }
-            if !wait.is_zero() {
-                if wait >= deadline.remaining() {
-                    return Err(AdmissionError::RateLimited);
-                }
-                if !allow_wait {
-                    return Err(AdmissionError::Full);
-                }
+            if !wait.is_zero() && wait >= deadline.remaining() {
+                return Err(AdmissionError::RateLimited);
+            }
+            if !allow_wait {
+                return Err(AdmissionError::Full);
             }
             deadline
                 .run(async {
@@ -291,6 +292,30 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[tokio::test]
+    async fn zero_queue_cannot_park_behind_an_active_poll_or_blocked_probe() {
+        let rate = NonZeroU32::new(10).unwrap();
+        let scheduler = DispatchScheduler::new([rate; 3], rate);
+        let deadline = RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let op = OperationKind::Accounting;
+        let granted = scheduler
+            .dispatch(op, deadline, false, async {
+                let mut concurrent =
+                    Box::pin(scheduler.dispatch(op, deadline, false, async { Ok::<_, ()>(()) }));
+                assert_eq!(futures::poll!(&mut concurrent), Poll::Ready(Err(AdmissionError::Full)));
+                Ok::<_, ()>(())
+            })
+            .await;
+        assert_eq!(granted, Ok(Ok(())));
+        let mut blocked = Box::pin(scheduler.dispatch(
+            op,
+            deadline,
+            false,
+            std::future::pending::<Result<(), ()>>(),
+        ));
+        assert_eq!(futures::poll!(&mut blocked), Poll::Ready(Err(AdmissionError::Full)));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_single_returned_credit_goes_to_the_weighted_lane() {

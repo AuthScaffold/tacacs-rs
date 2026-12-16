@@ -663,16 +663,14 @@ pub struct OperationQueueBudget(Arc<QueueBudgetInner>);
 impl OperationQueueBudget {
     /// Existing queued requests keep their place if the configured limit drops.
     pub fn allows_waiting(&self) -> bool {
-        CURRENT_ADMISSION_SLOT
-            .try_with(|slot| slot.phase.load(Ordering::Acquire) == PHASE_QUEUED)
-            .unwrap_or_else(|_| {
-                self.0
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .queued_limit
-                    != 0
-            })
+        with_slot(|slot| slot.phase.load(Ordering::Acquire) == PHASE_QUEUED).unwrap_or_else(|_| {
+            self.0
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .queued_limit
+                != 0
+        })
     }
 
     /// Records a rejection or expiry before the capacity probe could run.
@@ -687,8 +685,7 @@ impl OperationQueueBudget {
                 state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
             }
             AdmissionError::Expired => {
-                let _ = CURRENT_ADMISSION_SLOT
-                    .try_with(|slot| slot.record_expiry())
+                let _ = with_slot(|slot| slot.record_expiry())
                     .unwrap_or_else(|_| self.0.record_expiry());
             }
             _ => {}
@@ -1143,17 +1140,32 @@ impl RequestAdmissionSlot {
 }
 
 tokio::task_local! {
-    static CURRENT_ADMISSION_SLOT: Arc<RequestAdmissionSlot>;
+    static ADMISSION: Option<Arc<RequestAdmissionSlot>>;
+    static DISPATCHING: ();
+}
+
+fn with_slot<T>(action: impl FnOnce(&Arc<RequestAdmissionSlot>) -> T) -> Result<T, ()> {
+    ADMISSION
+        .try_with(|slot| slot.as_ref().map(action))
+        .ok()
+        .flatten()
+        .ok_or(())
+}
+
+pub(crate) fn dispatching() -> bool {
+    DISPATCHING.try_with(|()| ()).is_ok()
+}
+
+pub(crate) fn pool_factory<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    ADMISSION.scope(None, future)
 }
 
 pub(crate) fn wire_wait_refused() -> bool {
-    CURRENT_ADMISSION_SLOT
-        .try_with(|slot| slot.phase.load(Ordering::Acquire) == PHASE_SPILL)
-        .unwrap_or(false)
+    with_slot(|slot| slot.phase.load(Ordering::Acquire) == PHASE_SPILL).unwrap_or(false)
 }
 
 pub(crate) fn record_capacity_spill() {
-    let _ = CURRENT_ADMISSION_SLOT.try_with(|slot| {
+    let _ = with_slot(|slot| {
         let mut state = slot
             .budget
             .state
@@ -1168,7 +1180,7 @@ pub(crate) fn record_capacity_spill() {
 /// A failed alternate can refuse a wait without rejecting the original
 /// operation. Preserve the refusal metric but not a terminal rejection.
 pub(crate) fn preserve_validated_reply() {
-    let _ = CURRENT_ADMISSION_SLOT.try_with(|slot| {
+    let _ = with_slot(|slot| {
         let _state = slot
             .budget
             .state
@@ -1183,7 +1195,7 @@ pub(crate) fn preserve_validated_reply() {
 /// An actual alternate attempt supersedes the prior refusal. The request
 /// still owns one active charge and may not wait again.
 pub(crate) fn begin_alternate_selection() {
-    let _ = CURRENT_ADMISSION_SLOT.try_with(|slot| {
+    let _ = with_slot(|slot| {
         if slot.phase.load(Ordering::Acquire) == PHASE_SPILL {
             let _state = slot
                 .budget
@@ -1200,10 +1212,10 @@ pub(crate) fn begin_alternate_selection() {
 
 /// Carries admission through a factory task owned and cancelled by its initiating caller.
 pub(crate) fn with_setup_admission<F: Future>(future: F) -> impl Future<Output = F::Output> {
-    let owner = CURRENT_ADMISSION_SLOT.try_with(Arc::clone).ok();
+    let owner = with_slot(Arc::clone).ok();
     async move {
         match owner {
-            Some(owner) => CURRENT_ADMISSION_SLOT.scope(owner, future).await,
+            Some(owner) => ADMISSION.scope(Some(owner), future).await,
             None => future.await,
         }
     }
@@ -1220,14 +1232,14 @@ pub(crate) fn enter_wire_wait_queue(
     use tacacsrs_logging::{FaultClassified as _, FaultCode};
     if let Some(d) = deadline {
         if let Err(elapsed) = d.check() {
-            let _ = CURRENT_ADMISSION_SLOT.try_with(|slot| {
+            let _ = with_slot(|slot| {
                 let _ = slot.leave_wait_on_stage_expiry();
             });
             return Err(crate::PacketNotSent::from_source(elapsed.fault_code(), elapsed).into());
         }
     }
     let req_deadline = deadline.map(crate::ExchangeDeadline::deadline);
-    let outcome = CURRENT_ADMISSION_SLOT.try_with(|slot| slot.enter_wait(req_deadline, true));
+    let outcome = with_slot(|slot| slot.enter_wait(req_deadline, true));
     match outcome {
         Ok(Ok(())) | Err(_) => Ok(()),
         Ok(Err(AdmissionError::RateLimited)) => {
@@ -1303,7 +1315,7 @@ impl Drop for WireWaitGuard {
 
 /// Returns the current task's overall caller admission deadline, if scoped.
 pub(crate) fn current_slot_deadline() -> Option<RequestDeadline> {
-    CURRENT_ADMISSION_SLOT.try_with(|slot| slot.deadline).ok()
+    with_slot(|slot| slot.deadline).ok()
 }
 
 /// Enters the current task's operation wait queue and returns an RAII [`WireWaitGuard`]
@@ -1312,7 +1324,7 @@ pub(crate) fn enter_wire_wait_guard(
     deadline: Option<crate::ExchangeDeadline>,
 ) -> anyhow::Result<WireWaitGuard> {
     enter_wire_wait_queue(deadline)?;
-    let slot = CURRENT_ADMISSION_SLOT.try_with(Arc::clone).ok();
+    let slot = with_slot(Arc::clone).ok();
     Ok(WireWaitGuard { slot, armed: true })
 }
 
@@ -1325,7 +1337,7 @@ pub fn notify_wire_slot_acquired() {
             check();
         }
     });
-    let _ = CURRENT_ADMISSION_SLOT.try_with(|slot| slot.mark_wire_active());
+    let _ = with_slot(|slot| slot.mark_wire_active());
 }
 
 /// Bounded pre-dispatch ticket that tracks whether a request is waiting (`queued`) or `active`.
@@ -1473,9 +1485,7 @@ impl ActivePermit {
         if self.slot.continuation {
             future.await
         } else {
-            CURRENT_ADMISSION_SLOT
-                .scope(Arc::clone(&self.slot), future)
-                .await
+            ADMISSION.scope(Some(Arc::clone(&self.slot)), future).await
         }
     }
 }

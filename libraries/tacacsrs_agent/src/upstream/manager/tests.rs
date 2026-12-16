@@ -1867,7 +1867,11 @@ async fn test_concurrent_failover_coalesces_connection_attempts() {
 
     assert_eq!(connector.connect_attempts_for(&first.address).await, 1);
     assert_eq!(connector.connect_attempts_for(&second.address).await, 1);
-    assert_eq!(connector.max_in_flight_connects(), 1);
+    assert_eq!(
+        connector.max_in_flight_connects(),
+        2,
+        "independent cold pools can initialize concurrently"
+    );
 }
 
 #[tokio::test]

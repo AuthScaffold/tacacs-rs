@@ -1,7 +1,9 @@
 //! Endpoint-owned cache, binding, retirement, and reconnect state.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -13,7 +15,7 @@ use super::catalog::Catalog;
 use super::circuit::OperationCircuit;
 use super::diagnostics::RetirementRecord;
 use super::health::EndpointHealth;
-use super::lifecycle::{EndpointLifecycle, RoutingRuntime};
+use super::lifecycle::{EndpointLifecycle, PendingConnection, RoutingRuntime};
 
 pub(super) struct CachedConnection<Connection: ?Sized> {
     pub(super) generation: u64,
@@ -163,12 +165,64 @@ pub(super) struct TransportPool<Connector: EndpointConnector> {
     pub(super) log_identity: crate::endpoint::PoolLogIdentity,
     state: Mutex<EndpointState<Connector::Connection>>,
     connect_lock: Arc<tokio::sync::Mutex<()>>,
+    setup_changed: Arc<tokio::sync::Notify>,
     // Route commits check these fences without acquiring endpoint locks while
     // holding several transport-origin locks. All writes hold the state lock.
     generation: AtomicU64,
     failed_generation: AtomicU64,
     pub(super) lifecycle: Arc<EndpointLifecycle<Connector>>,
     runtime: Weak<RoutingRuntime<Connector>>,
+}
+
+/// Unlock before broadcasting. A woken queue head can then probe the pool
+/// without joining another FIFO behind the connection factory.
+struct FactoryOwner {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    changed: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for FactoryOwner {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.changed.notify_waiters();
+    }
+}
+
+impl<Connector: EndpointConnector> TransportPool<Connector> {
+    fn publish_setup(
+        &self,
+        generation: u64,
+        recovery_interval: Duration,
+        result: anyhow::Result<PendingConnection<Connector>>,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation.load(Ordering::Acquire) != generation
+            || self.lifecycle.ensure_open().is_err()
+        {
+            return;
+        }
+        state.completed_connect_attempts = state.completed_connect_attempts.wrapping_add(1);
+        match result {
+            Ok(pending) => {
+                state.connection = Some(CachedConnection {
+                    generation,
+                    connection: pending.adopt(),
+                });
+                state.cancel_idle();
+            }
+            Err(error) => {
+                state
+                    .health
+                    .transport_failure(generation, recovery_interval);
+                drop(state);
+                tracing::debug!(server.name = %self.lifecycle.endpoint_name, error = %error,
+                        "Upstream pool setup did not complete");
+            }
+        }
+    }
 }
 
 impl<Connector: EndpointConnector> std::ops::Deref for EndpointSlot<Connector> {
@@ -193,6 +247,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 log_identity,
                 state: Mutex::new(EndpointState::default()),
                 connect_lock: Arc::default(),
+                setup_changed: Arc::default(),
                 generation: AtomicU64::new(0),
                 failed_generation: AtomicU64::new(u64::MAX),
                 lifecycle,
@@ -344,16 +399,11 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             return Ok(Acquisition::Ready(cached));
         }
         let previous = self.state().completed_connect_attempts;
-        let _guard = match self.connect_lock.try_lock() {
+        let changed = self.setup_changed.clone().notified_owned();
+        let guard = match self.connect_lock.clone().try_lock_owned() {
             Ok(guard) => guard,
-            Err(_)
-                if crate::admission::current_slot_deadline().is_some()
-                    && catalog.route(operation).indices.len() > 1 =>
-            {
-                let lock = Arc::clone(&self.connect_lock);
-                return Ok(Acquisition::Busy(Box::pin(async move {
-                    drop(lock.lock().await);
-                })));
+            Err(_) if crate::admission::dispatching() => {
+                return Ok(Acquisition::Busy(Box::pin(changed)));
             }
             Err(_) => {
                 let caller_dl = crate::admission::current_slot_deadline();
@@ -376,7 +426,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                             kind: AcquireFailureKind::AdmissionRejected,
                         }
                     })?;
-                let lock_fut = self.connect_lock.lock();
+                let lock_fut = self.connect_lock.clone().lock_owned();
                 let guard = match stage_dl {
                     Some(dl) => dl.run(lock_fut).await.map_err(|elapsed| AcquireFailure {
                         generation: self.generation(),
@@ -388,6 +438,10 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 wait_guard.finish_pre_session_wait();
                 guard
             }
+        };
+        let owner = FactoryOwner {
+            guard: Some(guard),
+            changed: Arc::clone(&self.setup_changed),
         };
         self.lifecycle
             .ensure_open()
@@ -424,7 +478,40 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         }) {
             prepared = prepared.with_supports_accounting(true);
         }
-        let result = self.lifecycle.connect(prepared, operation).await;
+        let result = if crate::admission::dispatching() {
+            // A lazy native client is usually ready in one poll. If it needs
+            // preflight or cleanup, the pool finishes it independently of the
+            // request that discovered the cold endpoint.
+            let mut factory = Box::pin(crate::admission::pool_factory(
+                self.lifecycle.factory(prepared, operation),
+            ));
+            match factory
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            {
+                Poll::Ready(result) => result,
+                Poll::Pending => {
+                    let pool = Arc::downgrade(&self.pool);
+                    self.lifecycle
+                        .spawn_setup(async move {
+                            let _owner = owner;
+                            let result = factory.await;
+                            if let Some(pool) = pool.upgrade() {
+                                pool.publish_setup(generation, recovery_interval, result);
+                            }
+                            Ok(())
+                        })
+                        .map_err(|source| AcquireFailure {
+                            generation,
+                            source,
+                            kind: AcquireFailureKind::Establishment,
+                        })?;
+                    return Ok(Acquisition::Busy(Box::pin(changed)));
+                }
+            }
+        } else {
+            self.lifecycle.connect(prepared, operation).await
+        };
         let mut state = self.state();
         let pending = match result {
             Ok(pending) => pending,
