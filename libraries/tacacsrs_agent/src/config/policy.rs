@@ -17,7 +17,7 @@ pub(crate) fn default_proxy_reply_buffer() -> usize {
 /// Failover behavior for one local service.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub enum FailoverStrategy {
-    /// Allow one attempt without promoting an untried alternative after `ERROR`.
+    /// Return a validated `ERROR` immediately. Proven-unsent requests can be rescheduled.
     DeferredFailover,
     /// Try the next eligible server during the current request when replay is safe.
     /// Unknown outcomes stop immediately for every operation kind.
@@ -404,17 +404,17 @@ impl RuntimePolicy {
         }
     }
 
-    /// Projects the service strategy into an execution-only attempt budget.
+    /// Applies the service's server-error policy to the route's dispatch limit.
     pub(crate) fn failover_plan(
         &self,
         service: PolicyService,
-        eligible_servers: usize,
+        attempt_limit: usize,
     ) -> tacacsrs_networking::retry::FailoverPlan {
-        let attempts = match self.failover_strategy(service) {
-            FailoverStrategy::DeferredFailover => 1,
-            FailoverStrategy::OrderedSafeRetry => eligible_servers.max(1),
-        };
-        tacacsrs_networking::retry::FailoverPlan::new(attempts)
+        let plan = tacacsrs_networking::retry::FailoverPlan::new(attempt_limit.max(1));
+        match self.failover_strategy(service) {
+            FailoverStrategy::DeferredFailover => plan.defer_server_errors(),
+            FailoverStrategy::OrderedSafeRetry => plan,
+        }
     }
 
     /// Returns the shared admission limits for an operation.

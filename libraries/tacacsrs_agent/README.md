@@ -261,7 +261,9 @@ Bindings report validated `ERROR` through `note_server_error`, completed executi
 
 The downstream writer opens the next client turn only after it writes a full authentication prompt. If a reply expires before any bytes are written, the session can queue one local `ERROR` with a separate write deadline when sequence space and queue capacity allow. Other sessions can continue on the connection. If a partial write expires, the writer closes the connection to protect the frame boundary.
 
-Both local services default to `ordered-safe-retry`. The explicit `deferred-failover` option permits one attempt and returns `ERROR` without promoting an untried alternative. `upstream-connection-idle-timeout-seconds` retains unbound connections that no operation prefers for 60 seconds by default. Zero evicts unused connections immediately. Policy-only publication updates pending idle deadlines without replacing the catalog; removal and shutdown cutoffs take precedence.
+Both local services default to `ordered-safe-retry`. Both strategies permit rescheduling a proven-unsent initial request. The explicit `deferred-failover` option returns a validated `ERROR` immediately, while ordered safe retry can try another eligible server.
+
+`upstream-connection-idle-timeout-seconds` retains unbound connections that no operation prefers for 60 seconds by default. Zero evicts unused connections immediately. Policy-only publication updates pending idle deadlines without replacing the catalog; removal and shutdown cutoffs take precedence.
 
 Services reach routing and admission through `upstream::OperationRouter`. The
 router binds one `PolicyService` identity at construction. A service therefore

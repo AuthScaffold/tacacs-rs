@@ -129,6 +129,115 @@ async fn review_round20_warm_activation_runs_outside_the_pool_turn_lock() {
 }
 
 #[tokio::test]
+async fn closed_reserved_socket_reenters_paid_fifo_for_a_live_sibling() {
+    use std::num::NonZeroU32;
+
+    use crate::admission::{DispatchScheduler, notify_wire_slot_acquired};
+    use crate::routed::{Endpoint, RoutedClient};
+
+    let (template, server) = cold_client(ConnectOptions::default(), true).await;
+    let op = OperationKind::Accounting;
+    let routed = RoutedClient::new(vec![Endpoint::new("only", template.endpoint.clone(), [op])]);
+    assert_eq!(routed.scheduled_attempt_limit(op), 2);
+    let timeout = Duration::from_secs(5);
+    let warm = routed.bind(op, timeout).await.unwrap();
+    let client = warm.cached_connection();
+    let exchange = operation().exchange().unwrap();
+    client.execute(&exchange).await.unwrap();
+    let primary = client.shared_connection.current().await.unwrap();
+    let rate = NonZeroU32::new(1).unwrap();
+    let scheduler = DispatchScheduler::new([rate; 3], rate);
+    let deadline = RequestDeadline::after(timeout).unwrap();
+    let permit = scheduler
+        .queue(op)
+        .reserve(deadline)
+        .unwrap()
+        .into_dispatch_permit(deadline)
+        .unwrap();
+    let request = routed.request(op);
+    permit
+        .scope_wire_activation(async {
+            let first = scheduler
+                .dispatch(op, deadline, true, request.bind(timeout))
+                .await
+                .unwrap()
+                .unwrap();
+            notify_wire_slot_acquired();
+            let (sibling, _peer, _slot) = ready_sibling(client);
+            client
+                .shared_connection
+                .publish_if_current(client.shared_connection.generation(), &sibling, || Some(true))
+                .await;
+            server.abort();
+            let _ = server.await;
+            tokio::time::timeout(timeout, primary.wait_driver_exited())
+                .await
+                .unwrap();
+            assert!(primary.transport_origin().is_isolated_member_failure());
+            let failure = first
+                .run_exchange_deadlines(
+                    deadline,
+                    deadline,
+                    crate::FixedExchangeError::exchange_failure,
+                    |dl| first.attempt().execute_classified_until(&exchange, dl),
+                )
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(failure.transmission_state(), crate::TransmissionState::NotSent);
+            drop(first);
+            assert!(
+                request.has_untried(),
+                "the failed member must not exclude its healthy sibling"
+            );
+            let replacement = scheduler
+                .dispatch(op, deadline, false, request.bind(timeout))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(replacement.index(), 0);
+            assert_eq!(sibling.pool_selection_metrics().load, 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn warm_grant_is_not_a_submitted_exchange_until_the_first_packet() {
+    let (client, server) = warm_client().await;
+    let observation = crate::TransportObservation::default();
+    let super::DispatchCapacity::Granted(grant @ super::DispatchGrant::Shared(_)) =
+        client.try_dispatch_session(&observation).await.unwrap()
+    else {
+        panic!("expected a session on the warm socket");
+    };
+    let expired = RequestDeadline::at(tokio::time::Instant::now());
+    assert!(client
+        .open_grant(grant, expired.into(), &observation)
+        .await
+        .is_err());
+    assert_eq!(observation.observed().unwrap().phase, crate::TransportPhase::Connected);
+
+    let observation = crate::TransportObservation::default();
+    let super::DispatchCapacity::Granted(grant) =
+        client.try_dispatch_session(&observation).await.unwrap()
+    else {
+        panic!("the expired grant must release its reservation");
+    };
+    let deadline = RequestDeadline::after(Duration::from_secs(2)).unwrap();
+    let session = client
+        .open_grant(grant, deadline.into(), &observation)
+        .await
+        .unwrap();
+    assert_eq!(observation.observed().unwrap().phase, crate::TransportPhase::Connected);
+    session
+        .round_trip_until(accounting_packet(session.session_id()), Some(deadline.into()))
+        .await
+        .unwrap();
+    assert_eq!(observation.observed().unwrap().phase, crate::TransportPhase::Session);
+    server.abort();
+}
+
+#[tokio::test]
 async fn routed_dispatch_can_repopulate_an_empty_confirmed_pool() {
     let (client, server) = warm_client().await;
     let member = client.shared_connection.current().await.unwrap();

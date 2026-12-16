@@ -34,6 +34,7 @@ struct ScriptedConnection {
     address: String,
     fail_authentication: AtomicBool,
     fail_accounting: AtomicBool,
+    unsent_accounting: bool,
     fail_accounting_protocol: AtomicBool,
     fail_accounting_protocol_transport: AtomicBool,
     fail_authorization: AtomicBool,
@@ -85,6 +86,7 @@ impl ScriptedConnection {
             address: address.to_owned(),
             fail_authentication: AtomicBool::new(false),
             fail_accounting: AtomicBool::new(false),
+            unsent_accounting: false,
             fail_accounting_protocol: AtomicBool::new(false),
             fail_accounting_protocol_transport: AtomicBool::new(false),
             fail_authorization: AtomicBool::new(false),
@@ -154,6 +156,9 @@ impl crate::upstream::UpstreamAttempt for ScriptedConnection {
         exchange: &AccountingExchange,
         deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<AccountingReply, UpstreamRequestError> {
+        if self.unsent_accounting {
+            return Err(UpstreamRequestError::not_sent(anyhow::anyhow!("writer closed")));
+        }
         self.bodies
             .lock()
             .await
@@ -1363,6 +1368,36 @@ async fn ordered_retry_preserves_explicit_authentication_error_failover() {
             .await,
         1
     );
+}
+
+#[tokio::test]
+async fn deferred_failover_reschedules_unsent_work_but_returns_a_server_error() {
+    for unsent in [true, false] {
+        let primary = Arc::new(ScriptedConnection {
+            unsent_accounting: unsent,
+            accounting_status: TacacsAccountingStatus::TacPlusAcctStatusError,
+            ..ScriptedConnection::successful("primary:49")
+        });
+        let backup = Arc::new(ScriptedConnection::successful("backup:49"));
+        let connector = Arc::new(OperationConnector::new(HashMap::from([
+            (("primary:49".to_owned(), OperationKind::Accounting), primary),
+            (("backup:49".to_owned(), OperationKind::Accounting), backup.clone()),
+        ])));
+        let bridge = bridge(connector, FailoverStrategy::DeferredFailover);
+        let response = bridge
+            .execute_accounting_request(accounting())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.server,
+            if unsent {
+                "backup:49"
+            } else {
+                "primary:49"
+            }
+        );
+        assert_eq!(backup.bodies.lock().await.len(), usize::from(unsent));
+    }
 }
 
 #[tokio::test]

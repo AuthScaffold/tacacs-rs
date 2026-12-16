@@ -60,11 +60,11 @@ Each pooled socket negotiates single-connect on its first exchange. A pending ne
 
 ## PX-006: Separate delivery, route state, and connection state
 
-The raw proxy's failover plan applies to the first packet only. Deferred failover allows one attempt. Ordered safe retry allows up to the number of eligible servers after admission, including the first attempt. The [KubeSONiC rollout setting](../kubesonic.md#runtime-policy) selects ordered safe retry for the proxy; it does not change the product default or Client API policy. All attempts share the captured deadline.
+The raw proxy's failover plan applies to the first packet only. Both strategies permit rescheduling after proven non-delivery. Only ordered safe retry permits another attempt after a validated `ERROR`. The [KubeSONiC rollout setting](../kubesonic.md#runtime-policy) selects ordered safe retry for the proxy; it does not change the product default or Client API policy. All attempts share the captured deadline.
 
 | Event | Decision for this request | Effect on later requests and other sessions |
 | --- | --- | --- |
-| Opening a conversation fails, or the shared upstream writer rejects the first request before accepting it. | Classify as `NotSent`. Ordered safe retry can try again within the budget. If no server completes the request, the proxy attempts a local `ERROR`. | Binding or connection setup can record a failure for the affected operation. |
+| Opening a conversation fails, or the shared upstream writer rejects the first request before accepting it. | Classify as `NotSent`. Both strategies permit rescheduling within the budget. If no reply is available, the proxy attempts a local `ERROR`. | Binding or connection setup can record a failure for the affected operation. |
 | Local request or conversation validation rejects a packet before transmission. | End the exchange without retrying. If the client expects a reply and sequence space remains, the proxy attempts a local `ERROR`. | Release the reservation or session without opening an upstream conversation or reporting an upstream failure. |
 | An upstream reply reports a normal decision, including denial. | Forward the decision. A denial does not consume another attempt. | A valid exchange can establish that the connection works. |
 | The first reply contains a valid protocol `ERROR` body. | Deferred failover forwards `ERROR`. Ordered safe retry can discard the rejected conversation, bind again, and send the first packet. If the final result is a valid upstream `ERROR`, forward it. | Record a server failure for that operation. Other operations can keep their route and use the shared connection. |

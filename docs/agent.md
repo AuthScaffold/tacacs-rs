@@ -750,7 +750,7 @@ Selection excludes endpoints already attempted by the current request and uses t
 
 1. **Recovery trial.** In configuration order, the client tries open circuits whose `failover-recovery-interval-seconds` has elapsed (default: 30 seconds). Each circuit allows one recovery trial at a time.
 2. **Healthy servers.** The client tries closed circuits from the preferred position and wraps to the start of the route.
-3. **Last resort.** If neither pass found a connection, the client considers remaining open circuits from the active position. It can reuse a warm connection before the operation's recovery interval expires, but it does not bypass shared reconnect backoff.
+3. **Last resort.** Only when no eligible healthy route remains does the client consider remaining open circuits from the active position. If healthy pools are busy, the request waits for capacity within its budget or fails locally if waiting is prohibited. Last resort can reuse a warm connection before the operation's recovery interval expires, but it does not bypass shared reconnect backoff.
 
 A connection failure in any pass opens that server's circuits and selection continues. After completed execution on a recovery trial or last-resort binding, the operation's circuit closes. A recovered earlier server becomes preferred again. Recovering a lower-priority alternative does not displace a healthy earlier preferred server.
 
@@ -789,8 +789,10 @@ Under [RFC 8907 section 4.4](https://www.rfc-editor.org/rfc/rfc8907#section-4.4)
 
 The `client-api-failover-strategy` and `tacacs-proxy-failover-strategy` policies control typed requests and the first packet of a raw proxy session, respectively:
 
-- `ordered-safe-retry` (default) tries an untried eligible server after a valid `ERROR` or a failure before transmission. The attempt budget equals the number of eligible servers. An untried server with an active recovery trial can become eligible within the request deadline. If no retry can be sent, the service returns the last valid `ERROR` when the deadline still permits a reply. If a later attempt is sent and its outcome is unknown, the service reports that failure without replay.
-- `deferred-failover` allows one operation attempt. A valid `ERROR` is returned without trying an alternative or changing preference solely because of that reply. Transport failures and server timeouts still update routing state.
+- `ordered-safe-retry` (default) tries an untried eligible server after a valid `ERROR`. If no retry can be sent, the service returns the last valid `ERROR` when the deadline still permits a reply. If a later attempt is sent and its outcome is unknown, the service reports that failure without replay.
+- `deferred-failover` returns a valid `ERROR` without trying an alternative or changing preference solely because of that reply. Transport failures and server timeouts still update routing state.
+
+Under either strategy, proven-unsent initial work can reenter the retry FIFO within the original deadline. If a shared connection closes before transmission, the scheduler can select a surviving socket on the same server or another eligible server. Each pooled endpoint has one additional opportunity for this case. See [delivery evidence at the writer boundary](scheduling/recovery.md#delivery-evidence-at-the-writer-boundary).
 
 The proxy validates each downstream request's framing, minor version, privilege bound, and accounting flag combination before upstream admission or transmission. Variable-length string and byte contents remain opaque. If local request validation fails before transmission, the proxy returns a generic local `ERROR` when sequence space allows and ends the session without opening an upstream conversation, retrying, or reporting an upstream failure. The proxy also validates the complete framing and fixed fields of an upstream `ERROR` before forwarding it or considering a retry. A reply body that fails validation leaves the outcome unknown, just as when the request times out after transmission or the reply is lost. The proxy stops the exchange because replay can duplicate accounting records or affect audit or lockout state.
 

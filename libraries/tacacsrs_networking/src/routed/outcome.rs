@@ -249,6 +249,21 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
                 self.fail(state.revision, origin, FailureKind::Operation);
             }
             ObservedOutcome::TransportFailure => {
+                if observed.phase == crate::TransportPhase::Unsent
+                    && origin.shared_epoch().is_some()
+                    && crate::admission::current_slot_deadline().is_some()
+                {
+                    // The next bind competes in the paid retry FIFO. Normal
+                    // route preference and reconnect backoff still apply.
+                    let mut request = self
+                        .request
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !request.rescheduled.contains(&self.index) {
+                        request.rescheduled.push(self.index);
+                        request.attempted.retain(|&index| index != self.index);
+                    }
+                }
                 self.fail(state.revision, origin, FailureKind::Transport);
             }
             ObservedOutcome::UnsentDeadline => {
@@ -257,6 +272,12 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
             ObservedOutcome::ServerDeadline(deadline) => {
                 let kind = match (observed.phase, timeout) {
                     (crate::TransportPhase::Unsent, _) => FailureKind::CapacityTimeout,
+                    (crate::TransportPhase::Connected, Some(SetupTimeout::Operation) | None)
+                        if origin.shared_epoch().is_some()
+                            && !observed.was_connecting_at(deadline) =>
+                    {
+                        FailureKind::CapacityTimeout
+                    }
                     (_, Some(SetupTimeout::Pending)) => {
                         state.release_trial();
                         self.defer_server_timeout(origin, deadline, state.revision);

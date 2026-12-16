@@ -18,14 +18,18 @@ enum ClientSessionInner {
 }
 
 impl ClientSession {
+    pub(crate) fn observe_reservation(&mut self, observation: &crate::TransportObservation) {
+        if let ClientSessionInner::Shared(session) = &mut self.inner {
+            session.observation = Some(observation.clone());
+        }
+    }
+
     pub(crate) fn observe(
         &mut self,
         observation: &crate::TransportObservation,
     ) -> anyhow::Result<()> {
         observation.session(self.transport_origin())?;
-        if let ClientSessionInner::Shared(session) = &mut self.inner {
-            session.observation = Some(observation.clone());
-        }
+        self.observe_reservation(observation);
         Ok(())
     }
 

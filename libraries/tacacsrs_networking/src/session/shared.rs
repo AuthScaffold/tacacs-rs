@@ -98,6 +98,23 @@ impl SharedSession {
                 return Err(PacketNotSent::from_source(elapsed.fault_code(), elapsed).into());
             }
         }
+        if let Some(observation) = &self.observation {
+            observation.submitted();
+        }
+        self.submit(packet, deadline).await.inspect_err(|error| {
+            if error.is::<PacketNotSent>() {
+                if let Some(observation) = &self.observation {
+                    observation.withdrawn();
+                }
+            }
+        })
+    }
+
+    async fn submit(
+        &self,
+        packet: Packet,
+        deadline: Option<ExchangeDeadline>,
+    ) -> anyhow::Result<Packet> {
         let (ticket, mut reply) = self.manager.enqueue_round_trip(self.id, packet)?;
         let mut guard = RoundTripGuard {
             manager: &self.manager,

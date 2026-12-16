@@ -185,7 +185,9 @@ Each canonical runtime policy leaf maps to a `TACACSD_POLICY_` variable. To form
 | `TACACSD_POLICY_CANDIDATE_PREPARATION_MAX_RESOLUTION_REQUESTS` | `256` |
 | `TACACSD_POLICY_CANDIDATE_PREPARATION_MAX_RETAINED_MATERIAL_BYTES` | `67108864` |
 
-Both services default to `ordered-safe-retry`, which permits another eligible upstream for the same request after a validated `ERROR` or a failure before transmission. Completed execution on an alternative establishes that server as preferred for the operation. An all-error request returns an error without changing preference, allowing the downstream client to apply its own local fallback policy. The explicit `deferred-failover` option permits one attempt; an `ERROR` alone does not promote an alternative. Both strategies require mutual TLS for every KubeSONiC upstream.
+Both strategies allow the agent to reschedule an initial request that provably never reached the transport. For example, if certificate verification fails during setup, the agent can try another eligible upstream before sending the request. Both strategies require mutual TLS for every KubeSONiC upstream.
+
+The default `ordered-safe-retry` strategy also permits another eligible upstream after a validated `ERROR`. Completed execution on an alternative after that reply can establish the alternative as preferred for the operation. An all-error request leaves preference unchanged. The explicit `deferred-failover` option returns the first validated `ERROR` without trying another server.
 
 Safe retry does not permit replay after uncertain delivery, such as a connection closing before an accounting reply, or after an authentication challenge. A normal denial ends retries. An unexpected shared transport failure moves affected operations to alternatives, while clean idle closure reconnects on demand. Earlier servers receive real recovery trials after `TACACSD_POLICY_FAILOVER_RECOVERY_INTERVAL_SECONDS`.
 

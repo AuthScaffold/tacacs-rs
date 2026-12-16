@@ -46,7 +46,8 @@
 //! can reuse warm endpoints as a last resort. Scheduled and last-resort trials
 //! share admission. Cold connection failures impose endpoint-wide backoff, and
 //! aggregate failures permit at most one later replacement trial per recovery
-//! interval. No request revisits an endpoint it already attempted.
+//! interval. A proven-unsent request on a failed pool member can reenter
+//! scheduled selection on the same endpoint once.
 //! When no operation route prefers
 //! an endpoint and no binding holds its connection, its unused retention period
 //! starts. [`RoutedClient::set_idle_timeout`] sets that interval, defaulting to

@@ -628,26 +628,26 @@ async fn failed_tls_handshake_on_the_only_server_gets_a_local_error() {
 /// Checks that a failed TLS handshake is safe to replay on the next server.
 ///
 /// The preferred server presents a certificate that the client does not trust.
-/// No request reaches it, so ordered safe retry replays every request on the
-/// backup server.
+/// No request reaches it, so either strategy can schedule work on the backup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn untrusted_tls_server_fails_over_without_losing_requests() {
-    let untrusted = Upstream::start_tls(SingleConnect::Accept, untrusted_context()).await;
-    let backup = Upstream::start_tls(SingleConnect::Accept, mtls_context()).await;
-    let servers = [
-        mtls_server_with_timeout(untrusted.address(), 10),
-        mtls_server_with_timeout(backup.address(), 30),
-    ];
-    let daemon =
-        Daemon::start(untrusted.address(), deadline_options(30, "ordered-safe-retry", &servers))
-            .await;
-    let traffic = heavy(true);
-    let tally = run_traffic(daemon.port, traffic, "untrusted").await;
-    tally.assert_all_succeeded(traffic.total());
-    assert!(untrusted.handshake_failures() > 0);
-    assert_eq!(untrusted.received_total(), 0);
-    assert_eq!(backup.received_total(), traffic.total());
-    daemon.stop().await;
+    for strategy in ["deferred-failover", "ordered-safe-retry"] {
+        let untrusted = Upstream::start_tls(SingleConnect::Accept, untrusted_context()).await;
+        let backup = Upstream::start_tls(SingleConnect::Accept, mtls_context()).await;
+        let servers = [
+            mtls_server_with_timeout(untrusted.address(), 10),
+            mtls_server_with_timeout(backup.address(), 30),
+        ];
+        let daemon =
+            Daemon::start(untrusted.address(), deadline_options(30, strategy, &servers)).await;
+        let traffic = heavy(true);
+        let tally = run_traffic(daemon.port, traffic, "untrusted").await;
+        tally.assert_all_succeeded(traffic.total());
+        assert!(untrusted.handshake_failures() > 0);
+        assert_eq!(untrusted.received_total(), 0);
+        assert_eq!(backup.received_total(), traffic.total());
+        daemon.stop().await;
+    }
 }
 
 /// Checks that a stalled TLS handshake is bounded by the server timeout.

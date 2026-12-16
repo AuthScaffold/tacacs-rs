@@ -18,6 +18,7 @@ pub(super) struct RejectedEndpoint {
 pub(super) struct AttemptState {
     pub(super) route_revision: u64,
     pub(super) attempted: Vec<usize>,
+    pub(super) rescheduled: Vec<usize>,
     pub(super) rejected: Vec<RejectedEndpoint>,
     pub(super) recovery_interval: Duration,
     pub(super) operation_health: bool,
@@ -26,7 +27,8 @@ pub(super) struct AttemptState {
 
 /// One operation request, including all its safe retry attempts.
 ///
-/// Each endpoint can be selected once. A valid `ERROR` remains local to this
+/// A failed pool member can release its endpoint for one more scheduled
+/// attempt after proven non-delivery. A valid `ERROR` remains local to this
 /// request until an alternative completes execution and commits a preference.
 pub struct RoutedRequest<Connector: EndpointConnector> {
     pub(super) client: RoutedClient<Connector>,
@@ -44,6 +46,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
             state: Arc::new(Mutex::new(AttemptState {
                 route_revision,
                 attempted: Vec::new(),
+                rescheduled: Vec::new(),
                 rejected: Vec::new(),
                 recovery_interval: Duration::ZERO,
                 operation_health: true,

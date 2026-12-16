@@ -328,7 +328,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     }
 
     #[cfg(test)]
-    pub(super) fn cached_connection(&self) -> &Arc<Connector::Connection> {
+    pub(crate) fn cached_connection(&self) -> &Arc<Connector::Connection> {
         &self.cached.connection
     }
 

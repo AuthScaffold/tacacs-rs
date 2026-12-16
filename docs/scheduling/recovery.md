@@ -4,7 +4,7 @@ Recovery from an upstream failure involves two decisions with different scopes. 
 
 The distinction is particularly important for accounting. If the server records an event and the connection fails before the reply reaches the agent, the client observes the same absence of a reply as it would if the connection had failed before the event reached the server. Repeating the request would recover the missing record in the latter case and duplicate it in the former. The availability of a backup improves the prospects for subsequent records without resolving the uncertainty surrounding the first.
 
-Under the default `ordered-safe-retry` strategy, the agent can repeat an initial request when it can establish that transmission never occurred or when a validated TACACS+ `ERROR` reports that the server could not complete the operation. A denial, by contrast, establishes that the server reached a decision. Once an authentication challenge has established a conversation, subsequent packets also depend on state held by the original server. These protocol constraints determine which failures can return a request to the scheduler and which must end the exchange.
+Both failover strategies permit the scheduler to reassign an initial request when the agent can establish that transmission never occurred. The strategies differ in their treatment of a validated TACACS+ `ERROR`, which reports that the server could not complete the operation. The default `ordered-safe-retry` strategy permits another eligible server to evaluate the request, whereas `deferred-failover` returns the reply immediately. A denial establishes that the server reached a decision and ends the request under either strategy. Once an authentication challenge has established a conversation, subsequent packets depend on state held by the original server and cannot be transferred elsewhere.
 
 ## Delivery evidence at the writer boundary
 
@@ -17,7 +17,7 @@ flowchart TB
     Reset --> Z["Z: writer may have sent bytes"]
     X --> Select["Check eligible pools"]
     Y --> Proof{"Withdrawal confirmed?"}
-    Proof -->|Yes| Retry["Safe retry if policy and deadline allow"]
+    Proof -->|Yes| Retry["Retry FIFO within the original deadline"]
     Proof -->|No| Unknown["Outcome unknown: stop"]
     Z --> Unknown
     Retry --> Select
@@ -25,15 +25,17 @@ flowchart TB
 
 *Figure 1. The same reset leaves X unassigned, may make Y retriable, and leaves Z uncertain. A socket error alone cannot distinguish these cases.*
 
-X needs no recovery because it never belonged to A1. For Y, the decisive event is whether the agent can withdraw the packet before the writer claims it. Seeing Y in a queue a moment before the reset would be insufficient evidence, since the writer could have taken it in the intervening time. A successful withdrawal establishes `NotSent`; losing that race puts Y in the same position as Z.
+X needs no recovery because it never belonged to A1. For Y, reserving a session on A1 gives the agent a transport identity before it submits a packet. If the deadline expires at this point, the request is still unsent. Once the packet enters the writer's queue, the decisive event is whether the agent can withdraw it before the writer claims it. Seeing Y in a queue a moment before the reset would be insufficient evidence, since the writer could have taken it in the intervening time. A successful withdrawal establishes `NotSent`; losing that race puts Y in the same position as Z.
+
+If A1 closes before transmission, Y joins the tail of the accounting retry FIFO with its original rate charge and remaining caller budget. A surviving connection A2 can receive Y only after the scheduler grants another weighted turn. If A2 is full, the same selection can use B. Each pooled endpoint can become eligible again once after such a loss. This bounds repeated connection failures while preserving the opportunity to use a healthy sibling in a deployment with a single configured server.
 
 The writer claims a credit before starting the asynchronous write, so crossing that boundary leaves open the possibility that the server received the packet. If the caller cancels while the socket remains open, the reader may eventually match a late reply to the [orphaned request](conversations.md#what-cancellation-can-and-cannot-undo). Once the socket closes even that possibility disappears. The table below places these cases alongside the stronger evidence the server can provide by returning a valid reply.
 
 | Observed outcome | What the agent can do |
 | --- | --- |
 | Local rejection before dispatch | Return a local failure. Changing servers cannot fix an invalid request or a full global queue. |
-| Proven `NotSent` | Try another eligible endpoint if the policy, deadline, and attempt budget permit. |
-| Validated TACACS+ `ERROR` | Save the reply and consider a safe retry of the initial request. |
+| Proven `NotSent` | Reschedule an eligible initial request under either strategy while the deadline and attempt budget permit. |
+| Validated TACACS+ `ERROR` | Return the reply under deferred failover. Ordered safe retry can save it and try an untried server. |
 | Normal decision, including a denial | Return the decision. A denial is a completed exchange. |
 | Invalid reply or `OutcomeUnknown` | Stop. The server might have acted on the request. |
 | Failure after an authentication challenge | End the pinned conversation. Do not send its continuation to another server. |
@@ -72,13 +74,15 @@ sequenceDiagram
 
 The retry FIFO shares the operation's waiting budget. A retry keeps its original rate charge and caller deadline but needs another weighted turn. When an alternate refuses a wait and the saved reply determines the final result, `wire-wait-refusals` can increase without a terminal `queue-full-rejections` increment. If every attempted server returns a valid `ERROR`, the caller receives the last one.
 
-`ordered-safe-retry` permits up to the number of eligible servers, including the first attempt. `deferred-failover` permits one attempt. The latter can still select an alternative before sending if a preferred pool is busy. Neither strategy permits replay after uncertain delivery. External programs may have their own retry behavior; the agent cannot guarantee exactly-once accounting across independent submissions.
+The agent budgets one attempt per eligible endpoint and one additional opportunity per single-connect endpoint for a proven-unsent packet on a failed shared connection. The additional budget does not make a server that returned `ERROR` eligible again. Neither strategy permits replay after uncertain delivery. External programs may have their own retry behavior; the agent cannot guarantee exactly-once accounting across independent submissions.
 
 ## Operation-specific routing and recovery trials
 
 A server may use separate services to verify credentials, evaluate command authorization, and store accounting records. A failure in one of these services can leave the other two fully operational. To preserve that independence, the agent maintains a preferred position in each operation's ordered route and a *circuit* for each operation at each endpoint. A closed circuit admits ordinary traffic. An open circuit temporarily removes that endpoint from ordinary selection for the affected operation while retaining a means of testing its recovery.
 
-The routed client first checks for a due recovery trial in configured order. It then tries closed circuits from the preferred position, wrapping around the list. Finally it can try remaining open circuits as a last resort. A scheduled trial and a last-resort attempt share one trial permit per operation and endpoint. Last resort cannot override a ban on creating a cold connection.
+The routed client first checks for a due recovery trial in configured order. It then tries closed circuits from the preferred position, wrapping around the list. If a healthy pool is busy, the scheduler checks the other eligible healthy pools before waiting for capacity. A request that cannot wait receives a local refusal. Saturation alone does not justify sending traffic back to a failed server before its recovery interval expires.
+
+Only when no eligible healthy route remains can the agent try the remaining open circuits as a last resort. A scheduled trial and a last-resort attempt share one trial permit per operation and endpoint. Last resort cannot override a ban on creating a cold connection.
 
 An isolated `ERROR` on a closed circuit is provisional. For example, if A returns `ERROR` for a command authorization request and B returns a denial, B has demonstrated that it can evaluate the request. The route can promote B for authorization and hold A out of ordinary selection for that operation. If every server returns `ERROR`, no alternative has demonstrated that it can complete the operation. An `ERROR` during a recovery trial restarts the circuit's recovery interval.
 

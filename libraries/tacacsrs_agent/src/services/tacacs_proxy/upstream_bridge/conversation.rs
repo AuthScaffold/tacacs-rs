@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tacacsrs_networking::retry::FailoverPlan;
-use tacacsrs_networking::routed::{AttemptOutcome, EndpointConnector, classify_anyhow_exchange_error};
+use tacacsrs_networking::routed::{
+    AttemptOutcome, EndpointAttempt as _, EndpointConnector, classify_anyhow_exchange_error,
+};
 use tacacsrs_networking::{ActiveTurn, ClientConversation, ExecutionBudget, RequestDeadline};
 use tacacsrs_protocol::packet::Packet;
 
@@ -23,6 +25,9 @@ use crate::upstream::{
 #[async_trait]
 pub(super) trait ProxyConversation: Send + Sync {
     fn session_id(&self) -> Option<u32>;
+    fn first_packet_unsent(&self) -> bool {
+        false
+    }
     async fn round_trip(&mut self, packet: Packet) -> anyhow::Result<Packet>;
     async fn send_abort(&mut self, packet: Packet) -> anyhow::Result<()>;
     async fn complete(&mut self);
@@ -407,6 +412,17 @@ where
 impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversation<Connector> {
     fn session_id(&self) -> Option<u32> {
         self.conversation.session_id()
+    }
+
+    fn first_packet_unsent(&self) -> bool {
+        use tacacsrs_networking::TransportPhase;
+
+        self.bound_server
+            .attempt()
+            .observed_transport()
+            .is_some_and(|observed| {
+                matches!(observed.phase, TransportPhase::Connected | TransportPhase::Unsent)
+            })
     }
 
     async fn round_trip(&mut self, packet: Packet) -> anyhow::Result<Packet> {

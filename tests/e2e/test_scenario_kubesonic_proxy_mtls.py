@@ -437,10 +437,6 @@ def test_proxy_keeps_mtls_required_during_failover(
         seed_rows(harness, peers)
         port = start_agent(harness, TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY=strategy)
         wait_until(lambda: harness.check_health("readiness"), "configuration with three peers")
-        if strategy == "deferred-failover":
-            audit(port, "untrusted-chain", status=ACCT_STATUS_ERROR)
-            audit(port, "wrong-server-name", status=ACCT_STATUS_ERROR)
-            assert not c.receipts()
         audit(port, "verified-only")
         for rejected in (a, b):
             assert rejected.connections_accepted == 1

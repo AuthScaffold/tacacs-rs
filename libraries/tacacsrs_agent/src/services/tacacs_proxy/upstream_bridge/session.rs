@@ -450,7 +450,9 @@ where
             Ok(reply) => reply,
             Err(error) => {
                 let is_invalid_req = error.is::<InvalidConversationRequest>();
-                let disposition = if error.is::<PacketNotSent>() {
+                let disposition = if error.is::<PacketNotSent>()
+                    || (error.is::<DeadlineElapsed>() && conversation.first_packet_unsent())
+                {
                     AttemptDisposition::NotSent
                 } else {
                     AttemptDisposition::OutcomeUnknown

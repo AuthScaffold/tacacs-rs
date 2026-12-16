@@ -223,6 +223,11 @@ impl<Connector: EndpointConnector> Catalogs<Connector> {
 impl<Connector: EndpointConnector> Catalog<Connector> {
     pub(super) fn new(endpoints: Vec<Arc<EndpointSlot<Connector>>>) -> Self {
         let routes = OperationKind::ALL.map(|operation| OperationRoute {
+            scheduled_attempts: endpoints
+                .iter()
+                .filter(|slot| slot.endpoint.supports(operation))
+                .map(|slot| 1 + usize::from(slot.endpoint.prepared().single_connection()))
+                .sum(),
             indices: endpoints
                 .iter()
                 .enumerate()
@@ -287,6 +292,7 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
 }
 
 pub(super) struct OperationRoute {
+    pub(super) scheduled_attempts: usize,
     pub(super) indices: Vec<usize>,
     state: StateMutex<RouteState>,
 }

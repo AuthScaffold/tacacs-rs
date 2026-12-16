@@ -141,6 +141,13 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         self.catalog.route(operation).indices.len()
     }
 
+    /// Bounds scheduled grants by one per eligible endpoint plus one replacement
+    /// per pooled endpoint if a connection closes before transmission.
+    #[must_use]
+    pub fn scheduled_attempt_limit(&self, operation: OperationKind) -> usize {
+        self.catalog.route(operation).scheduled_attempts
+    }
+
     /// Returns the current preferred endpoint for the operation.
     #[allow(
         clippy::unused_async,
@@ -287,7 +294,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     ///
     /// 1. Try open circuits due for recovery in configuration order. Each endpoint allows one trial at a time for this operation.
     /// 2. Try closed circuits in route order from the preferred position.
-    /// 3. Try remaining open circuits in the same route order without waiting for `recovery_interval`.
+    /// 3. Only if no healthy route remains, try open circuits without waiting for `recovery_interval`.
     ///
     /// All operations that select one endpoint share its cached connection. Circuits and the active position are kept for each operation.
     ///
@@ -428,6 +435,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             SelectionPass::Available,
             SelectionPass::LastResort,
         ] {
+            let prior_waits = capacity.len();
             for offset in 0..route.indices.len() {
                 let position = match pass {
                     SelectionPass::ScheduledRecovery => offset,
@@ -593,6 +601,11 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         self.note_connect_failure(index, operation, error, revision, &request);
                     }
                 }
+            }
+            // Only a busy closed circuit prevents an early last-resort trial.
+            // Waits from scheduled recovery alone do not imply a healthy route.
+            if matches!(pass, SelectionPass::Available) && capacity.len() > prior_waits {
+                break;
             }
         }
         Ok(None)
@@ -1106,6 +1119,24 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[tokio::test]
+    async fn busy_healthy_pool_prevents_early_last_resort_trial() {
+        let client = blocked_factory_pair();
+        let op = OperationKind::Accounting;
+        let held = &client.catalog.endpoints[1].operation(op).circuit;
+        held.open();
+        let rate = std::num::NonZeroU32::new(1).unwrap();
+        let scheduler = crate::admission::DispatchScheduler::new([rate; 3], rate);
+        let deadline = crate::RequestDeadline::after(Duration::from_secs(2)).unwrap();
+        let mut request = Box::pin(scheduler.dispatch(op, deadline, true, client.bind(op, HOLD)));
+        assert!(futures::poll!(&mut request).is_pending());
+        assert_eq!(client.connector.attempts.load(Ordering::Acquire), 1);
+        client.connector.release.notify_one();
+        let binding = request.await.unwrap().unwrap();
+        assert_eq!(binding.index(), 0);
+        assert!(held.is_open());
     }
 
     #[tokio::test]

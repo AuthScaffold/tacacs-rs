@@ -966,7 +966,7 @@ pub enum TransportPhase {
     Connecting,
     /// The dial was cancelled; a live poll may still settle the setup result.
     Abandoned,
-    /// Transport setup completed, or a shared stream is negotiating, before session creation.
+    /// The transport is available or negotiating. A reserved session may still await submission.
     Connected,
     /// The exchange holds an open session and has entered the operation phase.
     Session,
@@ -1044,6 +1044,17 @@ impl TransportObservation {
                 origin: origin.clone(),
                 phase: TransportPhase::Unsent,
             }),
+        }
+    }
+
+    /// A warm reservation cannot have sent anything until packet submission begins.
+    pub(crate) fn submitted(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Observation::Transport(origin) = &*state {
+            *state = Observation::Session(origin.clone());
         }
     }
 

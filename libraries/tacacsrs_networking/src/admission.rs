@@ -677,22 +677,22 @@ impl OperationQueueBudget {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // A saved upstream ERROR can still supersede a refused retry.
                 let deferred = with_slot(|slot| {
-                    Arc::ptr_eq(&slot.budget, &self.0)
-                        && slot.charged.load(Ordering::Acquire)
-                        && slot
-                            .phase
-                            .compare_exchange(
-                                PHASE_WIRE_ACTIVE,
-                                PHASE_SPILL,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            )
-                            .is_ok()
+                    if !Arc::ptr_eq(&slot.budget, &self.0) || !slot.charged.load(Ordering::Acquire)
+                    {
+                        return false;
+                    }
+                    match slot.phase.load(Ordering::Acquire) {
+                        PHASE_WIRE_ACTIVE => {
+                            state.wire_wait_refusals = state.wire_wait_refusals.wrapping_add(1);
+                        }
+                        PHASE_SELECTING_ALTERNATE => {}
+                        _ => return false,
+                    }
+                    slot.phase.store(PHASE_SPILL, Ordering::Release);
+                    true
                 })
                 .unwrap_or(false);
-                if deferred {
-                    state.wire_wait_refusals = state.wire_wait_refusals.wrapping_add(1);
-                } else {
+                if !deferred {
                     state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
                 }
             }
@@ -1917,6 +1917,53 @@ mod tests {
         waiting.await.unwrap();
         let next = RequestDeadline::after(Duration::from_millis(1500)).unwrap();
         assert_eq!(limiter.try_acquire(op, next), Ok(false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_retry_after_spill_counts_only_terminal_overload() {
+        use crate::routed::OperationKind;
+
+        for saved_reply in [true, false] {
+            let rate = NonZeroU32::new(1).unwrap();
+            let scheduler = DispatchScheduler::new([rate; 3], rate);
+            let op = OperationKind::Accounting;
+            let budget = scheduler.queue(op);
+            budget.update(0);
+            let dl = deadline();
+            let permit = budget
+                .reserve(dl)
+                .unwrap()
+                .into_dispatch_permit(dl)
+                .unwrap();
+            permit
+                .scope_wire_activation(async {
+                    scheduler.acquire(op, dl).await.unwrap();
+                    notify_wire_slot_acquired();
+                    assert!(enter_wire_wait_guard(Some(dl.into())).is_err());
+                    begin_alternate_selection();
+                    notify_wire_slot_acquired();
+                    let refusal = scheduler
+                        .dispatch(
+                            op,
+                            dl,
+                            budget.allows_waiting(),
+                            std::future::pending::<Result<(), ()>>(),
+                        )
+                        .await
+                        .unwrap_err();
+                    assert_eq!(refusal, AdmissionError::Full);
+                    budget.record_dispatch_error(refusal);
+                    if saved_reply {
+                        preserve_validated_reply();
+                    }
+                })
+                .await;
+            drop(permit);
+            let counts = budget.snapshot();
+            assert_eq!(counts.queue_full_rejections, u64::from(!saved_reply));
+            assert_eq!(counts.wire_wait_refusals, 1);
+            assert_eq!((counts.active, counts.queued), (0, 0));
+        }
     }
 
     #[tokio::test(start_paused = true)]

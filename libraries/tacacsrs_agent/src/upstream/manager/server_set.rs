@@ -64,7 +64,7 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         let captured_at = tokio::time::Instant::now();
         let plan = runtime
             .runtime_policy
-            .failover_plan(service, runtime.server_set.client.eligible_count(operation));
+            .failover_plan(service, runtime.server_set.client.scheduled_attempt_limit(operation));
         let budget = ExecutionBudget::new(
             runtime.runtime_policy.limits(operation).request_timeout(),
             runtime.credential_lifetime.deadline,

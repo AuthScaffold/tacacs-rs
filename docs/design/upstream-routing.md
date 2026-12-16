@@ -131,7 +131,7 @@ The [`EndpointConnector`](../../libraries/tacacsrs_networking/src/routed/connect
 
 ## How a request makes attempts
 
-A request makes at most one attempt per endpoint. The retry policy decides whether a failed attempt can continue on another endpoint, and the routed client decides which endpoint receives the next attempt. The following sequence shows a typed Client API request in which the preferred server A returns `ERROR` and the backup server B completes the request.
+The retry policy determines whether another attempt is permitted, and the routed client determines which endpoint receives the next attempt. The following sequence shows a typed Client API request under ordered safe retry in which the preferred server A returns `ERROR` and the backup server B completes the request.
 
 ```mermaid
 sequenceDiagram
@@ -173,7 +173,7 @@ Each attempt passes through the same steps:
 4. **Report.** The attempt calls `report_outcome` for a validated challenge, server `ERROR`, completed result, or operation-level validation failure. `run_exchange_deadlines` reports other failures from the exchange's `ExchangeFailure` classification. The outcome reporter applies the effects, including deferred setup timeout settlement. A challenge can release trial admission without claiming the terminal result. Once a terminal report is claimed, later reports from that binding have no effect.
 5. **Decide.** The retry executor asks [`FailoverPlan::retry_after`](../../libraries/tacacsrs_networking/src/retry/plan.rs) whether the disposition permits another attempt, and asks the request whether an untried eligible endpoint remains.
 
-The retry plan controls replay safety, and it is independent of routing. A validated `ERROR` (`ServerError`) and a proven non-delivery (`NotSent`) can use the remaining attempt budget. The executor keeps the latest validated `ERROR` while trying alternatives. If none can receive the request, it returns that reply. An unknown outcome (`OutcomeUnknown`), such as a lost reply after transmission, stops the request because a replay can duplicate accounting records or affect lockout state. A correctly framed reply that fails validation (`TransmissionState::InvalidReply`) proves delivery but not the result, so the retry plan treats it as an unknown outcome and never sends the request again. The `ordered-safe-retry` strategy sets the budget to the number of eligible servers, and `deferred-failover` sets it to one.
+The retry plan permits rescheduling after proven non-delivery (`NotSent`) under either strategy. After a validated `ERROR` (`ServerError`), `deferred-failover` returns the reply immediately. With `ordered-safe-retry`, the executor keeps the latest validated `ERROR` while trying alternatives. If none can receive the request, it returns that reply. An unknown outcome (`OutcomeUnknown`), such as a lost reply after transmission, stops the request because a replay can duplicate accounting records or affect lockout state. A correctly framed reply that fails validation (`TransmissionState::InvalidReply`) proves delivery but not the result, so the retry plan treats it as an unknown outcome and never sends the request again.
 
 ## Endpoint selection
 
@@ -197,7 +197,8 @@ flowchart TD
     end
     a2 -- "yes" --> acquire
     a2 -- "no, next endpoint" --> a1
-    p2 -- "no candidate" --> p3
+    p2 -- "healthy pools busy" --> change
+    p2 -- "no healthy route remains" --> p3
     subgraph p3["Pass 3: last resort"]
         l1["Start at active position, wrap around"] --> l2{"Open circuit with<br/>trial available?"}
     end
@@ -223,7 +224,7 @@ flowchart TD
 
 **Pass 2, available,** starts at the active position, wraps around the route, and accepts only endpoints whose circuit for this operation is closed. A circuit is closed when the operation has no unresolved timeout, transport failure, or connection failure on that endpoint, and no `ERROR` from that endpoint that another server later beat with a completion. In steady state, this pass selects the preferred server.
 
-**Pass 3, last resort,** runs only when passes 1 and 2 did not bind the request. It starts at the active position and considers untried endpoints with open circuits. It uses the same trial admission as scheduled recovery with a zero interval, so it skips the recovery wait but still admits only one trial per circuit. A last-resort attempt therefore cannot run beside a scheduled recovery trial or another last-resort trial on the same circuit.
+**Pass 3, last resort,** runs only when the earlier passes did not bind the request and no healthy eligible pool remains. A capacity wait registered during pass 2 keeps the request in the global queue if waiting is allowed. A busy trial in pass 1 alone does not prevent last resort. Pass 3 starts at the active position and considers untried endpoints with open circuits. It uses the same trial admission as scheduled recovery with a zero interval, so it skips the recovery wait but still admits only one trial per circuit.
 
 Last resort overrides the circuit and nothing else. It has these permissions and limits:
 
@@ -244,13 +245,14 @@ Pass 1 walks the route in configuration order, but the walk only reads circuit s
 - **Within one binding:** if the trial endpoint fails during connection setup, pass 1 continues and can claim the next due endpoint.
 - **Across bindings:** if the exchange ends with a validated `ERROR` or proven non-delivery and the retry plan allows another attempt, the next binding runs pass 1 again and can claim another due endpoint.
 
-Each endpoint is tried at most once per request, so the number of trials in one request is bounded by the number of endpoints that are due for recovery for that operation. Each trial carries the real user request, and the user can see two costs from it. The caller's deadline bounds the whole request, including every binding and attempt, and each attempt is also capped at the server's `timeout`.
+The agent budgets one attempt per eligible endpoint and one additional opportunity per single-connect endpoint for proven non-delivery after a shared socket failure. Each trial carries the real user request. The caller's deadline bounds the whole request, including every binding and attempt, and each attempt is also capped at the server's `timeout`.
 
 The first cost is connection setup. If a trial endpoint has no warm connection, the request opens one, and the server `timeout` bounds the TCP connect and the TLS handshake together. A failed connection sends nothing, so selection continues. Every further due endpoint that also fails to connect adds another connection timeout before the request reaches a healthy server, unless the caller's deadline expires first.
 
 The second cost is the exchange, and the outcome decides what the user sees:
 
-- **Validated `ERROR` or proven non-delivery.** The retry plan allows another attempt. With `ordered-safe-retry`, the next binding runs selection again. That binding can claim another due endpoint before the request reaches a healthy server. With `deferred-failover`, the attempt budget is one, so the trial's result is the user's result.
+- **Proven non-delivery.** Under either strategy, the next scheduled binding can claim another due endpoint before the request reaches a healthy server.
+- **Validated `ERROR`.** Ordered safe retry permits another eligible server. Deferred failover returns the trial's reply.
 - **Unknown outcome.** A timeout after transmission, a connection reset, or a protocol fault leaves the outcome unknown. The retry plan does not replay authentication, authorization, or accounting after an unknown outcome, because a replay can duplicate accounting records or affect lockout state. The user's request fails after waiting up to the server `timeout`.
 
 While a server stays unhealthy, these costs repeat about once per operation per recovery interval, and they stop when the trial succeeds or the server is removed from the configuration. The design accepts this cost because server churn is expected to be uncommon, and real-request trials need no extra probe traffic or configuration. Operators who see random delays during server churn can increase `failover-recovery-interval-seconds` to make trials less frequent.
@@ -482,7 +484,7 @@ The routing diagnostics expose the state on this page without changing it. [`Rou
 
 The following invariants hold for every change to the routed client. Tests in [`client.rs`](../../libraries/tacacsrs_networking/src/routed/client.rs) and the agent upstream manager check them, and the [routing contracts](../spec/routing-contracts.md) list the evidence.
 
-1. A busy probe does not consume an attempt. Previously attempted endpoints are excluded from safe retries, with a narrow rebind exception for detached, unsent setup cancellation.
+1. A busy probe does not consume an attempt. A detached setup cancelled before transmission can rebind. A shared socket failure with proven non-delivery can release its endpoint exclusion once for scheduled retry. A server that returned `ERROR` remains excluded for that request.
 2. A completed alternative can commit provisional rejections. Capacity spillover and an isolated closed-circuit `ERROR` do not by themselves commit a fallback preference.
 3. An operation's route and circuits do not change because of another operation's `ERROR` replies or timeouts. Only transport failure and aggregate failure affect every operation on an endpoint.
 4. Each pool has at most one cached client. Compatible entries can share that client and its independently negotiated sockets.

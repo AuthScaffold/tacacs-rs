@@ -170,8 +170,8 @@ module tacacsrs {
     type enumeration {
       enum deferred-failover {
         description
-          "Allow one operation attempt. Return a valid ERROR without retrying
-           or changing preference solely because of that reply.";
+          "Return a valid ERROR without retrying or changing preference solely
+           because of that reply. Proven-unsent initial requests can be rescheduled.";
       }
       enum ordered-safe-retry {
         description
@@ -179,7 +179,8 @@ module tacacsrs {
       }
     }
     description
-      "Failover behavior for a local TACACS+ service.";
+      "Policy for a validated ERROR reply. Both strategies permit rescheduling
+       a proven-unsent initial request and stop when delivery is uncertain.";
   }
 
   typedef connect-preflight {

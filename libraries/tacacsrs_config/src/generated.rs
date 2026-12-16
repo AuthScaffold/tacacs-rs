@@ -1367,11 +1367,12 @@ pub mod tacacsrs {
         }
     }
 
-    /// Failover behavior for a local TACACS+ service.
+    /// Policy for a validated ERROR reply. Both strategies permit rescheduling
+    /// a proven-unsent initial request and stop when delivery is uncertain.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FailoverStrategy {
-        /// Allow one operation attempt. Return a valid ERROR without retrying
-        /// or changing preference solely because of that reply.
+        /// Return a valid ERROR without retrying or changing preference solely
+        /// because of that reply. Proven-unsent initial requests can be rescheduled.
         DeferredFailover,
         /// Try the next eligible server during the current request when replay is safe.
         OrderedSafeRetry,
