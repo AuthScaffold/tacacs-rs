@@ -661,16 +661,21 @@ impl QueueBudgetInner {
 pub struct OperationQueueBudget(Arc<QueueBudgetInner>);
 
 impl OperationQueueBudget {
-    /// Existing queued requests keep their place if the configured limit drops.
+    /// A queued head retains its place after a limit reduction. A retry that
+    /// already dispatched can seek a new place under the current limit.
     pub fn allows_waiting(&self) -> bool {
-        with_slot(|slot| slot.phase.load(Ordering::Acquire) == PHASE_QUEUED).unwrap_or_else(|_| {
-            self.0
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .queued_limit
-                != 0
-        })
+        match with_slot(|slot| slot.phase.load(Ordering::Acquire)) {
+            Ok(PHASE_QUEUED) => true,
+            Ok(PHASE_WIRE_ACTIVE) | Err(()) => {
+                self.0
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .queued_limit
+                    != 0
+            }
+            _ => false,
+        }
     }
 
     /// Records a rejection or expiry before the capacity probe could run.

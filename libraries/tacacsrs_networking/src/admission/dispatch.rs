@@ -356,6 +356,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn paid_retry_can_wait_for_a_busy_backup_when_the_queue_has_space() {
+        use super::super::{OperationQueueBudget, enter_wire_wait_guard, notify_wire_slot_acquired};
+        let rate = NonZeroU32::new(1).unwrap();
+        let scheduler = DispatchScheduler::new([rate; 3], rate);
+        let op = OperationKind::Authentication;
+        let dl = RequestDeadline::after(Duration::from_millis(100)).unwrap();
+        let budget = OperationQueueBudget::new(1);
+        let permit = budget
+            .reserve(dl)
+            .unwrap()
+            .into_dispatch_permit(dl)
+            .unwrap();
+        permit
+            .scope_wire_activation(async {
+                scheduler
+                    .dispatch(op, dl, budget.allows_waiting(), async { Ok::<_, ()>(()) })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                notify_wire_slot_acquired();
+                let (release, ready) = tokio::sync::oneshot::channel();
+                let mut retry =
+                    Box::pin(scheduler.dispatch(op, dl, budget.allows_waiting(), async {
+                        let wait = enter_wire_wait_guard(Some(dl.into()))?;
+                        ready.await?;
+                        wait.finish_pre_session_wait();
+                        Ok::<_, anyhow::Error>(())
+                    }));
+                assert!(futures::poll!(&mut retry).is_pending());
+                assert_eq!(budget.snapshot().queued, 1);
+                release.send(()).unwrap();
+                retry.await.unwrap().unwrap();
+                notify_wire_slot_acquired();
+                assert_eq!(budget.snapshot().queued, 0);
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn retry_keeps_the_original_charge_but_a_new_request_needs_a_token() {
         let one = NonZeroU32::new(1).unwrap();
         let scheduler = DispatchScheduler::new([one; 3], one);
