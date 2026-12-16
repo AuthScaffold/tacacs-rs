@@ -230,8 +230,11 @@ impl DispatchScheduler {
                 let chosen = wait.is_zero()
                     && !state.polling
                     && ready[index].is_some_and(|head| Arc::ptr_eq(head, &ticket.head))
-                    && next.select(ready.map(|head| head.is_some()), self.weights.load())
-                        == Some(operation);
+                    && next.select_ready(
+                        state.heads.each_ref().map(|lane| !lane.is_empty()),
+                        ready.map(|head| head.is_some()),
+                        self.weights.load(),
+                    ) == Some(operation);
                 if chosen {
                     state.polling = true;
                     ticket.polling = true;
@@ -353,6 +356,44 @@ mod tests {
             assert!(!credit.load(Ordering::Acquire));
         }
         assert_eq!(counts, [12, 6, 3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unrelated_work_cannot_reset_parked_lanes_between_replies() {
+        let rate = NonZeroU32::new(100).unwrap();
+        let scheduler = DispatchScheduler::new([rate; 3], rate);
+        let deadline = RequestDeadline::after(Duration::from_secs(5)).unwrap();
+        let credit = AtomicBool::new(false);
+        let changed = Notify::new();
+        let submit = |op| {
+            Box::pin(scheduler.dispatch(op, deadline, true, async {
+                while !credit.swap(false, Ordering::AcqRel) {
+                    changed.notified().await;
+                }
+                Ok::<_, ()>(())
+            }))
+        };
+        let mut heads = [OperationKind::Authentication, OperationKind::Authorization].map(submit);
+        let mut counts = [0; 2];
+        for _ in 0..12 {
+            for head in &mut heads {
+                assert!(futures::poll!(head).is_pending());
+            }
+            scheduler
+                .acquire(OperationKind::Accounting, deadline)
+                .await
+                .unwrap();
+            credit.store(true, Ordering::Release);
+            changed.notify_waiters();
+            for i in 0..2 {
+                if let Poll::Ready(result) = futures::poll!(&mut heads[i]) {
+                    result.unwrap().unwrap();
+                    counts[i] += 1;
+                    heads[i] = submit(OperationKind::ALL[i]);
+                }
+            }
+        }
+        assert_eq!(counts, [8, 4]);
     }
 
     #[tokio::test(start_paused = true)]

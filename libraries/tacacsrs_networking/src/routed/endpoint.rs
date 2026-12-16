@@ -192,6 +192,7 @@ impl<Connector: EndpointConnector> TransportPool<Connector> {
     fn publish_setup(
         &self,
         generation: u64,
+        operation: OperationKind,
         recovery_interval: Duration,
         result: anyhow::Result<PendingConnection<Connector>>,
     ) {
@@ -218,6 +219,25 @@ impl<Connector: EndpointConnector> TransportPool<Connector> {
                     .health
                     .transport_failure(generation, recovery_interval);
                 drop(state);
+                if let Some(runtime) = self.runtime.upgrade() {
+                    let retained = runtime.with_catalogs(|catalogs| {
+                        catalogs.live().rev().find_map(|catalog| {
+                            catalog
+                                .endpoints
+                                .iter()
+                                .find(|slot| std::ptr::eq(slot.pool.as_ref(), self))
+                                .cloned()
+                        })
+                    });
+                    if let Some(slot) = retained {
+                        slot.note_factory_failure(
+                            &runtime,
+                            operation,
+                            generation,
+                            recovery_interval,
+                        );
+                    }
+                }
                 tracing::debug!(server.name = %self.lifecycle.endpoint_name, error = %error,
                         "Upstream pool setup did not complete");
             }
@@ -497,7 +517,12 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                             let _owner = owner;
                             let result = factory.await;
                             if let Some(pool) = pool.upgrade() {
-                                pool.publish_setup(generation, recovery_interval, result);
+                                pool.publish_setup(
+                                    generation,
+                                    operation,
+                                    recovery_interval,
+                                    result,
+                                );
                             }
                             Ok(())
                         })

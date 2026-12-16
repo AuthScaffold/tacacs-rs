@@ -45,13 +45,27 @@ impl SmoothWrr {
         non_empty: [bool; 3],
         weights: OperationWeights,
     ) -> Option<OperationKind> {
+        self.select_ready(non_empty, non_empty, weights)
+    }
+
+    /// Temporarily blocked lanes neither earn nor lose credit. Only an empty
+    /// lane relinquishes its history when another operation runs.
+    pub(crate) fn select_ready(
+        &mut self,
+        non_empty: [bool; 3],
+        ready: [bool; 3],
+        weights: OperationWeights,
+    ) -> Option<OperationKind> {
         let mut total: i32 = 0;
         let mut best_index: Option<usize> = None;
         let mut best_weight = i32::MIN;
 
-        for (index, &active) in non_empty.iter().enumerate() {
-            if !active {
+        for (index, &pending) in non_empty.iter().enumerate() {
+            if !pending {
                 self.current[index] = 0;
+                continue;
+            }
+            if !ready[index] {
                 continue;
             }
             let weight = i32::from(weights.get(OperationKind::ALL[index]).get());

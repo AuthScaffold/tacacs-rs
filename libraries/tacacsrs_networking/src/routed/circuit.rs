@@ -88,7 +88,6 @@ impl OperationCircuit {
         newly_opened
     }
 
-    #[cfg(test)]
     pub(super) fn revision(&self) -> u64 {
         self.state
             .lock()

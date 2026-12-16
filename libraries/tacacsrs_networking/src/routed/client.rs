@@ -1026,6 +1026,15 @@ mod tests {
 
     #[tokio::test]
     async fn busy_factory_is_skipped_and_publishes_without_the_initiating_request() {
+        background_factory(false).await;
+    }
+
+    #[tokio::test]
+    async fn failed_background_factory_advances_all_supported_routes() {
+        background_factory(true).await;
+    }
+
+    async fn background_factory(fail_first: bool) {
         let endpoints = ["primary", "backup"].map(|name| {
             Endpoint::new(
                 name,
@@ -1043,6 +1052,7 @@ mod tests {
             endpoints.into(),
             ControlledConnector {
                 block_first: true,
+                fail_first,
                 ..Default::default()
             },
         );
@@ -1060,6 +1070,21 @@ mod tests {
             assert_eq!(backup.index(), 1);
         }
         client.connector.release.notify_one();
+        if fail_first {
+            deadline
+                .run(async {
+                    while !client.catalog.endpoints[0].operation(op).circuit.is_open() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            for kind in OperationKind::ALL {
+                assert_eq!(client.active_endpoint(kind).await.unwrap().name(), "backup");
+            }
+            assert_eq!(client.connector.attempts.load(Ordering::Acquire), 2);
+            return;
+        }
         // The primary must publish without the first request, even though
         // the backup just spent the last aggregate token.
         let preferred = deadline.run(client.bind(op, HOLD)).await.unwrap().unwrap();

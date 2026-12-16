@@ -84,7 +84,7 @@ Increasing queue capacity can absorb a short burst. It cannot increase server th
 
 The agent uses **smooth weighted round-robin** to choose among authentication, authorization, and accounting with default weights `4:2:1`. Every initial request takes a turn, even when a warm socket has free capacity. If the selected request needs to wait, the scheduler can immediately try another operation. It advances the weights only when it grants capacity.
 
-For example, suppose authentication can use only server A, while accounting can also use server B. If A has no free credits, the authentication request stays at the front of its queue. The scheduler can dispatch accounting to B. When A replies, authentication can compete for the returned credit.
+For example, suppose authentication and authorization share server A, while accounting can also use server B. When A has no free credits, the scheduler can dispatch accounting to B. Authentication and authorization keep their relative positions in the weighted rotation while they wait. Otherwise, each accounting dispatch could restart the rotation and leave authorization waiting indefinitely.
 
 The agent reserves a session on a ready connection or obtains a setup permit for a new pooled connection. The pool manages the dial and single-connect negotiation. A request that finds negotiation in progress can use another server. The scheduler does not wait for a network reply before considering other work.
 
@@ -92,7 +92,7 @@ Direct library clients have no agent scheduler. They use a local weighted queue 
 
 If all three lanes remain busy, those weights aim to give authentication four selection opportunities for every two authorization opportunities and one accounting opportunity. The scheduler distributes the opportunities rather than sending four authentication requests as a mandatory batch. If only accounting has work, accounting can use all available opportunities: it is not restricted to one seventh of the capacity.
 
-Weights control selection opportunities, not guaranteed completion rates or response times. Different request costs, rate limits, connection readiness, and server behavior still affect completion. The next authentication packet in an existing conversation follows the separate continuation path described below.
+Weights control selection opportunities, not guaranteed completion rates or response times. A safe retry competes for another dispatch opportunity but keeps the request's original rate charge. A pinned authentication continuation competes for rate allowance under the authentication weight and uses its existing connection. It does not wait behind initial requests for a new session.
 
 ## Single-connect and dedicated mode
 

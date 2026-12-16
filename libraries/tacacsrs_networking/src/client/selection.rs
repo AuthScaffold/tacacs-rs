@@ -518,8 +518,18 @@ impl TacacsClient {
         else {
             return DispatchCapacity::Busy(Box::pin(changed));
         };
-        if self.single_connection_state() != SingleConnectionState::Initial {
-            return DispatchCapacity::Busy(Box::pin(changed));
+        let negotiated = self.single_connection_state.changed();
+        match self.single_connection_state() {
+            SingleConnectionState::NotSupported => {
+                return DispatchCapacity::Granted(DispatchGrant::Dedicated)
+            }
+            SingleConnectionState::Negotiating => {
+                return DispatchCapacity::Busy(Box::pin(negotiated))
+            }
+            SingleConnectionState::Supported if self.shared_connection.live_pooled_count() != 0 => {
+                return DispatchCapacity::Busy(Box::pin(changed));
+            }
+            SingleConnectionState::Initial | SingleConnectionState::Supported => {}
         }
         if let Some(permit) = self.turn_scheduler.try_dispatch_socket() {
             return DispatchCapacity::Granted(DispatchGrant::Setup(owner, permit));

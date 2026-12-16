@@ -129,6 +129,21 @@ async fn review_round20_warm_activation_runs_outside_the_pool_turn_lock() {
 }
 
 #[tokio::test]
+async fn routed_dispatch_can_repopulate_an_empty_confirmed_pool() {
+    let (client, server) = warm_client().await;
+    let member = client.shared_connection.current().await.unwrap();
+    client.shared_connection.evict_if_same(&member, || {}).await;
+    assert_eq!(
+        client.single_connection_state(),
+        crate::single_connect::SingleConnectionState::Supported
+    );
+    let observation = crate::TransportObservation::default();
+    let grant = client.try_dispatch_session(&observation).await.unwrap();
+    assert!(matches!(grant, super::DispatchCapacity::Granted(super::DispatchGrant::Setup(..))));
+    server.abort();
+}
+
+#[tokio::test]
 async fn review_round5_negotiation_followers_keep_fifo_before_new_arrivals() {
     let (client, server) = cold_client(ConnectOptions::default(), true).await;
     let mut owner = client.open_conversation().await.unwrap();

@@ -561,6 +561,31 @@ impl<'a, Connector: EndpointConnector> OutcomeRoutes<'a, Connector> {
 }
 
 impl<Connector: EndpointConnector> EndpointSlot<Connector> {
+    pub(super) fn note_factory_failure(
+        self: &Arc<Self>,
+        runtime: &RoutingRuntime<Connector>,
+        operation: OperationKind,
+        generation: u64,
+        recovery_interval: Duration,
+    ) {
+        self.settle_failure(
+            runtime,
+            operation,
+            FailureReport {
+                generation,
+                kind: FailureKind::Transport,
+                revision: self.operation(operation).circuit.revision(),
+                fence: FailureFence::Establishment,
+                policy: FailurePolicy {
+                    recovery_interval,
+                    operation_health: false,
+                },
+                require_published_retainer: true,
+            },
+            None,
+        );
+    }
+
     fn settle_failure(
         self: &Arc<Self>,
         runtime: &RoutingRuntime<Connector>,
