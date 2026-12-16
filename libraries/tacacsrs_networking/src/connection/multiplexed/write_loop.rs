@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
 use crate::codec::{PacketWriteResult, PacketWriter};
-use crate::session::{OutboundPoll, PulledOutbound, SessionManager};
+use crate::session::{ActiveWriteGuard, OutboundPoll, PulledOutbound, SessionManager};
 
 /// Bounded grace window to emit TLS `close_notify` or TCP FIN without stalling teardown.
 pub(crate) const CLEAN_WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
@@ -17,15 +17,16 @@ async fn shutdown_writer_bounded(writer: &mut (dyn AsyncWrite + Unpin + Send)) {
     let _ = tokio::time::timeout(CLEAN_WRITER_SHUTDOWN_TIMEOUT, writer.shutdown()).await;
 }
 
-pub(super) async fn run_write_loop(
+pub(super) async fn run_write_loop<'a>(
     packet_writer: &PacketWriter,
     abort_written: &mut Option<oneshot::Sender<()>>,
+    active_write: &mut Option<ActiveWriteGuard<'a>>,
     writer: &mut (dyn AsyncWrite + Unpin + Send),
-    connection: &SessionManager,
+    connection: &'a SessionManager,
     mut send_single_connect_on_first_packet: bool,
 ) -> anyhow::Result<()> {
     loop {
-        let (outbound, _active_write) = loop {
+        let (outbound, guard) = loop {
             let notified = connection.write_notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -49,6 +50,7 @@ pub(super) async fn run_write_loop(
             }
         };
 
+        *active_write = Some(guard);
         let PulledOutbound {
             packet,
             abort_written: completion,
@@ -93,7 +95,7 @@ pub(super) async fn run_write_loop(
 
         match write_outcome {
             Ok(Ok(())) => {
-                drop(_active_write);
+                drop(active_write.take());
                 if let Some(completion) = abort_written.take() {
                     let _ = completion.send(());
                 }

@@ -1158,12 +1158,28 @@ impl SessionManager {
             state.live_sessions == 0 && state.active_writes == 0
         };
         if should_wake_close {
+            self.abort_unfinished_negotiation();
             if let Some(scheduler) = &self.turn_scheduler {
                 scheduler.notify_socket_idle();
             }
             self.write_notify.notify_waiters();
             self.close_notify.notify_waiters();
         }
+    }
+
+    // The last session and the last write can finish in either order. Only
+    // abandon the first-reply decision once both have finished.
+    fn abort_unfinished_negotiation(&self) {
+        let state = self.connection_state();
+        if *state != SingleConnectionState::Negotiating {
+            return;
+        }
+        self.negotiation_aborted.store(true, Ordering::Release);
+        self.can_accept_new_sessions.store(false, Ordering::Release);
+        let publication = self.take_publication();
+        drop(state);
+        drop(publication);
+        self.notify_capacity_all();
     }
 
     pub(crate) fn can_create_sessions(&self) -> bool {
@@ -1412,18 +1428,9 @@ impl SessionManager {
             }
         }
         if became_empty {
-            let conn_state = *self.connection_state();
-            if conn_state == SingleConnectionState::Negotiating {
-                self.negotiation_aborted.store(true, Ordering::Release);
-                self.can_accept_new_sessions.store(false, Ordering::Release);
-                drop(self.take_publication());
-                self.write_notify.notify_waiters();
-                self.close_notify.notify_waiters();
-                self.notify_capacity_all();
-                return;
-            }
+            self.abort_unfinished_negotiation();
             let should_close = !self.can_accept_new_sessions.load(Ordering::Acquire)
-                || conn_state == SingleConnectionState::NotSupported;
+                || *self.connection_state() == SingleConnectionState::NotSupported;
 
             if should_close {
                 tracing::debug!(
@@ -1993,6 +2000,52 @@ mod tests {
         assert_eq!(session_manager.single_connection_state(), SingleConnectionState::Initial);
         session_manager.set_single_connection_state(false);
         assert_eq!(session_manager.single_connection_state(), SingleConnectionState::Initial);
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_first_write_releases_negotiation_when_the_write_finishes() {
+        use crate::single_connect::{FirstReplyPublication, NegotiationState, SharedConnectionCache};
+
+        let cache = Arc::new(SharedConnectionCache::default());
+        let state = Arc::new(NegotiationState::new(SingleConnectionState::Initial));
+        let publication = FirstReplyPublication::begin(
+            Arc::clone(&cache),
+            Arc::clone(&state),
+            cache.begin_transport(),
+        )
+        .unwrap();
+        let manager = Arc::new(SessionManager::with_publication(
+            publication,
+            None,
+            None,
+            PoolOptions::default(),
+            DEFAULT_ORPHAN_WEDGE_TIMEOUT,
+            None,
+        ));
+        let session = manager.create_session().unwrap();
+        let mut exchange = Box::pin(session.round_trip(accounting_packet(session.session_id(), 1)));
+        assert!(futures::poll!(&mut exchange).is_pending());
+        let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
+            panic!("the writer must claim the negotiating packet");
+        };
+
+        // Keep the frame write in progress while the caller and session disappear.
+        drop(exchange);
+        drop(session);
+        assert_eq!(manager.orphaned_in_flight(), 1);
+        assert_eq!(state.snapshot(), SingleConnectionState::Negotiating);
+        let mut close = Box::pin(manager.wait_for_close());
+        assert!(futures::poll!(&mut close).is_pending());
+
+        drop(write);
+        assert_eq!(
+            state.snapshot(),
+            SingleConnectionState::Initial,
+            "new requests must be able to negotiate without waiting for an orphan timeout"
+        );
+        assert!(manager.negotiation_aborted());
+        assert!(futures::poll!(&mut close).is_ready());
+        assert!(matches!(manager.poll_next_outbound(), OutboundPoll::Close));
     }
 
     #[tokio::test]

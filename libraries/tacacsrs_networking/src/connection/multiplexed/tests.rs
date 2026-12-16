@@ -161,6 +161,38 @@ fn negotiating_connection(
 }
 
 #[tokio::test]
+async fn cancelled_negotiation_finishes_the_original_frame_and_closes_without_a_reply() {
+    let (cache, state, connection) = negotiating_connection();
+    let session = connection.create_session().unwrap();
+    let packet = request(session.session_id());
+    let expected = request(session.session_id())
+        .with_flags(packet.header().flags | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG)
+        .to_bytes();
+    let (client, mut peer) = tokio::io::duplex(1);
+    let (reader, writer) = tokio::io::split(client);
+    connection.run_with_halves(reader, writer);
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut received = vec![0; expected.len()];
+        let mut exchange = Box::pin(session.round_trip(packet));
+        assert!(futures::poll!(&mut exchange).is_pending());
+        peer.read_exact(&mut received[..1]).await.unwrap();
+        drop(exchange);
+        drop(session);
+        assert_eq!(state.snapshot(), SingleConnectionState::Negotiating);
+
+        peer.read_exact(&mut received[1..]).await.unwrap();
+        assert_eq!(received, expected);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .expect("a cancelled first write must drain without waiting for a server timeout");
+    wait_for_driver(&connection).await;
+    assert_eq!(state.snapshot(), SingleConnectionState::Initial);
+    assert!(cache.transport_failure_origin().is_none());
+}
+
+#[tokio::test]
 async fn malformed_connection_records_failure_before_cache_eviction_resets_negotiation() {
     let (cache, state, connection) = negotiating_connection();
     cache.store_for_test(Arc::clone(&connection)).await;

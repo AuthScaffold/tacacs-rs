@@ -92,6 +92,7 @@ struct SocketBudgetState {
     clamp_until: Option<Instant>,
     schedulers: Vec<Weak<TurnScheduler>>,
     demand: VecDeque<Arc<Notify>>,
+    dispatch_waiters: usize,
     members: Vec<Weak<MultiplexedConnection>>,
 }
 
@@ -134,6 +135,7 @@ impl SocketBudgetState {
 pub struct PhysicalSocketBudget {
     state: Mutex<SocketBudgetState>,
     dispatch_demand: Arc<Notify>,
+    handoff: Mutex<SocketHandoff>,
 }
 
 pub(crate) struct SocketBudgetSnapshot {
@@ -149,6 +151,7 @@ impl PhysicalSocketBudget {
         let cap = max_connections.clamp(1, usize::from(crate::MAX_CONNECTIONS_PER_SERVER_LIMIT));
         Arc::new(Self {
             dispatch_demand: Arc::default(),
+            handoff: Mutex::default(),
             state: Mutex::new(SocketBudgetState {
                 connections_in_use: 0,
                 evicted_in_use: 0,
@@ -157,6 +160,7 @@ impl PhysicalSocketBudget {
                 clamp_until: None,
                 schedulers: Vec::new(),
                 demand: VecDeque::new(),
+                dispatch_waiters: 0,
                 members: Vec::new(),
             }),
         })
@@ -245,7 +249,18 @@ impl PhysicalSocketBudget {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.members.retain(|member| member.strong_count() != 0);
         state.members.push(Arc::downgrade(connection));
-        if let Some(waiter) = state.demand.front() {
+        let front = state.demand.front().cloned();
+        drop(state);
+        if let Some(waiter) = front {
+            self.wake_demand(&waiter);
+        }
+    }
+
+    fn wake_demand(&self, waiter: &Arc<Notify>) {
+        if Arc::ptr_eq(waiter, &self.dispatch_demand) {
+            // The first head to wake may be cancelled or use another server.
+            waiter.notify_waiters();
+        } else {
             waiter.notify_one();
         }
     }
@@ -278,18 +293,29 @@ impl PhysicalSocketBudget {
     }
 }
 
-/// Only the elected setup owner for each pool enters destination order.
-/// The same notification belongs to its weighted turn and its socket demand.
+/// Direct setup owners have individual entries. The global dispatcher shares
+/// one entry across all of its waiting operation heads at this destination.
 pub(crate) struct SocketDemand<'a> {
     budget: &'a PhysicalSocketBudget,
     notify: &'a Arc<Notify>,
+}
+
+/// Only the front entry can drain a member. Serialize its callbacks separately
+/// from the budget lock, which the connection can reenter when releasing a permit.
+#[derive(Debug, Default)]
+struct SocketHandoff {
     paused: Weak<MultiplexedConnection>,
     retiring: Weak<MultiplexedConnection>,
 }
 
 impl SocketDemand<'_> {
     pub(crate) fn reclaim(&mut self) {
-        if self
+        let mut handoff = self
+            .budget
+            .handoff
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if handoff
             .retiring
             .upgrade()
             .is_some_and(|member| !member.driver_finished())
@@ -316,6 +342,12 @@ impl SocketDemand<'_> {
                 .filter_map(Weak::upgrade)
                 .collect::<Vec<_>>()
         };
+        handoff.reclaim(&members);
+    }
+}
+
+impl SocketHandoff {
+    fn reclaim(&mut self, members: &[Arc<MultiplexedConnection>]) {
         // Never call back into a pool under the destination lock. A socket
         // remains charged until its transport actually releases its permit.
         for member in members.iter().rev() {
@@ -354,12 +386,22 @@ impl SocketDemand<'_> {
 
 impl Drop for SocketDemand<'_> {
     fn drop(&mut self) {
-        self.resume();
+        let mut handoff = self
+            .budget
+            .handoff
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut state = self
             .budget
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if Arc::ptr_eq(self.notify, &self.budget.dispatch_demand) {
+            state.dispatch_waiters -= 1;
+            if state.dispatch_waiters != 0 {
+                return;
+            }
+        }
         let Some(index) = state
             .demand
             .iter()
@@ -368,14 +410,16 @@ impl Drop for SocketDemand<'_> {
             return;
         };
         state.demand.remove(index);
-        let next = state
-            .demand
-            .front()
-            .filter(|next| index == 0 && !Arc::ptr_eq(next, self.notify))
-            .cloned();
+        if index != 0 {
+            return;
+        }
+        let next = state.demand.front().cloned();
         drop(state);
+        handoff.resume();
+        handoff.retiring = Weak::new();
+        drop(handoff);
         if let Some(next) = next {
-            next.notify_one();
+            self.budget.wake_demand(&next);
         }
     }
 }
@@ -651,11 +695,12 @@ impl TurnScheduler {
     /// Only request a handoff if the route scan found no other ready pool.
     pub(crate) async fn wait_for_socket(&self, changed: tokio::sync::futures::OwnedNotified) {
         let notify = &self.budget.dispatch_demand;
+        let handoff = notify.notified();
         let mut demand = self.request_socket(notify);
         demand.reclaim();
         tokio::select! {
             () = changed => {}
-            () = notify.notified() => {}
+            () = handoff => {}
         }
     }
 
@@ -713,13 +758,16 @@ impl TurnScheduler {
     }
 
     pub(crate) fn notify_socket_idle(&self) {
-        let state = self
+        let front = self
             .budget
             .state
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(waiter) = state.demand.front() {
-            waiter.notify_one();
+            .unwrap_or_else(PoisonError::into_inner)
+            .demand
+            .front()
+            .cloned();
+        if let Some(waiter) = front {
+            self.budget.wake_demand(&waiter);
         }
     }
 
@@ -852,18 +900,15 @@ impl TurnScheduler {
 impl TurnScheduler {
     fn request_socket<'a>(&'a self, notify: &'a Arc<Notify>) -> SocketDemand<'a> {
         let budget = &self.budget;
-        budget
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .demand
-            .push_back(Arc::clone(notify));
-        SocketDemand {
-            budget,
-            notify,
-            paused: Weak::new(),
-            retiring: Weak::new(),
+        let mut state = budget.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if Arc::ptr_eq(notify, &budget.dispatch_demand) {
+            state.dispatch_waiters += 1;
+            if state.dispatch_waiters > 1 {
+                return SocketDemand { budget, notify };
+            }
         }
+        state.demand.push_back(Arc::clone(notify));
+        SocketDemand { budget, notify }
     }
 }
 
@@ -905,6 +950,60 @@ impl Drop for TurnTicket<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_one_global_waiter_preserves_the_other_socket_handoff() {
+        let budget = PhysicalSocketBudget::new(1);
+        let incumbent = TurnScheduler::with_budget(budget.clone(), Arc::default());
+        let waiting = TurnScheduler::with_budget(budget, Arc::default());
+        let _permit = incumbent.try_dispatch_socket().unwrap();
+        let member = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
+        let _live = member.create_session().unwrap();
+        incumbent.register_member(&member);
+        let original_window = member.pool_selection_metrics().window;
+        assert!(original_window > 0);
+
+        let wait_for_grant = || async {
+            loop {
+                let changed = waiting.capacity_changed();
+                if let Some(permit) = waiting.try_dispatch_socket() {
+                    return permit;
+                }
+                waiting.wait_for_socket(changed).await;
+            }
+        };
+        let mut authentication = Box::pin(wait_for_grant());
+        let mut accounting = Box::pin(wait_for_grant());
+        assert!(futures::poll!(&mut authentication).is_pending());
+        assert_eq!(member.pool_selection_metrics().window, 0);
+        assert!(futures::poll!(&mut accounting).is_pending());
+
+        drop(accounting);
+        assert!(futures::poll!(&mut authentication).is_pending());
+        assert_eq!(
+            member.pool_selection_metrics().window,
+            0,
+            "the incumbent must keep draining while authentication still needs the socket"
+        );
+        drop(authentication);
+        assert_eq!(member.pool_selection_metrics().window, original_window);
+    }
+
+    #[tokio::test]
+    async fn idle_socket_wakes_surviving_heads_if_the_first_head_uses_another_route() {
+        let budget = PhysicalSocketBudget::new(1);
+        let incumbent = TurnScheduler::with_budget(budget.clone(), Arc::default());
+        let waiting = TurnScheduler::with_budget(budget, Arc::default());
+        let _permit = incumbent.try_dispatch_socket().unwrap();
+        let mut first = Box::pin(waiting.wait_for_socket(waiting.capacity_changed()));
+        let mut second = Box::pin(waiting.wait_for_socket(waiting.capacity_changed()));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+
+        incumbent.notify_socket_idle();
+        assert!(futures::poll!(&mut first).is_ready());
+        assert!(futures::poll!(&mut second).is_ready());
+    }
 
     #[tokio::test]
     async fn a_returned_socket_is_claimable_before_other_global_waiters_repoll() {

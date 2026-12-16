@@ -31,6 +31,8 @@ flowchart TD
 
 While the first reply is outstanding, the scheduler can check another eligible connection or server. If the reply confirms single-connect, other sessions can use the socket. For example, accounting can progress on the same connection while the first login waits at a password prompt.
 
+If the initiating client leaves during the first write, the writer finishes the frame within its existing write timeout. Once the last session and the write have both ended, the agent closes a socket whose negotiation is still unresolved. The next request can negotiate on a fresh socket without waiting for the abandoned request's reply. Local cancellation alone does not count as a transport failure. The agent sends no additional accounting record to complete negotiation, and closing the socket does not establish whether the server processed the original request.
+
 If the first validated reply declines single-connect, the socket releases its pooled permit immediately but stays open for the initiating conversation. Subsequent dedicated connections do not count against the pool cap. Agent rate limits, deadlines, local ingress limits, and operating-system resources still apply. A dedicated login waiting for a password retains its socket until the conversation finishes or expires.
 
 With `connect-preflight` set to `accounting-watchdog`, a client that supports accounting sends a WATCHDOG record during initialization. Either a valid accounting success or a valid accounting `ERROR` proves the peer replied. This exchange can negotiate single-connect before user traffic arrives. The pool checks accounting support across compatible routes, so the operation that happened to arrive first does not decide whether preflight runs.
@@ -88,7 +90,9 @@ Transport reuse has stricter requirements. The agent compares the materialized t
 
 Suppose the cap is one and Pool P holds the socket. If the audit route uses P, it can send accounting traffic on that socket while a login waits at a password prompt. If the audit route requires Q, it cannot borrow P's authenticated transport. The coordinator first looks for an idle socket to retire. If all suitable sockets are busy, it can temporarily pause new sessions on a confirmed socket and let its current exchanges finish.
 
-A pause appears as an `effective-window` of zero. A live prompt still needs its connection, so the coordinator protects the prompt and reconsiders other sockets. A different socket may become idle first. Cancellation or a restored pool can end the handoff without retiring the paused member. A permit changes hands only after its owner releases it. This coordination concerns **socket ownership**; the client requests remain in their global FIFOs.
+A pause appears as an `effective-window` of zero. A live prompt still needs its connection, so the coordinator protects the prompt and reconsiders other sockets. A different socket may become idle first. A permit changes hands only after its owner releases it.
+
+The global scheduler represents all requests waiting for the same destination with one handoff. For example, if both authentication and accounting need a socket in Q, cancelling the accounting request leaves P draining for authentication. If the last waiter leaves before retirement, the coordinator lifts the pause and P can accept new sessions again. The requests retain their places in their respective operation queues throughout the handoff.
 
 ## Connection ranking behind a load balancer
 

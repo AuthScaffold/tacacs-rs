@@ -510,9 +510,13 @@ impl ConnectionRuntime {
         // The branches borrow the queue and any pending abort acknowledgment so
         // try_join cannot drop either before we publish a terminal failure.
         let write_future = async {
+            // A failed first write must publish the transport failure before
+            // releasing the guard can wake callers waiting for negotiation.
+            let mut active_write = None;
             match run_write_loop(
                 &self.packet_writer,
                 &mut queue.abort_written,
+                &mut active_write,
                 writer,
                 &self.session_manager,
                 self.negotiate_single_connect,
