@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="436" viewBox="0 0 820 436" role="img" aria-labelledby="title desc">
+  <title id="title">Outstanding packets across three connections to the first VIP</title>
+  <desc id="desc">In the first group of 22-second trials, fixed mode ran close to its 144-credit ceiling. Least-outstanding held roughly 60 to 69 outstanding packets after the first second. Adaptive held about 43 to 50. There were 24 processing slots across these connections.</desc>
+  <style>
+    text{font:15px "DejaVu Sans",sans-serif;fill:#18344a}
+    .bold{font-weight:bold}.tick{font-size:14px;text-anchor:middle}.left{text-anchor:end}
+    polyline{fill:none;stroke-width:3.5;stroke-linejoin:round;stroke-linecap:round}
+  </style>
+  <rect width="820" height="436" rx="12" fill="#f4f8fb"/>
+  <text x="26" y="34" class="bold" style="font-size:19px">Outstanding packets at the first VIP</text>
+  <text x="26" y="60">One-second sample means · first trial for each mode · 1,024 arrivals/s</text>
+  <rect x="81" y="90" width="660" height="270" fill="white"/>
+  <path stroke="#d5e1e9" d="M81 100.8h660M81 144h660M81 187.2h660M81 230.4h660M81 273.6h660M81 316.8h660M81 360h660"/>
+  <g class="left">
+    <text x="67" y="106">144</text><text x="67" y="149">120</text>
+    <text x="67" y="192">96</text><text x="67" y="235">72</text>
+    <text x="67" y="279">48</text><text x="67" y="322">24</text><text x="67" y="365">0</text>
+  </g>
+  <path stroke="#6b7880" stroke-width="1.8" stroke-dasharray="3 5" d="M81 316.8h660"/>
+  <text x="729" y="341" class="left">24 processing slots</text>
+  <polyline stroke="#9d4b19" points="96,189.9 126,104.4 156,108 186,104.8 216,105.3 246,104.4 276,108.4 306,105.3 336,107.1 366,104.8 396,104.4 426,104.8 456,104.8 486,104.4 516,104.8 546,102.6 576,105.3 606,104.4 636,105.8 666,106.7 696,107.5 726,102.6"/>
+  <text x="141" y="133" class="bold" style="fill:#923e0d">Fixed</text>
+  <polyline stroke="#096b61" points="96,284.4 126,246.1 156,247.5 186,235.3 216,246 246,244.3 276,245.7 306,252.9 336,243.4 366,243.6 396,247.5 426,248.8 456,247.9 486,235.3 516,239.4 546,252.9 576,242.1 606,244.8 636,244.3 666,252.6 696,246.6 726,243.4"/>
+  <text x="141" y="220" class="bold" style="fill:#056458">Least-outstanding</text>
+  <polyline stroke="#30529d" stroke-dasharray="9 6" points="96,253.8 126,275.4 156,271.4 186,273.6 216,280.2 246,273.6 276,280.8 306,272.2 336,277.2 366,272.2 396,282 426,279.4 456,280.8 486,273.6 516,280.4 546,281.4 576,279.4 606,279.4 636,273.6 666,272.7 696,278.4 726,278.1"/>
+  <text x="141" y="302" class="bold" style="fill:#30529d">Adaptive</text>
+  <path d="M81 90v270h660" stroke="#597184" fill="none" stroke-width="1.5"/>
+  <g class="tick">
+    <text x="81" y="384">0</text><text x="201" y="384">4</text><text x="321" y="384">8</text>
+    <text x="441" y="384">12</text><text x="561" y="384">16</text>
+    <text x="681" y="384">20</text><text x="741" y="384">22</text>
+    <text x="411" y="412">Time from the first agent sample (seconds)</text>
+  </g>
+</svg>

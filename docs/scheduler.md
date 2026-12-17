@@ -16,6 +16,7 @@ scheduling/dispatch
 scheduling/connections
 scheduling/conversations
 scheduling/congestion
+scheduling/performance
 scheduling/recovery
 scheduling/operations
 scheduling/verification
@@ -132,6 +133,7 @@ The articles below follow the decisions in Figure 1. Each can also be read indep
 | Socket selection and shared destination limits | [Connections, destinations, and pool growth](scheduling/connections.md) |
 | Session state, continuations, and cancellation | [Wire credits and interactive authentication](scheduling/conversations.md) |
 | Concurrency estimates and feedback control | [Latency, throughput, and the adaptive window](scheduling/congestion.md) |
+| Measured queueing delay, read pauses and regional traffic | [Where requests wait under load](scheduling/performance.md) |
 | Delivery evidence and routing decisions | [Failures, retries, and recovery](scheduling/recovery.md) |
 | Policy settings and operational evidence | [Configuration, diagnosis, and tuning](scheduling/operations.md) |
 | Model assumptions and experimental coverage | [Verification of the scheduling design](scheduling/verification.md) |

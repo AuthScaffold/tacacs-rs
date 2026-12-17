@@ -133,6 +133,8 @@ After a reduction of at least 20%, the controller checks the next group of repli
 
 ## Comparing scheduling modes
 
+The [performance case study](performance.md) compares all three modes on the same arrival schedule. It shows how to distinguish work waiting at the agent from work already committed to a connection.
+
 `fixed` keeps the ordinary window at its ceiling and ranks sockets by latency. `adaptive` retains latency ranking and periodically samples low-load RTT under sustained demand. `least-outstanding` uses [committed load and round-robin tie-breaking](connections.md#connection-ranking-behind-a-load-balancer). All three retain credit accounting, headroom for continuations, the pool limit and the agent's rate controls.
 
 The relevant comparison holds the workload, connection limit, hard window, and token rates constant while varying the control mode. A reduction in outstanding packets accompanied by shorter exchange times and unchanged throughput is consistent with the removal of queueing delay. If throughput also falls, the smaller window may have left capacity unused. The [operations guide](operations.md#controlled-comparisons-of-scheduling-policy) describes how to evaluate these outcomes alongside abandoned requests and connection churn. The numerical thresholds in the [controller implementation and tests](../../libraries/tacacsrs_networking/src/congestion.rs) are implementation choices rather than additional configuration settings.
