@@ -1597,7 +1597,7 @@ async fn ordered_retry_request_deadline_expiry_does_not_open_healthy_backup_circ
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_round23_expired_caller_has_separate_endpoint_telemetry() {
+async fn expired_caller_has_separate_endpoint_telemetry() {
     let capture = tacacsrs_logging::MemoryJsonCapture::new();
     let subscriber = tacacsrs_logging::build_subscriber(
         "tacacsrs-agentd",
@@ -1663,7 +1663,7 @@ async fn review_round23_expired_caller_has_separate_endpoint_telemetry() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_round20_local_pacing_and_retry_expiry_spare_healthy_routes() {
+async fn local_pacing_and_retry_expiry_spare_healthy_routes() {
     use crate::config::{PolicyService, RequestLimits};
     use crate::upstream::OperationRouter;
 

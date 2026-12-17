@@ -328,7 +328,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn review_round18_rate_and_wire_pressure_are_visible_separately() {
+    async fn rate_and_wire_pressure_are_visible_separately() {
         let registry = AdmissionRegistry::new(&policy_with_authentication_queue(1024, 0, 1));
         let op = OperationKind::Authentication;
         let deadline = RequestDeadline::after(Duration::from_millis(50)).unwrap();
@@ -361,7 +361,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn review_round17_predicted_rate_rejection_is_not_a_wait_expiry() {
+    async fn predicted_rate_rejection_is_not_a_wait_expiry() {
         let limits = RequestLimits::new(1024, 4)
             .unwrap()
             .with_max_packets_per_second(1)
@@ -657,7 +657,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn review_round5_rejected_or_cancelled_rate_wait_preserves_operation_tokens() {
+    async fn rejected_or_cancelled_rate_wait_preserves_operation_tokens() {
         use std::future::Future as _;
 
         for queued in [0, 4] {
@@ -708,7 +708,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn review_round17_infeasible_continuation_does_not_count_an_elapsed_wait() {
+    async fn infeasible_continuation_does_not_count_an_elapsed_wait() {
         let auth = RequestLimits::new(1024, 4)
             .unwrap()
             .with_max_packets_per_second(1)

@@ -318,7 +318,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_round13_expired_dedicated_turn_does_not_wait_for_shutdown() {
+    async fn expired_dedicated_turn_does_not_wait_for_shutdown() {
         let counters = crate::ServerCounters::default();
         let session = DedicatedSession::new(
             BoxedTransport::new(PendingShutdown {

@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn review_round19_dedicated_abort_result_precedes_shutdown() {
+    async fn dedicated_abort_result_precedes_shutdown() {
         use tacacsrs_protocol::enumerations::{TacacsMajorVersion, TacacsMinorVersion, TacacsType};
         use tacacsrs_protocol::header::Header;
         let (stream, mut peer) = tokio::io::duplex(1024);
@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn review_followup_dedicated_shutdown_cannot_replace_completed_reply() {
+    async fn dedicated_shutdown_cannot_replace_completed_reply() {
         let (stream, mut peer) = tokio::io::duplex(1024);
         let session = ClientSession::dedicated(DedicatedSession::new(
             BoxedTransport::new(PendingCloseTransport(stream)),

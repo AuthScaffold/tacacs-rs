@@ -770,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn review_round22_writer_counts_dispatch_while_server_snapshot_is_locked() {
+    fn writer_counts_dispatch_while_server_snapshot_is_locked() {
         let counters = ServerCounters::default();
         let writer = counters.for_connection(None, None);
         let (tx, rx) = std::sync::mpsc::channel();

@@ -2,7 +2,7 @@
 
 These contracts cover how the agent and direct routed clients choose an upstream server, make attempts, react to each outcome, and keep or retire warm connections. They apply to the typed Client API path, the first packet of each raw proxy session, and the optional upstream watchdog. The [upstream routing design](../design/upstream-routing.md) explains the model and diagrams behind these guarantees. [Failover behavior](../agent.md#failover-behavior) describes the same behavior for operators.
 
-Each contract states the observed source behavior, the owning source, and focused checks. The routed client tests live in [`client.rs`](../../libraries/tacacsrs_networking/src/routed/client.rs) unless a check names another file. Verify the behavior against the selected revision before using a contract as review evidence, and update the matching contract when the behavior or its tests change.
+Each contract states the observed source behavior, the owning source, and focused checks. The [routed client test modules](../../libraries/tacacsrs_networking/src/routed/client/tests.rs) group scenarios by behavior, including admission, recovery, deadlines and reloads. Verify the behavior against the selected revision before using a contract as review evidence, and update the matching contract when the behavior or its tests change.
 
 ## RT-001: Bound retries by delivery evidence and endpoint eligibility
 

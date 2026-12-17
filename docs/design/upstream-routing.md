@@ -482,7 +482,7 @@ The routing diagnostics expose the state on this page without changing it. [`Rou
 
 ## Invariants
 
-The following invariants hold for every change to the routed client. Tests in [`client.rs`](../../libraries/tacacsrs_networking/src/routed/client.rs) and the agent upstream manager check them, and the [routing contracts](../spec/routing-contracts.md) list the evidence.
+The following invariants hold for every change to the routed client. The [routed client tests](../../libraries/tacacsrs_networking/src/routed/client/tests.rs) and [upstream manager tests](../../libraries/tacacsrs_agent/src/upstream/manager/tests.rs) check them, and the [routing contracts](../spec/routing-contracts.md) list the evidence.
 
 1. A busy probe does not consume an attempt. A detached setup cancelled before transmission can rebind. A shared socket failure with proven non-delivery can release its endpoint exclusion once for scheduled retry. A server that returned `ERROR` remains excluded for that request.
 2. A completed alternative can commit provisional rejections. Capacity spillover and an isolated closed-circuit `ERROR` do not by themselves commit a fallback preference.

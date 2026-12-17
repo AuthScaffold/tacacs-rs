@@ -291,7 +291,7 @@ async fn complete_conversation<Conversation: ProxyConversation>(
 
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
-async fn review_round14_cleanup_never_extends_caller_or_server_deadline() {
+async fn cleanup_never_extends_caller_or_server_deadline() {
     for caller_first in [false, true] {
         let mut conversation =
             super::tests::FakeProxySession::new(1, vec![]).with_stalled_complete();

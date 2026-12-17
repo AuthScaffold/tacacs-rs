@@ -332,7 +332,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn review_round3_wire_updates_do_not_wait_for_the_server_statistics_lock() {
+    fn wire_updates_do_not_wait_for_the_server_statistics_lock() {
         let counters = ServerCounters::default();
         let connection = counters.for_connection(None, None);
         let root_lock = counters.0.lock().unwrap();

@@ -213,7 +213,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_round22_capacity_stops_retry_and_preserves_only_validated_replies() {
+    async fn capacity_stops_retry_and_preserves_only_validated_replies() {
         for rejected in [false, true] {
             for unsent in [false, true] {
                 let mut attempts = Vec::new();

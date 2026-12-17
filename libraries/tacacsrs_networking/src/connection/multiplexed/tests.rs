@@ -361,7 +361,7 @@ fn request(session_id: u32) -> Packet {
 }
 
 #[tokio::test]
-async fn review_round21_closed_writer_does_not_count_an_unaccepted_request() {
+async fn closed_writer_does_not_count_an_unaccepted_request() {
     let counters = crate::ServerCounters::default();
     let conn =
         Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, Some(counters.clone())));
@@ -482,7 +482,7 @@ async fn abort_is_written_before_last_session_closes(single_connect: bool) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_round10_no_reply_lane_requires_an_abort() {
+async fn no_reply_lane_requires_an_abort() {
     let (_owner, mut conversation, _peer) = draining_authentication_conversation(true).await;
     let id = conversation.session_id().unwrap();
     let ordinary = authentication_packet(id, 3, TacacsFlags::empty(), &[0, 0, 0, 0, 0]);
@@ -827,7 +827,7 @@ async fn rejects_invalid_reply_metadata() {
 }
 
 #[tokio::test]
-async fn review_round12_stalled_peer_writer_times_out_and_tears_down_connection() {
+async fn stalled_peer_writer_times_out_and_tears_down_connection() {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
