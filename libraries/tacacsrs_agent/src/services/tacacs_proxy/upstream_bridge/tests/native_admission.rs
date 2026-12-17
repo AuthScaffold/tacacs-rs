@@ -8,7 +8,7 @@ use crate::upstream::NetworkUpstreamConnector;
 use crate::EnabledServices;
 
 #[tokio::test]
-async fn review_round21_backup_overload_preserves_validated_error_on_both_surfaces() {
+async fn backup_overload_preserves_validated_error_on_both_surfaces() {
     tokio::time::timeout(Duration::from_secs(10), backup_overload())
         .await
         .unwrap();
@@ -129,7 +129,7 @@ async fn backup_overload() {
 }
 
 #[tokio::test]
-async fn review_round13_unsent_work_spills_without_waiting_or_replaying() {
+async fn unsent_work_spills_without_waiting_or_replaying() {
     spill_while_primary_is_busy(0).await;
 }
 
@@ -305,12 +305,12 @@ async fn spill_while_primary_is_busy(queue_limit: usize) {
 }
 
 #[tokio::test]
-async fn review_round10_live_alias_reuses_capacity_during_prompt() {
+async fn live_alias_reuses_capacity_during_prompt() {
     accounting_during_prompt(false).await;
 }
 
 #[tokio::test]
-async fn review_round10_rename_reuses_capacity_during_prompt() {
+async fn rename_reuses_capacity_during_prompt() {
     accounting_during_prompt(true).await;
 }
 
@@ -405,12 +405,12 @@ async fn accounting_during_prompt(rename: bool) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_round8_late_abort_after_native_cleanup_does_not_start_a_new_request() {
+async fn late_abort_after_native_cleanup_does_not_start_a_new_request() {
     late_abort_after_cleanup(false).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_round9_oversized_late_abort_does_not_create_ingress() {
+async fn oversized_late_abort_does_not_create_ingress() {
     late_abort_after_cleanup(true).await;
 }
 
@@ -599,7 +599,7 @@ enum Continuation {
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_round7_native_abort_bypasses_rates_while_continue_remains_paced() {
+async fn native_abort_bypasses_rates_while_continue_remains_paced() {
     for aggregate in [false, true] {
         for continuation in [Continuation::Normal, Continuation::Abort] {
             native_continuation(continuation, aggregate, false).await;
@@ -608,7 +608,7 @@ async fn review_round7_native_abort_bypasses_rates_while_continue_remains_paced(
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_round7_native_oversized_aborts_never_receive_error_replies() {
+async fn native_oversized_aborts_never_receive_error_replies() {
     for obfuscated in [false, true] {
         for continuation in [
             Continuation::OperationOversizeAbort,
@@ -621,7 +621,7 @@ async fn review_round7_native_oversized_aborts_never_receive_error_replies() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn review_round9_rejected_aborts_have_consistent_cancellation_accounting() {
+async fn rejected_aborts_have_consistent_cancellation_accounting() {
     for continuation in [
         Continuation::OperationOversizeAbort,
         Continuation::FrameOversizeAbort,
