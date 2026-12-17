@@ -41,14 +41,34 @@ pub(super) fn initial_status(request: &Packet) -> Result<Status> {
     Ok(Status::TacPlusAuthenStatusPass)
 }
 
+/// Creates an error reply of the same TACACS+ type as `request`.
 pub(super) fn error(request: &Packet, multiplex: bool) -> Result<Packet> {
-    packet(request, multiplex, Status::TacPlusAuthenStatusError)
+    reply(request, multiplex, Status::TacPlusAuthenStatusError)
 }
 
-pub(super) fn packet(request: &Packet, multiplex: bool, status: Status) -> Result<Packet> {
+/// Creates the next reply in the session of `request`.
+///
+/// The reply has the next sequence number, is unencrypted, and keeps single-connect mode when
+/// `multiplex` is `true`.
+pub(super) fn reply(request: &Packet, multiplex: bool, status: Status) -> Result<Packet> {
     let mut header = request.header().clone();
+    let body = body(header.tacacs_type, status)?;
+    header.seq_no = header.seq_no.checked_add(1).context("sequence exhausted")?;
+    header.length = body.len().try_into()?;
+    header.flags = TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG;
+    if multiplex {
+        header.flags |= TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG;
+    }
+    Packet::new(header, body)
+}
+
+/// Encodes a reply body for `kind`.
+///
+/// Authentication replies use `status` directly. Authorization and accounting replies have no
+/// prompts, so they report an error for the error status and success for every other status.
+fn body(kind: TacacsType, status: Status) -> Result<Vec<u8>> {
     let error = status == Status::TacPlusAuthenStatusError;
-    let body = match header.tacacs_type {
+    match kind {
         TacacsType::TacPlusAuthentication => AuthenticationReply {
             status,
             flags: if status == Status::TacPlusAuthenStatusGetpass {
@@ -59,7 +79,7 @@ pub(super) fn packet(request: &Packet, multiplex: bool, status: Status) -> Resul
             server_msg: String::new(),
             data: Vec::new(),
         }
-        .to_bytes()?,
+        .to_bytes(),
         TacacsType::TacPlusAuthorisation => AuthorizationReply {
             status: if error {
                 TacacsAuthorizationStatus::TacPlusError
@@ -70,7 +90,7 @@ pub(super) fn packet(request: &Packet, multiplex: bool, status: Status) -> Resul
             args: Vec::new(),
             data: String::new(),
         }
-        .to_bytes()?,
+        .to_bytes(),
         TacacsType::TacPlusAccounting => AccountingReply {
             status: if error {
                 TacacsAccountingStatus::TacPlusAcctStatusError
@@ -80,13 +100,6 @@ pub(super) fn packet(request: &Packet, multiplex: bool, status: Status) -> Resul
             server_msg: String::new(),
             data: String::new(),
         }
-        .to_bytes()?,
-    };
-    header.seq_no = header.seq_no.checked_add(1).context("sequence exhausted")?;
-    header.length = body.len().try_into()?;
-    header.flags = TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG;
-    if multiplex {
-        header.flags |= TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG;
+        .to_bytes(),
     }
-    Packet::new(header, body)
 }

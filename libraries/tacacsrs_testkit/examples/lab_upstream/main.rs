@@ -75,6 +75,27 @@ struct Counters {
     peak_sessions: usize,
     pauses: u64,
     paused: Duration,
+    paused_since: Option<Instant>,
+}
+
+impl Counters {
+    /// Records peak usage after an admission. Reads pause when the processing limit is full.
+    fn admitted(&mut self, processing: usize, sessions: usize, processing_limit: usize) {
+        self.peak_processing = self.peak_processing.max(processing);
+        self.peak_sessions = self.peak_sessions.max(sessions);
+        if processing == processing_limit {
+            self.pauses += 1;
+            self.paused_since = Some(Instant::now());
+        }
+    }
+
+    /// Records a finished request. The first completion after a pause ends that pause.
+    fn completed(&mut self) {
+        if let Some(since) = self.paused_since.take() {
+            self.paused += Instant::now().duration_since(since);
+        }
+        self.processed += 1;
+    }
 }
 
 impl Drop for Counters {
@@ -89,8 +110,15 @@ impl Drop for Counters {
     }
 }
 
+/// Session state for one client connection.
+///
+/// An admitted request is processing: its session ID is in `processing`, and its reply waits in
+/// `pending` until the simulated service delay ends. If that reply asks the client for more
+/// input, the session then moves to `parked` until the client continues or `PROMPT_IDLE`
+/// expires. Both processing and parked sessions count toward the session limit.
 #[derive(Default)]
 struct Connection {
+    counts: Counters,
     multiplex: Option<bool>,
     processing: HashSet<u32>,
     pending: BTreeMap<(Instant, u32), Completion>,
@@ -99,6 +127,41 @@ struct Connection {
 }
 
 impl Connection {
+    fn active_sessions(&self) -> usize {
+        self.processing.len() + self.parked.len()
+    }
+
+    fn reject(&mut self, request: &Packet, multiplex: bool) -> Result<Admission> {
+        let packet = response::error(request, multiplex)?;
+        self.counts.rejected += 1;
+        Ok(Admission::Reject(packet))
+    }
+
+    /// Returns `true` when the first request did not negotiate single-connect mode.
+    fn single_session(&self) -> bool {
+        self.multiplex == Some(false)
+    }
+
+    /// Returns `true` when the connection can accept another request without exceeding
+    /// `limit` processing sessions. A connection without single-connect mode processes one
+    /// request at a time.
+    fn can_read(&self, limit: usize) -> bool {
+        self.processing.len() < limit
+            && (self.processing.is_empty() || self.multiplex == Some(true))
+    }
+
+    fn park(&mut self, id: u32, prompt: response::Prompt, now: Instant) {
+        let expires = now + PROMPT_IDLE;
+        self.parked.insert(id, (expires, prompt));
+        self.expiry.insert((expires, id));
+    }
+
+    fn unpark(&mut self, id: u32) -> Option<response::Prompt> {
+        let (expires, prompt) = self.parked.remove(&id)?;
+        self.expiry.remove(&(expires, id));
+        Some(prompt)
+    }
+
     fn expire(&mut self, now: Instant) {
         while let Some(&(at, id)) = self.expiry.first() {
             if at > now {
@@ -109,6 +172,10 @@ impl Connection {
         }
     }
 
+    /// Checks whether a request can start processing and creates its reply.
+    ///
+    /// A start request takes a new session slot. A continuation resumes its parked prompt. The
+    /// caller passes an accepted request to [`Connection::start`].
     fn admit(&mut self, request: &Packet, limit: usize, draining: bool) -> Result<Admission> {
         let header = request.header();
         let id = header.session_id;
@@ -121,30 +188,54 @@ impl Connection {
         let (mut state, status) = if header.seq_no == 1 {
             let state = ProxySessionState::start(request)?;
             ensure!(!self.parked.contains_key(&id), "duplicate login");
-            if draining || self.processing.len() + self.parked.len() >= limit {
-                return Ok(Admission::Reject(response::error(request, multiplex)?));
+            if draining || self.active_sessions() >= limit {
+                return self.reject(request, multiplex);
             }
             (state, response::initial_status(request)?)
         } else {
-            let Some((expiry, mut prompt)) = self.parked.remove(&id) else {
+            let Some(mut prompt) = self.unpark(id) else {
                 if AuthenticationContinue::is_abort(header, request.body()) {
                     return Ok(Admission::Abort);
                 }
-                return Ok(Admission::Reject(response::error(request, multiplex)?));
+                return self.reject(request, multiplex);
             };
-            self.expiry.remove(&(expiry, id));
             if prompt.state.on_continue(request)?.is_abort {
                 return Ok(Admission::Abort);
             }
             (prompt.state, prompt.next_status())
         };
-        let packet = response::packet(request, multiplex, status)?;
+        let packet = response::reply(request, multiplex, status)?;
         let terminal = state.on_reply(&packet)?.is_terminal();
-        self.processing.insert(id);
         Ok(Admission::Process(Completion {
             packet,
             prompt: (!terminal).then_some(response::Prompt { state, status }),
         }))
+    }
+
+    /// Marks a session as processing until its reply is ready at `ready_at`.
+    fn start(
+        &mut self,
+        id: u32,
+        ready_at: Instant,
+        completion: Completion,
+        processing_limit: usize,
+    ) {
+        self.processing.insert(id);
+        self.pending.insert((ready_at, id), completion);
+        self.counts
+            .admitted(self.processing.len(), self.active_sessions(), processing_limit);
+    }
+
+    /// Removes the earliest reply whose service delay ended at or before `now`.
+    fn finish_due(&mut self, now: Instant) -> Option<(u32, Completion)> {
+        let entry = self
+            .pending
+            .first_entry()
+            .filter(|entry| entry.key().0 <= now)?;
+        let ((_, id), completion) = entry.remove_entry();
+        self.processing.remove(&id);
+        self.counts.completed();
+        Some((id, completion))
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -193,58 +284,40 @@ async fn process(
 ) -> Result<()> {
     let reader = PacketReader::new(None);
     let mut conn = Connection::default();
-    let mut counts = Counters::default();
-    let mut paused_at = None;
     loop {
-        // Timer events must not discard a partially read TACACS+ frame.
+        // Keep one read future across timer events so that a timer does not discard a
+        // partially read TACACS+ frame.
         let read = reader.read_packet(&mut input);
         tokio::pin!(read);
         loop {
             let now = Instant::now();
             conn.expire(now);
             let next = conn.next_deadline();
-            let can_read = conn.processing.len() < profile.processing.get()
-                && (conn.processing.is_empty() || conn.multiplex == Some(true));
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(next.unwrap_or(now)), if next.is_some() => {
-                    if conn.pending.keys().next().is_none_or(|&(at, _)| at > Instant::now()) { continue; }
-                    let Some(((_, id), done)) = conn.pending.pop_first() else { continue };
-                    conn.processing.remove(&id);
-                    if let Some(since) = paused_at.take() {
-                        counts.paused += Instant::now().duration_since(since);
-                    }
-                    counts.processed += 1;
+                    // The deadline can be a prompt expiry instead of a reply.
+                    let Some((id, done)) = conn.finish_due(Instant::now()) else { continue };
                     replies.send(done.packet).await?;
                     if let Some(prompt) = done.prompt {
-                        let expires = Instant::now() + PROMPT_IDLE;
-                        conn.parked.insert(id, (expires, prompt));
-                        conn.expiry.insert((expires, id));
-                    } else if conn.multiplex == Some(false) {
+                        conn.park(id, prompt, Instant::now());
+                    } else if conn.single_session() {
                         return Ok(());
                     }
                 }
-                result = &mut read, if can_read => {
+                result = &mut read, if conn.can_read(profile.processing.get()) => {
                     let PacketReadResult::Success(request) = result else { return Ok(()) };
                     conn.expire(Instant::now());
                     let id = request.header().session_id;
                     match conn.admit(&request, profile.sessions.get(), draining.is_cancelled())? {
                         Admission::Process(done) => {
-                            conn.pending.insert((Instant::now() + profile.delay(&mut seed), id), done);
-                            let active = conn.processing.len();
-                            counts.peak_processing = counts.peak_processing.max(active);
-                            counts.peak_sessions = counts.peak_sessions.max(active + conn.parked.len());
-                            if active == profile.processing.get() {
-                                counts.pauses += 1;
-                                paused_at = Some(Instant::now());
-                            }
+                            conn.start(id, Instant::now() + profile.delay(&mut seed), done, profile.processing.get());
                         }
                         Admission::Reject(packet) => {
-                            counts.rejected += 1;
                             replies.send(packet).await?;
-                            if conn.multiplex == Some(false) { return Ok(()) }
+                            if conn.single_session() { return Ok(()) }
                         }
-                        Admission::Abort if conn.multiplex == Some(false) => return Ok(()),
+                        Admission::Abort if conn.single_session() => return Ok(()),
                         Admission::Abort => {}
                     }
                     break;
