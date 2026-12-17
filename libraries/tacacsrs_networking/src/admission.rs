@@ -2,12 +2,10 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::RequestDeadline;
@@ -356,257 +354,16 @@ impl std::fmt::Display for AdmissionError {
 
 impl std::error::Error for AdmissionError {}
 
-const TOKEN_COST: u128 = 1_000_000_000;
-
 mod dispatch;
+mod rate;
+
 pub use dispatch::DispatchScheduler;
-
-struct BucketState {
-    rate: u128,
-    used: u128,
-    last_update: Instant,
-    waiters: usize,
-    closed: bool,
-}
-
-impl BucketState {
-    const fn max_used(&self) -> u128 {
-        self.rate * TOKEN_COST
-    }
-
-    fn drain(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last_update).as_nanos();
-        self.used = self.used.saturating_sub(elapsed.saturating_mul(self.rate));
-        self.last_update = now;
-    }
-
-    fn try_take(&mut self, now: Instant) -> Result<(), Duration> {
-        let wait = self.token_wait(now);
-        if wait.is_zero() {
-            self.used += TOKEN_COST;
-            Ok(())
-        } else {
-            Err(wait)
-        }
-    }
-
-    fn token_wait(&mut self, now: Instant) -> Duration {
-        self.drain(now);
-        let max_used = self.max_used();
-        if self.used + TOKEN_COST <= max_used {
-            return Duration::ZERO;
-        }
-        let excess = (self.used + TOKEN_COST) - max_used;
-        let wait_nanos = u64::try_from(excess.div_ceil(self.rate)).unwrap_or(u64::MAX);
-        Duration::from_nanos(wait_nanos)
-    }
-
-    fn estimated_wait_for_new_arrival(&mut self, now: Instant) -> Duration {
-        self.drain(now);
-        let max_used = self.max_used();
-        let needed = self.used.saturating_add(
-            TOKEN_COST.saturating_mul(
-                u128::try_from(self.waiters)
-                    .unwrap_or(u128::MAX)
-                    .saturating_add(1),
-            ),
-        );
-        if needed <= max_used {
-            return Duration::ZERO;
-        }
-        let excess = needed - max_used;
-        let wait_nanos = u64::try_from(excess.div_ceil(self.rate)).unwrap_or(u64::MAX);
-        Duration::from_nanos(wait_nanos)
-    }
-}
-
-struct Limiter {
-    queue: AsyncMutex<()>,
-    state: Mutex<BucketState>,
-    changed: Notify,
-}
-
-struct LimiterWaiterGuard<'limiter>(Option<&'limiter Limiter>);
-
-impl LimiterWaiterGuard<'_> {
-    // Commit the token and remove its pending demand under the same lock.
-    // Drop only owns the cancellation path after this point.
-    fn charged(&mut self, state: &mut BucketState) {
-        state.waiters -= 1;
-        self.0 = None;
-    }
-}
+pub use rate::RateLimiter;
 
 #[cfg(test)]
 std::thread_local! {
     static BEFORE_WAITER_DROP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static BEFORE_ACTIVATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-}
-
-impl Drop for LimiterWaiterGuard<'_> {
-    fn drop(&mut self) {
-        #[cfg(test)]
-        BEFORE_WAITER_DROP.with(|hook| {
-            if let Some(check) = hook.take() {
-                check();
-            }
-        });
-        let Some(limiter) = self.0 else {
-            return;
-        };
-        let mut state = limiter
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.waiters = state.waiters.saturating_sub(1);
-    }
-}
-
-/// Shared FIFO token-bucket rate limiter with a one-second burst window.
-///
-/// Clones share token state and waiter order. Tasks that exceed the immediate
-/// burst capacity wait in FIFO order until tokens drain or their
-/// [`RequestDeadline`] expires. Dropping a waiting future releases its queue
-/// position without consuming tokens.
-#[derive(Clone)]
-pub struct RateLimiter(Arc<Limiter>);
-
-impl RateLimiter {
-    /// Creates a rate limiter that permits `rate_per_second` operations per
-    /// second with a one-second burst capacity.
-    #[must_use]
-    pub fn new(rate_per_second: NonZeroU32) -> Self {
-        Self(Arc::new(Limiter {
-            queue: AsyncMutex::new(()),
-            state: Mutex::new(BucketState {
-                rate: u128::from(rate_per_second.get()),
-                used: 0,
-                last_update: Instant::now(),
-                waiters: 0,
-                closed: false,
-            }),
-            changed: Notify::new(),
-        }))
-    }
-
-    /// Permanently rejects new acquisitions and wakes pending waiters.
-    pub fn close(&self) {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .closed = true;
-        self.0.changed.notify_waiters();
-    }
-
-    /// Updates the steady rate and one-second burst ceiling in place.
-    pub fn update(&self, rate_per_second: NonZeroU32) {
-        {
-            let mut state = self
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.drain(Instant::now());
-            state.rate = u128::from(rate_per_second.get());
-            let max_used = state.max_used();
-            state.used = state.used.min(max_used);
-        }
-        self.0.changed.notify_waiters();
-    }
-
-    /// Attempts to consume one burst token synchronously without awaiting.
-    ///
-    /// Returns `Ok(true)` if a token was consumed immediately (no waiters ahead
-    /// and burst capacity available), `Ok(false)` if pacing wait is required
-    /// and feasible within `deadline`, or an [`AdmissionError`] when closed or
-    /// when existing backlog already exceeds `deadline`.
-    ///
-    /// # Errors
-    /// Returns [`AdmissionError::Closed`] when closed or [`AdmissionError::Expired`]
-    /// when `deadline` has elapsed or cannot cover the current waiter backlog.
-    pub fn try_acquire(&self, deadline: RequestDeadline) -> Result<bool, AdmissionError> {
-        deadline.check().map_err(|_| AdmissionError::Expired)?;
-        let now = Instant::now();
-        let mut state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.closed {
-            return Err(AdmissionError::Closed);
-        }
-        if state.waiters == 0 && state.try_take(now).is_ok() {
-            return Ok(true);
-        }
-        let min_wait = state.estimated_wait_for_new_arrival(now);
-        let ready_at = now.checked_add(min_wait).ok_or(AdmissionError::Expired)?;
-        if ready_at >= deadline.expires_at() {
-            return Err(AdmissionError::Expired);
-        }
-        Ok(false)
-    }
-
-    /// Acquires one token, pacing in FIFO order when the burst window is full.
-    ///
-    /// # Errors
-    /// Returns [`AdmissionError::Closed`] when the limiter is closed or
-    /// [`AdmissionError::Expired`] when the next token will not arrive before
-    /// `deadline`.
-    pub async fn acquire(&self, deadline: RequestDeadline) -> Result<(), AdmissionError> {
-        if self.try_acquire(deadline)? {
-            return Ok(());
-        }
-        {
-            let mut state = self
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.closed {
-                return Err(AdmissionError::Closed);
-            }
-            state.waiters += 1;
-        }
-        let mut waiter = LimiterWaiterGuard(Some(&self.0));
-        let _turn = deadline
-            .run(self.0.queue.lock())
-            .await
-            .map_err(|_| AdmissionError::Expired)?;
-        loop {
-            let changed = self.0.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let wait = {
-                let mut state = self
-                    .0
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.closed {
-                    return Err(AdmissionError::Closed);
-                }
-                deadline.check().map_err(|_| AdmissionError::Expired)?;
-                match state.try_take(Instant::now()) {
-                    Ok(()) => {
-                        waiter.charged(&mut state);
-                        return Ok(());
-                    }
-                    Err(wait) => wait,
-                }
-            };
-            let ready_at = Instant::now()
-                .checked_add(wait)
-                .ok_or(AdmissionError::Expired)?;
-            if ready_at >= deadline.expires_at() {
-                return Err(AdmissionError::Expired);
-            }
-            tokio::select! {
-                () = tokio::time::sleep_until(ready_at) => {}
-                () = &mut changed => {}
-            }
-        }
-    }
 }
 
 struct QueueBudgetState {
