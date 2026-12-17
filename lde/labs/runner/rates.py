@@ -5,16 +5,14 @@ from collections import Counter
 import csv
 from datetime import datetime, timezone
 import hashlib
-from html import escape
 import json
-import math
 import os
 from pathlib import Path
 import random
-import re
-from statistics import median
 import subprocess
 import time
+
+from reporting import backend_totals, comparison, report
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -38,81 +36,26 @@ def arrivals(profile, shape, seed):
     return rows
 
 
-def percentile(values, fraction):
-    if not values:
-        return None
-    return round(values[math.ceil(fraction * len(values)) - 1] / 1000, 3)
-
-
-def report(directory, config):
-    counts = Counter()
-    latency, lag = [], []
-    with (directory / "workload.csv").open() as stream:
-        for row in csv.DictReader(stream):
-            counts[row["outcome"]] += 1
-            due = int(row["scheduled_us"])
-            lag.append(int(row["started_us"]) - due)
-            if row["outcome"] == "success":
-                latency.append(int(row["finished_us"]) - due)
-    if counts.total() != config["offered"]:
-        raise RuntimeError("driver did not account for every scheduled request")
-    latency.sort()
-    summary = {
-        "mode": config["mode"], "outcomes": dict(counts),
-        "window": config["window"], "seconds": config["seconds"],
-        "devices_offered": config["devices"], "raised": config["raised"],
-        "driver_p99_ms": percentile(sorted(lag), .99),
-        "success_ms": {str(p): percentile(latency, p / 100) for p in (50, 90, 99, 99.9, 100)},
-    }
-    regions = {}
-    devices = {}
-    with (directory / "agent.jsonl").open() as stream:
-        for line in stream:
-            point = json.loads(line)
-            stats = point["data"]
-            device = point["device"]
-            entry = devices.setdefault(device, {"peak_queue": 0, "regions": {}})
-            admission = stats["tacacsrs:local-ingress"]["admission"]
-            entry["peak_queue"] = max(entry["peak_queue"], sum(int(r["queued"]) for r in admission))
-            entry["queue_full"] = sum(int(r["queue-full-rejections"]) for r in admission)
-            for server in stats["server"]:
-                name = server["name"]
-                diag = server["tacacsrs:diagnostics"]
-                record = entry["regions"].setdefault(name, {"peak_sockets": 0, "windows": []})
-                record["sessions"] = int(server["statistics"]["sessions"])
-                record["peak_sockets"] = max(record["peak_sockets"], int(diag["connected"]))
-                record["windows"].extend(int(c["effective-window"]) for c in diag["connection"]
-                                         if "effective-window" in c)
-    for entry in devices.values():
-        for name, record in entry["regions"].items():
-            windows = record.pop("windows")
-            record["median_window"] = median(windows) if windows else None
-            regions[name] = regions.get(name, 0) + record["sessions"]
-    summary.update(regional_sessions=regions, devices=devices)
-    return summary
-
-
-def backend_totals(log):
-    nodes = {}
-    for line in log.splitlines():
-        match = re.search(r"(tacplus-\d+-\d+)-\d+\s*\|\s*processed=", line)
-        if not match:
-            continue
-        node = nodes.setdefault(match[1], Counter())
-        for key, value in re.findall(r"(\w+)=(\d+)", line):
-            if key.startswith("peak_"):
-                node[key] = max(node[key], int(value))
-            else:
-                node[key] += int(value)
-    return nodes
-
-
 def binary_hash(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def collect_backends(names, since, expected):
+    # The emulator emits one summary per closed connection. Compose may
+    # return before Docker has made the final summaries available.
+    for _ in range(10):
+        log = subprocess.check_output(
+            COMPOSE + ["logs", "--no-color", "--since", since, *names], text=True)
+        nodes = backend_totals(log)
+        replies = sum(n["processed"] + n["rejected"] for n in nodes.values())
+        if replies >= expected:
+            break
+        time.sleep(.25)
+    return log, nodes, replies
 
 
 def run(directory, config, schedule):
@@ -126,51 +69,14 @@ def run(directory, config, schedule):
         "-v", f"{directory}:/out", "--entrypoint", "python", "meter", "-B", "/runner/measure.py",
     ], check=True)
     summary = report(directory, config)
-    for _ in range(10):
-        log = subprocess.check_output(COMPOSE + ["logs", "--no-color", "--since", since,
-            *config["backends"]], text=True)
-        nodes = backend_totals(log)
-        if sum(n["processed"] + n["rejected"] for n in nodes.values()) >= sum(summary["regional_sessions"].values()):
-            break
-        time.sleep(.25)
+    sessions = sum(summary["regional_sessions"].values())
+    log, nodes, replies = collect_backends(config["backends"], since, sessions)
     (directory / "servers.log").write_text(log)
-    summary["backends"] = nodes
-    summary["backend_replies"] = sum(n["processed"] + n["rejected"] for n in nodes.values())
-    summary["counts_match"] = summary["backend_replies"] == sum(summary["regional_sessions"].values())
+    summary.update(backends=nodes, backend_replies=replies, counts_match=replies == sessions)
     (directory / "summary.json").write_text(json.dumps(summary, indent=2))
     print(directory, summary["outcomes"], summary["success_ms"], summary["regional_sessions"],
           "backend replies:", summary["backend_replies"], flush=True)
     return summary
-
-
-def comparison(folder, results):
-    (folder / "comparison.json").write_text(json.dumps(results, indent=2))
-    rows = []
-    for i, result in enumerate(results, 1):
-        mode = result["mode"]
-        outcomes = result["outcomes"]
-        ok = outcomes.get("success", 0)
-        fields = [result["window"], ok, sum(outcomes.values()) - ok, result["driver_p99_ms"],
-                  *[result["success_ms"][p] for p in ("50", "99", "99.9")],
-                  *[result["regional_sessions"][f"lde-region-{region}"] for region in (1, 2, 3)],
-                  max(node["peak_processing"] for node in result["backends"].values())
-                  if result["backends"] else None,
-                  sum(node["pauses"] for node in result["backends"].values()),
-                  result["counts_match"]]
-        cells = "".join(f"<td>{escape(str(value))}</td>" for value in fields)
-        rows.append(f'<tr><td><a href="{i}-{mode}/summary.json">{mode}</a> '
-                    f'(<a href="{i}-{mode}/manifest.json">settings</a>)</td>{cells}</tr>')
-    (folder / "index.html").write_text(
-        '<!doctype html><meta charset="utf-8"><title>Arrival replay</title>'
-        '<style>body{font:16px system-ui;margin:3em}td,th{padding:.5em;text-align:right}'
-        'tr:nth-child(odd){background:#eee}</style><h1>Arrival replay</h1>'
-        '<p>Latency runs from scheduled arrival to successful reply, including cold starts. '
-        'The driver column measures start delay. All times are in milliseconds.</p>'
-        '<table><tr><th>Mode<th>Cap<th>Success<th>Other<th>Driver p99<th>p50<th>p99<th>p99.9'
-        '<th>Region 1<th>Region 2<th>Region 3<th>Peak processing<th>Read pauses<th>Counts match</tr>'
-        + "".join(rows) + '</table><p>Regional counts are sessions. Peak processing is per '
-        'connection. Check that backend reply counts match regional sessions before interpreting '
-        'the backend counters.</p>')
 
 
 def check_backends(names):
@@ -183,7 +89,7 @@ def check_backends(names):
             raise RuntimeError(f"{name} has a different configuration; run docker compose up again")
 
 
-def main():
+def parse_workload():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--rates", type=int, nargs="+", help="packets/s for each device")
@@ -215,6 +121,10 @@ def main():
     offered = sum(map(sum, profile))
     if not 1 <= offered <= 2_000_000:
         parser.error("schedule must contain 1–2,000,000 requests")
+    return args, profile
+
+
+def active_project():
     project = json.loads(subprocess.check_output(COMPOSE + ["config", "--format", "json"]))
     services = project["services"]
     backends = {name: {k: service["environment"][k] for k in
@@ -222,21 +132,27 @@ def main():
                 for name, service in services.items()
                 if name.startswith("tacplus-") and "LAB_PROCESSING" in service.get("environment", {})}
     if len(backends) != 9 or "meter" not in services:
-        parser.error("use compose.yml:emulator.yml:jitter.yml in the multi-region directory")
+        raise SystemExit("use compose.yml:emulator.yml:jitter.yml in the multi-region directory")
     running = subprocess.check_output(COMPOSE + ["ps", "--services", "--status", "running"], text=True).split()
     if "chaos" in running or not set(backends).issubset(running):
-        parser.error("start the emulator topology and stop chaos before replay")
+        raise SystemExit("start the emulator topology and stop chaos before replay")
     check_backends(backends)
+    return project["name"], backends
+
+
+def main():
+    args, profile = parse_workload()
+    project, backends = active_project()
+    schedule = arrivals(profile, args.shape, args.seed)
     folder = ROOT / "target/labs" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     config = dict(shape=args.shape, seed=args.seed, window=args.window, raised=args.raised,
                   region_rtt=args.region_rtt,
-                  seconds=len(profile), devices=len(profile[0]), offered=offered, profile=profile,
-                  project=project["name"], backends=backends,
+                  seconds=len(profile), devices=len(profile[0]), offered=len(schedule), profile=profile,
+                  project=project, backends=backends,
                   revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                   binaries={name: binary_hash(ROOT / "target/release" / name) for name in (
                       "tacacsrs-agentd", "tacacsrs-agent-health", "examples/lab_upstream",
                       "examples/lab_traffic")})
-    schedule = arrivals(profile, args.shape, args.seed)
     results = [run(folder / f"{i}-{mode}", dict(config, mode=mode), schedule)
                for i, mode in enumerate(args.mode, 1)]
     comparison(folder, results)

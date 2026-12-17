@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 
 import chaos
-from jitter import agent_process, running, snapshot
+from agent import agent_process, running, snapshot
 
 
 def measure(config):

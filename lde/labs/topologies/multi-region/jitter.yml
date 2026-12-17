@@ -12,7 +12,7 @@ services:
       - ../../../../target/release:/binlab:ro
     environment:
       PYTHONPATH: /lab
-    entrypoint: [python, -B, -u, /lab/jitter.py]
+    entrypoint: [python, -B, -u, /runner/jitter.py]
     depends_on:
       lb-region-1:
         condition: service_started
