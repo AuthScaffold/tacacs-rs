@@ -256,6 +256,7 @@ struct ManagerState {
     pool_options: PoolOptions,
 }
 
+#[derive(Clone, Copy, Default)]
 pub(crate) struct PoolSelectionMetrics {
     pub(crate) load: usize,
     pub(crate) window: usize,

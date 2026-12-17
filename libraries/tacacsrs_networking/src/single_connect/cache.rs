@@ -22,6 +22,9 @@ use crate::connection::failure::record_failure;
 use crate::session::SharedSession;
 use crate::single_connect::SingleConnectionState;
 
+mod ranking;
+use ranking::{Candidate, Ranking};
+
 /// Post-publish window (`500ms`) within which an abrupt mid-flight I/O reset of an
 /// incumbent socket is correlated with plain-TCP accept-new / evict-old connection caps.
 const POST_PUBLISH_ABRUPT_EVICTION_WINDOW: Duration = Duration::from_millis(500);
@@ -435,178 +438,70 @@ impl SharedConnectionCache {
         slots: &[Arc<MultiplexedConnection>],
         claim: &crate::scheduler::PoolClaim<'_>,
     ) -> PoolSelection {
-        /// Jitter tolerance (`2ms`) within which two same-AZ VIP nodes are treated as equal-speed.
-        const FAST_BAND_JITTER_NS: u64 = 2_000_000;
-
-        if self.lock_meta().closed {
+        if self.lock_meta().closed || slots.is_empty() {
             return PoolSelection::Ready(PooledAcquire::Empty);
         }
-        let mut dead_found = false;
-        let mut should_scale_out = false;
-        {
-            if slots.is_empty() {
-                return PoolSelection::Ready(PooledAcquire::Empty);
+        // Serialize the snapshot and cursor advance even for callers without a queued turn.
+        let mut cursor = self
+            .next_tie
+            .as_ref()
+            .map(|next| next.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut storage = [Candidate::default(); CAPACITY];
+        #[cfg(test)]
+        self.ranking_scratch_slots
+            .store(CAPACITY, std::sync::atomic::Ordering::Relaxed);
+        let mut count = 0;
+        let mut viable = 0;
+        let mut negotiating = false;
+        for (index, conn) in slots.iter().enumerate() {
+            if conn.driver_finished() {
+                continue;
             }
-            // Serialize the load snapshot and successful cursor advance, including
-            // callers that do not have a queued turn. Never hold this guard over I/O.
-            let mut cursor = self
-                .next_tie
-                .as_ref()
-                .map(|next| next.lock().unwrap_or_else(PoisonError::into_inner));
-            let next = cursor.as_deref().map(|index| *index % slots.len());
-            let mut any_alive_or_negotiating = false;
-            let mut any_negotiating = false;
-            let mut viable_count = 0_usize;
-            let mut min_srtt_ns: Option<u64> = None;
-            let mut orphan_pressure = false;
-
-            #[derive(Clone, Copy)]
-            struct Candidate<'a> {
-                conn: &'a Arc<MultiplexedConnection>,
-                index: usize,
-                load: usize,
-                window: usize,
-                soft_pack: usize,
-                srtt_ns: Option<u64>,
-                clamped: bool,
-                orphan_saturated: bool,
+            if conn.single_connection_state() == SingleConnectionState::Negotiating {
+                negotiating |= conn.age() < MAX_NEGOTIATION_SCALE_OUT_VETO;
+                viable += 1;
+                continue;
             }
-            let mut storage = [None; CAPACITY];
-            #[cfg(test)]
-            self.ranking_scratch_slots
-                .store(storage.len(), std::sync::atomic::Ordering::Relaxed);
-            let mut count = 0;
-
-            for (index, conn) in slots.iter().enumerate() {
-                if conn.driver_finished() {
-                    dead_found = true;
-                    continue;
-                }
-                let state = conn.single_connection_state();
-                if state == SingleConnectionState::Negotiating {
-                    any_alive_or_negotiating = true;
-                    if conn.age() < MAX_NEGOTIATION_SCALE_OUT_VETO {
-                        any_negotiating = true;
-                    }
-                    viable_count += 1;
-                    continue;
-                }
-                if !conn.can_create_sessions() {
-                    dead_found = true;
-                    continue;
-                }
-                any_alive_or_negotiating = true;
-                viable_count += 1;
-                let crate::session::PoolSelectionMetrics {
-                    load,
-                    window,
-                    soft_pack,
-                    srtt_ns,
-                    clamped,
-                    orphan_saturated,
-                } = conn.pool_selection_metrics();
-                if window == 0 {
-                    continue;
-                }
-                orphan_pressure |= orphan_saturated;
-                if let Some(rtt) = srtt_ns {
-                    min_srtt_ns = Some(min_srtt_ns.map_or(rtt, |cur| cur.min(rtt)));
-                }
-                let candidate = Candidate {
-                    conn,
-                    index,
-                    load,
-                    window,
-                    soft_pack,
-                    srtt_ns,
-                    clamped,
-                    orphan_saturated,
-                };
-                if let Some(entry) = storage.get_mut(count) {
-                    *entry = Some(candidate);
-                    count += 1;
-                }
+            if !conn.can_create_sessions() {
+                continue;
             }
-            let candidates = &mut storage[..count];
-
-            // All sockets share one band when latency is observational only.
-            let fast_band_limit_ns = min_srtt_ns
-                .filter(|_| next.is_none())
-                .map(|min_rtt| (min_rtt.saturating_mul(5) / 4).saturating_add(FAST_BAND_JITTER_NS));
-            let in_fast_band = |srtt_ns: Option<u64>| -> bool {
-                match (srtt_ns, fast_band_limit_ns) {
-                    (Some(rtt), Some(limit)) => rtt <= limit,
-                    (None, _) | (_, None) => true,
-                }
-            };
-
-            // Scale out when no sibling is currently negotiating AND either:
-            // (a) every fast-band socket has reached `soft_pack` (with `window >= soft_pack`), OR
-            // (b) only 1 socket is open and its backend VIP node is actively congestion-clamped (`load >= 2`).
-            if !any_negotiating && !candidates.is_empty() {
-                let any_unclamped_fast_headroom = candidates.iter().flatten().any(|c| {
-                    in_fast_band(c.srtt_ns)
-                        && !c.orphan_saturated
-                        && !c.clamped
-                        && (c.load < c.soft_pack || c.window < c.soft_pack)
-                });
-                let single_clamped_under_load =
-                    viable_count == 1 && candidates[0].is_some_and(|c| c.clamped && c.load >= 2);
-                let all_fast_at_soft_pack = !candidates.iter().flatten().any(|c| {
-                    in_fast_band(c.srtt_ns)
-                        && !c.orphan_saturated
-                        && (c.load < c.soft_pack || c.window < c.soft_pack)
-                });
-                // Establish a replacement before withdrawing the last prompt-bearing
-                // socket; unused permit snapshots alone do not guarantee a replacement.
-                should_scale_out = (viable_count == 1 && orphan_pressure)
-                    || single_clamped_under_load
-                    || (all_fast_at_soft_pack && !any_unclamped_fast_headroom);
-            }
-
-            // Latency-based modes prefer discovery, then fast sockets with
-            // packing headroom, then the shortest expected delay.
-            let default_rtt = min_srtt_ns.unwrap_or(1_000_000).max(1);
-            candidates.sort_unstable_by_key(|candidate| {
-                let Some(c) = candidate else {
-                    return (3_u8, 0_u128, usize::MAX);
-                };
-                if let Some(first) = next {
-                    (1_u8, c.load as u128, (c.index + slots.len() - first) % slots.len())
-                } else if c.srtt_ns.is_none() && c.load == 0 {
-                    (0_u8, 0_u128, c.index)
-                } else if in_fast_band(c.srtt_ns) && c.load < c.soft_pack {
-                    (1_u8, u128::from(c.srtt_ns.unwrap_or(default_rtt)), c.index)
-                } else {
-                    let est_rtt = u128::from(c.srtt_ns.unwrap_or(default_rtt));
-                    let sed = est_rtt.saturating_mul((c.load as u128) + 1);
-                    (2_u8, sed, c.index)
-                }
-            });
-
-            for chosen in candidates.iter().flatten().filter(|c| c.load < c.window) {
-                match claim.reserve(|| chosen.conn.try_create_session_within_window()) {
-                    Ok(Some(session)) => {
-                        if let Some(index) = cursor.as_deref_mut() {
-                            *index = chosen.index + 1;
-                        }
-                        return PoolSelection::Ready(PooledAcquire::Acquired {
-                            session,
-                            should_scale_out,
-                        });
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        dead_found = true;
-                    }
-                }
-            }
-
-            if any_alive_or_negotiating && !dead_found {
-                return PoolSelection::Ready(PooledAcquire::Busy { should_scale_out });
+            viable += 1;
+            let metrics = conn.pool_selection_metrics();
+            if metrics.window > 0 && count < CAPACITY {
+                storage[count] = Candidate { index, metrics };
+                count += 1;
             }
         }
-        PoolSelection::Prune { should_scale_out }
+
+        let candidates = &mut storage[..count];
+        let ranking = Ranking::new(candidates, cursor.as_deref().copied(), slots.len());
+        let should_scale_out = !negotiating && ranking.should_expand(candidates, viable);
+        ranking.sort(candidates);
+
+        let mut needs_prune = viable < slots.len();
+        for chosen in candidates {
+            if chosen.metrics.load >= chosen.metrics.window {
+                continue;
+            }
+            match claim.reserve(|| slots[chosen.index].try_create_session_within_window()) {
+                Ok(Some(session)) => {
+                    if let Some(index) = cursor.as_deref_mut() {
+                        *index = chosen.index + 1;
+                    }
+                    return PoolSelection::Ready(PooledAcquire::Acquired {
+                        session,
+                        should_scale_out,
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => needs_prune = true,
+            }
+        }
+        if needs_prune {
+            PoolSelection::Prune { should_scale_out }
+        } else {
+            PoolSelection::Ready(PooledAcquire::Busy { should_scale_out })
+        }
     }
 
     /// Claims a ranked session, pruning rejected members when no session was acquired.
