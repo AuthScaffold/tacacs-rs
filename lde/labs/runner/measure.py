@@ -40,7 +40,8 @@ if __name__ == "__main__":
     client = chaos.Client("http://toxiproxy:8474")
     client.validate()
     try:
-        client.apply_baseline("multi-region", "off")
-        measure(json.loads(Path("/out/manifest.json").read_text()))
+        config = json.loads(Path("/out/manifest.json").read_text())
+        client.apply_baseline(config["region_rtt"], "off")
+        measure(config)
     finally:
         client.restore()

@@ -104,8 +104,9 @@ module tacacsrs {
       }
       enum least-outstanding {
         description
-          "Use fixed windows and select the connection with the fewest
-           outstanding requests. Rotate among equally loaded connections.";
+          "Select the connection with the fewest outstanding requests and
+           rotate ties. Adjust each window using observed traffic without
+           periodic low-load probes.";
       }
     }
     description

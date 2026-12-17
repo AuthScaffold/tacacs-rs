@@ -32,6 +32,11 @@ BACKEND_PROXIES = tuple(
 
 # Per-direction WAN baseline latency (latency_ms, jitter_ms) for unfaulted VIPs.
 REGION_RTT_PROFILES = {
+    "two-local": {
+        "lde-region-1": (1, 0),
+        "lde-region-2": (1, 0),
+        "lde-region-3": (45, 8),
+    },
     "multi-region": {
         "lde-region-1": (1, 0),
         "lde-region-2": (18, 3),

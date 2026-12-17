@@ -1220,8 +1220,9 @@ pub mod tacacsrs {
         /// Use the full configured per-connection new-session window without
         /// dynamic queueing-delay clamping.
         Fixed,
-        /// Use fixed windows and select the connection with the fewest
-        /// outstanding requests. Rotate among equally loaded connections.
+        /// Select the connection with the fewest outstanding requests and
+        /// rotate ties. Adjust each window using observed traffic without
+        /// periodic low-load probes.
         LeastOutstanding,
     }
 

@@ -63,11 +63,14 @@ export LAB_PROCESSING=1000 LAB_SESSIONS=4096 LAB_DELAY_MS=1 LAB_JITTER_MS=1
 docker compose build pki
 docker compose up -d --wait lb-region-1 lb-region-2 lb-region-3 crl
 python3 ../../runner/rates.py --rates 133 129 84 --seconds 30 --shape random
+python3 ../../runner/rates.py --rates 133 129 84 --seconds 30 --shape random --region-rtt two-local
 python3 ../../runner/rates.py --trace ../../profiles/workloads/one-second-peak.csv
 docker compose down --volumes --timeout 2
 ```
 
 The runner compares `adaptive`, `fixed` and `least-outstanding` on identical schedules with fresh agents. `--mode least-outstanding fixed adaptive` reverses the order. `--window 16`, `32` or `56` selects the hard per-connection limit including continuation credits. `--raised` raises both aggregate and per-operation rate limits while preserving the default queue lengths. Use this flag to distinguish upstream capacity limits from local admission delays. After changing the server environment, rerun `docker compose up` before measuring.
+
+`--region-rtt two-local` models two local VIPs followed by a remote VIP. The first two paths each add 1 ms per direction and the third adds 45 ± 8 ms per direction. These are synthetic delays. The runner records the selected profile in the manifest. Compare the third region's session count separately from traffic that moved between local VIPs.
 
 `--rates` takes one rate per device. For time-varying demand, `--trace` accepts a headerless CSV of nonnegative integer counts with one row per second and one column per device. Zero counts represent silence. `--shape even` spaces arrivals evenly within each second, `random` samples their positions using `--seed`, and `burst` groups them at 100 ms boundaries. The runner supports up to 32 devices, an hour and two million requests per comparison mode.
 

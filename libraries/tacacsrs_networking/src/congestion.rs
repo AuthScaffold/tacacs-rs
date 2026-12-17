@@ -48,15 +48,16 @@ pub const DEFAULT_OPERATION_WEIGHTS: [u16; 3] = [4, 2, 1];
 /// reflect OS scheduler jitter rather than upstream worker saturation.
 const QUEUE_NOISE_FLOOR_NS: u64 = 5_000_000;
 
-/// Rolling window bucket width (`2.5s` × 4 buckets = `10s`) for low-occupancy (`<= 2` in-flight) RTT aging.
-const MIN_RTT_BUCKET_WIDTH: Duration = Duration::from_millis(2500);
-
 /// Maximum duration of continuous high-occupancy (`> 2` in-flight) load before briefly draining
-/// to `2` in-flight (`ProbeRtt`) to re-measure true uncongested `RTprop`.
+/// to `2` in-flight (`ProbeRtt`) to refresh the low-load RTT estimate.
 const PROBE_RTT_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Low-occupancy threshold (`<= 2` in-flight) eligible to refresh uncongested baseline RTT buckets.
+/// Maximum occupancy for updating the low-load RTT mean and deviation.
 const LOW_OCCUPANCY_THRESHOLD: usize = 2;
+
+/// Start an unmeasured socket conservatively. This bounds work committed
+/// before the first delivery estimate without limiting its eventual window.
+const INITIAL_LEAST_OUTSTANDING_WINDOW: usize = 16;
 
 /// Idle gap after which EWMA latency state resets when the pipe was genuinely empty (`in_flight <= 1`).
 const IDLE_RESET_GAP: Duration = Duration::from_secs(2);
@@ -69,7 +70,7 @@ pub enum CongestionControl {
     Adaptive,
     /// Always allow up to the full configured new-session wire limit.
     Fixed,
-    /// Use fixed credits and rotate ties among the least loaded pooled connections.
+    /// Size credits from observed traffic and rotate ties among the least loaded connections.
     LeastOutstanding,
 }
 
@@ -276,17 +277,23 @@ impl SharedOperationWeights {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct MinRttBucket {
-    started_at: Instant,
-    min_ns: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
 struct PreClampProbe {
     prev_cwnd: usize,
     prev_long_ns: u64,
     clamp_max_ns: u64,
+    clamp_mean_ns: u64,
+    delivery_rate: u64,
     drain_replies_left: usize,
+}
+
+impl PreClampProbe {
+    fn lost_productive_capacity(self, mean_ns: u64, delivery_rate: u64) -> bool {
+        // Require a rate loss over 10% that also exceeds the fractional
+        // improvement in response time. Cross-multiply to avoid rounding ratios.
+        u128::from(delivery_rate) * 10 < u128::from(self.delivery_rate) * 9
+            && u128::from(delivery_rate) * u128::from(self.clamp_mean_ns)
+                < u128::from(self.delivery_rate) * u128::from(mean_ns)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -295,7 +302,6 @@ struct ProbeRttState {
     started_at: Instant,
     max_duration: Duration,
     samples_left: usize,
-    probe_min_ns: u64,
 }
 
 /// Per-connection adaptive congestion window controller.
@@ -305,7 +311,6 @@ pub(crate) struct CongestionController {
     min_window: usize,
     max_window: usize,
     cwnd: usize,
-    uncongested_rtt_ns: u64,
     low_load_mean_ns: u64,
     low_load_deviation_ns: u64,
     srtt_ns: u64,
@@ -316,10 +321,9 @@ pub(crate) struct CongestionController {
     cohort_max_ns: u64,
     cohort_sum_ns: u128,
     cohort_samples: usize,
+    cohort_completions: u64,
     cohort_utilized: usize,
     cohort_max_bdp: Option<usize>,
-    min_buckets: [Option<MinRttBucket>; 4],
-    current_bucket: usize,
     last_low_occ_at: Option<Instant>,
     last_sample_at: Option<Instant>,
 }
@@ -334,8 +338,11 @@ impl CongestionController {
             mode: options.congestion_control(),
             min_window,
             max_window,
-            cwnd: max_window,
-            uncongested_rtt_ns: 0,
+            cwnd: if options.congestion_control() == CongestionControl::LeastOutstanding {
+                max_window.min(INITIAL_LEAST_OUTSTANDING_WINDOW)
+            } else {
+                max_window
+            },
             low_load_mean_ns: 0,
             low_load_deviation_ns: 0,
             srtt_ns: 0,
@@ -346,10 +353,9 @@ impl CongestionController {
             cohort_max_ns: 0,
             cohort_sum_ns: 0,
             cohort_samples: 0,
+            cohort_completions: 0,
             cohort_utilized: 0,
             cohort_max_bdp: None,
-            min_buckets: [None; 4],
-            current_bucket: 0,
             last_low_occ_at: None,
             last_sample_at: None,
         }
@@ -366,18 +372,17 @@ impl CongestionController {
     pub(crate) fn effective_window_at(&mut self, now: Instant) -> usize {
         if let Some(probe) = self.probe_rtt {
             if now.saturating_duration_since(probe.started_at) >= probe.max_duration {
-                if probe.probe_min_ns < u64::MAX {
-                    let measured = probe.probe_min_ns.max(1);
-                    self.uncongested_rtt_ns = measured;
-                    self.reset_min_buckets(now, measured);
-                }
-                self.last_low_occ_at = Some(now);
-                self.cwnd = probe.saved_cwnd.clamp(self.min_window, self.max_window);
-                self.probe_rtt = None;
-                self.reset_cohort();
+                self.finish_probe(now, probe);
             }
         }
         self.cwnd
+    }
+
+    fn finish_probe(&mut self, now: Instant, probe: ProbeRttState) {
+        self.last_low_occ_at = Some(now);
+        self.cwnd = probe.saved_cwnd.clamp(self.min_window, self.max_window);
+        self.probe_rtt = None;
+        self.reset_cohort();
     }
 
     /// Deadline at which an active `ProbeRtt` expires even if no replies arrive.
@@ -414,7 +419,8 @@ impl CongestionController {
     /// of `max_window`, indicating queueing on the backend node behind the VIP.
     #[must_use]
     pub(crate) const fn is_congestion_clamped(&self) -> bool {
-        self.scheduling_window().saturating_mul(4) <= self.max_window.saturating_mul(3)
+        matches!(self.mode, CongestionControl::Adaptive)
+            && self.scheduling_window().saturating_mul(4) <= self.max_window.saturating_mul(3)
     }
 
     /// Configured ceiling for new-session requests before reserving space for orphans.
@@ -463,9 +469,9 @@ impl CongestionController {
             // anti-brute-force delays on an unloaded node) so a single slow auth reply does not
             // make a healthy VIP node appear overloaded.
             let sample_for_srtt =
-                if in_flight_at_send <= LOW_OCCUPANCY_THRESHOLD && self.uncongested_rtt_ns > 0 {
+                if in_flight_at_send <= LOW_OCCUPANCY_THRESHOLD && self.low_load_mean_ns > 0 {
                     let floor_cap = self
-                        .uncongested_rtt_ns
+                        .low_load_mean_ns
                         .saturating_mul(8)
                         .saturating_add(50_000_000);
                     let srtt_cap = self.srtt_ns.saturating_mul(4);
@@ -476,7 +482,8 @@ impl CongestionController {
             self.srtt_ns = (self.srtt_ns.saturating_mul(7) + sample_for_srtt) / 8;
         }
 
-        if self.mode != CongestionControl::Adaptive || self.max_window <= self.min_window {
+        let passive = self.mode == CongestionControl::LeastOutstanding;
+        if self.mode == CongestionControl::Fixed || self.max_window <= self.min_window {
             self.cwnd = self.max_window;
             return;
         }
@@ -487,35 +494,22 @@ impl CongestionController {
             } else {
                 self.cwnd = self.cwnd.clamp(self.min_window, self.max_window);
             }
-            self.uncongested_rtt_ns = rtt_ns;
             self.low_load_mean_ns = rtt_ns;
             self.low_load_deviation_ns = 0;
             self.long_rtt_ns = rtt_ns;
             self.pre_clamp = None;
             self.last_low_occ_at = Some(now);
             self.reset_cohort();
-            self.reset_min_buckets(now, rtt_ns);
             return;
         }
 
-        // Immediate downward RTprop update from any sample faster than current baseline.
-        if self.uncongested_rtt_ns == 0 || rtt_ns < self.uncongested_rtt_ns {
-            self.uncongested_rtt_ns = rtt_ns;
-            self.record_min_bucket(now, rtt_ns);
-        }
-
-        // Only low occupancy can raise the reference delay. Limit the influence
-        // of isolated slow replies on both the mean and its absolute deviation.
+        // Probe samples have the same bounded influence as natural low-load replies.
         if in_flight_at_send <= LOW_OCCUPANCY_THRESHOLD {
             let sample = rtt_ns.min(self.low_load_mean_ns.saturating_mul(4));
             let deviation = self.low_load_mean_ns.abs_diff(sample);
             self.low_load_deviation_ns = (self.low_load_deviation_ns * 3 + deviation) / 4;
             self.low_load_mean_ns = (self.low_load_mean_ns * 7 + sample) / 8;
-            self.record_min_bucket(now, rtt_ns);
             self.last_low_occ_at = Some(now);
-            if let Some(low_min) = self.window_min_rtt_ns(now) {
-                self.uncongested_rtt_ns = low_min.max(1);
-            }
         }
 
         // Handle active BBR-style `ProbeRtt`: accept only genuine low-occupancy (`<= 2`) samples,
@@ -523,7 +517,6 @@ impl CongestionController {
         // continuation-heavy pipes never stay stuck at `cwnd = 2`.
         if let Some(mut probe) = self.probe_rtt {
             if in_flight_at_send <= LOW_OCCUPANCY_THRESHOLD {
-                probe.probe_min_ns = probe.probe_min_ns.min(rtt_ns);
                 probe.samples_left = probe.samples_left.saturating_sub(1);
             }
             let timed_out = now.saturating_duration_since(probe.started_at) >= probe.max_duration;
@@ -531,28 +524,21 @@ impl CongestionController {
                 self.probe_rtt = Some(probe);
                 return;
             }
-            if probe.probe_min_ns < u64::MAX {
-                let measured = probe.probe_min_ns.max(1);
-                self.uncongested_rtt_ns = measured;
-                self.reset_min_buckets(now, measured);
-            }
-            self.last_low_occ_at = Some(now);
-            self.cwnd = probe.saved_cwnd.clamp(self.min_window, self.max_window);
-            self.probe_rtt = None;
-            self.reset_cohort();
+            self.finish_probe(now, probe);
             return;
         }
 
         // Enter brief `ProbeRtt` (`cwnd = 2`) if continuous high-occupancy load prevented
         // any low-occupancy sample for `PROBE_RTT_INTERVAL` (10s).
-        if self.max_window > LOW_OCCUPANCY_THRESHOLD
+        if self.mode == CongestionControl::Adaptive
+            && self.max_window > LOW_OCCUPANCY_THRESHOLD
             && self
                 .last_low_occ_at
                 .is_some_and(|at| now.saturating_duration_since(at) >= PROBE_RTT_INTERVAL)
         {
             let saved_cwnd = self.cwnd;
             let probe_cwnd = LOW_OCCUPANCY_THRESHOLD.min(self.max_window);
-            let max_duration = Duration::from_nanos(self.uncongested_rtt_ns.saturating_mul(3))
+            let max_duration = Duration::from_nanos(self.low_load_mean_ns.saturating_mul(3))
                 .clamp(Duration::from_millis(50), Duration::from_millis(250));
             self.cwnd = probe_cwnd;
             self.pre_clamp = None;
@@ -561,13 +547,12 @@ impl CongestionController {
                 started_at: now,
                 max_duration,
                 samples_left: probe_cwnd,
-                probe_min_ns: u64::MAX,
             });
             self.reset_cohort();
             return;
         }
 
-        let baseline_ns = self.low_load_mean_ns.max(self.uncongested_rtt_ns);
+        let baseline_ns = self.low_load_mean_ns;
 
         // Wait for pre-clamp high-occupancy (`in_flight > cwnd`) packets to drain out of the pipe
         // before collecting the post-clamp cohort for the dRTT/dcwnd step-shift derivative check.
@@ -592,13 +577,16 @@ impl CongestionController {
         self.cohort_max_ns = self.cohort_max_ns.max(rtt_ns);
         self.cohort_sum_ns += u128::from(rtt_ns);
         self.cohort_samples += 1;
+        if passive {
+            self.cohort_completions = self.cohort_completions.saturating_add(completed_in_rtt);
+        }
         if in_flight_at_send.saturating_mul(2) >= self.cwnd {
             self.cohort_utilized += 1;
         }
 
         // Record Little's Law server parallelism estimate from queue-inflated replies.
-        if rtt_ns.saturating_sub(baseline_ns) > QUEUE_NOISE_FLOOR_NS
-            && rtt_ns.saturating_mul(4) > baseline_ns.saturating_mul(5)
+        if !passive
+            && rtt_ns.saturating_sub(baseline_ns) > QUEUE_NOISE_FLOOR_NS.max(baseline_ns / 4)
             && completed_in_rtt > 0
         {
             let raw = (u128::from(completed_in_rtt) * u128::from(baseline_ns))
@@ -607,7 +595,13 @@ impl CongestionController {
             self.cohort_max_bdp = Some(self.cohort_max_bdp.map_or(bdp, |prev| prev.max(bdp)));
         }
 
-        let cohort_target = self.cwnd.clamp(4, 64);
+        // Average over multiple replenishments so filling an empty socket
+        // does not dominate the before/after delivery comparison.
+        let cohort_target = if passive {
+            (self.cwnd * 3).max(64)
+        } else {
+            self.cwnd.clamp(4, 64)
+        };
         if self.cohort_samples < cohort_target {
             return;
         }
@@ -616,25 +610,32 @@ impl CongestionController {
         let cohort_mean_ns = (self.cohort_sum_ns / (self.cohort_samples as u128))
             .min(u128::from(u64::MAX / 8)) as u64;
 
-        // Pure propagation step-shift check (queue-invariance derivative test):
-        // Only rebase `min_buckets` and restore `prev_cwnd` when a preceding clamp reduced
-        // `cwnd` by >= 20% AND the subsequent cohort's `cohort_min_ns` STILL stays >= 85%
-        // of the pre-clamp peak `clamp_max_ns` with tight spread (`max <= 1.35 * min`).
-        // Under a continuously replenished worker-pool backlog, reducing `cwnd` reduces
-        // queueing delay proportionally (`dRTT/dcwnd > 0`), so `cohort_min_ns` drops well
-        // below 85% of `clamp_max_ns` and keeps clamping to the server worker limit.
+        let utilized = self.cohort_utilized.saturating_mul(2) >= self.cohort_samples;
+        let delivery_rate = if passive {
+            // Aggregate the overlapping exchange intervals rather than
+            // extrapolating a delivery rate from one fast reply.
+            u64::try_from(u128::from(self.cohort_completions) * 1_000_000_000 / self.cohort_sum_ns)
+                .unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        // A uniform latency increase that persists after a cut can indicate
+        // a change in path delay rather than a queue at the server.
         if let Some(probe) = self.pre_clamp {
             let is_step_shift = self.cwnd.saturating_mul(5) <= probe.prev_cwnd.saturating_mul(4)
                 && self.cohort_min_ns > probe.prev_long_ns.saturating_mul(2)
                 && self.cohort_max_ns.saturating_mul(20) <= self.cohort_min_ns.saturating_mul(27)
                 && self.cohort_min_ns.saturating_mul(20) >= probe.clamp_max_ns.saturating_mul(17);
-            if is_step_shift {
+            let unproductive = passive
+                && utilized
+                && probe.lost_productive_capacity(cohort_mean_ns, delivery_rate);
+            if is_step_shift || unproductive {
                 self.pre_clamp = None;
                 self.cwnd = self.cwnd.max(probe.prev_cwnd).min(self.max_window);
-                self.uncongested_rtt_ns = self.cohort_min_ns;
+                self.low_load_mean_ns = cohort_mean_ns;
+                self.low_load_deviation_ns = 0;
                 self.long_rtt_ns = cohort_mean_ns;
                 self.last_low_occ_at = Some(now);
-                self.reset_min_buckets(now, self.cohort_min_ns);
                 self.reset_cohort();
                 return;
             }
@@ -644,16 +645,19 @@ impl CongestionController {
         let prev_cwnd = self.cwnd;
         self.long_rtt_ns = (self.long_rtt_ns.saturating_mul(7) + cohort_mean_ns) / 8;
         let queue_delay_ns = cohort_mean_ns.saturating_sub(baseline_ns);
-        let utilized = self.cohort_utilized.saturating_mul(2) >= self.cohort_samples;
-        let noise_ns = QUEUE_NOISE_FLOOR_NS.max(self.low_load_deviation_ns);
+        // Compare excess RTT against 35% of this socket's normal RTT, or
+        // its ordinary variation if larger. Samples are bounded to u64::MAX / 8.
+        let noise_ns = QUEUE_NOISE_FLOOR_NS
+            .max(self.low_load_deviation_ns)
+            .max(baseline_ns * 7 / 20);
 
         if !utilized {
             self.pre_clamp = None;
-        } else if queue_delay_ns <= noise_ns
-            || cohort_mean_ns.saturating_mul(20) <= baseline_ns.saturating_mul(27)
-        {
+        } else if queue_delay_ns <= noise_ns {
             self.pre_clamp = None;
-            let step = if self.cwnd < 24 {
+            let step = if passive {
+                self.cwnd.div_ceil(4)
+            } else if self.cwnd < 24 {
                 2
             } else {
                 1
@@ -662,17 +666,28 @@ impl CongestionController {
         } else if self.cohort_min_ns < baseline_ns && queue_delay_ns < baseline_ns {
             self.pre_clamp = None;
         } else {
-            let bdp = self.cohort_max_bdp.unwrap_or((self.cwnd * 3) / 4);
+            let bdp = if passive {
+                usize::try_from(
+                    (u128::from(self.cohort_completions) * u128::from(baseline_ns))
+                        .div_ceil(self.cohort_sum_ns),
+                )
+                .unwrap_or(self.max_window)
+            } else {
+                self.cohort_max_bdp.unwrap_or((self.cwnd * 3) / 4)
+            };
             let target = bdp.saturating_add(2).max(self.min_window);
             let floor = (self.cwnd / 2).max(self.min_window);
             let damped = usize::midpoint(self.cwnd, target).max(floor);
             let new_cwnd = damped.clamp(self.min_window, self.max_window);
-            if self.pre_clamp.is_none() && new_cwnd.saturating_mul(5) <= prev_cwnd.saturating_mul(4)
+            if (passive || self.pre_clamp.is_none())
+                && new_cwnd.saturating_mul(5) <= prev_cwnd.saturating_mul(4)
             {
                 self.pre_clamp = Some(PreClampProbe {
                     prev_cwnd,
                     prev_long_ns,
                     clamp_max_ns: self.cohort_max_ns,
+                    clamp_mean_ns: cohort_mean_ns,
+                    delivery_rate,
                     drain_replies_left: prev_cwnd,
                 });
             } else {
@@ -689,44 +704,9 @@ impl CongestionController {
         self.cohort_max_ns = 0;
         self.cohort_sum_ns = 0;
         self.cohort_samples = 0;
+        self.cohort_completions = 0;
         self.cohort_utilized = 0;
         self.cohort_max_bdp = None;
-    }
-
-    fn record_min_bucket(&mut self, now: Instant, rtt_ns: u64) {
-        match self.min_buckets[self.current_bucket] {
-            Some(ref mut bucket)
-                if now.saturating_duration_since(bucket.started_at) < MIN_RTT_BUCKET_WIDTH =>
-            {
-                bucket.min_ns = bucket.min_ns.min(rtt_ns);
-            }
-            _ => {
-                self.current_bucket = (self.current_bucket + 1) % self.min_buckets.len();
-                self.min_buckets[self.current_bucket] = Some(MinRttBucket {
-                    started_at: now,
-                    min_ns: rtt_ns,
-                });
-            }
-        }
-    }
-
-    fn reset_min_buckets(&mut self, now: Instant, rtt_ns: u64) {
-        self.min_buckets = [None; 4];
-        self.current_bucket = 0;
-        self.min_buckets[0] = Some(MinRttBucket {
-            started_at: now,
-            min_ns: rtt_ns,
-        });
-    }
-
-    fn window_min_rtt_ns(&self, now: Instant) -> Option<u64> {
-        let max_age = MIN_RTT_BUCKET_WIDTH * 4;
-        self.min_buckets
-            .iter()
-            .flatten()
-            .filter(|bucket| now.saturating_duration_since(bucket.started_at) <= max_age)
-            .map(|bucket| bucket.min_ns)
-            .min()
     }
 }
 
@@ -809,19 +789,119 @@ mod tests {
     }
 
     #[test]
-    fn least_outstanding_tracks_latency_without_draining_or_clamping() {
+    fn comparable_relative_slowdowns_produce_the_same_window_on_different_paths() {
+        let mut windows = Vec::new();
+        for normal_ms in [25, 100, 250] {
+            let mut ctrl = CongestionController::new(PoolOptions::default());
+            let mut now = Instant::now();
+            let normal = Duration::from_millis(normal_ms);
+            ctrl.on_reply(now, normal, 1, 1);
+            for _ in 0..48 {
+                now += normal * 2 / 48;
+                ctrl.on_reply(now, normal * 2, 48, 48);
+            }
+            windows.push(ctrl.effective_window());
+        }
+        assert!(windows[0] < 48);
+        assert!(windows.iter().all(|window| *window == windows[0]));
+    }
+
+    #[test]
+    fn one_slow_probe_reply_cannot_mask_worker_queueing() {
+        let mut ctrl = CongestionController::new(PoolOptions::default());
+        let mut now = Instant::now();
+        let normal = Duration::from_millis(25);
+        ctrl.on_reply(now, normal, 1, 1);
+        now += PROBE_RTT_INTERVAL;
+        ctrl.on_reply(now, normal, 48, 48);
+        assert_eq!(ctrl.effective_window(), 2);
+        now += Duration::from_millis(200);
+        ctrl.on_reply(now, Duration::from_millis(200), 2, 1);
+        assert_eq!(ctrl.effective_window(), 48);
+
+        for _ in 0..48 {
+            now += Duration::from_millis(4);
+            ctrl.on_reply(now, Duration::from_millis(200), 48, 48);
+        }
+        assert!(ctrl.effective_window() < 48, "the probe hid sustained eightfold delay");
+    }
+
+    #[test]
+    fn one_fast_loaded_reply_does_not_shorten_the_low_load_probe() {
+        let mut ctrl = CongestionController::new(PoolOptions::default());
+        let now = Instant::now();
+        let normal = Duration::from_millis(50);
+        ctrl.on_reply(now, normal, 1, 1);
+        ctrl.on_reply(now + normal, Duration::from_millis(1), 12, 1);
+        let start = now + PROBE_RTT_INTERVAL;
+        ctrl.on_reply(start, normal, 12, 12);
+        assert_eq!(ctrl.probe_rtt_deadline(), Some(start + normal * 3));
+    }
+
+    #[test]
+    fn least_outstanding_keeps_sparse_demand_stable_and_fills_a_long_path() {
+        let mut ctrl = CongestionController::new(
+            PoolOptions::new(3, 56, CongestionControl::LeastOutstanding).unwrap(),
+        );
+        let mut now = Instant::now();
+        let initial = ctrl.effective_window();
+        for i in 0..256 {
+            let delay = Duration::from_millis(130 + i * 17 % 41);
+            now += delay;
+            ctrl.on_reply(now, delay, 1, 1);
+            assert_eq!(ctrl.effective_window(), initial);
+            assert!(!ctrl.is_congestion_clamped());
+        }
+        for i in 0..2_000 {
+            let delay = Duration::from_millis(130 + i * 17 % 41);
+            let window = ctrl.effective_window();
+            now += delay / u32::try_from(window).unwrap();
+            ctrl.on_reply(now, delay, window, window as u64);
+            assert!(ctrl.probe_rtt_deadline().is_none());
+        }
+        assert_eq!(ctrl.effective_window(), 48);
+    }
+
+    #[test]
+    fn least_outstanding_reverses_unproductive_reductions_without_draining() {
         let mut ctrl = CongestionController::new(
             PoolOptions::new(3, 56, CongestionControl::LeastOutstanding).unwrap(),
         );
         let mut now = Instant::now();
         ctrl.on_reply(now, Duration::from_millis(1), 1, 1);
-        for _ in 0..500 {
-            now += Duration::from_millis(50);
-            ctrl.on_reply(now, Duration::from_millis(250), 48, 4);
-            assert_eq!(ctrl.effective_window(), 48);
+        for i in 0..2000 {
+            let window = ctrl.effective_window();
+            let rtt = Duration::from_millis(100 + (i * 17 % 41));
+            now += rtt / u32::try_from(window).unwrap();
+            ctrl.on_reply(now, rtt, window, window as u64);
+            assert!(ctrl.effective_window() >= INITIAL_LEAST_OUTSTANDING_WINDOW / 2);
             assert!(ctrl.probe_rtt_deadline().is_none());
         }
-        assert!(ctrl.smoothed_rtt_ns().unwrap() > 200_000_000);
+        assert_eq!(ctrl.effective_window(), 48);
+        assert!(ctrl.smoothed_rtt_ns().unwrap() >= 100_000_000);
+    }
+
+    #[test]
+    fn least_outstanding_sheds_backlog_and_recovers_when_processing_capacity_returns() {
+        let mut ctrl = CongestionController::new(
+            PoolOptions::new(3, 56, CongestionControl::LeastOutstanding).unwrap(),
+        );
+        let mut now = Instant::now();
+        let service = Duration::from_millis(25);
+        ctrl.on_reply(now, service, 1, 1);
+        for _ in 0..4000 {
+            let window = ctrl.effective_window();
+            now += service / 8;
+            ctrl.on_reply(now, service * u32::try_from(window).unwrap() / 8, window, window as u64);
+            assert!(ctrl.probe_rtt_deadline().is_none());
+        }
+        assert!((8..=14).contains(&ctrl.effective_window()), "{}", ctrl.effective_window());
+        for _ in 0..2000 {
+            let window = ctrl.effective_window();
+            now += service / u32::try_from(window).unwrap();
+            ctrl.on_reply(now, service, window, window as u64);
+        }
+        assert_eq!(ctrl.effective_window(), 48);
     }
 
     #[test]
@@ -861,6 +941,15 @@ mod tests {
 
     #[test]
     fn independent_service_jitter_distinguishes_limited_workers_from_parallel_peers() {
+        check_worker_jitter(CongestionControl::Adaptive);
+    }
+
+    #[test]
+    fn least_outstanding_tracks_processing_capacity_under_independent_jitter() {
+        check_worker_jitter(CongestionControl::LeastOutstanding);
+    }
+
+    fn check_worker_jitter(mode: CongestionControl) {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
 
@@ -868,7 +957,7 @@ mod tests {
             .into_iter()
             .flat_map(|n| [69_u32, 344, 1].map(|s| (n, s)))
         {
-            let mut ctrl = CongestionController::new(PoolOptions::default());
+            let mut ctrl = CongestionController::new(PoolOptions::new(3, 56, mode).unwrap());
             let mut now = Instant::now();
             let mut free = BinaryHeap::from(vec![Reverse(now); workers]);
             let mut pending = BinaryHeap::new();
@@ -932,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn continuous_replenished_worker_pool_does_not_undo_clamp_or_rebase_min_rtt() {
+    fn continuous_replenished_worker_pool_does_not_undo_clamp_or_rebase_low_load_rtt() {
         use std::collections::VecDeque;
 
         let mut ctrl = CongestionController::new(PoolOptions::default());
@@ -1041,8 +1130,7 @@ mod tests {
         let mut ctrl = CongestionController::new(PoolOptions::default());
         let mut now = Instant::now();
 
-        // 1. Seed at 10ms, then apply a moderate 1.6x upward propagation shift to 16ms (< 2x,
-        // so `PreClampProbe` CANNOT fire — recovery MUST come from `ProbeRtt` sampling at cwnd=2!).
+        // Natural low-load samples track a moderate change without a step reset.
         now += Duration::from_millis(10);
         ctrl.on_reply(now, Duration::from_millis(10), 1, 1);
 
@@ -1055,22 +1143,24 @@ mod tests {
         }
         assert!(
             ctrl.effective_window() >= 40,
-            "moderate 1.6x upward shift (10ms -> 16ms) must recover high cwnd via ProbeRtt (got {})",
+            "moderate 1.6x upward shift (10ms -> 16ms) must recover high cwnd (got {})",
             ctrl.effective_window()
         );
 
-        // 2. Downward propagation shift (16ms -> 2ms) immediately lowers uncongested baseline.
-        let two_ms_ns = u64::try_from(Duration::from_millis(2).as_nanos()).unwrap();
-        now += Duration::from_millis(2);
-        ctrl.on_reply(now, Duration::from_millis(2), 16, 16);
-        assert_eq!(ctrl.uncongested_rtt_ns, two_ms_ns);
+        // A sustained change at low load should move the baseline gradually.
+        for _ in 0..48 {
+            now += Duration::from_millis(2);
+            ctrl.on_reply(now, Duration::from_millis(2), 1, 1);
+        }
+        let normal = ctrl.low_load_mean_ns;
+        assert!((2_000_000..2_100_000).contains(&normal));
 
         // 3. Slow busy pipe (2.5s between replies while `in_flight_at_send == 8 > 1`) must NOT reset baseline to 2.5s!
         now += Duration::from_millis(2500);
         ctrl.on_reply(now, Duration::from_millis(2500), 8, 1);
         assert_eq!(
-            ctrl.uncongested_rtt_ns,
-            two_ms_ns,
+            ctrl.low_load_mean_ns,
+            normal,
             "busy pipe taking > IDLE_RESET_GAP per reply must not treat queueing stall as idle reset"
         );
     }

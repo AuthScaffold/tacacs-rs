@@ -191,6 +191,8 @@ def main():
     parser.add_argument("--seconds", type=int)
     parser.add_argument("--shape", choices=("even", "random", "burst"), default="even")
     parser.add_argument("--seed", type=int, default=69)
+    parser.add_argument("--region-rtt", choices=("multi-region", "two-local", "flat"),
+                        default="multi-region")
     parser.add_argument("--window", type=int, choices=(16, 32, 56), default=56)
     modes = ["adaptive", "fixed", "least-outstanding"]
     parser.add_argument("--mode", nargs="+", choices=modes, default=modes)
@@ -227,6 +229,7 @@ def main():
     check_backends(backends)
     folder = ROOT / "target/labs" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     config = dict(shape=args.shape, seed=args.seed, window=args.window, raised=args.raised,
+                  region_rtt=args.region_rtt,
                   seconds=len(profile), devices=len(profile[0]), offered=offered, profile=profile,
                   project=project["name"], backends=backends,
                   revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
