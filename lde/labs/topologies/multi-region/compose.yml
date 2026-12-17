@@ -7,12 +7,12 @@ x-tacplus: &tacplus-r1
       condition: service_healthy
   command: ["/usr/local/sbin/tac_plus-ng", "/usr/local/etc/tac_plus.cfg"]
   volumes:
-    - ../containers/config/tac_plus.cfg:/usr/local/etc/tac_plus.cfg:ro
+    - ../../../containers/config/tac_plus.cfg:/usr/local/etc/tac_plus.cfg:ro
     - certificates-1:/usr/local/etc/certificates:ro
 
 services:
   pki:
-    build: ./pki
+    build: ../../infrastructure/pki
     restart: unless-stopped
     environment:
       CRL_DISTRIBUTION_URL: ${CRL_DISTRIBUTION_URL:-http://127.0.0.1:${CRL_HOST_PORT:-8080}/crl/ca.crl}
@@ -47,7 +47,7 @@ services:
 
   tacplus-1-1:
     <<: *tacplus-r1
-    build: ./tacplus
+    build: ../../infrastructure/tacplus-ng
 
   tacplus-1-2:
     <<: *tacplus-r1
@@ -58,7 +58,7 @@ services:
   tacplus-2-1: &tacplus-r2
     <<: *tacplus-r1
     volumes:
-      - ../containers/config/tac_plus.cfg:/usr/local/etc/tac_plus.cfg:ro
+      - ../../../containers/config/tac_plus.cfg:/usr/local/etc/tac_plus.cfg:ro
       - certificates-2:/usr/local/etc/certificates:ro
 
   tacplus-2-2:
@@ -70,7 +70,7 @@ services:
   tacplus-3-1: &tacplus-r3
     <<: *tacplus-r1
     volumes:
-      - ../containers/config/tac_plus.cfg:/usr/local/etc/tac_plus.cfg:ro
+      - ../../../containers/config/tac_plus.cfg:/usr/local/etc/tac_plus.cfg:ro
       - certificates-3:/usr/local/etc/certificates:ro
 
   tacplus-3-2:
@@ -133,7 +133,7 @@ services:
       BACKEND_2: toxiproxy:14102
       BACKEND_3: toxiproxy:14103
     volumes:
-      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ../../infrastructure/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8404/healthz"]
       interval: 5s

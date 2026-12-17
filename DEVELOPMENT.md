@@ -174,7 +174,7 @@ cargo test -p tacacsrs-protocol
 python3 -m pytest -v tests/e2e
 ```
 
-For manual scheduler and failover experiments, the [multi-region TACACS+ lab](lde/multi-region/README.md) provides three regional endpoints, nine TLS servers, and repeatable network and backend fault profiles.
+For manual scheduler and failover experiments, the [TACACS+ labs](lde/labs/README.md) provide regional endpoints, TLS servers, and repeatable network and backend fault profiles.
 
 ### Session Wrapper Smoke Tests
 

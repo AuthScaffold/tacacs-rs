@@ -171,14 +171,14 @@ impl PoolMeta {
 
 /// Owns the pooled shared connections and retires them when the last owner drops.
 ///
-/// Under light or moderate load, sessions pack onto connection `0` so extra
-/// spillover connections go idle and close cleanly. Under heavy load or high
-/// round-trip latency, additional connections up to `max_connections` join the
-/// pool and absorb bursts within the client's per-connection unanswered-request limits.
+/// The default policy packs light traffic onto fast connections. The
+/// least-outstanding policy shares traffic among open connections instead.
 #[derive(Default)]
 pub(crate) struct SharedConnectionCache {
     /// Active pooled shared connections in warm-packing preference order.
     slots: RwLock<Vec<Arc<MultiplexedConnection>>>,
+    /// Next slot to prefer on equal load, only for least-outstanding pools.
+    next_tie: Option<Mutex<usize>>,
     /// Synchronized pool metadata, mirrors, retiring set, and dial/close fences.
     meta: Mutex<PoolMeta>,
     transport_failure: Mutex<Option<crate::TransportOrigin>>,
@@ -188,6 +188,14 @@ pub(crate) struct SharedConnectionCache {
 }
 
 impl SharedConnectionCache {
+    pub(crate) fn new(mode: crate::CongestionControl) -> Self {
+        let mut cache = Self::default();
+        if mode == crate::CongestionControl::LeastOutstanding {
+            cache.next_tie = Some(Mutex::new(0));
+        }
+        cache
+    }
+
     fn lock_meta(&self) -> std::sync::MutexGuard<'_, PoolMeta> {
         self.meta.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -419,8 +427,7 @@ impl SharedConnectionCache {
         self.slots.read().await.first().cloned()
     }
 
-    /// Acquires a session from the pool using VIP-aware EWMA-RTT fast-band packing
-    /// and Shortest-Expected-Delay (`srtt * (load + 1)`) spillover across backend nodes.
+    /// Ranks eligible pool members and reserves a session under the current turn.
     // Keep each scratch tier out of the caller's stack frame.
     #[inline(never)]
     fn rank_pool<const CAPACITY: usize>(
@@ -440,6 +447,13 @@ impl SharedConnectionCache {
             if slots.is_empty() {
                 return PoolSelection::Ready(PooledAcquire::Empty);
             }
+            // Serialize the load snapshot and successful cursor advance, including
+            // callers that do not have a queued turn. Never hold this guard over I/O.
+            let mut cursor = self
+                .next_tie
+                .as_ref()
+                .map(|next| next.lock().unwrap_or_else(PoisonError::into_inner));
+            let next = cursor.as_deref().map(|index| *index % slots.len());
             let mut any_alive_or_negotiating = false;
             let mut any_negotiating = false;
             let mut viable_count = 0_usize;
@@ -515,7 +529,9 @@ impl SharedConnectionCache {
             }
             let candidates = &mut storage[..count];
 
+            // All sockets share one band when latency is observational only.
             let fast_band_limit_ns = min_srtt_ns
+                .filter(|_| next.is_none())
                 .map(|min_rtt| (min_rtt.saturating_mul(5) / 4).saturating_add(FAST_BAND_JITTER_NS));
             let in_fast_band = |srtt_ns: Option<u64>| -> bool {
                 match (srtt_ns, fast_band_limit_ns) {
@@ -548,16 +564,16 @@ impl SharedConnectionCache {
                     || (all_fast_at_soft_pack && !any_unclamped_fast_headroom);
             }
 
-            // Priority 0: Give newly scaled-out unprobed sockets (`srtt_ns == None && load == 0`)
-            // one immediate discovery request to negotiate single-connect and measure VIP node RTT.
-            // Priority 1: Fast-band sockets with `load < soft_pack` ordered by lowest `srtt_ns`.
-            // Priority 2: Shortest Expected Delay (`srtt_ns * (load + 1)`) across all `load < window` sockets.
+            // Latency-based modes prefer discovery, then fast sockets with
+            // packing headroom, then the shortest expected delay.
             let default_rtt = min_srtt_ns.unwrap_or(1_000_000).max(1);
             candidates.sort_unstable_by_key(|candidate| {
                 let Some(c) = candidate else {
                     return (3_u8, 0_u128, usize::MAX);
                 };
-                if c.srtt_ns.is_none() && c.load == 0 {
+                if let Some(first) = next {
+                    (1_u8, c.load as u128, (c.index + slots.len() - first) % slots.len())
+                } else if c.srtt_ns.is_none() && c.load == 0 {
                     (0_u8, 0_u128, c.index)
                 } else if in_fast_band(c.srtt_ns) && c.load < c.soft_pack {
                     (1_u8, u128::from(c.srtt_ns.unwrap_or(default_rtt)), c.index)
@@ -571,6 +587,9 @@ impl SharedConnectionCache {
             for chosen in candidates.iter().flatten().filter(|c| c.load < c.window) {
                 match claim.reserve(|| chosen.conn.try_create_session_within_window()) {
                     Ok(Some(session)) => {
+                        if let Some(index) = cursor.as_deref_mut() {
+                            *index = chosen.index + 1;
+                        }
                         return PoolSelection::Ready(PooledAcquire::Acquired {
                             session,
                             should_scale_out,
@@ -999,6 +1018,56 @@ impl Drop for SharedConnectionCache {
 #[cfg(test)]
 mod tests {
     use super::SharedConnectionCache;
+
+    #[tokio::test]
+    async fn least_outstanding_rotates_ties_and_skips_occupied_and_retired_members() {
+        use std::sync::Arc;
+
+        use crate::connection::MultiplexedConnection;
+        use crate::scheduler::TurnScheduler;
+
+        use super::PooledAcquire;
+
+        let cache = SharedConnectionCache::new(crate::CongestionControl::LeastOutstanding);
+        let scheduler = TurnScheduler::new(3, Arc::default());
+        let claim = scheduler.pool_claim(None);
+        let mut peers = Vec::new();
+        let mut members = Vec::new();
+        for _ in 0..3 {
+            let conn = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
+            let (stream, peer) = tokio::io::duplex(64);
+            let (reader, writer) = tokio::io::split(stream);
+            conn.run_with_halves(reader, writer);
+            peers.push(peer);
+            members.push(conn);
+        }
+        cache.slots.write().await.clone_from(&members);
+        let acquire = || async {
+            let PooledAcquire::Acquired {
+                session,
+                should_scale_out,
+            } = cache.acquire_pooled_session(&claim, |_| {}).await
+            else {
+                panic!("expected capacity")
+            };
+            assert!(!should_scale_out);
+            members
+                .iter()
+                .position(|c| Arc::ptr_eq(c, session.connection_owner.as_ref().unwrap()))
+                .unwrap()
+        };
+        for i in [0, 1, 2, 0, 1, 2] {
+            assert_eq!(acquire().await, i);
+        }
+        let held = members[0].create_session().unwrap();
+        for i in [1, 2, 1, 2] {
+            assert_eq!(acquire().await, i);
+        }
+        members[1].disable_new_sessions();
+        assert_eq!(acquire().await, 2);
+        drop(held);
+        assert_eq!(acquire().await, 0);
+    }
 
     fn live_member(
         cache: &std::sync::Arc<SharedConnectionCache>,

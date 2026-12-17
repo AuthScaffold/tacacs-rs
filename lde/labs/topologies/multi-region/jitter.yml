@@ -8,7 +8,10 @@ services:
     working_dir: /tmp
     volumes:
       - ./chaos:/lab:ro
-      - ../../target/release:/binlab:ro
+      - ../../runner:/runner:ro
+      - ../../../../target/release:/binlab:ro
+    environment:
+      PYTHONPATH: /lab
     entrypoint: [python, -B, -u, /lab/jitter.py]
     depends_on:
       lb-region-1:

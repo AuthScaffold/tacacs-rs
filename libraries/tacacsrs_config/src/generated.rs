@@ -578,9 +578,7 @@ pub mod tacacs_plus {
         #[serde(rename = "tacacsrs:max-in-flight-per-connection")]
         #[serde(default = "default_tacacs_plus_server_max_in_flight_per_connection")]
         pub max_in_flight_per_connection: u16,
-        /// Controls whether each multiplexed connection dynamically adjusts
-        /// its new-session in-flight window below max-in-flight-per-connection
-        /// when the server exhibits queueing saturation.
+        /// Selects the window and connection selection policy for this pool.
         #[serde(rename = "tacacsrs:congestion-control")]
         #[serde(default = "default_tacacs_plus_server_congestion_control")]
         pub congestion_control: tacacsrs::CongestionControlMode,
@@ -1222,6 +1220,9 @@ pub mod tacacsrs {
         /// Use the full configured per-connection new-session window without
         /// dynamic queueing-delay clamping.
         Fixed,
+        /// Use fixed windows and select the connection with the fewest
+        /// outstanding requests. Rotate among equally loaded connections.
+        LeastOutstanding,
     }
 
     impl CongestionControlMode {
@@ -1229,12 +1230,14 @@ pub mod tacacsrs {
         pub const ALL: &[Self] = &[
             Self::Adaptive,
             Self::Fixed,
+            Self::LeastOutstanding,
         ];
 
         /// RFC 7951 JSON string values accepted for this YANG enumeration.
         pub const ALLOWED_VALUES: &[&str] = &[
             "adaptive",
             "fixed",
+            "least-outstanding",
         ];
 
         /// Returns the RFC 7951 JSON string.
@@ -1243,6 +1246,7 @@ pub mod tacacsrs {
             match self {
                 Self::Adaptive => "adaptive",
                 Self::Fixed => "fixed",
+                Self::LeastOutstanding => "least-outstanding",
             }
         }
 
@@ -1252,6 +1256,7 @@ pub mod tacacsrs {
             match s {
                 "adaptive" => Some(Self::Adaptive),
                 "fixed" => Some(Self::Fixed),
+                "least-outstanding" => Some(Self::LeastOutstanding),
                 _ => None,
             }
         }

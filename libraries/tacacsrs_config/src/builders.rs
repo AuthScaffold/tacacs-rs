@@ -216,7 +216,7 @@ impl TacacsPlusServerBuilder {
         self
     }
 
-    /// Selects the per-connection congestion control mode (`adaptive` or `fixed`).
+    /// Selects the window and connection selection policy for this pool.
     #[must_use]
     pub const fn with_congestion_control(
         mut self,

@@ -81,6 +81,9 @@ impl TacacsPlusServerExt for TacacsPlusServer {
             crate::tacacsrs::CongestionControlMode::Fixed => {
                 tacacsrs_networking::CongestionControl::Fixed
             }
+            crate::tacacsrs::CongestionControlMode::LeastOutstanding => {
+                tacacsrs_networking::CongestionControl::LeastOutstanding
+            }
         };
         tacacsrs_networking::PoolOptions::new(
             self.max_connections,
@@ -117,6 +120,19 @@ mod tests {
             congestion_control: crate::tacacsrs::CongestionControlMode::Adaptive,
             timeout: 5,
         }
+    }
+
+    #[test]
+    fn least_outstanding_survives_server_configuration_round_trip() {
+        let mut value = serde_json::to_value(base_server()).unwrap();
+        value["tacacsrs:congestion-control"] = "least-outstanding".into();
+        let server: TacacsPlusServer = serde_json::from_value(value).unwrap();
+        let mode = server.pool_options().unwrap().congestion_control();
+        assert_eq!(mode, tacacsrs_networking::CongestionControl::LeastOutstanding);
+        assert_eq!(
+            serde_json::to_value(server).unwrap()["tacacsrs:congestion-control"],
+            mode.as_str()
+        );
     }
 
     #[test]

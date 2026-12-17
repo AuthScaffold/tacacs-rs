@@ -4,9 +4,9 @@ This Compose stack models three regional TACACS-TLS virtual IPs (VIPs), an HTTP 
 
 ## Prerequisites and startup
 
-Use Docker Compose v2 or later on a development host. The lab supplies the upstream servers and fault controller. Run the agent and workload separately. This stack uses the development server policy in `../containers/config/tac_plus.cfg` and generates its own certificates. Keep it isolated from production traffic.
+Use Docker Compose v2 or later on a development host. The lab supplies the upstream servers and fault controller. Run the agent and workload separately. This stack uses the development server policy in `../../../containers/config/tac_plus.cfg` and generates its own certificates. Keep it isolated from production traffic.
 
-Run the following commands from `lde/multi-region`. The first build creates the PKI image and one project-specific server image shared by all nine instances. Start in steady mode to verify connectivity before introducing faults.
+Run the following commands from `lde/labs/topologies/multi-region`. The first build creates the PKI image and one project-specific server image shared by all nine instances. Start in steady mode to verify connectivity before introducing faults.
 
 ```sh
 docker compose build pki tacplus-1-1
@@ -20,7 +20,7 @@ The published ports bind to loopback by default. If another lab already uses the
 
 ## Client configuration and topology
 
-Configure the agent with three distinct [TLS server entries](../../docs/configuration.md), one per port, using single-connect, the DNS identity `MyServer`, SNI, and the lab CA as the trust anchor. If revocation checking is enabled, allow the CRL distribution URL and private addresses in the lab policy. HAProxy forwards the TLS stream to a backend without terminating TLS, so the agent verifies the selected backend's regional certificate.
+Configure the agent with three distinct [TLS server entries](../../../../docs/configuration.md), one per port, using single-connect, the DNS identity `MyServer`, SNI, and the lab CA as the trust anchor. If revocation checking is enabled, allow the CRL distribution URL and private addresses in the lab policy. HAProxy forwards the TLS stream to a backend without terminating TLS, so the agent verifies the selected backend's regional certificate.
 
 | Regional endpoint | Local address | Load balancer and backend instances | Default WAN baseline per direction |
 | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ Configure the agent with three distinct [TLS server entries](../../docs/configur
 | Signed CRL | `http://127.0.0.1:8080/crl/ca.crl` | `crl` (outside Toxiproxy fault paths) | `0 ms` |
 | Public CA | `http://127.0.0.1:8080/ca.crt` | `crl` | `0 ms` |
 
-HAProxy uses `leastconn` balancing with `retries 3` and `option redispatch 1`. Each established connection stays on the backend that accepted it. New connections can reach other instances in the same region. HAProxy can retry a failed connection establishment, but it cannot migrate a live TLS stream or recover a TACACS+ request whose reply was lost. The [scheduler recovery guide](../../docs/scheduling/recovery.md) explains how the agent classifies these failures.
+HAProxy assigns new connections in round-robin order among nodes that pass a TLS handshake check. The check tests reachability through Toxiproxy, not certificate trust or willingness to accept new TACACS+ sessions. Two consecutive failed or successful checks change a node's health. When all three checks fail, HAProxy rotates across unchecked backup entries for the same three nodes until a primary recovers. Established connections stay on their original nodes. HAProxy can retry connection establishment but cannot recover a lost reply. See the [scheduler recovery guide](../../../../docs/scheduling/recovery.md).
 
 For an isolated guest, set `LAB_BIND_ADDRESS` to a host interface reachable from the guest and `CRL_DISTRIBUTION_URL` to the corresponding HTTP URL. For example, a QEMU guest using the `10.0.2.2` host alias needs `http://10.0.2.2:8080/crl/ca.crl` with the default CRL port. The Toxiproxy API stays on host loopback.
 
@@ -91,7 +91,7 @@ docker compose restart tacplus-2-1 tacplus-2-2 tacplus-2-3
 
 ## Reproduce the adaptive window response to jitter
 
-Run this comparison from `lde/multi-region` on Linux with a fresh Compose project. The meter controls all twelve proxy paths and clears their settings when it exits. Do not run the chaos controller or the interactive console in this project. The meter needs a certificate issued with a CRL address reachable inside the Compose network, so use new PKI volumes. If the default host ports are occupied, set the port variables before starting the project.
+Run this comparison from `lde/labs/topologies/multi-region` on Linux with a fresh Compose project. The meter controls all twelve proxy paths and clears their settings when it exits. Do not run the chaos controller or the interactive console in this project. The meter needs a certificate issued with a CRL address reachable inside the Compose network, so use new PKI volumes. If the default host ports are occupied, set the port variables before starting the project.
 
 ```sh
 cargo build --release --locked -p tacacsrs-agentd -p tacacsrs-agent-health -p tacon

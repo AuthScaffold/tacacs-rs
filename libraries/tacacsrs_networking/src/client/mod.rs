@@ -152,9 +152,11 @@ impl TacacsClient {
         let weights = endpoint.operation_weights().cloned().unwrap_or_default();
         let turn_scheduler = TurnScheduler::with_budget(endpoint.socket_budget(), weights);
         Self {
+            shared_connection: Arc::new(SharedConnectionCache::new(
+                endpoint.pool_options().congestion_control(),
+            )),
             endpoint,
             lifecycle: Arc::default(),
-            shared_connection: Arc::default(),
             single_connection_state: Arc::new(NegotiationState::new(
                 if single_connection_enabled {
                     SingleConnectionState::Initial

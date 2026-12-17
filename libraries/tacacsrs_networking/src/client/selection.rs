@@ -12,7 +12,8 @@
 //! - `SharedConnectionCache::slots` (`tokio::sync::RwLock`) -> `TransportEpoch::current`
 //!   -> `SharedConnectionCache::transport_failure` / `ClientLifecycle::state` / `PoolTasks` (leaf).
 //! - `SessionManager::state` -> `ServerCounters` (leaf) / `QueueBudgetInner::state` (leaf).
-//! - `SharedConnectionCache::slots` -> `TurnScheduler::state` -> `SessionManager::state`.
+//! - `SharedConnectionCache::slots` -> optional `SharedConnectionCache::next_tie`
+//!   -> `TurnScheduler::state` -> `SessionManager::state`.
 //! - `PendingConnect` (`std::sync::Mutex`) -> `TurnScheduler::state`
 //!   -> `PhysicalSocketBudget::state` / `QueueBudgetInner::state` (leaf).
 //! - `PoolTasks` (`TacacsClient::pool_tasks`) is a strict leaf lock: never acquire

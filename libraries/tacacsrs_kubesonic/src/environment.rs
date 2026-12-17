@@ -316,7 +316,9 @@ impl Environment {
             tacacsrs_config::tacacsrs::CongestionControlMode::from_rfc7951_str(
                 &inputs.text("UPSTREAM_CONGESTION_CONTROL", "adaptive")?,
             )
-            .context("TACACSD_UPSTREAM_CONGESTION_CONTROL must be adaptive or fixed")?;
+            .context(
+                "TACACSD_UPSTREAM_CONGESTION_CONTROL must be adaptive, fixed or least-outstanding",
+            )?;
         let source = SourceSettings {
             socket,
             database,

@@ -17,10 +17,9 @@ import chaos
 
 ROOT = "ietf-system-tacacs-plus:tacacs-plus"
 CRL = "http://crl/crl/ca.crl"
-SOCKET = "/tmp/agent.sock"
 
 
-def configure(mode):
+def configure(mode, device=0, window=56):
     with urlopen("http://crl/ca.crt", timeout=5) as response:
         der = ssl.PEM_cert_to_DER_cert(response.read().decode())
     cert = {"name": "lab", "cert-data": base64.b64encode(der).decode()}
@@ -29,17 +28,20 @@ def configure(mode):
         "server-type": "authentication authorization accounting",
         "domain-name": "MyServer", "sni-enabled": True, "timeout": 5,
         "single-connection": True, "tacacsrs:max-connections": 3,
+        "tacacsrs:max-in-flight-per-connection": window,
         "tacacsrs:congestion-control": mode,
         "server-authentication": {"ca-certs": {"inline-definition": {"certificate": [cert]}}},
     } for name, port in zip(chaos.VIP_PROXIES, (5449, 6449, 7449), strict=True)]
     revocation = {
         "enforcement": "hard-fail", "allow-private-addresses": True,
         "allowed-distribution-point": [CRL], "prefetch-distribution-point": [CRL],
-        "cache-directory": "/tmp/crl-cache",
+        "cache-directory": f"/tmp/crl-cache-{device}",
     }
-    Path("agent.json").write_text(json.dumps({ROOT: {
+    path = Path(f"agent-{device}.json")
+    path.write_text(json.dumps({ROOT: {
         "server": servers, "tacacsrs:certificate-revocation": revocation,
     }}))
+    return path
 
 
 def workload(depth, repetitions):
@@ -59,8 +61,8 @@ def workload(depth, repetitions):
 
 
 @contextmanager
-def running(command):
-    with subprocess.Popen(command, stdout=subprocess.DEVNULL) as process:
+def running(command, *, stdin=None, stdout=subprocess.DEVNULL):
+    with subprocess.Popen(command, stdin=stdin, stdout=stdout) as process:
         try:
             yield process
         finally:
@@ -71,19 +73,21 @@ def running(command):
                 process.kill()
 
 
-def snapshot():
-    command = ["/binlab/tacacsrs-agent-health", "--endpoint", SOCKET,
+def snapshot(endpoint):
+    command = ["/binlab/tacacsrs-agent-health", "--endpoint", endpoint,
                "statistics", "--format", "json"]
     start = time.monotonic()
     stats = json.loads(subprocess.check_output(command, timeout=5))[ROOT]
     return (start + time.monotonic()) / 2, stats
 
 
-def measure(depth, mode, raised):
-    configure(mode)
-    cmd = ["/binlab/tacacsrs-agentd", "--worker-threads", "1", "--config", "agent.json",
-           "--service-mode", "both", "--listen-endpoint", SOCKET,
-           "--proxy-endpoint", "127.0.0.1:4949", "--proxy-credential-source", "unobfuscated"]
+@contextmanager
+def agent_process(mode, raised, device=0, window=56):
+    config = configure(mode, device, window)
+    endpoint = f"/tmp/agent-{device}.sock"
+    cmd = ["/binlab/tacacsrs-agentd", "--worker-threads", "1", "--config", str(config),
+           "--service-mode", "both", "--listen-endpoint", endpoint,
+           "--proxy-endpoint", f"127.0.0.1:{4949 + device}", "--proxy-credential-source", "unobfuscated"]
     if raised:
         policy = {op: {"max-packets-per-second": 1000000}
                   for op in ("authentication", "authorization", "accounting")}
@@ -94,17 +98,22 @@ def measure(depth, mode, raised):
         for _ in range(100):
             if agent.poll() is not None:
                 raise RuntimeError("agent exited before configuration")
-            if Path(SOCKET).exists() and len(snapshot()[1]["server"]) == 3:
+            if Path(endpoint).exists() and len(snapshot(endpoint)[1]["server"]) == 3:
                 break
             time.sleep(0.1)
         else:
             raise TimeoutError("agent did not load three regions")
+        yield endpoint
+
+
+def measure(depth, mode, raised):
+    with agent_process(mode, raised) as endpoint:
         subprocess.run(workload(1, 1), timeout=15, check=True, stdout=subprocess.DEVNULL)
         with running(workload(depth, 2000000)) as driver:
             start = time.monotonic()
             points = []
             while True:
-                now, stats = snapshot()
+                now, stats = snapshot(endpoint)
                 if driver.poll() is not None:
                     raise RuntimeError("load generator stopped early")
                 if now - start >= 6:
@@ -148,20 +157,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--depth", type=int, choices=(1, 4, 16, 100, 200), nargs="+",
                         default=[1, 4, 16, 100])
-    parser.add_argument("--jitter", type=int, choices=range(26), default=20)
+    delay = parser.add_mutually_exclusive_group()
+    delay.add_argument("--jitter", type=int, choices=range(26), default=20)
+    delay.add_argument("--no-stream-delay", action="store_true",
+                       help="Keep WAN profiles but leave backend delay to the upstream emulator")
     parser.add_argument("--raised", action="store_true")
-    parser.add_argument("--mode", choices=("adaptive", "fixed"), nargs="+",
-                        default=["adaptive", "fixed"])
+    parser.add_argument("--mode", choices=("adaptive", "fixed", "least-outstanding"), nargs="+",
+                        default=["adaptive", "fixed", "least-outstanding"])
     args = parser.parse_args()
     client = chaos.Client("http://toxiproxy:8474")
     client.validate()
-    chaos.LOAD_BANDS["experiment"] = (25, args.jitter)
+    latency, jitter = (0, 0) if args.no_stream_delay else (25, args.jitter)
+    chaos.LOAD_BANDS["experiment"] = (latency, jitter)
     writer = None
     try:
         client.apply_baseline("multi-region", "experiment")
         for depth in args.depth:
             for mode in args.mode:
-                row = dict(depth=depth, mode=mode, raised=args.raised, jitter_ms=args.jitter)
+                row = dict(depth=depth, mode=mode, raised=args.raised,
+                           stream_delay_ms=latency, jitter_ms=jitter)
                 row.update(measure(depth, mode, args.raised))
                 if writer is None:
                     writer = csv.DictWriter(sys.stdout, fieldnames=row.keys())

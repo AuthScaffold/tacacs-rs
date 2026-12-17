@@ -69,6 +69,8 @@ pub enum CongestionControl {
     Adaptive,
     /// Always allow up to the full configured new-session wire limit.
     Fixed,
+    /// Use fixed credits and rotate ties among the least loaded pooled connections.
+    LeastOutstanding,
 }
 
 impl CongestionControl {
@@ -78,6 +80,7 @@ impl CongestionControl {
         match self {
             Self::Adaptive => "adaptive",
             Self::Fixed => "fixed",
+            Self::LeastOutstanding => "least-outstanding",
         }
     }
 }
@@ -473,7 +476,7 @@ impl CongestionController {
             self.srtt_ns = (self.srtt_ns.saturating_mul(7) + sample_for_srtt) / 8;
         }
 
-        if self.mode == CongestionControl::Fixed || self.max_window <= self.min_window {
+        if self.mode != CongestionControl::Adaptive || self.max_window <= self.min_window {
             self.cwnd = self.max_window;
             return;
         }
@@ -803,6 +806,22 @@ mod tests {
             "pure propagation RTT step-change must recover high window (got {})",
             ctrl.effective_window()
         );
+    }
+
+    #[test]
+    fn least_outstanding_tracks_latency_without_draining_or_clamping() {
+        let mut ctrl = CongestionController::new(
+            PoolOptions::new(3, 56, CongestionControl::LeastOutstanding).unwrap(),
+        );
+        let mut now = Instant::now();
+        ctrl.on_reply(now, Duration::from_millis(1), 1, 1);
+        for _ in 0..500 {
+            now += Duration::from_millis(50);
+            ctrl.on_reply(now, Duration::from_millis(250), 48, 4);
+            assert_eq!(ctrl.effective_window(), 48);
+            assert!(ctrl.probe_rtt_deadline().is_none());
+        }
+        assert!(ctrl.smoothed_rtt_ns().unwrap() > 200_000_000);
     }
 
     #[test]

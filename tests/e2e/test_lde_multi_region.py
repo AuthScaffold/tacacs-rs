@@ -9,7 +9,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CONTROLLER = ROOT / "lde" / "multi-region" / "chaos" / "chaos.py"
+CONTROLLER = ROOT / "lde" / "labs" / "topologies" / "multi-region" / "chaos" / "chaos.py"
 SPEC = importlib.util.spec_from_file_location("lde_multi_region_chaos", CONTROLLER)
 chaos = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = chaos

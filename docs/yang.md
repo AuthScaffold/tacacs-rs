@@ -42,7 +42,7 @@ The `tacacsrs` module records its history in revision statements. Each revision 
 | 2026-11-20 | Global CRL revocation checking for certificate TLS servers, replacing per-server CRL and OCSP evidence. |
 | 2026-11-25 | Renames the per-operation concurrency limit to `max-in-flight-requests`, raises the default `max-connections` to 512, and adds the packet body length, proxy sessions per connection, and upstream packet rate limits. |
 | 2026-12-10 | Adds independent per-operation `max-queued-requests` (defaulting to 64, with zero disabling queueing for new requests) and manager-lifetime `local-ingress` operational statistics. |
-| 2026-12-11 | Replaces static per-operation `max-in-flight-requests` with work-conserving scheduler `weight` (`4:2:1` defaults), raises default `max-queued-requests` to 256, and adds per-server `max-connections` (default 4), `max-in-flight-per-connection` (default 56), `congestion-control` (`adaptive` or `fixed`), and wire-in-flight diagnostics. |
+| 2026-12-11 | Replaces static per-operation `max-in-flight-requests` with work-conserving scheduler `weight` (`4:2:1` defaults), raises default `max-queued-requests` to 256, and adds per-server `max-connections` (default 4), `max-in-flight-per-connection` (default 56), `congestion-control` (`adaptive`, `fixed` or `least-outstanding`), and wire-in-flight diagnostics. |
 
 ### Tree overview
 

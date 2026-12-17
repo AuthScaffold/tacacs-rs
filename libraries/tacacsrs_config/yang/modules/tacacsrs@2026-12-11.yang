@@ -102,6 +102,11 @@ module tacacsrs {
           "Use the full configured per-connection new-session window without
            dynamic queueing-delay clamping.";
       }
+      enum least-outstanding {
+        description
+          "Use fixed windows and select the connection with the fewest
+           outstanding requests. Rotate among equally loaded connections.";
+      }
     }
     description
       "Per-connection upstream in-flight window control mode.";
@@ -160,9 +165,7 @@ module tacacsrs {
       type congestion-control-mode;
       default adaptive;
       description
-        "Controls whether each multiplexed connection dynamically adjusts
-         its new-session in-flight window below max-in-flight-per-connection
-         when the server exhibits queueing saturation.";
+        "Selects the window and connection selection policy for this pool.";
     }
   }
 
