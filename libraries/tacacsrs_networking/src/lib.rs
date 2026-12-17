@@ -70,10 +70,12 @@ mod transport_observation;
 pub use client::TacacsClient;
 pub use congestion::{
     CongestionControl, DEFAULT_MAX_CONNECTIONS_PER_SERVER, DEFAULT_MAX_IN_FLIGHT_PER_CONNECTION,
-    DEFAULT_OPERATION_WEIGHTS, MAX_CONNECTIONS_PER_SERVER_LIMIT, OperationWeights, PoolOptions,
-    SharedOperationWeights,
+    MAX_CONNECTIONS_PER_SERVER_LIMIT, PoolOptions,
 };
-pub use scheduler::{PhysicalSocketBudget, SmoothWrr};
+pub use scheduler::{
+    DEFAULT_OPERATION_WEIGHTS, OperationWeights, PhysicalSocketBudget, SharedOperationWeights,
+    SmoothWrr,
+};
 pub use telemetry::classify_exchange_fault;
 pub use statistics::{
     ConnectionDetails, DiagnosticsSnapshot, DisconnectReason, OperationStatistics, ServerCounters,

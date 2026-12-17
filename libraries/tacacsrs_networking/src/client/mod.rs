@@ -35,11 +35,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::congestion::SharedOperationWeights;
 use crate::connection::failure::combine_results;
 use crate::connection::task::DriverTask;
 use crate::endpoint::PreparedEndpoint;
-use crate::scheduler::TurnScheduler;
+use crate::scheduler::{SharedOperationWeights, TurnScheduler};
 use crate::single_connect::{NegotiationState, SharedConnectionCache, SingleConnectionState};
 
 mod exchange;

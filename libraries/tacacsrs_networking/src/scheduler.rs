@@ -21,10 +21,12 @@ use tacacsrs_logging::FaultCode;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::congestion::{OperationWeights, SharedOperationWeights};
 use crate::connection::MultiplexedConnection;
 use crate::exchange_error::PacketNotSent;
 use crate::routed::OperationKind;
+
+mod weights;
+pub use weights::{DEFAULT_OPERATION_WEIGHTS, OperationWeights, SharedOperationWeights};
 
 /// Cooldown duration during which dynamic scale-out remains clamped after a peer cap rejection or LRU eviction.
 const DYNAMIC_CLAMP_COOLDOWN: Duration = Duration::from_secs(30);
