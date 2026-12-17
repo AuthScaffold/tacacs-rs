@@ -1,35 +1,26 @@
 //! Classified upstream request failures used by routing and replay policy.
 
+use tacacsrs_logging::{FaultClassified as _, FaultCode};
+use tacacsrs_networking::admission::QueueFullError;
 use tacacsrs_networking::retry::AttemptDisposition;
 use tacacsrs_networking::routed::ExchangeFailure;
-use tacacsrs_networking::{FixedExchangeError, TransmissionState};
+use tacacsrs_networking::{DeadlineElapsed, FixedExchangeError, TransmissionState};
 use tacacsrs_protocol::failure::{DeliveryState, FailureCategory, FailureFacts, FailurePhase};
 use tacacsrs_protocol::failure::ServiceError;
 
-pub(crate) fn classify_binding_failure(
-    error: &anyhow::Error,
-) -> (FailureCategory, tacacsrs_logging::FaultCode) {
-    use tacacsrs_logging::{FaultClassified as _, FaultCode};
-    if let Some(admission) = error.downcast_ref::<crate::upstream::AdmissionError>() {
-        let fault = crate::upstream::telemetry::classify_admission_fault(admission);
-        let category = match admission {
-            crate::upstream::AdmissionError::Full
-            | crate::upstream::AdmissionError::RateLimited => FailureCategory::Overloaded,
-            crate::upstream::AdmissionError::Closed => FailureCategory::Cancelled,
-            crate::upstream::AdmissionError::NoEligibleServer { .. }
-            | crate::upstream::AdmissionError::Unavailable { .. } => FailureCategory::Unavailable,
-            _ => FailureCategory::Deadline,
-        };
-        return (category, fault);
+use super::AdmissionError;
+use super::telemetry::classify_admission_fault;
+
+/// Preserves admission failures before inspecting the underlying transport error.
+pub(crate) fn classify_binding_failure(error: &anyhow::Error) -> (FailureCategory, FaultCode) {
+    if let Some(admission) = error.downcast_ref::<AdmissionError>() {
+        return (admission.failure_category(), classify_admission_fault(admission));
     }
-    if error
-        .chain()
-        .any(|cause| cause.is::<tacacsrs_networking::admission::QueueFullError>())
-    {
+    if error.chain().any(|cause| cause.is::<QueueFullError>()) {
         (FailureCategory::Overloaded, FaultCode::AdmissionQueueFull)
     } else if let Some(elapsed) = error
         .chain()
-        .find_map(|cause| cause.downcast_ref::<tacacsrs_networking::DeadlineElapsed>())
+        .find_map(|cause| cause.downcast_ref::<DeadlineElapsed>())
     {
         (FailureCategory::Deadline, elapsed.fault_code())
     } else {
@@ -57,7 +48,7 @@ enum AttemptFailureKind {
 pub(crate) struct UpstreamRequestError {
     kind: AttemptFailureKind,
     category: Option<FailureCategory>,
-    fault: tacacsrs_logging::FaultCode,
+    fault: FaultCode,
     source: anyhow::Error,
 }
 
@@ -66,7 +57,7 @@ impl UpstreamRequestError {
         Self {
             kind: AttemptFailureKind::InvalidRequest,
             category: None,
-            fault: tacacsrs_logging::FaultCode::InvalidClientRequest,
+            fault: FaultCode::InvalidClientRequest,
             source: source.into(),
         }
     }
@@ -97,7 +88,7 @@ impl UpstreamRequestError {
         Self {
             kind: AttemptFailureKind::InvalidReply,
             category: Some(FailureCategory::Protocol),
-            fault: tacacsrs_logging::FaultCode::ProtocolReplyInvalid,
+            fault: FaultCode::ProtocolReplyInvalid,
             source: source.into(),
         }
     }
@@ -107,7 +98,7 @@ impl UpstreamRequestError {
         Self {
             kind: AttemptFailureKind::OutcomeUnknown,
             category: Some(FailureCategory::Protocol),
-            fault: tacacsrs_logging::FaultCode::ProtocolFrameInvalid,
+            fault: FaultCode::ProtocolFrameInvalid,
             source: source.into(),
         }
     }
@@ -180,7 +171,7 @@ impl UpstreamRequestError {
     }
 
     #[must_use]
-    pub(crate) const fn fault_code(&self) -> tacacsrs_logging::FaultCode {
+    pub(crate) const fn fault_code(&self) -> FaultCode {
         self.fault
     }
 
@@ -227,7 +218,7 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn review_round4_binding_caller_deadline_follows_error_sources() {
+    async fn binding_caller_deadline_follows_error_sources() {
         use std::future::{Future, poll_fn};
         use std::task::Poll;
         use std::time::Duration;
@@ -281,7 +272,16 @@ mod tests {
     }
 
     #[test]
-    fn review_round4_binding_preserves_server_timeout_code() {
+    fn oversized_request_at_binding_is_invalid_not_a_deadline() {
+        let error = anyhow::Error::new(super::AdmissionError::BodyTooLarge {
+            actual: 2,
+            maximum: 1,
+        });
+        assert_eq!(classify_binding_failure(&error).0, FailureCategory::InvalidRequest);
+    }
+
+    #[test]
+    fn binding_preserves_server_timeout_code() {
         let error = anyhow::Error::new(tacacsrs_networking::DeadlineElapsed::server());
         assert_eq!(
             classify_binding_failure(&error),

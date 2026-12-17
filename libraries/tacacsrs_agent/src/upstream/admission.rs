@@ -42,15 +42,20 @@ impl AdmissionRegistry {
             policy.max_upstream_packets_per_second(),
         )
         .with_weights(Arc::clone(&weights));
-        for operation in OperationKind::ALL {
-            scheduler
-                .queue(operation)
-                .update(policy.limits(operation).max_queued_requests());
-        }
-        Self {
+        let registry = Self {
             rate_limit_rejections: Default::default(),
             scheduler,
             weights,
+        };
+        registry.update_queue_limits(policy);
+        registry
+    }
+
+    fn update_queue_limits(&self, policy: &RuntimePolicy) {
+        for operation in OperationKind::ALL {
+            self.scheduler
+                .queue(operation)
+                .update(policy.limits(operation).max_queued_requests());
         }
     }
 
@@ -79,12 +84,7 @@ impl AdmissionRegistry {
     }
 
     pub(crate) fn update(&self, policy: &RuntimePolicy) {
-        for operation in OperationKind::ALL {
-            let limits = policy.limits(operation);
-            self.scheduler
-                .queue(operation)
-                .update(limits.max_queued_requests());
-        }
+        self.update_queue_limits(policy);
         self.scheduler.update(
             OperationKind::ALL.map(|operation| policy.limits(operation).max_packets_per_second()),
             policy.max_upstream_packets_per_second(),
@@ -259,9 +259,10 @@ impl std::fmt::Display for AdmissionError {
 impl std::error::Error for AdmissionError {}
 
 impl AdmissionError {
+    /// Shared classification for binding failures and IPC service errors.
     #[must_use]
-    pub(crate) fn into_service_error(self) -> ServiceError {
-        let category = match self {
+    pub(crate) const fn failure_category(&self) -> FailureCategory {
+        match self {
             Self::Closed => FailureCategory::Cancelled,
             Self::BodyTooLarge { .. } => FailureCategory::InvalidRequest,
             Self::CapacityTimeout { .. } => FailureCategory::Deadline,
@@ -269,7 +270,12 @@ impl AdmissionError {
             Self::NoEligibleServer { .. } | Self::Unavailable { .. } => {
                 FailureCategory::Unavailable
             }
-        };
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn into_service_error(self) -> ServiceError {
+        let category = self.failure_category();
         ServiceError::new(
             self.to_string(),
             FailureFacts::new(category, FailurePhase::Admission, DeliveryState::NotSent),
