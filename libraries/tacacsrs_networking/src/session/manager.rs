@@ -104,6 +104,19 @@ struct SessionRoute {
     _reservation: ReservedSessionId,
 }
 
+#[derive(Clone, Copy)]
+enum Withdrawal {
+    CancelTicket(u64),
+    CloseSession,
+}
+
+enum RouteChange {
+    IdleRemoved { recheck_destination: bool },
+    Unsent,
+    Orphaned,
+    Retained,
+}
+
 impl SessionRoute {
     const fn is_retireable_when_idle(&self) -> bool {
         matches!(self.phase, RoutePhase::Idle) && (self.answered || self.session_closed)
@@ -267,6 +280,94 @@ pub(crate) struct PoolSelectionMetrics {
 }
 
 impl ManagerState {
+    fn idle(&self) -> bool {
+        self.live_sessions == 0 && self.active_writes == 0
+    }
+
+    fn pop_eligible(&mut self, ordinary_limit: usize, hard_limit: usize) -> Option<(u32, u64)> {
+        // Compare ticket ages so FIFO order survives the counter wrapping.
+        let next = self.next_ticket;
+        [
+            (self.wire_in_flight < ordinary_limit, &mut self.initial_queue),
+            (self.wire_in_flight < hard_limit, &mut self.express_queue),
+            (true, &mut self.abort_queue),
+        ]
+        .into_iter()
+        .filter_map(|(eligible, queue)| {
+            if !eligible {
+                return None;
+            }
+            let (_, ticket) = *queue.front()?;
+            Some((next.wrapping_sub(ticket), queue))
+        })
+        .max_by_key(|(age, _)| *age)
+        .and_then(|(_, queue)| queue.pop_front())
+    }
+
+    /// A cancelled ticket may leave its session usable. A dropped handle
+    /// releases the session too, except while a reply or ABORT is outstanding.
+    fn withdraw(&mut self, session_id: u32, reason: Withdrawal) -> Option<RouteChange> {
+        let route = self.routes.get_mut(&session_id)?;
+        if let Withdrawal::CancelTicket(expected) = reason {
+            if !matches!(route.phase, RoutePhase::Queued {ticket, ..} | RoutePhase::InFlight {ticket, ..} if ticket == expected)
+            {
+                return None;
+            }
+        }
+        let closing = matches!(reason, Withdrawal::CloseSession);
+        let change = match route.phase {
+            RoutePhase::Idle => {
+                let answered = route.answered;
+                if !answered {
+                    self.unstarted_sessions = self.unstarted_sessions.saturating_sub(1);
+                }
+                self.remove_route(session_id);
+                RouteChange::IdleRemoved {
+                    recheck_destination: answered
+                        && std::mem::take(&mut self.retry_yield_after_prompt),
+                }
+            }
+            RoutePhase::Queued { ticket, lane, .. } => {
+                if lane == OutboundLane::Initial {
+                    self.queued_initial_live = self.queued_initial_live.saturating_sub(1);
+                }
+                if closing || route.session_closed {
+                    self.remove_route(session_id);
+                } else {
+                    route.phase = RoutePhase::Idle;
+                    if !route.answered {
+                        self.unstarted_sessions += 1;
+                    }
+                }
+                self.remove_queued_ticket(lane, session_id, ticket);
+                RouteChange::Unsent
+            }
+            RoutePhase::InFlight {
+                sent_at, expected, ..
+            } => {
+                // Retain the wire credit and session ID until a reply or disconnect.
+                let orphaned_at = Instant::now();
+                route.session_closed |= closing;
+                route.phase = RoutePhase::Orphaned {
+                    sent_at,
+                    orphaned_at,
+                    expected,
+                };
+                self.live_sessions = self.live_sessions.saturating_sub(1);
+                self.orphaned_in_flight += 1;
+                self.orphan_order.insert((orphaned_at, session_id));
+                RouteChange::Orphaned
+            }
+            RoutePhase::AbortQueued { .. }
+            | RoutePhase::AbortWriting
+            | RoutePhase::Orphaned { .. } => {
+                route.session_closed = true;
+                RouteChange::Retained
+            }
+        };
+        Some(change)
+    }
+
     fn initial_window(&self) -> usize {
         if self.yielding_capacity {
             0
@@ -625,7 +726,7 @@ impl SessionManager {
     pub(crate) fn disable_new_sessions(&self) {
         let state = self.lock_state();
         self.can_accept_new_sessions.store(false, Ordering::Release);
-        let ready_to_close = state.live_sessions == 0 && state.active_writes == 0;
+        let ready_to_close = state.idle();
         drop(state);
         if ready_to_close {
             self.write_notify.notify_waiters();
@@ -844,73 +945,28 @@ impl SessionManager {
     /// strictly retaining its wire in-flight slot and session ID until the late reply arrives
     /// or the socket closes.
     pub(crate) fn cancel_or_orphan_round_trip(&self, session_id: u32, ticket: u64) -> bool {
-        let mut notify_cap = false;
-        let mut notify_write = false;
-        let mut wake_orphan_timer = false;
+        matches!(
+            self.withdraw(session_id, Withdrawal::CancelTicket(ticket)),
+            Some((RouteChange::Unsent, _))
+        )
+    }
 
-        let was_unsent = {
-            let mut guard = self.lock_state();
-            let state = &mut *guard;
-            let Some(route) = state.routes.get_mut(&session_id) else {
-                return false;
-            };
-            match &route.phase {
-                RoutePhase::Queued {
-                    ticket: current_ticket,
-                    lane,
-                    ..
-                } if *current_ticket == ticket => {
-                    let lane = *lane;
-                    if lane == OutboundLane::Initial {
-                        state.queued_initial_live = state.queued_initial_live.saturating_sub(1);
-                    }
-                    let closed = route.session_closed;
-                    let answered = route.answered;
-                    route.phase = RoutePhase::Idle;
-                    state.remove_queued_ticket(lane, session_id, ticket);
-                    if closed {
-                        state.live_sessions = state.live_sessions.saturating_sub(1);
-                        state.routes.remove(&session_id);
-                    } else if !answered {
-                        state.unstarted_sessions += 1;
-                    }
-                    notify_cap = true;
-                    true
-                }
-                RoutePhase::InFlight {
-                    ticket: current_ticket,
-                    sent_at,
-                    expected,
-                    ..
-                } if *current_ticket == ticket => {
-                    let sent_at = *sent_at;
-                    let expected = *expected;
-                    let was_live = route.is_live_session();
-                    let orphaned_at = Instant::now();
-                    route.phase = RoutePhase::Orphaned {
-                        sent_at,
-                        orphaned_at,
-                        expected,
-                    };
-                    if was_live {
-                        state.live_sessions = state.live_sessions.saturating_sub(1);
-                    }
-                    state.orphaned_in_flight += 1;
-                    state.orphan_order.insert((orphaned_at, session_id));
-                    let (load, live_win, _) = state.load_and_window();
-                    if load < live_win {
-                        notify_cap = true;
-                    }
-                    if !state.initial_queue.is_empty() {
-                        notify_write = true;
-                    }
-                    wake_orphan_timer = true;
-                    self.publish_wire_state(state);
-                    false
-                }
-                _ => false,
+    fn withdraw(&self, session_id: u32, reason: Withdrawal) -> Option<(RouteChange, bool)> {
+        let mut state = self.lock_state();
+        let change = state.withdraw(session_id, reason)?;
+        let became_empty = matches!(reason, Withdrawal::CloseSession) && state.idle();
+        let orphaned = matches!(change, RouteChange::Orphaned);
+        let notify_write = orphaned && !state.initial_queue.is_empty();
+        let notify_cap = match change {
+            RouteChange::Orphaned => {
+                self.publish_wire_state(&state);
+                let (load, window, _) = state.load_and_window();
+                load < window
             }
+            RouteChange::Unsent | RouteChange::IdleRemoved { .. } => true,
+            RouteChange::Retained => false,
         };
+        drop(state);
 
         if notify_write {
             self.write_notify.notify_one();
@@ -918,10 +974,10 @@ impl SessionManager {
         if notify_cap {
             self.notify_capacity_one();
         }
-        if wake_orphan_timer {
+        if orphaned || became_empty {
             self.close_notify.notify_waiters();
         }
-        was_unsent
+        Some((change, became_empty))
     }
 
     #[cfg(test)]
@@ -1012,34 +1068,19 @@ impl SessionManager {
         }
 
         let mut outbound = OutboundPoll::Pending;
-        loop {
-            // Compare ticket ages so FIFO order survives the counter wrapping.
-            let oldest = [
-                (state.wire_in_flight < effective_wire_limit, &mut state.initial_queue),
-                (state.wire_in_flight < hard_limit, &mut state.express_queue),
-                (true, &mut state.abort_queue),
-            ]
-            .into_iter()
-            .filter_map(|(eligible, queue)| {
-                if !eligible {
-                    return None;
-                }
-                let (_, ticket) = *queue.front()?;
-                Some((state.next_ticket.wrapping_sub(ticket), queue))
-            })
-            .max_by_key(|(age, _)| *age);
-            let Some((session_id, ticket)) = oldest.and_then(|(_, queue)| queue.pop_front()) else {
-                break;
-            };
+        while let Some((session_id, ticket)) = state.pop_eligible(effective_wire_limit, hard_limit)
+        {
             #[cfg(test)]
             self.express_scan_visits.fetch_add(1, Ordering::Relaxed);
-            if !matches!(state.routes.get(&session_id).map(|r| &r.phase),
-                Some(RoutePhase::AbortQueued { ticket: t, .. } | RoutePhase::Queued { ticket: t, .. })
-                    if *t == ticket)
+            let Some(route) = state.routes.get_mut(&session_id) else {
+                continue;
+            };
+            if !matches!(route.phase,
+                RoutePhase::AbortQueued { ticket: t, .. } | RoutePhase::Queued { ticket: t, .. }
+                    if t == ticket)
             {
                 continue;
             }
-            let route = state.routes.get_mut(&session_id).expect("checked above");
             let closed_session = route.session_closed;
             match std::mem::replace(&mut route.phase, RoutePhase::Idle) {
                 RoutePhase::AbortQueued {
@@ -1105,8 +1146,7 @@ impl SessionManager {
             }
         }
 
-        if state.live_sessions == 0
-            && state.active_writes == 0
+        if state.idle()
             && (!self.can_accept_new_sessions.load(Ordering::Acquire)
                 || *self.connection_state() == SingleConnectionState::NotSupported)
         {
@@ -1152,7 +1192,7 @@ impl SessionManager {
             {
                 let _ = state.remove_route(session_id);
             }
-            state.live_sessions == 0 && state.active_writes == 0
+            state.idle()
         };
         if should_wake_close {
             self.abort_unfinished_negotiation();
@@ -1325,94 +1365,16 @@ impl SessionManager {
     }
 
     pub(crate) fn remove_session(&self, session_id: u32) {
-        let mut recheck_destination = false;
-        let mut notify_cap = false;
-        let mut notify_write = false;
-        let mut wake_wedge = false;
-
-        let became_empty = {
-            let mut guard = self.lock_state();
-            let state = &mut *guard;
-            let Some(route) = state.routes.get_mut(&session_id) else {
-                return;
-            };
-            let was_live = route.is_live_session();
-            route.session_closed = true;
-            match &route.phase {
-                RoutePhase::Idle => {
-                    let answered = route.answered;
-                    if !route.answered {
-                        state.unstarted_sessions = state.unstarted_sessions.saturating_sub(1);
-                    }
-                    if was_live {
-                        state.live_sessions = state.live_sessions.saturating_sub(1);
-                    }
-                    state.routes.remove(&session_id);
-                    if answered {
-                        recheck_destination = std::mem::take(&mut state.retry_yield_after_prompt);
-                    }
-                    notify_cap = true;
-                    state.live_sessions == 0 && state.active_writes == 0
-                }
-                RoutePhase::Queued { ticket, lane, .. } => {
-                    let ticket = *ticket;
-                    let lane = *lane;
-                    if lane == OutboundLane::Initial {
-                        state.queued_initial_live = state.queued_initial_live.saturating_sub(1);
-                    }
-                    state.remove_queued_ticket(lane, session_id, ticket);
-                    if was_live {
-                        state.live_sessions = state.live_sessions.saturating_sub(1);
-                    }
-                    state.routes.remove(&session_id);
-                    notify_cap = true;
-                    state.live_sessions == 0 && state.active_writes == 0
-                }
-                RoutePhase::AbortQueued { .. } | RoutePhase::AbortWriting => {
-                    // Retain route (and `live_sessions` count) until poll_next_outbound / finish_active_write flushes the abort.
-                    false
-                }
-                RoutePhase::InFlight {
-                    sent_at, expected, ..
-                } => {
-                    // Strictly retain both wire_in_flight credit and ReservedSessionId until reply or close.
-                    let sent_at = *sent_at;
-                    let expected = *expected;
-                    let orphaned_at = Instant::now();
-                    route.phase = RoutePhase::Orphaned {
-                        sent_at,
-                        orphaned_at,
-                        expected,
-                    };
-                    if was_live {
-                        state.live_sessions = state.live_sessions.saturating_sub(1);
-                    }
-                    state.orphaned_in_flight += 1;
-                    state.orphan_order.insert((orphaned_at, session_id));
-                    let (load, live_win, _) = state.load_and_window();
-                    if load < live_win {
-                        notify_cap = true;
-                    }
-                    if !state.initial_queue.is_empty() {
-                        notify_write = true;
-                    }
-                    wake_wedge = true;
-                    self.publish_wire_state(state);
-                    state.live_sessions == 0 && state.active_writes == 0
-                }
-                RoutePhase::Orphaned { .. } => state.live_sessions == 0 && state.active_writes == 0,
-            }
+        let Some((change, became_empty)) = self.withdraw(session_id, Withdrawal::CloseSession)
+        else {
+            return;
         };
-
-        if notify_write {
-            self.write_notify.notify_one();
-        }
-        if notify_cap {
-            self.notify_capacity_one();
-        }
-        if wake_wedge || became_empty {
-            self.close_notify.notify_waiters();
-        }
+        let recheck_destination = matches!(
+            change,
+            RouteChange::IdleRemoved {
+                recheck_destination: true
+            }
+        );
 
         if tracing::enabled!(tracing::Level::TRACE) {
             let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
@@ -1717,7 +1679,7 @@ impl SessionManager {
                     }
                     self.publish_wire_state(state);
                     if closed_session {
-                        should_signal_close = state.live_sessions == 0 && state.active_writes == 0;
+                        should_signal_close = state.idle();
                     }
                     Some(reply)
                 }
@@ -1745,7 +1707,7 @@ impl SessionManager {
                         .congestion
                         .record_late_orphan_rtt(now.saturating_duration_since(sent_at));
                     self.publish_wire_state(state);
-                    should_signal_close = state.live_sessions == 0 && state.active_writes == 0;
+                    should_signal_close = state.idle();
                     None
                 }
                 other => {

@@ -1,6 +1,32 @@
 use super::*;
 
 #[tokio::test]
+async fn stale_cancellation_cannot_withdraw_a_new_request_on_the_same_session() {
+    let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
+    let session = manager.create_session().unwrap();
+    let id = session.session_id();
+    let (old, _) = manager
+        .enqueue_round_trip(id, accounting_packet(id, 1))
+        .unwrap();
+    assert!(manager.cancel_or_orphan_round_trip(id, old));
+
+    let (_, reply) = manager
+        .enqueue_round_trip(id, accounting_packet(id, 1))
+        .unwrap();
+    assert!(!manager.cancel_or_orphan_round_trip(id, old));
+    let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
+        panic!("the replacement request should still be queued");
+    };
+    drop(write);
+    assert!(!manager.cancel_or_orphan_round_trip(id, old));
+    manager
+        .send_message_to_session(accounting_packet(id, 2))
+        .unwrap();
+    assert_eq!(reply.await.unwrap().unwrap().header().session_id, id);
+    assert_eq!(manager.orphaned_in_flight(), 0);
+}
+
+#[tokio::test]
 async fn orphaned_wire_request_is_not_idle_on_peer_eof() {
     let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
     let session = manager.create_session().unwrap();
