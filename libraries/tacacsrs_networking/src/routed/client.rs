@@ -1,6 +1,6 @@
 //! Endpoint selection, reconnect serialization, and binding outcomes.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::bail;
@@ -8,10 +8,75 @@ use anyhow::bail;
 use super::{Endpoint, EndpointAttempt, EndpointConnector, NativeConnector, OperationKind};
 use super::binding::BoundEndpoint;
 use super::catalog::Catalog;
-use super::circuit::RecoveryPermit;
-use super::endpoint::{AcquireFailure, AcquireFailureKind, Acquisition, CachedConnection, EndpointSlot};
+use super::circuit::{OperationCircuit, RecoveryPermit};
+use super::endpoint::{AcquireFailure, AcquireFailureKind, Acquisition, EndpointSlot};
 use super::lifecycle::{EndpointLifecycle, RoutingRuntime};
-use super::request::{AttemptState, RoutedRequest};
+use super::request::RoutedRequest;
+
+#[derive(Clone, Copy)]
+enum SelectionPass {
+    ScheduledRecovery(Duration),
+    Available,
+    LastResort,
+}
+
+enum CircuitAccess {
+    Closed(u64),
+    Deferred(u64),
+    Claimed(RecoveryPermit),
+}
+
+impl CircuitAccess {
+    fn revision(&self) -> u64 {
+        match self {
+            Self::Closed(revision) | Self::Deferred(revision) => *revision,
+            Self::Claimed(permit) => permit.revision(),
+        }
+    }
+
+    fn into_permit(self) -> Option<RecoveryPermit> {
+        match self {
+            Self::Claimed(permit) => Some(permit),
+            Self::Closed(_) | Self::Deferred(_) => None,
+        }
+    }
+}
+
+impl SelectionPass {
+    fn indices(self, route: &[usize], preferred: usize) -> impl Iterator<Item = usize> + '_ {
+        let start = match self {
+            Self::ScheduledRecovery(_) => 0,
+            Self::Available | Self::LastResort => preferred,
+        };
+        route[start..].iter().chain(&route[..start]).copied()
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::ScheduledRecovery(_) => "scheduled_recovery",
+            Self::Available => "available",
+            Self::LastResort => "last_resort",
+        }
+    }
+
+    fn access(self, circuit: &Arc<OperationCircuit>) -> Option<CircuitAccess> {
+        let interval = match self {
+            Self::ScheduledRecovery(interval) => interval,
+            Self::LastResort => Duration::ZERO,
+            Self::Available => return circuit.closed_revision().map(CircuitAccess::Closed),
+        };
+        // A capacity probe must not supersede an earlier trial parked at a prompt.
+        if crate::admission::dispatching() || crate::admission::current_slot_deadline().is_some() {
+            circuit
+                .recovery_revision(interval)
+                .map(CircuitAccess::Deferred)
+        } else {
+            circuit
+                .try_begin_recovery(interval)
+                .map(CircuitAccess::Claimed)
+        }
+    }
+}
 
 /// A routed client with one immutable catalog and shared operation state.
 ///
@@ -325,12 +390,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         excluded: &[usize],
     ) -> anyhow::Result<BoundEndpoint<Connector>> {
         let request = self.request(operation);
-        request
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .attempted
-            .extend_from_slice(excluded);
+        request.exclude(excluded);
         request.bind(recovery_interval).await
     }
 
@@ -367,15 +427,14 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
 
     pub(super) async fn bind_attempt(
         &self,
-        operation: OperationKind,
+        request: &RoutedRequest<Connector>,
         recovery_interval: Duration,
-        request: Arc<Mutex<AttemptState>>,
     ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
         let mut capacity = Vec::new();
         let mut waiting = None;
         loop {
             let result = self
-                .scan_endpoints(operation, recovery_interval, Arc::clone(&request), &mut capacity)
+                .scan_endpoints(request, recovery_interval, &mut capacity)
                 .await?;
             if result.is_some() || capacity.is_empty() {
                 if let Some(guard) = waiting {
@@ -407,76 +466,34 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
 
     async fn scan_endpoints(
         &self,
-        operation: OperationKind,
+        request: &RoutedRequest<Connector>,
         recovery_interval: Duration,
-        request: Arc<Mutex<AttemptState>>,
         capacity: &mut Vec<crate::client::CapacityWait>,
     ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
-        #[derive(Clone, Copy)]
-        enum SelectionPass {
-            ScheduledRecovery,
-            Available,
-            LastResort,
-        }
-
         self.runtime.ensure_open()?;
+        let operation = request.operation;
         let route = self.catalog.route(operation);
         if route.indices.is_empty() {
             bail!("No configured TACACS+ server supports {}", operation.name());
         }
         let start = route.state().position;
-        let mut attempted = request
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .attempted
-            .clone();
+        // Busy endpoints are excluded from this scan, but not from the next
+        // scan of the same request after a capacity notification.
+        let mut attempted = request.attempted();
         for pass in [
-            SelectionPass::ScheduledRecovery,
+            SelectionPass::ScheduledRecovery(recovery_interval),
             SelectionPass::Available,
             SelectionPass::LastResort,
         ] {
             let prior_waits = capacity.len();
-            for offset in 0..route.indices.len() {
-                let position = match pass {
-                    SelectionPass::ScheduledRecovery => offset,
-                    SelectionPass::Available | SelectionPass::LastResort => {
-                        (start + offset) % route.indices.len()
-                    }
-                };
-                let index = route.indices[position];
+            for index in pass.indices(&route.indices, start) {
                 let Some(slot) = self.untried_endpoint(index, &attempted) else {
                     continue;
                 };
-                let circuit = &slot.operation(operation).circuit;
-                let trial_interval = match pass {
-                    SelectionPass::ScheduledRecovery => Some(recovery_interval),
-                    SelectionPass::Available => None,
-                    SelectionPass::LastResort => Some(Duration::ZERO),
+                let Some(access) = pass.access(&slot.operation(operation).circuit) else {
+                    continue;
                 };
-                // A busy probe must not fence an earlier trial waiting at a prompt.
-                let probe = crate::admission::dispatching()
-                    || crate::admission::current_slot_deadline().is_some();
-                let (recovery, revision) = match trial_interval {
-                    Some(interval) if !probe => {
-                        let Some(permit) = circuit.try_begin_recovery(interval) else {
-                            continue;
-                        };
-                        let revision = permit.revision();
-                        (Some(permit), revision)
-                    }
-                    Some(interval) => {
-                        let Some(revision) = circuit.recovery_revision(interval) else {
-                            continue;
-                        };
-                        (None, revision)
-                    }
-                    None => {
-                        let Some(revision) = circuit.closed_revision() else {
-                            continue;
-                        };
-                        (None, revision)
-                    }
-                };
+                let revision = access.revision();
                 attempted.push(index);
                 if matches!(pass, SelectionPass::LastResort) {
                     tracing::debug!(
@@ -489,64 +506,28 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 let acquired = slot
                     .acquire(&self.connector, operation, recovery_interval, &self.catalog)
                     .await;
-                let record_attempt = || {
-                    request
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .attempted
-                        .push(index);
-                };
                 match acquired {
                     Ok(Acquisition::Ready(cached)) => {
-                        let mut binding = self.binding(
+                        let deferred = matches!(access, CircuitAccess::Deferred(_));
+                        let mut binding = BoundEndpoint::new(
+                            self.clone(),
                             index,
                             operation,
                             cached,
-                            recovery,
+                            access.into_permit(),
                             revision,
-                            Arc::clone(&request),
+                            Arc::clone(&request.state),
                         );
-                        if let Some(deadline) = crate::admission::current_slot_deadline() {
-                            deadline.check()?;
-                            if let Some(native) = binding.attempt().native_attempt() {
-                                match native.try_dispatch().await {
-                                    Ok(None) => {}
-                                    Ok(Some(changed)) => {
-                                        capacity.push(changed);
-                                        continue;
-                                    }
-                                    Err(source) => {
-                                        deadline.check()?;
-                                        self.runtime.ensure_open()?;
-                                        record_attempt();
-                                        if let Some(observed) = native.observed_transport() {
-                                            self.note_connect_failure(
-                                                index,
-                                                operation,
-                                                AcquireFailure {
-                                                    generation: binding.connection_generation(),
-                                                    source,
-                                                    kind: AcquireFailureKind::Cached(
-                                                        observed.origin,
-                                                    ),
-                                                },
-                                                revision,
-                                                &request,
-                                            );
-                                        } else if super::is_anyhow_setup_cancelled(&source)
-                                            && binding.allow_rebind_after_setup_cancel()
-                                        {
-                                            capacity.push(Box::pin(std::future::ready(())));
-                                        }
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                        if probe && trial_interval.is_some() && !binding.claim_recovery() {
+                        if !self
+                            .reserve_capacity(request, index, revision, &binding, capacity)
+                            .await?
+                        {
                             continue;
                         }
-                        record_attempt();
+                        if deferred && !binding.claim_recovery() {
+                            continue;
+                        }
+                        request.exclude(&[index]);
                         if !capacity.is_empty() {
                             crate::admission::record_capacity_spill();
                         }
@@ -555,50 +536,11 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         }
                         return Ok(Some(binding));
                     }
-                    Ok(Acquisition::Unavailable) => record_attempt(),
+                    Ok(Acquisition::Unavailable) => request.exclude(&[index]),
                     Ok(Acquisition::Busy(changed)) => capacity.push(changed),
                     Err(error) => {
-                        record_attempt();
-                        if matches!(
-                            error.kind,
-                            super::endpoint::AcquireFailureKind::AdmissionRejected
-                        ) {
-                            if error
-                                .source
-                                .chain()
-                                .any(|cause| cause.is::<crate::admission::QueueFullError>())
-                            {
-                                continue;
-                            }
-                            return Err(error.source);
-                        }
-                        if matches!(
-                            error.kind,
-                            super::endpoint::AcquireFailureKind::ConnectLockTimeout
-                        ) {
-                            if let Some(caller) = crate::admission::current_slot_deadline() {
-                                caller.check()?;
-                            }
-                            request
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .setup_wait_error = Some(error.source);
-                            continue;
-                        }
-                        let pass_label = match pass {
-                            SelectionPass::ScheduledRecovery => "scheduled_recovery",
-                            SelectionPass::Available => "available",
-                            SelectionPass::LastResort => "last_resort",
-                        };
-                        tracing::debug!(
-                            server.name = slot.endpoint.name(),
-                            server.addr = %slot.endpoint.prepared().address(),
-                            operation = operation.name(),
-                            selection_pass = pass_label,
-                            error = %format_args!("{:#}", error.source),
-                            "Routed endpoint connection acquire failed"
-                        );
-                        self.note_connect_failure(index, operation, error, revision, &request);
+                        request.exclude(&[index]);
+                        self.handle_acquire_failure(request, pass, index, revision, error)?;
                     }
                 }
             }
@@ -611,16 +553,94 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         Ok(None)
     }
 
-    fn binding(
+    async fn reserve_capacity(
         &self,
+        request: &RoutedRequest<Connector>,
         index: usize,
-        operation: OperationKind,
-        cached: CachedConnection<Connector::Connection>,
-        recovery: Option<RecoveryPermit>,
         revision: u64,
-        request: Arc<Mutex<AttemptState>>,
-    ) -> BoundEndpoint<Connector> {
-        BoundEndpoint::new(self.clone(), index, operation, cached, recovery, revision, request)
+        binding: &BoundEndpoint<Connector>,
+        capacity: &mut Vec<crate::client::CapacityWait>,
+    ) -> anyhow::Result<bool> {
+        let Some(deadline) = crate::admission::current_slot_deadline() else {
+            return Ok(true);
+        };
+        deadline.check()?;
+        let Some(native) = binding.attempt().native_attempt() else {
+            return Ok(true);
+        };
+        match native.try_dispatch().await {
+            Ok(None) => return Ok(true),
+            Ok(Some(changed)) => capacity.push(changed),
+            Err(source) => {
+                deadline.check()?;
+                self.runtime.ensure_open()?;
+                request.exclude(&[index]);
+                if let Some(observed) = native.observed_transport() {
+                    self.note_connect_failure(
+                        index,
+                        request.operation,
+                        AcquireFailure {
+                            generation: binding.connection_generation(),
+                            source,
+                            kind: AcquireFailureKind::Cached(observed.origin),
+                        },
+                        revision,
+                        &request.state,
+                    );
+                } else if super::is_anyhow_setup_cancelled(&source)
+                    && binding.allow_rebind_after_setup_cancel()
+                {
+                    capacity.push(Box::pin(std::future::ready(())));
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn handle_acquire_failure(
+        &self,
+        request: &RoutedRequest<Connector>,
+        pass: SelectionPass,
+        index: usize,
+        revision: u64,
+        error: AcquireFailure,
+    ) -> anyhow::Result<()> {
+        match error.kind {
+            AcquireFailureKind::AdmissionRejected => {
+                if !error
+                    .source
+                    .chain()
+                    .any(|cause| cause.is::<crate::admission::QueueFullError>())
+                {
+                    return Err(error.source);
+                }
+            }
+            AcquireFailureKind::ConnectLockTimeout => {
+                if let Some(caller) = crate::admission::current_slot_deadline() {
+                    caller.check()?;
+                }
+                request.remember_setup_timeout(error.source);
+            }
+            AcquireFailureKind::Establishment | AcquireFailureKind::Cached(_) => {
+                let endpoint = &self.catalog.endpoints[index].endpoint;
+                tracing::debug!(
+                    server.name = endpoint.name(),
+                    server.addr = %endpoint.prepared().address(),
+                    operation = request.operation.name(),
+                    selection_pass = pass.label(),
+                    error = %format_args!("{:#}", error.source),
+                    "Routed endpoint connection acquire failed"
+                );
+                self.note_connect_failure(
+                    index,
+                    request.operation,
+                    error,
+                    revision,
+                    &request.state,
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Retires an endpoint's shared connection when nothing can use it.

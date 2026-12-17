@@ -1,7 +1,7 @@
 //! Request-scoped endpoint exclusions and provisional routing outcomes.
 
 use std::future::{Future, poll_fn};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -68,15 +68,8 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
     ) -> anyhow::Result<BoundEndpoint<Connector>> {
         let _binding = self.binding.lock().await;
         crate::RequestDeadline::after(recovery_interval)?;
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .recovery_interval = recovery_interval;
-        if let Some(binding) = self
-            .client
-            .bind_attempt(self.operation, recovery_interval, Arc::clone(&self.state))
-            .await?
-        {
+        self.lock_state().recovery_interval = recovery_interval;
+        if let Some(binding) = self.client.bind_attempt(self, recovery_interval).await? {
             return Ok(binding);
         }
 
@@ -105,18 +98,11 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
             if waiters.is_empty() {
                 break;
             }
-            if let Some(binding) = self
-                .client
-                .bind_attempt(self.operation, recovery_interval, Arc::clone(&self.state))
-                .await?
-            {
+            if let Some(binding) = self.client.bind_attempt(self, recovery_interval).await? {
                 return Ok(binding);
             }
             {
-                let state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let state = self.lock_state();
                 waiters.retain(|(index, _)| !state.attempted.contains(index));
             }
             // Non-blockingly poll registered notifications first so a recovery trial that
@@ -167,12 +153,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
                 break;
             }
         }
-        let setup_wait_error = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .setup_wait_error
-            .take();
+        let setup_wait_error = self.lock_state().setup_wait_error.take();
         if crate::admission::wire_wait_refused() {
             return Err(crate::PacketNotSent::with_reason_and_source(
                 tacacsrs_logging::FaultCode::AdmissionQueueFull,
@@ -232,19 +213,24 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
         self.client.has_untried(self.operation, &self.attempted())
     }
 
-    fn attempted(&self) -> Vec<usize> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .attempted
-            .clone()
+    fn lock_state(&self) -> MutexGuard<'_, AttemptState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn exclude(&self, indices: &[usize]) {
+        self.lock_state().attempted.extend_from_slice(indices);
+    }
+
+    pub(super) fn remember_setup_timeout(&self, error: anyhow::Error) {
+        self.lock_state().setup_wait_error = Some(error);
+    }
+
+    pub(super) fn attempted(&self) -> Vec<usize> {
+        self.lock_state().attempted.clone()
     }
 
     /// Excludes this request's outcomes from aggregate operation health evidence.
     pub fn exclude_operation_health(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .operation_health = false;
+        self.lock_state().operation_health = false;
     }
 }
