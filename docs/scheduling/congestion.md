@@ -41,7 +41,9 @@ The pool compares recent RTT estimates when ranking connections. The controller 
 
 Smoothed RTT uses an exponentially weighted moving average: an ordinary update gives the previous estimate seven eighths of the weight and the new sample one eighth. Low-occupancy outliers can be capped before the update. Late replies to abandoned requests update the socket's ranking estimate separately, rather than contributing a normal control sample.
 
-The baseline estimates the duration of an exchange when little other work is outstanding. Continually replacing it with the recent average would cause sustained queueing to raise the reference against which the controller detects queueing. The controller therefore treats increases and decreases differently. A faster sample at any occupancy can lower the estimate, but only exchanges dispatched with at most two packets outstanding refresh the aging minima used to raise it. The controller keeps four rotating groups of minimum samples, each spanning 2.5 seconds. After a gap of at least two seconds between samples, a reply for a request sent alone can reinitialize the timing estimates to account for a change during the idle period.
+The fastest reply can be a poor predictor of typical service time. For example, a backend that usually takes 25 ms may occasionally answer in 5 ms even when the client sends just one request at a time. Comparing every group of replies with that exceptional result would make normal variation look like queueing.
+
+The controller therefore estimates both typical delay and its variation from exchanges dispatched with at most two packets outstanding. The mean gives each new sample one eighth of the weight. The smoothed absolute deviation gives each new distance from the previous mean one quarter of the weight. The controller caps each input at four times the previous mean to limit the influence of an isolated slow reply. It uses the larger of the low-load mean and the rolling minimum as its baseline. A faster reply at any occupancy can lower the minimum. Four rotating groups of minimum samples, each spanning 2.5 seconds, allow older observations to expire. After a gap of at least two seconds between samples, a reply for a request sent alone can reinitialize the timing estimates.
 
 ### Limits of client-side queue estimates
 
@@ -62,20 +64,24 @@ flowchart TD
     Probe --> Restore["Restore the saved window"]
     P -->|No| C{"Cohort complete?"}
     C -->|No| Wait["Wait for more replies"]
-    C -->|Yes| Q{"Mean delay above both thresholds?"}
-    Q -->|No| Util{"Window sufficiently used?"}
-    Util -->|Yes| Grow["Grow toward the configured ceiling"]
+    C -->|Yes| Util{"Window sufficiently used?"}
+    Util -->|Yes| Q{"Mean delay above the noise and relative thresholds?"}
+    Q -->|No| Grow["Grow toward the configured ceiling"]
     Util -->|No| Hold["Keep the window"]
-    Q -->|Yes| Estimate["Estimate useful concurrency"]
+    Q -->|Yes| Mixed{"Fast reply and mean below twice the baseline?"}
+    Mixed -->|Yes| Hold
+    Mixed -->|No| Estimate["Estimate useful concurrency"]
     Estimate --> Adjust["Move partway toward the target"]
     Adjust --> Check["Check the next cohort for a path change"]
 ```
 
 *Figure 2. A temporary measurement probe and an ordinary load adjustment have different purposes. The probe restores a saved window; ordinary adjustments change the working window.*
 
-The controller requires an increase in mean RTT of both more than 5 ms and more than 35% above the baseline before it treats the cohort as evidence of congestion. The absolute threshold limits the effect of small timing variations on short paths, where a change from 1 ms to 2 ms doubles the measured delay. The relative threshold serves the complementary purpose on a long path: a change from 100 ms to 106 ms exceeds the absolute threshold but represents only a 6% increase. If either threshold is unmet, the controller can grow the window when at least half the samples were dispatched with at least half the window occupied. It adds two credits below a window of 24 and one thereafter, up to the ordinary ceiling.
+Ordinary adjustment requires at least half the samples to have started with at least half the window occupied. Otherwise, the controller holds the window. This prevents a sequence of isolated slow replies from reducing capacity before a burst arrives.
 
-When the mean exceeds both thresholds, the controller estimates how many exchanges could sustain the observed completion rate if the additional delay were removed. For a single observed exchange, let *C* be the number of completions on the connection during that exchange, *R* its observed RTT, and *B* the baseline RTT in the same units. The observed completion rate is *C* / *R*. Multiplying that rate by *B* gives the estimated occupancy at the baseline delay. The controller rounds the result up to a whole number of credits, denoted by *U*:
+For a sufficiently busy cohort, the mean RTT must exceed the baseline by more than 35%, more than 5 ms and more than the smoothed absolute deviation. If any threshold is unmet, the controller adds two credits below a window of 24 and one thereafter, up to the ordinary ceiling. If all thresholds are exceeded but at least one reply was faster than the baseline and the mean was less than twice the baseline, the controller holds the window. This mixed evidence can occur when normal service times vary widely.
+
+When the remaining evidence indicates queueing, the controller estimates how many exchanges could sustain the observed completion rate if the additional delay were removed. For a single observed exchange, let *C* be the number of completions on the connection during that exchange, *R* its observed RTT, and *B* the baseline RTT in the same units. The observed completion rate is *C* / *R*. Multiplying that rate by *B* gives the estimated occupancy at the baseline delay. The controller rounds the result up to a whole number of credits, denoted by *U*:
 
 *U* = ⌈*C* × *B* / *R*⌉
 

@@ -89,6 +89,30 @@ docker compose exec pki sh /opt/lde/pki.sh renew 2
 docker compose restart tacplus-2-1 tacplus-2-2 tacplus-2-3
 ```
 
+## Reproduce the adaptive window response to jitter
+
+Run this comparison from `lde/multi-region` on Linux with a fresh Compose project. The meter controls all twelve proxy paths and clears their settings when it exits. Do not run the chaos controller or the interactive console in this project. The meter needs a certificate issued with a CRL address reachable inside the Compose network, so use new PKI volumes. If the default host ports are occupied, set the port variables before starting the project.
+
+```sh
+cargo build --release --locked -p tacacsrs-agentd -p tacacsrs-agent-health -p tacon
+(
+  export COMPOSE_PROJECT_NAME=tacacs-jitter COMPOSE_FILE=compose.yml:jitter.yml
+  export CRL_DISTRIBUTION_URL=http://crl/crl/ca.crl
+  docker compose build pki tacplus-1-1 &&
+  docker compose up -d --wait lb-region-1 lb-region-2 lb-region-3 crl &&
+  docker compose run --rm -T --no-deps meter > default.csv &&
+  docker compose run --rm -T --no-deps meter --depth 100 --raised > raised.csv &&
+  docker compose run --rm -T --no-deps meter --depth 100 --raised --jitter 0 > control.csv
+  docker compose down --volumes
+)
+```
+
+Each row represents a fresh single-worker agent with a limit of three pooled connections per regional VIP. The driver alternates authorization and accounting requests over dedicated downstream connections. The default depths are 1, 4, 16 and 100 concurrent requests. The meter leaves the operation queues at their defaults. `--raised` raises the operation and aggregate packet rates to 1,000,000/s to expose capacity above the normal 512/s aggregate limit.
+
+The meter preserves regional WAN delays and adds 25 ms of downstream backend delay. `--jitter` sets the variation in milliseconds (default 20). Toxiproxy delays ordered stream chunks, so adjacent replies can share a delay. The networking test `independent_service_jitter_distinguishes_limited_workers_from_parallel_peers` separately models independent processing times with 1, 4, 8 and 48 workers.
+
+After six seconds of warmup, the meter records about 16 seconds of traffic. Compare `sessions_s` and the mean `queued` count with each region's median ordinary window, median connected socket count and total new sessions. A socket opened during the initial burst may remain idle throughout measurement. Use the regional session counts to distinguish that case from sustained spillover. With one client, a persistent drop from 48 to four credits cannot be explained by requests queueing behind one another.
+
 ## Cleanup and offline tests
 
 Run `docker compose down` to stop the lab and retain its PKI for reuse. If you intend to discard the lab CA, certificates, and revocation state, use `docker compose down --volumes` instead. A new CA requires a corresponding update to the client's trust anchor.

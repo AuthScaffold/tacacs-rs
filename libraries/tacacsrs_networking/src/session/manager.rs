@@ -276,15 +276,11 @@ impl ManagerState {
 
     fn orphan_saturated(&self) -> bool {
         self.orphaned_in_flight.saturating_mul(4)
-            >= self
-                .congestion
-                .max_new_session_window()
-                .saturating_mul(3)
-                .max(4)
+            >= self.congestion.scheduling_window().saturating_mul(3).max(4)
     }
 
     fn orphan_rotation_deadline(&self, has_other_pooled_socket: bool) -> Option<Instant> {
-        let max_new = self.congestion.max_new_session_window();
+        let max_new = self.congestion.scheduling_window();
         if !self.orphan_saturated()
             || (self.live_sessions > 0
                 && !has_other_pooled_socket
@@ -1494,7 +1490,7 @@ impl SessionManager {
         let state = self.lock_state();
         if state.orphaned_in_flight == 0
             || (state.live_sessions > 0
-                && state.orphaned_in_flight < state.congestion.max_new_session_window())
+                && state.orphaned_in_flight < state.congestion.scheduling_window())
         {
             return None;
         }
@@ -1706,12 +1702,18 @@ impl SessionManager {
                     state.delivered_total = state.delivered_total.wrapping_add(1);
                     state.last_reply_at = Some(now);
                     let completed_in_rtt = state.delivered_total.saturating_sub(delivered_at_send);
+                    let previous_window = state.congestion.scheduling_window();
                     state.congestion.on_reply(
                         now,
                         now.saturating_duration_since(sent_at),
                         in_flight_at_send,
                         completed_in_rtt,
                     );
+                    if state.orphaned_in_flight > 0
+                        && state.congestion.scheduling_window() < previous_window
+                    {
+                        self.close_notify.notify_waiters();
+                    }
                     self.publish_wire_state(state);
                     if closed_session {
                         should_signal_close = state.live_sessions == 0 && state.active_writes == 0;
@@ -2755,6 +2757,7 @@ mod tests {
             drop(session);
         }
         manager.start_probe_for_test();
+        assert!(manager.orphan_rotation_deadline(true).is_none());
         assert!(
             manager
                 .try_create_session_within_window()
@@ -2770,6 +2773,13 @@ mod tests {
             matches!(manager.poll_next_outbound(), OutboundPoll::Pending),
             "probe transmitted above its total occupancy target"
         );
+    }
+
+    fn authentication_packet(id: u32, seq_no: u8, body: Vec<u8>) -> Packet {
+        let mut header = accounting_packet(id, seq_no).header().clone();
+        header.tacacs_type = TacacsType::TacPlusAuthentication;
+        header.length = body.len().try_into().unwrap();
+        Packet::new(header, body).unwrap()
     }
 
     #[tokio::test]
@@ -2789,14 +2799,8 @@ mod tests {
         let _busy = manager.create_session().unwrap();
         let prompt = manager.create_session().unwrap();
         let id = prompt.session_id();
-        let packet = |seq_no, body: Vec<u8>| {
-            let mut header = accounting_packet(id, seq_no).header().clone();
-            header.tacacs_type = TacacsType::TacPlusAuthentication;
-            header.length = body.len().try_into().unwrap();
-            Packet::new(header, body).unwrap()
-        };
         let (_, _receiver) = manager
-            .enqueue_round_trip(id, packet(1, vec![1, 1, 1, 1, 0, 0, 0, 0]))
+            .enqueue_round_trip(id, authentication_packet(id, 1, vec![1, 1, 1, 1, 0, 0, 0, 0]))
             .unwrap();
         let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
             panic!("expected START")
@@ -2809,7 +2813,7 @@ mod tests {
         let _demand = ticket.request_socket();
         assert!(manager.yield_capacity(true));
         manager
-            .send_message_to_session(packet(2, vec![5, 0, 0, 0, 0, 0]))
+            .send_message_to_session(authentication_packet(id, 2, vec![5, 0, 0, 0, 0, 0]))
             .unwrap();
         assert!(!manager.yielding_capacity());
         let challenge_woke = futures::poll!(Box::pin(ticket.notified())).is_ready();
@@ -2853,6 +2857,62 @@ mod tests {
             (0, 1),
             "one socket negotiation woke the whole client backlog"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn orphan_recovery_with_parked_prompt_uses_the_clamped_window() {
+        let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
+        let prompt = manager.create_session().unwrap();
+        let id = prompt.session_id();
+        let (_, _reply) = manager
+            .enqueue_round_trip(id, authentication_packet(id, 1, vec![1, 1, 1, 1, 0, 0, 0, 0]))
+            .unwrap();
+        let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
+            panic!("missing start")
+        };
+        drop(write);
+        manager
+            .send_message_to_session(authentication_packet(id, 2, vec![5, 0, 0, 0, 0, 0]))
+            .unwrap();
+        let window = {
+            let mut state = manager.lock_state();
+            let mut now = Instant::now();
+            for _ in 0..240 {
+                now += Duration::from_millis(5);
+                let window = state.congestion.effective_window();
+                state.congestion.on_reply(
+                    now,
+                    Duration::from_millis(5 * window as u64),
+                    window,
+                    window as u64,
+                );
+            }
+            state.congestion.scheduling_window()
+        };
+        assert_eq!(window, 4);
+        for _ in 0..window {
+            let session = manager.try_create_session_within_window().unwrap().unwrap();
+            let id = session.session_id();
+            let (_, _reply) = manager
+                .enqueue_round_trip(id, accounting_packet(id, 1))
+                .unwrap();
+            let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
+                panic!("missing request")
+            };
+            drop(write);
+            drop(session);
+        }
+        assert!(manager
+            .try_create_session_within_window()
+            .unwrap()
+            .is_none());
+        tokio::time::timeout(Duration::from_secs(2), manager.wait_for_orphan_rotation(|| false))
+            .await
+            .unwrap();
+        tokio::time::timeout(manager.orphan_wedge_timeout, manager.wait_for_orphan_wedge())
+            .await
+            .unwrap();
+        prompt.complete();
     }
 
     #[tokio::test(start_paused = true)]
