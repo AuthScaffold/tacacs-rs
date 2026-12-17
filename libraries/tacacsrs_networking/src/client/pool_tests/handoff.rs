@@ -1,0 +1,340 @@
+use super::*;
+
+#[tokio::test]
+async fn setup_owner_retains_fifo_when_a_sibling_repopulates() {
+    let (client, server) = warm_client().await;
+    let (replacement, _peer, _permit) = ready_sibling(&client);
+    client.turn_scheduler.clamp_dynamic_max(1);
+    let primary = client.shared_connection.current().await.unwrap();
+    let _occupied: Vec<_> = (0..48).map(|_| primary.create_session().unwrap()).collect();
+    let mut older = Box::pin(client.create_session());
+    let mut younger = Box::pin(client.create_session());
+    assert!(futures::poll!(&mut older).is_pending());
+    assert!(futures::poll!(&mut younger).is_pending());
+    client
+        .shared_connection
+        .clear_if_same(&primary, || {})
+        .await;
+    let (observed, mut reached) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    client.pool_tasks.lock().unwrap().owner_recheck_pause = Some((observed, resumed));
+    client.turn_scheduler.wake_selected_waiter();
+    assert!(futures::poll!(&mut older).is_pending());
+    reached
+        .try_recv()
+        .expect("the older waiter became setup owner");
+    assert!(
+        client
+            .shared_connection
+            .publish_if_current(client.shared_connection.generation(), &replacement, || Some(true),)
+            .await
+    );
+    resume.send(()).unwrap();
+    assert!(
+        matches!(futures::poll!(&mut older), Poll::Ready(Ok(_))),
+        "the setup owner lost its turn to a younger follower on pool repopulation"
+    );
+    drop(younger);
+    server.abort();
+}
+
+#[tokio::test]
+async fn persistent_demand_does_not_pause_a_parked_conversation() {
+    let (first, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),
+    ))
+    .await;
+    let second = TacacsClient::from_prepared(first.endpoint.clone());
+    let mut pinned = first.open_conversation().await.unwrap();
+    pinned
+        .round_trip(accounting_packet(pinned.session_id().unwrap()))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let mut demand = Box::pin(second.open_conversation());
+        assert!(futures::poll!(&mut demand).is_pending());
+        let mut next = Box::pin(first.open_conversation());
+        assert!(
+            matches!(futures::poll!(&mut next), Poll::Ready(Ok(_))),
+            "a parked route blocked both pools"
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn paused_window_is_not_usable_headroom() {
+    let (client, server) = warm_client().await;
+    let primary = client.shared_connection.current().await.unwrap();
+    let original = primary.pool_selection_metrics().window;
+    primary.yield_capacity(true);
+    let window = || {
+        client
+            .endpoint
+            .counters()
+            .snapshot()
+            .diagnostics
+            .last_connection
+            .unwrap()
+            .effective_window
+    };
+    assert_eq!((primary.pool_selection_metrics().window, window()), (0, Some(0)));
+    primary.yield_capacity(false);
+    assert_eq!(primary.pool_selection_metrics().window, original);
+    assert_eq!(window(), Some(u64::try_from(original).unwrap()));
+    server.abort();
+}
+
+#[tokio::test]
+async fn cancelled_demand_restores_busy_primary() {
+    let (first, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),
+    ))
+    .await;
+    let second = TacacsClient::from_prepared(first.endpoint.clone());
+    let _held = first.open_conversation().await.unwrap();
+    let mut demand = Box::pin(second.open_conversation());
+    assert!(futures::poll!(&mut demand).is_pending());
+    drop(demand);
+    let mut next = Box::pin(first.open_conversation());
+    assert!(
+        matches!(futures::poll!(&mut next), Poll::Ready(Ok(_))),
+        "cancelled demand stranded a live socket"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn later_idle_member_beats_a_pinned_drain() {
+    let (first, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(2, 56, crate::CongestionControl::Fixed).unwrap(),
+    ))
+    .await;
+    let mut primary = first.open_conversation().await.unwrap();
+    first.maybe_spawn_scale_out();
+    wait_for_pool(&first, 2).await;
+    let mut pinned = first.open_conversation().await.unwrap();
+    pinned
+        .round_trip(accounting_packet(pinned.session_id().unwrap()))
+        .await
+        .unwrap();
+    let second = TacacsClient::from_prepared(first.endpoint.clone());
+    let mut demand = Box::pin(second.open_conversation());
+    assert!(futures::poll!(&mut demand).is_pending());
+    primary.complete().await;
+    let _new = tokio::time::timeout(Duration::from_secs(2), demand)
+        .await
+        .expect("the newly idle socket was ignored behind a pinned drain")
+        .unwrap();
+    assert_eq!(first.endpoint.socket_budget().connections_in_use(), 2);
+    pinned.complete().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn busy_repopulation_releases_destination_demand() {
+    let (first, server) = cold_client(ConnectOptions::default(), true).await;
+    let (replacement, _peer, _permit) = ready_sibling(&first);
+    let _sessions: Vec<_> = (0..48)
+        .map(|_| replacement.create_session().unwrap())
+        .collect();
+    let budget = first.endpoint.socket_budget();
+    budget.set_configured_max(1);
+    let mut waiting = Box::pin(first.open_conversation());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(
+        first
+            .shared_connection
+            .publish_if_current(first.shared_connection.generation(), &replacement, || {
+                first.update_single_connection_state(
+                    crate::single_connect::SingleConnectionState::Supported,
+                );
+                Some(true)
+            })
+            .await
+    );
+    first.turn_scheduler.wake_selected_waiter();
+    assert!(futures::poll!(&mut waiting).is_pending());
+    budget.set_configured_max(2);
+    let other = TacacsClient::from_prepared(first.endpoint.clone());
+    assert!(
+        other.turn_scheduler.claim_test_permit().is_some(),
+        "busy repopulation blocked another pool's setup"
+    );
+    server.abort();
+}
+
+#[test]
+fn overlapping_turns_reuse_notification_storage() {
+    let scheduler = crate::scheduler::TurnScheduler::new(4, Default::default());
+    let _held = scheduler.enqueue(OperationKind::Authentication).unwrap();
+    drop(scheduler.enqueue(OperationKind::Accounting).unwrap());
+    let measured = allocation_counter::measure(|| {
+        for _ in 0..100 {
+            drop(scheduler.enqueue(OperationKind::Accounting).unwrap());
+        }
+    });
+    assert_eq!(measured.count_total, 0, "steady contention allocated once per waiter");
+}
+
+#[tokio::test]
+async fn destination_reclaims_idle_primary_after_live_session_drains() {
+    let (first, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),
+    ))
+    .await;
+    let second = TacacsClient::from_prepared(first.endpoint.clone());
+    let mut held = first.open_conversation().await.unwrap();
+    let mut waiting = Box::pin(second.open_conversation());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    held.round_trip(accounting_packet(held.session_id().unwrap()))
+        .await
+        .unwrap();
+    assert!(futures::poll!(&mut waiting).is_pending());
+    held.complete().await;
+    let mut acquired = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("idle primary starved another destination claimant")
+        .unwrap();
+    acquired
+        .round_trip(accounting_packet(acquired.session_id().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(first.endpoint.socket_budget().connections_in_use(), 1);
+    acquired.complete().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn scale_out_does_not_overtake_waiting_setup() {
+    let (first, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),
+    ))
+    .await;
+    let _held = first.open_conversation().await.unwrap();
+    let second = TacacsClient::from_prepared(first.endpoint.clone());
+    let mut waiting = Box::pin(second.open_conversation());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    first.endpoint.socket_budget().set_configured_max(2);
+    assert!(
+        first.turn_scheduler.try_acquire_scale_out_slot().is_none(),
+        "speculative scale-out bypassed registered demand"
+    );
+    drop(waiting);
+    assert!(first.turn_scheduler.try_acquire_scale_out_slot().is_some());
+    server.abort();
+}
+
+#[tokio::test]
+async fn repopulated_pool_releases_physical_slot_waiter() {
+    let (client, server) = warm_client().await;
+    let conn = client.shared_connection.current().await.unwrap();
+    let (replacement, _peer, _permit) = ready_sibling(&client);
+    client.endpoint.socket_budget().set_configured_max(1);
+    client.shared_connection.clear_if_same(&conn, || {}).await;
+    let mut waiting = std::pin::pin!(client.create_session());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(
+        client
+            .shared_connection
+            .publish_if_current(client.shared_connection.generation(), &replacement, || Some(true),)
+            .await
+    );
+    client.turn_scheduler.wake_selected_waiter();
+    assert!(
+        matches!(futures::poll!(&mut waiting), Poll::Ready(Ok(_))),
+        "healthy repopulated pool must not wait for an unnecessary physical permit"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn promoted_follower_reenters_admission_after_repopulation() {
+    check_repopulation_admission(false).await;
+}
+
+#[tokio::test]
+async fn unused_permit_preserves_the_older_waiter() {
+    check_repopulation_admission(true).await;
+}
+
+async fn check_repopulation_admission(competing: bool) {
+    let (client, server) = warm_client().await;
+    let (replacement, _peer, _permit) = ready_sibling(&client);
+    client.turn_scheduler.clamp_dynamic_max(1);
+    let conn = client.shared_connection.current().await.unwrap();
+    let _occupied = (0..48)
+        .map(|_| conn.create_session().unwrap())
+        .collect::<Vec<_>>();
+    let _replacement_occupied = (0..48)
+        .map(|_| replacement.create_session().unwrap())
+        .collect::<Vec<_>>();
+    let budget = OperationQueueBudget::new(1);
+    let deadline = RequestDeadline::after(Duration::from_secs(2)).unwrap();
+    let permit = budget
+        .reserve(deadline)
+        .unwrap()
+        .into_dispatch_permit(deadline)
+        .unwrap();
+    permit
+        .scope_wire_activation(async {
+            let mut waiting = std::pin::pin!(client.create_session());
+            assert!(futures::poll!(&mut waiting).is_pending());
+            assert_eq!(budget.snapshot().queued, 1);
+            client.shared_connection.clear_if_same(&conn, || {}).await;
+            let (observed, mut owner_paused) = oneshot::channel();
+            let (resume, paused) = oneshot::channel();
+            client.pool_tasks.lock().unwrap().owner_recheck_pause = Some((observed, paused));
+            client.turn_scheduler.wake_selected_waiter();
+            assert!(futures::poll!(&mut waiting).is_pending());
+            owner_paused
+                .try_recv()
+                .expect("follower became setup owner");
+            let younger = competing.then(|| budget.reserve_queued(deadline));
+            assert!(
+                client
+                    .shared_connection
+                    .publish_if_current(client.shared_connection.generation(), &replacement, || {
+                        Some(true)
+                    },)
+                    .await
+            );
+            resume.send(()).unwrap();
+            assert!(
+                futures::poll!(&mut waiting).is_pending(),
+                "a newer waiter displaced the setup owner before it committed to a dial"
+            );
+            if let Some(younger) = younger {
+                assert!(matches!(younger, Err(crate::admission::AdmissionError::Full)));
+            }
+            assert_eq!(
+                budget.snapshot().queued,
+                1,
+                "reused guard must charge the second wait after owner promotion"
+            );
+            assert_eq!(budget.snapshot().active, 0);
+        })
+        .await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn fast_path_cannot_overtake_registered_turn() {
+    let (client, server) = warm_client().await;
+    let lock = client.shared_connection.lock_for_test().await;
+    let mut first =
+        Box::pin(client.create_session_for_operation(OperationKind::Accounting, None, None));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(client.turn_scheduler.has_waiters(), "the first caller bypassed registration");
+    let mut later =
+        Box::pin(client.create_session_for_operation(OperationKind::Authorization, None, None));
+    assert!(futures::poll!(&mut later).is_pending());
+    drop(lock);
+    assert!(
+        futures::poll!(&mut later).is_pending(),
+        "a later caller overtook the registered accounting turn"
+    );
+    let _first = first.await.unwrap();
+    let _later = later.await.unwrap();
+    server.abort();
+}

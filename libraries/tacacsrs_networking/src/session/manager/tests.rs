@@ -1,0 +1,195 @@
+use tacacsrs_protocol::enumerations::{TacacsFlags, TacacsMajorVersion, TacacsMinorVersion, TacacsType};
+use tacacsrs_protocol::header::Header;
+
+use super::*;
+
+mod negotiation;
+mod proptest_session_manager;
+mod prompts;
+mod wire_credits;
+
+#[tokio::test]
+async fn test_insert_route() {
+    let session_manager = SessionManager::new();
+
+    let session_id = session_manager.insert_route(&mut session_manager.lock_state());
+
+    assert_ne!(session_id, 0);
+}
+
+#[tokio::test]
+async fn test_insert_route_generates_unique_session_ids() {
+    let session_manager = SessionManager::new();
+
+    let session_id = session_manager.insert_route(&mut session_manager.lock_state());
+    let session_id2 = session_manager.insert_route(&mut session_manager.lock_state());
+
+    assert_ne!(session_id, session_id2);
+}
+
+#[tokio::test]
+async fn test_create_session() {
+    let session_manager = Arc::new(SessionManager::new());
+
+    let session = session_manager.create_session().unwrap();
+
+    assert_ne!(session.session_id(), 0);
+}
+
+#[tokio::test]
+async fn test_create_session_when_connection_is_not_accepting_new_sessions() {
+    let session_manager = Arc::new(SessionManager::new());
+
+    session_manager.disable_new_sessions();
+
+    let result = session_manager.create_session();
+
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn test_create_session_when_connection_is_not_accepting_new_sessions_and_has_existing_sessions(
+) {
+    let session_manager = Arc::new(SessionManager::new());
+
+    // Session creation succeeds while the connection accepts new sessions.
+    _ = session_manager.create_session().unwrap();
+
+    session_manager.disable_new_sessions();
+
+    // Session creation fails after the connection stops accepting new sessions.
+    let result = session_manager.create_session();
+
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn test_session_complete_removes_from_registry() {
+    let session_manager = Arc::new(SessionManager::new());
+
+    let session = session_manager.create_session().unwrap();
+    let session_id = session.session_id();
+
+    // Make sure that the registry contains the session.
+    let contains_session = {
+        let state = session_manager.lock_state();
+        state.routes.contains_key(&session_id)
+    };
+    assert!(contains_session);
+
+    // Complete the session to remove it from the registry.
+    session.complete();
+
+    // Make sure that the registry no longer contains the session.
+    let contains_session = {
+        let state = session_manager.lock_state();
+        state.routes.contains_key(&session_id)
+    };
+    assert!(!contains_session);
+}
+
+#[tokio::test]
+async fn test_dropping_session_removes_it_from_registry() {
+    let session_manager = Arc::new(SessionManager::new());
+
+    let session = session_manager.create_session().unwrap();
+    let session_id = session.session_id();
+    session_manager.set_single_connection_state(true);
+
+    drop(session);
+
+    assert!(!session_manager
+        .lock_state()
+        .routes
+        .contains_key(&session_id));
+}
+
+fn accounting_packet(session_id: u32, seq_no: u8) -> Packet {
+    Packet::new(
+        Header {
+            major_version: TacacsMajorVersion::TacacsPlusMajor1,
+            minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
+            tacacs_type: TacacsType::TacPlusAccounting,
+            seq_no,
+            flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+            session_id,
+            length: 0,
+        },
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn closed_receiver_preserves_the_unsent_session_reservation() {
+    let manager = Arc::new(SessionManager::new_pooled(
+        SingleConnectionState::Supported,
+        None,
+        None,
+        PoolOptions::new(1, 2, crate::CongestionControl::Fixed).unwrap(),
+        Duration::from_secs(10),
+        None,
+    ));
+    let session = manager.create_session().unwrap();
+    let id = session.session_id();
+    let (_, receiver) = manager
+        .enqueue_round_trip(id, accounting_packet(id, 1))
+        .unwrap();
+    drop(receiver);
+    assert!(matches!(manager.poll_next_outbound(), OutboundPoll::Pending));
+    assert!(
+        manager
+            .try_create_session_within_window()
+            .unwrap()
+            .is_none(),
+        "skipping a closed receiver released a live initial reservation"
+    );
+    session.complete();
+    assert!(manager
+        .try_create_session_within_window()
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn reply_for_cancelled_request_is_dropped_and_session_stays_usable() {
+    let session_manager = Arc::new(SessionManager::new());
+    let session = session_manager.create_session().unwrap();
+    let session_id = session.session_id();
+    let request = accounting_packet(session_id, 1);
+
+    let cancelled = session_manager
+        .arm_reply(session_id, ExpectedResponseHeader::for_request(&request))
+        .unwrap();
+    drop(cancelled);
+    assert!(matches!(
+        session_manager.send_message_to_session(accounting_packet(session_id, 2)),
+        Err(PacketDispatchError::SessionClosed(id)) if id == session_id
+    ));
+    assert!(session_manager
+        .lock_state()
+        .routes
+        .contains_key(&session_id));
+
+    let reply = session_manager
+        .arm_reply(session_id, ExpectedResponseHeader::for_request(&request))
+        .unwrap();
+    session_manager
+        .send_message_to_session(accounting_packet(session_id, 2))
+        .unwrap();
+    assert_eq!(reply.await.unwrap().unwrap().header().seq_no, 2);
+}
+
+#[tokio::test]
+async fn second_outstanding_request_is_rejected() {
+    let session_manager = Arc::new(SessionManager::new());
+    let session = session_manager.create_session().unwrap();
+    let expected = ExpectedResponseHeader::for_request(&accounting_packet(session.session_id(), 1));
+
+    let _waiting = session_manager
+        .arm_reply(session.session_id(), expected)
+        .unwrap();
+    assert!(session_manager
+        .arm_reply(session.session_id(), expected)
+        .is_err());
+}

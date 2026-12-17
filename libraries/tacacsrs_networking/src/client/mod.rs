@@ -53,7 +53,7 @@ pub(crate) use selection::{CapacityWait, DispatchCapacity, DispatchGrant};
 mod tests;
 
 #[cfg(test)]
-mod review_regressions;
+mod pool_tests;
 
 use lifecycle::ClientLifecycle;
 use crate::transport_observation::PendingConnect;
