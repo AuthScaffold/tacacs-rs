@@ -130,6 +130,11 @@ impl Fifo {
             None
         } else {
             self.first = entry.next;
+            if self.entries.is_empty()
+                && self.entries.capacity() > crate::indexed_fifo::MAX_IDLE_CAPACITY
+            {
+                self.entries = slab::Slab::new();
+            }
             self.front().cloned()
         }
     }
@@ -144,6 +149,7 @@ pub(super) struct Lanes {
 impl super::QueueBudgetState {
     pub(super) fn expire_fronts(&mut self, now: Instant) {
         for retry in [true, false] {
+            let mut successor = None;
             while let Some(head) = self
                 .lanes
                 .lane(retry)
@@ -151,16 +157,16 @@ impl super::QueueBudgetState {
                 .filter(|head| head.deadline.expires_at() <= now)
                 .cloned()
             {
-                let next = self.lanes.retire(&head);
+                successor = self.lanes.retire(&head);
                 if let Some(owner) = head.owner.upgrade() {
                     if owner.deadline.expires_at() <= now {
                         owner.release_locked(self, true);
                     }
                 }
                 head.wake.notify_one();
-                if let Some(next) = next {
-                    next.wake.notify_one();
-                }
+            }
+            if let Some(next) = successor {
+                next.wake.notify_one();
             }
         }
     }
@@ -237,6 +243,7 @@ struct WaitingHead<'a> {
     scheduler: &'a DispatchScheduler,
     operation: OperationKind,
     head: Arc<Head>,
+    competing: bool,
     polling: bool,
     admission: super::AdmissionContext,
     wait: Option<super::WireWaitGuard>,
@@ -381,27 +388,34 @@ impl WaitingHead<'_> {
 
 impl Drop for WaitingHead<'_> {
     fn drop(&mut self) {
-        let mut state = self
-            .scheduler
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         if self.polling {
-            state.polling = false;
+            self.scheduler
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .polling = false;
         }
-        let next = self.scheduler.queues[self.operation.index()]
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .lanes
-            .retire(&self.head);
-        drop(state);
+        // A probe may already have retired its own head on activation.
+        // A middle cancellation changes neither eligibility nor token state.
+        let mut changed = self.competing;
+        let next = if self.head.retired() {
+            None
+        } else {
+            let mut queue = self.scheduler.queues[self.operation.index()]
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            changed = changed || queue.lanes.is_front(&self.head);
+            queue.lanes.retire(&self.head)
+        };
         drop(self.wait.take());
         if let Some(next) = next {
             next.wake.notify_one();
         }
-        self.scheduler.changed.notify_waiters();
+        if changed {
+            self.scheduler.changed.notify_waiters();
+        }
     }
 }
 
@@ -515,11 +529,13 @@ impl DispatchScheduler {
             scheduler: self,
             operation,
             head,
+            competing: false,
             polling: false,
             admission,
             wait: None,
         };
         ticket.wait_for_front(deadline, allow_wait).await?;
+        ticket.competing = true;
         let waker = Waker::from(ticket.head.clone());
         let probe = super::DISPATCHING.scope((), probe);
         tokio::pin!(probe);

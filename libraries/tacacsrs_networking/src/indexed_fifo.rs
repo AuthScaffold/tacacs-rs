@@ -7,7 +7,7 @@ use slab::Slab;
 
 // Keep ordinary bursts warm, but do not retain a timeout storm's slab
 // for the lifetime of an otherwise idle pool.
-const MAX_IDLE_CAPACITY: usize = 1_024;
+pub(crate) const MAX_IDLE_CAPACITY: usize = 1_024;
 
 /// One-based links keep an optional neighbor in a single machine word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

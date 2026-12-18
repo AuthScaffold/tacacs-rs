@@ -21,6 +21,16 @@ fn backlog_cost_direct_turns() {
             }
         });
         assert!(!scheduler.has_waiters());
+        let mut queue = scheduler.state.lock().unwrap();
+        let op = OperationKind::Accounting;
+        let ids: Vec<_> = (0..depth)
+            .map(|_| queue.queue.push(op, Arc::default()))
+            .collect();
+        measure("turn-unlink-locked", depth, depth, || {
+            for id in ids.iter().rev() {
+                queue.queue.cancel(op, *id);
+            }
+        });
     }
 }
 

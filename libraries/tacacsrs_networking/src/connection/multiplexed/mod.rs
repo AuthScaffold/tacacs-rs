@@ -141,8 +141,7 @@ impl DriverQueue {
     }
 
     fn close(&mut self, error: Option<&anyhow::Error>) {
-        self.sessions.disable_new_sessions();
-        self.sessions.mark_writer_closed();
+        self.sessions.begin_driver_close();
         drop(self.abort_written.take());
         drop(self.sessions.take_publication());
         self.sessions.close_all_sessions_with_error(error);

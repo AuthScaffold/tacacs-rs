@@ -443,11 +443,12 @@ impl SessionManager {
         self.lock_state().writer_closed
     }
 
-    pub(crate) fn mark_writer_closed(&self) {
-        self.lock_state().writer_closed = true;
-        self.write_notify.notify_waiters();
-        self.close_notify.notify_waiters();
-        self.notify_capacity_all();
+    /// Stop both admission and submission before releasing publication.
+    /// The final route drain sends the driver and pool notifications together.
+    pub(crate) fn begin_driver_close(&self) {
+        let mut state = self.lock_state();
+        self.can_accept_new_sessions.store(false, Ordering::Release);
+        state.writer_closed = true;
     }
 
     /// Samples `(active_sessions, pending_wire_replies)` under a single lock.
@@ -535,7 +536,7 @@ impl SessionManager {
             self.write_notify.notify_waiters();
             self.close_notify.notify_waiters();
         }
-        self.notify_capacity_all();
+        self.notify_capacity_one();
     }
 
     /// Retires a connection upon peer-initiated EOF when no reply or active write is pending.
@@ -550,7 +551,7 @@ impl SessionManager {
         drop(state);
         self.write_notify.notify_waiters();
         self.close_notify.notify_waiters();
-        self.notify_capacity_all();
+        self.notify_capacity_one();
         true
     }
 
@@ -592,7 +593,7 @@ impl SessionManager {
         drop(state);
         self.write_notify.notify_waiters();
         self.close_notify.notify_waiters();
-        self.notify_capacity_all();
+        self.notify_capacity_one();
         true
     }
 
@@ -1029,7 +1030,7 @@ impl SessionManager {
         drop(state);
         self.write_notify.notify_waiters();
         self.close_notify.notify_waiters();
-        self.notify_capacity_all();
+        self.notify_capacity_one();
         true
     }
 

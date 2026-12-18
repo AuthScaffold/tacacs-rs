@@ -3,6 +3,36 @@ use std::time::Duration;
 use super::*;
 
 #[tokio::test(start_paused = true)]
+#[ignore = "manual scheduler complexity measurement"]
+async fn backlog_cost_middle_dispatch_cancellation() {
+    use crate::complexity::{DEPTHS, measure};
+
+    for depth in DEPTHS {
+        let rate = NonZeroU32::MIN;
+        let scheduler = DispatchScheduler::new([rate; 3], rate);
+        let op = OperationKind::Accounting;
+        let deadline = RequestDeadline::after(Duration::from_secs(60)).unwrap();
+        let mut front = std::pin::pin!(scheduler.dispatch(
+            op,
+            deadline,
+            true,
+            std::future::pending::<Result<(), ()>>()
+        ));
+        assert!(futures::poll!(&mut front).is_pending());
+        let mut followers = Vec::with_capacity(depth);
+        for _ in 0..depth {
+            let mut follower = Box::pin(scheduler.acquire(op, deadline));
+            assert!(futures::poll!(&mut follower).is_pending());
+            followers.push(follower);
+        }
+        let mut changed = std::pin::pin!(scheduler.changed.notified());
+        assert!(futures::poll!(&mut changed).is_pending());
+        measure("dispatch-cancel", depth, depth, || followers.clear());
+        assert!(futures::poll!(&mut changed).is_pending());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn burst_refills_in_fifo_order_and_rate_updates_wake_the_head() {
     let four = NonZeroU32::new(4).unwrap();
     let scheduler = DispatchScheduler::new([four; 3], four);
@@ -29,6 +59,33 @@ async fn burst_refills_in_fifo_order_and_rate_updates_wake_the_head() {
     scheduler.update([four; 3], four);
     scheduler.acquire(op, deadline).await.unwrap();
     assert_eq!(start.elapsed(), Duration::from_millis(500));
+}
+
+#[test]
+fn expiring_a_prefix_keeps_the_live_head_and_releases_peak_storage_after_drain() {
+    let budget = OperationQueueBudget::new(16_385);
+    let now = Instant::now();
+    let early = RequestDeadline::at(now + Duration::from_secs(10));
+    let late = RequestDeadline::at(now + Duration::from_secs(30));
+    let tickets: Vec<_> = (0..16_384)
+        .map(|_| budget.reserve(early).unwrap())
+        .collect();
+    let survivor = budget.reserve(late).unwrap();
+    {
+        let mut state = budget.0.state.lock().unwrap();
+        state.expire_fronts(early.expires_at());
+        assert_eq!(state.queued, 1);
+        assert!(state
+            .lanes
+            .is_front(survivor.slot.initial.as_ref().unwrap()));
+    }
+    drop(survivor);
+    let fresh = budget.reserve(late).unwrap();
+    drop(tickets);
+    assert_eq!(budget.snapshot().queued, 1);
+    let mut state = budget.0.state.lock().unwrap();
+    assert!(state.lanes.normal.entries.capacity() <= crate::indexed_fifo::MAX_IDLE_CAPACITY);
+    assert!(state.lanes.is_front(fresh.slot.initial.as_ref().unwrap()));
 }
 
 #[test]
@@ -183,12 +240,21 @@ async fn cancellation_and_expiry_do_not_rotate_or_poll_later_retries() {
     assert!(futures::poll!(&mut front).is_pending());
     assert!(futures::poll!(&mut middle).is_pending());
     assert!(futures::poll!(&mut tail).is_pending());
+    let mut changed = std::pin::pin!(scheduler.changed.notified());
+    assert!(futures::poll!(&mut changed).is_pending());
     drop(middle);
     drop(cancelled);
+    assert!(
+        futures::poll!(&mut changed).is_pending(),
+        "a middle cancellation woke unrelated heads"
+    );
     assert!(futures::poll!(&mut tail).is_pending());
     scheduler.acquire(op, dl).await.unwrap();
+    let mut changed = std::pin::pin!(scheduler.changed.notified());
+    assert!(futures::poll!(&mut changed).is_pending());
     tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(front.await, Err(AdmissionError::Expired));
+    assert!(futures::poll!(&mut changed).is_ready());
     tail.await.unwrap().unwrap();
 }
 

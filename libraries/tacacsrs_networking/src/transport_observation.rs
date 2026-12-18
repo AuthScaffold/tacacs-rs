@@ -474,29 +474,42 @@ impl TransportOrigin {
     }
 }
 
-/// Equal deadlines belong to independent followers. Only changing the
-/// earliest distinct deadline requires another tree lookup on removal.
+/// Store the earliest group inline. A single follower or a burst sharing
+/// one deadline needs no tree allocation.
 #[derive(Debug, Default)]
 struct FollowerDeadlines {
-    counts: BTreeMap<Instant, usize>,
-    earliest: Option<Instant>,
+    earliest: Option<(Instant, usize)>,
+    later: BTreeMap<Instant, usize>,
 }
 
 impl FollowerDeadlines {
     fn insert(&mut self, deadline: Instant) {
-        *self.counts.entry(deadline).or_default() += 1;
-        self.earliest = Some(self.earliest.map_or(deadline, |at| at.min(deadline)));
+        match &mut self.earliest {
+            None => self.earliest = Some((deadline, 1)),
+            Some((at, count)) if *at == deadline => *count += 1,
+            Some(first) if deadline < first.0 => {
+                let (at, count) = std::mem::replace(first, (deadline, 1));
+                self.later.insert(at, count);
+            }
+            Some(_) => *self.later.entry(deadline).or_default() += 1,
+        }
     }
 
     fn remove(&mut self, deadline: Instant) {
-        let Some(count) = self.counts.get_mut(&deadline) else {
-            return;
-        };
-        *count -= 1;
-        if *count == 0 {
-            self.counts.remove(&deadline);
-            if self.earliest == Some(deadline) {
-                self.earliest = self.counts.first_key_value().map(|(&at, _)| at);
+        if let Some((at, count)) = &mut self.earliest {
+            if *at == deadline {
+                *count -= 1;
+                if *count == 0 {
+                    self.earliest = self.later.pop_first();
+                }
+                return;
+            }
+        }
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = self.later.entry(deadline)
+        {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
             }
         }
     }
@@ -609,7 +622,7 @@ impl SetupProgress {
             .map(RequestDeadline::expires_at)
             .into_iter()
             .chain(state.pending_expiry)
-            .chain(state.server_deadlines.earliest)
+            .chain(state.server_deadlines.earliest.map(|(at, _)| at))
             .min()
             .filter(|deadline| {
                 *deadline <= now
@@ -1291,8 +1304,29 @@ mod tests {
             .lock()
             .unwrap()
             .server_deadlines
-            .counts
-            .is_empty());
+            .earliest
+            .is_none());
+    }
+
+    #[test]
+    fn duplicate_deadlines_share_inline_storage_and_promote_as_a_group() {
+        let mut deadlines = FollowerDeadlines::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let allocations = allocation_counter::measure(|| {
+            for _ in 0..16_384 {
+                deadlines.insert(later);
+            }
+        });
+        assert_eq!(allocations.count_total, 0);
+        deadlines.insert(now);
+        deadlines.remove(later);
+        deadlines.remove(now);
+        assert_eq!(deadlines.earliest, Some((later, 16_383)));
+        for _ in 0..16_383 {
+            deadlines.remove(later);
+        }
+        assert_eq!(deadlines.earliest, None);
     }
 
     #[test]
@@ -1303,12 +1337,13 @@ mod tests {
         for depth in DEPTHS {
             let setup = SetupProgress::default();
             let now = Instant::now();
+            let open = || true;
             let mut followers = Vec::with_capacity(depth);
             measure("setup-register", depth, depth, || {
                 for i in 0..depth {
                     let at = now + Duration::from_secs(60) + Duration::from_nanos(i as u64);
                     let deadline = ExchangeDeadline::for_server(RequestDeadline::at(at));
-                    followers.push(setup.observe_deadline(Some(deadline), || true).unwrap());
+                    followers.push(setup.observe_deadline(Some(deadline), open).unwrap());
                 }
             });
             {
@@ -1324,6 +1359,14 @@ mod tests {
                     drop(follower);
                 }
             });
+            setup.start(TransportEpoch::default().advance()).unwrap();
+            let deadline =
+                ExchangeDeadline::for_server(RequestDeadline::at(now + Duration::from_secs(60)));
+            for _ in 0..depth {
+                followers.push(setup.observe_deadline(Some(deadline), open).unwrap());
+            }
+            setup.complete(SetupCompletion::Connected(Instant::now()));
+            measure("setup-terminal", depth, depth, || followers.clear());
         }
     }
 

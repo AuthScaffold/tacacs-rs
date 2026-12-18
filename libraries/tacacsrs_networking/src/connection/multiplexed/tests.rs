@@ -368,7 +368,7 @@ async fn closed_writer_does_not_count_an_unaccepted_request() {
     let session = crate::session::ClientSession::shared(conn.create_session().unwrap())
         .with_counters(counters.clone());
     let mut conversation = ClientConversation::new(session);
-    conn.session_manager.mark_writer_closed();
+    conn.session_manager.begin_driver_close();
     let error = conversation
         .round_trip(request(conversation.session_id().unwrap()))
         .await
