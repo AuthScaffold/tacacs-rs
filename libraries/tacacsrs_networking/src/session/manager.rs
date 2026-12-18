@@ -416,8 +416,8 @@ impl SessionManager {
         }
     }
 
-    /// Wakes all queued waiters on connection closure or single-connect state change.
-    fn notify_capacity_all(&self) {
+    /// A pool failure or a published capability denial affects every turn.
+    pub(crate) fn notify_pool_unavailable(&self) {
         if let Some(ref scheduler) = self.turn_scheduler {
             scheduler.wake_all_waiters();
         }
@@ -809,7 +809,7 @@ impl SessionManager {
         let publication = self.take_publication();
         drop(state);
         drop(publication);
-        self.notify_capacity_all();
+        self.notify_capacity_one();
     }
 
     pub(crate) fn can_create_sessions(&self) -> bool {
@@ -854,13 +854,11 @@ impl SessionManager {
                 self.counters.as_ref(),
                 server_supports_single_connection,
             );
+            self.notify_capacity_one();
             if server_supports_single_connection {
-                self.notify_capacity_one();
                 if let Some(scheduler) = &self.turn_scheduler {
                     scheduler.notify_socket_idle();
                 }
-            } else {
-                self.notify_capacity_all();
             }
         }
     }
@@ -1182,7 +1180,8 @@ impl SessionManager {
         }
         self.write_notify.notify_waiters();
         self.close_notify.notify_waiters();
-        self.notify_capacity_all();
+        // Draining one driver's routes does not imply loss of the pool.
+        self.notify_capacity_one();
 
         tracing::debug!(
             closed_sessions = session_count,

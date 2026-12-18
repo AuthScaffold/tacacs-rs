@@ -1,6 +1,91 @@
 use super::*;
 
 #[tokio::test]
+async fn two_disconnected_members_wake_only_the_oldest_blocked_direct_acquisition() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // One ordinary credit per connection. Keep the confirmed primary busy
+    // while both scale-out members disappear during their first exchange.
+    let options = crate::PoolOptions::new(3, 2, crate::CongestionControl::Fixed).unwrap();
+    let (client, server) =
+        warm_client_with_options(ConnectOptions::default().with_pool_options(options)).await;
+    let cache = &client.shared_connection;
+    let primary = cache.current().await.unwrap();
+    let held = primary.create_session().unwrap();
+    let mut siblings = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let permit = client.turn_scheduler.try_acquire_scale_out_slot().unwrap();
+        let origin = cache.begin_sibling_transport().unwrap();
+        let mut dial = cache.begin_sibling_dial(&origin);
+        let sibling = Arc::new(crate::connection::MultiplexedConnection::new_scale_out(
+            None,
+            None,
+            crate::PacketBodyLimit::default(),
+            None,
+            Arc::downgrade(cache),
+            Arc::downgrade(&client.single_connection_state),
+            origin,
+            options,
+            Duration::from_secs(15),
+            Some(client.turn_scheduler.clone()),
+        ));
+        let (stream, peer) = tokio::io::duplex(256);
+        let (reader, writer) = tokio::io::split(stream);
+        sibling.run_with_halves(reader, writer);
+        assert!(
+            cache
+                .publish_scale_out_if_current(
+                    cache.generation(),
+                    sibling.clone(),
+                    &client.endpoint.socket_budget(),
+                    &mut dial,
+                    || {}
+                )
+                .await
+        );
+        let discovery = sibling.create_session().unwrap();
+        siblings.push((sibling, discovery, permit));
+        peers.push(peer);
+    }
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut waiting: Vec<_> = (0..1_024)
+        .map(|_| Box::pin(client.create_session()))
+        .collect();
+    for future in &mut waiting {
+        assert!(future.as_mut().poll(&mut context).is_pending());
+    }
+    wakes.0.store(0, Ordering::Relaxed);
+    drop(peers);
+    for (sibling, _, _) in &siblings {
+        tokio::time::timeout(Duration::from_secs(5), sibling.wait_driver_exited())
+            .await
+            .unwrap();
+    }
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    assert!(waiting[0].as_mut().poll(&mut context).is_pending());
+    drop(held);
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+    let Poll::Ready(Ok(_session)) = waiting[0].as_mut().poll(&mut context) else {
+        panic!("the selected direct caller must acquire the survivor's released credit");
+    };
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 3, "only the next turn should wake");
+    server.abort();
+}
+
+#[tokio::test]
 async fn setup_owner_retains_fifo_when_a_sibling_repopulates() {
     let (client, server) = warm_client().await;
     let (replacement, _peer, _permit) = ready_sibling(&client);

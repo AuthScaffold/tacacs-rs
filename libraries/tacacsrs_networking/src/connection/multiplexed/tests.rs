@@ -20,6 +20,8 @@ use crate::single_connect::{
     FirstReplyPublication, NegotiationState, SharedConnectionCache, SingleConnectionState,
 };
 
+mod fanout;
+
 async fn wait_for_driver(connection: &MultiplexedConnection) {
     tokio::time::timeout(Duration::from_secs(1), async {
         while !connection.driver_finished() {

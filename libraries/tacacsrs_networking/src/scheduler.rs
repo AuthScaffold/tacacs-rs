@@ -175,6 +175,8 @@ pub(crate) struct TurnScheduler {
     budget: Arc<PhysicalSocketBudget>,
     state: Mutex<TurnState>,
     capacity: Arc<Notify>,
+    #[cfg(test)]
+    broadcasts: std::sync::atomic::AtomicUsize,
 }
 
 /// Checks turn eligibility in the same critical section as the session reservation.
@@ -266,6 +268,8 @@ impl TurnScheduler {
         let sched = Arc::new(Self {
             budget: Arc::clone(&budget),
             capacity: Arc::default(),
+            #[cfg(test)]
+            broadcasts: std::sync::atomic::AtomicUsize::new(0),
             state: Mutex::new(TurnState {
                 closed: false,
                 weights,
@@ -347,6 +351,9 @@ impl TurnScheduler {
 
     /// Wakes every queued waiter on broad state transitions (mode switch, pool empty, or close).
     pub(crate) fn wake_all_waiters(&self) {
+        #[cfg(test)]
+        self.broadcasts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.capacity.notify_waiters();
         let all: Vec<Arc<Notify>> = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -364,6 +371,9 @@ impl TurnScheduler {
 
     /// Permanently closes this client's turn queue and wakes any waiters on this client.
     pub(crate) fn close(&self) {
+        #[cfg(test)]
+        self.broadcasts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let lanes = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.closed = true;
@@ -380,6 +390,11 @@ impl TurnScheduler {
 
     pub(crate) fn register_member(&self, connection: &Arc<MultiplexedConnection>) {
         self.budget.register_member(connection);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn broadcasts(&self) -> usize {
+        self.broadcasts.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn notify_socket_idle(&self) {

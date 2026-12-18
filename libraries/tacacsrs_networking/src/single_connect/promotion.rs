@@ -88,6 +88,10 @@ impl FirstReplyPublication {
             .await;
         if !accepted {
             self.state.abandon(self.epoch);
+        } else if !supported {
+            // Only the current pool's discovery can switch all callers to
+            // dedicated connections. A scale-out member negotiates locally.
+            connection.notify_pool_unavailable();
         }
     }
 }

@@ -13,6 +13,7 @@ struct Member {
     failed: bool,
     recorded: bool,
     disabled: bool,
+    drained: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -26,6 +27,7 @@ struct State {
     maintenance_ran: bool,
     deferred_failure: bool,
     recorded_failure: bool,
+    broadcasts: u8,
 }
 
 impl State {
@@ -47,12 +49,17 @@ enum Action {
     ObserveFailure(usize),
     RecordFailure(usize),
     Disable(usize),
+    Drain(usize),
     Rebuild,
 }
 
-struct FailurePublication {
-    late_withdrawal: bool,
-    missing_finalization: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailurePublication {
+    Correct,
+    LateWithdrawal,
+    MissingFinalization,
+    BroadcastOnDrain,
+    RepeatFailureBroadcast,
 }
 
 impl Model for FailurePublication {
@@ -86,6 +93,7 @@ impl Model for FailurePublication {
                         maintenance_ran: false,
                         deferred_failure: false,
                         recorded_failure: false,
+                        broadcasts: 0,
                     }
                 })
             })
@@ -115,6 +123,9 @@ impl Model for FailurePublication {
             if member.recorded && !member.disabled {
                 actions.push(Action::Disable(i));
             }
+            if member.recorded && member.disabled && !member.drained {
+                actions.push(Action::Drain(i));
+            }
         }
         if !s.maintenance_ran {
             actions.push(Action::Rebuild);
@@ -140,7 +151,7 @@ impl Model for FailurePublication {
             }
             Action::FinishDial => {
                 next.dial_pending = false;
-                if !self.missing_finalization
+                if *self != Self::MissingFinalization
                     && next.deferred_failure
                     && !(0..2).any(|i| next.mirrors[i] && next.viable(i))
                 {
@@ -149,7 +160,7 @@ impl Model for FailurePublication {
             }
             Action::ObserveFailure(i) => {
                 next.members[i].failed = true;
-                if !self.late_withdrawal {
+                if *self != Self::LateWithdrawal {
                     next.members[i].disabled = true;
                 }
             }
@@ -159,10 +170,19 @@ impl Model for FailurePublication {
                 if next.dial_pending {
                     next.deferred_failure = true;
                 } else if !next.mirrors.into_iter().any(|live| live) {
+                    if !next.recorded_failure || *self == Self::RepeatFailureBroadcast {
+                        next.broadcasts += 1;
+                    }
                     next.recorded_failure = true;
                 }
             }
             Action::Disable(i) => next.members[i].disabled = true,
+            Action::Drain(i) => {
+                next.members[i].drained = true;
+                if *self == Self::BroadcastOnDrain {
+                    next.broadcasts += 1;
+                }
+            }
             Action::Rebuild => {
                 next.rebuild();
                 next.maintenance_ran = true;
@@ -172,33 +192,45 @@ impl Model for FailurePublication {
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
-        vec![Property::always(
-            "closed pool retains failure evidence",
-            |_, s: &State| {
+        vec![
+            Property::always("no broadcast with a viable sibling", |_, s: &State| {
+                s.broadcasts == 0 || !(0..2).any(|i| s.viable(i))
+            }),
+            Property::always("at most one broadcast per failure episode", |_, s: &State| {
+                s.broadcasts <= 1
+            }),
+            Property::sometimes("isolated drain with a survivor", |_, s: &State| {
+                s.members[0].drained && s.viable(1) && s.members[1].published
+            }),
+            Property::sometimes("both drivers drained after a pool broadcast", |_, s: &State| {
+                s.broadcasts == 1 && s.members.iter().all(|member| member.drained)
+            }),
+            Property::always("closed pool retains failure evidence", |_, s: &State| {
                 let all_closed = !(0..2).any(|i| s.viable(i));
                 let records_finished = s.members.iter().all(|m| !m.failed || m.recorded);
                 let failed = s.members.iter().any(|m| m.failed);
                 !(all_closed && records_finished && failed && !s.dial_pending) || s.recorded_failure
-            },
-        )]
+            }),
+        ]
     }
 }
 
 #[test]
 fn split_driver_publication_and_guard_exit_preserve_failure_evidence() {
-    for (late_withdrawal, missing_finalization) in [(false, false), (true, false), (false, true)] {
-        let checker = FailurePublication {
-            late_withdrawal,
-            missing_finalization,
-        }
-        .checker()
-        .spawn_bfs()
-        .join();
-        if late_withdrawal || missing_finalization {
-            checker.assert_any_discovery("closed pool retains failure evidence");
-        } else {
-            checker.assert_properties();
-            assert!(checker.unique_state_count() > 100);
-        }
+    use FailurePublication::*;
+    let checker = Correct.checker().spawn_bfs().join();
+    checker.assert_properties();
+    assert!(checker.unique_state_count() > 100);
+    for (fault, property) in [
+        (LateWithdrawal, "closed pool retains failure evidence"),
+        (MissingFinalization, "closed pool retains failure evidence"),
+        (BroadcastOnDrain, "no broadcast with a viable sibling"),
+        (RepeatFailureBroadcast, "at most one broadcast per failure episode"),
+    ] {
+        fault
+            .checker()
+            .spawn_bfs()
+            .join()
+            .assert_any_discovery(property);
     }
 }

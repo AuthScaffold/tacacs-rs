@@ -787,6 +787,10 @@ impl MultiplexedConnection {
         self.session_manager.disable_new_sessions();
     }
 
+    pub(crate) fn notify_pool_unavailable(&self) {
+        self.session_manager.notify_pool_unavailable();
+    }
+
     pub(crate) fn retire_for_scale_in(&self) -> bool {
         self.session_manager.retire_for_scale_in()
     }

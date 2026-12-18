@@ -313,7 +313,7 @@ impl SharedConnectionCache {
         origin: &crate::TransportOrigin,
     ) {
         failed_conn.disable_new_sessions();
-        let _ = origin.with_current(|| {
+        let first_pool_failure = origin.with_current(|| {
             let mut meta = self.lock_meta();
             meta.live_mirrors.retain(|weak| {
                 weak.upgrade().is_some_and(|conn| {
@@ -342,10 +342,16 @@ impl SharedConnectionCache {
             let replacement_dialling = meta.in_flight_replacement_dials > 0;
             if has_viable_sibling || (is_retiring && replacement_dialling) || sibling_dialling {
                 origin.mark_isolated_member_failure();
+                false
             } else {
-                self.store_transport_failure(origin);
+                self.store_transport_failure(origin)
             }
         });
+        // Concurrent drivers may all see an empty pool. Publish the failure
+        // under the epoch fence, then broadcast once outside both locks.
+        if first_pool_failure == Some(true) {
+            failed_conn.notify_pool_unavailable();
+        }
     }
 
     /// Records that the transport identified by `origin` failed.
@@ -371,11 +377,13 @@ impl SharedConnectionCache {
         });
     }
 
-    fn store_transport_failure(&self, origin: &crate::TransportOrigin) {
-        *self
+    fn store_transport_failure(&self, origin: &crate::TransportOrigin) -> bool {
+        let previous = self
             .transport_failure
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(origin.clone());
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(origin.clone());
+        previous.is_none_or(|old| old.raw_epoch() != origin.raw_epoch())
     }
 
     pub(crate) fn join_or_begin_transport_unless_failed(
