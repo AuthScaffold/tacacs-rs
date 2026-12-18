@@ -36,417 +36,24 @@
 //! see the outcome and single-connect cache modules.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tacacsrs_logging::FaultCode;
 use tokio::sync::Notify;
+#[cfg(test)]
 use tokio::time::Instant;
 
 use crate::connection::MultiplexedConnection;
 use crate::exchange_error::PacketNotSent;
 use crate::routed::OperationKind;
 
+mod socket_budget;
+mod weighted_round_robin;
 mod weights;
+pub use socket_budget::PhysicalSocketBudget;
+pub(crate) use socket_budget::{ConnectionSlotPermit, SocketDemand};
+pub use weighted_round_robin::SmoothWrr;
 pub use weights::{DEFAULT_OPERATION_WEIGHTS, OperationWeights, SharedOperationWeights};
-
-/// Cooldown duration during which dynamic scale-out remains clamped after a peer cap rejection or LRU eviction.
-const DYNAMIC_CLAMP_COOLDOWN: Duration = Duration::from_secs(30);
-
-/// Deterministic Nginx-style Smooth Weighted Round-Robin selector over 3 lanes.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SmoothWrr {
-    current: [i32; 3],
-}
-
-impl SmoothWrr {
-    /// Selects the next lane index (`0..3`) among lanes where `non_empty[i]` is `true`.
-    ///
-    /// Empty lanes have their running weight reset to `0` so idle operations
-    /// cannot hoard credits. Returns `None` when all three lanes are empty.
-    pub fn select(
-        &mut self,
-        non_empty: [bool; 3],
-        weights: OperationWeights,
-    ) -> Option<OperationKind> {
-        self.select_ready(non_empty, non_empty, weights)
-    }
-
-    /// Temporarily blocked lanes neither earn nor lose credit. Only an empty
-    /// lane relinquishes its history when another operation runs.
-    pub(crate) fn select_ready(
-        &mut self,
-        non_empty: [bool; 3],
-        ready: [bool; 3],
-        weights: OperationWeights,
-    ) -> Option<OperationKind> {
-        let mut total: i32 = 0;
-        let mut best_index: Option<usize> = None;
-        let mut best_weight = i32::MIN;
-
-        for (index, &pending) in non_empty.iter().enumerate() {
-            if !pending {
-                self.current[index] = 0;
-                continue;
-            }
-            if !ready[index] {
-                continue;
-            }
-            let weight = i32::from(weights.get(OperationKind::ALL[index]).get());
-            self.current[index] = self.current[index].saturating_add(weight);
-            total = total.saturating_add(weight);
-            if self.current[index] > best_weight {
-                best_weight = self.current[index];
-                best_index = Some(index);
-            }
-        }
-
-        let chosen = best_index?;
-        self.current[chosen] = self.current[chosen].saturating_sub(total);
-        Some(OperationKind::ALL[chosen])
-    }
-}
-
-#[derive(Debug)]
-struct SocketBudgetState {
-    connections_in_use: usize,
-    evicted_in_use: usize,
-    configured_max: usize,
-    dynamic_max: usize,
-    clamp_until: Option<Instant>,
-    schedulers: Vec<Weak<TurnScheduler>>,
-    demand: VecDeque<Arc<Notify>>,
-    dispatch_waiters: usize,
-    members: Vec<Weak<MultiplexedConnection>>,
-}
-
-impl SocketBudgetState {
-    fn clamp(&mut self, max_connections: usize, now: Instant) -> usize {
-        self.refresh_clamp(now);
-        self.dynamic_max = self
-            .dynamic_max
-            .min(max_connections.clamp(1, self.configured_max));
-        self.clamp_until = Some(now + DYNAMIC_CLAMP_COOLDOWN);
-        self.dynamic_max
-    }
-
-    fn refresh_clamp(&mut self, now: Instant) {
-        if self.clamp_until.is_some_and(|until| now >= until) {
-            self.clamp_until = None;
-            self.dynamic_max = self.configured_max;
-        }
-    }
-
-    fn live_schedulers(&mut self) -> Vec<Arc<TurnScheduler>> {
-        let mut active = Vec::with_capacity(self.schedulers.len());
-        self.schedulers.retain(|weak| {
-            if let Some(sched) = weak.upgrade() {
-                active.push(sched);
-                true
-            } else {
-                false
-            }
-        });
-        active
-    }
-}
-
-/// Pooled socket budget shared across client owners and draining generations.
-///
-/// The host associates a budget with a configured destination. Request windows
-/// and latency measurements remain independent on each connection.
-#[derive(Debug)]
-pub struct PhysicalSocketBudget {
-    state: Mutex<SocketBudgetState>,
-    dispatch_demand: Arc<Notify>,
-    handoff: Mutex<SocketHandoff>,
-}
-
-pub(crate) struct SocketBudgetSnapshot {
-    pub(crate) shared_max: usize,
-    pub(crate) scale_out_max: usize,
-    pub(crate) in_use: usize,
-}
-
-impl PhysicalSocketBudget {
-    /// Creates a pooled socket budget, clamping the limit to the supported `1..=256` range.
-    #[must_use]
-    pub fn new(max_connections: usize) -> Arc<Self> {
-        let cap = max_connections.clamp(1, usize::from(crate::MAX_CONNECTIONS_PER_SERVER_LIMIT));
-        Arc::new(Self {
-            dispatch_demand: Arc::default(),
-            handoff: Mutex::default(),
-            state: Mutex::new(SocketBudgetState {
-                connections_in_use: 0,
-                evicted_in_use: 0,
-                configured_max: cap,
-                dynamic_max: cap,
-                clamp_until: None,
-                schedulers: Vec::new(),
-                demand: VecDeque::new(),
-                dispatch_waiters: 0,
-                members: Vec::new(),
-            }),
-        })
-    }
-
-    /// Updates `configured_max` on commit without losing `connections_in_use` from draining
-    /// sockets, waking waiting schedulers if capacity increased.
-    /// Values outside the supported `1..=256` range are clamped.
-    pub fn set_configured_max(&self, max_connections: usize) {
-        let cap = max_connections.clamp(1, usize::from(crate::MAX_CONNECTIONS_PER_SERVER_LIMIT));
-        let to_wake = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let prev = state.configured_max;
-            state.configured_max = cap;
-            if state.clamp_until.is_none() || state.dynamic_max > cap {
-                state.dynamic_max = cap;
-            }
-            if cap > prev && state.connections_in_use < cap {
-                state.live_schedulers()
-            } else {
-                Vec::new()
-            }
-        };
-        for sched in to_wake {
-            sched.wake_selected_waiter();
-        }
-    }
-
-    pub(crate) fn register_scheduler(&self, scheduler: &Arc<TurnScheduler>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.schedulers.retain(|w| w.strong_count() > 0);
-        state.schedulers.push(Arc::downgrade(scheduler));
-    }
-
-    pub(crate) fn snapshot(&self) -> SocketBudgetSnapshot {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let scale_out_max = if state
-            .clamp_until
-            .is_some_and(|until| Instant::now() < until)
-        {
-            state.dynamic_max
-        } else {
-            state.configured_max
-        };
-        SocketBudgetSnapshot {
-            shared_max: state.configured_max,
-            scale_out_max,
-            in_use: state.connections_in_use,
-        }
-    }
-
-    pub(crate) fn allows_scale_out_publication(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.refresh_clamp(Instant::now());
-        state.connections_in_use <= state.configured_max
-            && state.connections_in_use - state.evicted_in_use <= state.dynamic_max
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clamp_dynamic_max(&self, max_connections: usize, now: Instant) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.clamp(max_connections, now)
-    }
-
-    fn clamp_to_current_usage(&self) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let in_use = state.connections_in_use - state.evicted_in_use;
-        state.clamp(in_use, Instant::now())
-    }
-
-    pub(crate) fn has_scale_out_headroom(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.refresh_clamp(Instant::now());
-        state.demand.is_empty() && state.connections_in_use < state.dynamic_max
-    }
-
-    #[cfg(test)]
-    pub(crate) fn connections_in_use(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .connections_in_use
-    }
-
-    pub(crate) fn register_member(&self, connection: &Arc<MultiplexedConnection>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.members.retain(|member| member.strong_count() != 0);
-        state.members.push(Arc::downgrade(connection));
-        let front = state.demand.front().cloned();
-        drop(state);
-        if let Some(waiter) = front {
-            self.wake_demand(&waiter);
-        }
-    }
-
-    fn wake_demand(&self, waiter: &Arc<Notify>) {
-        if Arc::ptr_eq(waiter, &self.dispatch_demand) {
-            // The first head to wake may be cancelled or use another server.
-            waiter.notify_waiters();
-        } else {
-            waiter.notify_one();
-        }
-    }
-
-    fn try_claim_permit(
-        self: &Arc<Self>,
-        use_dynamic_cap: bool,
-        requester: Option<&Arc<Notify>>,
-    ) -> Option<ConnectionSlotPermit> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(head) = state.demand.front() {
-            if !requester.is_some_and(|request| Arc::ptr_eq(head, request)) {
-                return None;
-            }
-        }
-        state.refresh_clamp(Instant::now());
-        let limit = if use_dynamic_cap {
-            state.dynamic_max
-        } else {
-            state.configured_max
-        };
-        if state.connections_in_use >= limit {
-            return None;
-        }
-        state.connections_in_use += 1;
-        Some(ConnectionSlotPermit {
-            budget: Arc::clone(self),
-            evicted: false,
-        })
-    }
-}
-
-/// Direct setup owners have individual entries. The global dispatcher shares
-/// one entry across all of its waiting operation heads at this destination.
-pub(crate) struct SocketDemand<'a> {
-    budget: &'a PhysicalSocketBudget,
-    notify: &'a Arc<Notify>,
-}
-
-/// Only the front entry can drain a member. Serialize its callbacks separately
-/// from the budget lock, which the connection can reenter when releasing a permit.
-#[derive(Debug, Default)]
-struct SocketHandoff {
-    paused: Weak<MultiplexedConnection>,
-    retiring: Weak<MultiplexedConnection>,
-}
-
-impl SocketDemand<'_> {
-    pub(crate) fn reclaim(&mut self) {
-        let mut handoff = self
-            .budget
-            .handoff
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if handoff
-            .retiring
-            .upgrade()
-            .is_some_and(|member| !member.driver_finished())
-        {
-            return;
-        }
-        let members = {
-            let state = self
-                .budget
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if state.connections_in_use < state.configured_max
-                || !state
-                    .demand
-                    .front()
-                    .is_some_and(|head| Arc::ptr_eq(head, self.notify))
-            {
-                return;
-            }
-            state
-                .members
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect::<Vec<_>>()
-        };
-        handoff.reclaim(&members);
-    }
-}
-
-impl SocketHandoff {
-    fn reclaim(&mut self, members: &[Arc<MultiplexedConnection>]) {
-        // Never call back into a pool under the destination lock. A socket
-        // remains charged until its transport actually releases its permit.
-        for member in members.iter().rev() {
-            if member.can_create_sessions() && member.retire_for_scale_in() {
-                self.retiring = Arc::downgrade(member);
-                self.resume();
-                return;
-            }
-        }
-        // The pause belongs to this demand, not to the connection's lifecycle.
-        // A different member can become idle first, including during a prompt.
-        if self
-            .paused
-            .upgrade()
-            .is_some_and(|member| member.can_create_sessions() && member.yielding_capacity())
-        {
-            return;
-        }
-        self.resume();
-        if let Some(member) = members.iter().rev().find(|member| {
-            member.can_create_sessions()
-                && member.single_connection_state()
-                    == crate::single_connect::SingleConnectionState::Supported
-                && member.yield_capacity(true)
-        }) {
-            self.paused = Arc::downgrade(member);
-        }
-    }
-
-    fn resume(&mut self) {
-        if let Some(member) = std::mem::take(&mut self.paused).upgrade() {
-            member.yield_capacity(false);
-        }
-    }
-}
-
-impl Drop for SocketDemand<'_> {
-    fn drop(&mut self) {
-        let mut handoff = self
-            .budget
-            .handoff
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut state = self
-            .budget
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if Arc::ptr_eq(self.notify, &self.budget.dispatch_demand) {
-            state.dispatch_waiters -= 1;
-            if state.dispatch_waiters != 0 {
-                return;
-            }
-        }
-        let Some(index) = state
-            .demand
-            .iter()
-            .position(|entry| Arc::ptr_eq(entry, self.notify))
-        else {
-            return;
-        };
-        state.demand.remove(index);
-        if index != 0 {
-            return;
-        }
-        let next = state.demand.front().cloned();
-        drop(state);
-        handoff.resume();
-        handoff.retiring = Weak::new();
-        drop(handoff);
-        if let Some(next) = next {
-            self.budget.wake_demand(&next);
-        }
-    }
-}
 
 /// The queue owns ordering. Selection is provisional until capacity is
 /// reserved: cancellation and unsuccessful probes spend no dispatch weight.
@@ -594,51 +201,6 @@ pub(crate) struct TurnTicket<'sched> {
     active: std::sync::atomic::AtomicBool,
 }
 
-/// RAII lease on one physical upstream connection within `max_connections`.
-pub(crate) struct ConnectionSlotPermit {
-    budget: Arc<PhysicalSocketBudget>,
-    evicted: bool,
-}
-
-impl Drop for ConnectionSlotPermit {
-    fn drop(&mut self) {
-        let to_wake = {
-            let mut state = self
-                .budget
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.connections_in_use = state.connections_in_use.saturating_sub(1);
-            if self.evicted {
-                state.evicted_in_use -= 1;
-            }
-            state.live_schedulers()
-        };
-        for sched in to_wake {
-            sched.wake_selected_waiter();
-        }
-    }
-}
-
-impl ConnectionSlotPermit {
-    /// Failed transports retain their physical charge until close. They do
-    /// not count as surviving capacity when estimating a peer's socket limit.
-    pub(crate) fn record_eviction(&mut self) {
-        if self.evicted {
-            return;
-        }
-        let mut state = self
-            .budget
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.evicted = true;
-        state.evicted_in_use += 1;
-        let surviving = state.connections_in_use - state.evicted_in_use;
-        state.clamp(surviving, Instant::now());
-    }
-}
-
 impl TurnScheduler {
     #[cfg(test)]
     pub(crate) fn turn_lock_available(&self) -> bool {
@@ -710,22 +272,12 @@ impl TurnScheduler {
     }
 
     pub(crate) fn try_dispatch_socket(&self) -> Option<ConnectionSlotPermit> {
-        // The global scheduler chooses the operation. All its heads represent
-        // the same destination demand, even when one wakes before its peers.
-        self.budget
-            .try_claim_permit(false, Some(&self.budget.dispatch_demand))
+        self.budget.try_dispatch()
     }
 
     /// Only request a handoff if the route scan found no other ready pool.
     pub(crate) async fn wait_for_socket(&self, changed: tokio::sync::futures::OwnedNotified) {
-        let notify = &self.budget.dispatch_demand;
-        let handoff = notify.notified();
-        let mut demand = self.request_socket(notify);
-        demand.reclaim();
-        tokio::select! {
-            () = changed => {}
-            () = handoff => {}
-        }
+        self.budget.wait_for_dispatch(changed).await;
     }
 
     /// Wake the global dispatcher and the selected direct-client waiter.
@@ -782,17 +334,7 @@ impl TurnScheduler {
     }
 
     pub(crate) fn notify_socket_idle(&self) {
-        let front = self
-            .budget
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .demand
-            .front()
-            .cloned();
-        if let Some(waiter) = front {
-            self.budget.wake_demand(&waiter);
-        }
+        self.budget.notify_idle();
     }
 
     #[cfg(test)]
@@ -812,7 +354,7 @@ impl TurnScheduler {
         {
             return None;
         }
-        self.budget.try_claim_permit(true, None)
+        self.budget.try_expand()
     }
 
     /// Reserves a socket for the selected turn without completing that turn.
@@ -838,7 +380,7 @@ impl TurnScheduler {
         let notify = state.queue.lanes[operation.index()]
             .front()
             .map(|(_, notify)| notify);
-        Ok(self.budget.try_claim_permit(false, notify))
+        Ok(self.budget.try_claim_turn(notify))
     }
 
     pub(crate) fn enqueue(&self, operation: OperationKind) -> anyhow::Result<TurnTicket<'_>> {
@@ -921,24 +463,9 @@ impl TurnScheduler {
     }
 }
 
-impl TurnScheduler {
-    fn request_socket<'a>(&'a self, notify: &'a Arc<Notify>) -> SocketDemand<'a> {
-        let budget = &self.budget;
-        let mut state = budget.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if Arc::ptr_eq(notify, &budget.dispatch_demand) {
-            state.dispatch_waiters += 1;
-            if state.dispatch_waiters > 1 {
-                return SocketDemand { budget, notify };
-            }
-        }
-        state.demand.push_back(Arc::clone(notify));
-        SocketDemand { budget, notify }
-    }
-}
-
 impl TurnTicket<'_> {
     pub(crate) fn request_socket(&self) -> SocketDemand<'_> {
-        self.scheduler.request_socket(&self.notify)
+        self.scheduler.budget.request_socket(&self.notify)
     }
 
     pub(crate) const fn id(&self) -> u64 {
