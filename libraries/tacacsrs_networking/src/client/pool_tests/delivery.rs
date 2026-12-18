@@ -282,6 +282,53 @@ async fn cold_and_dedicated_writes_are_no_longer_unsent_when_the_peer_receives_t
 }
 
 #[tokio::test]
+async fn consumed_grant_cannot_fall_back_to_direct_acquisition() {
+    use crate::routed::{Endpoint, RoutedClient};
+    let (template, server) = cold_client(ConnectOptions::default(), true).await;
+    let op = OperationKind::Accounting;
+    let timeout = Duration::from_secs(5);
+    let routed = RoutedClient::new(vec![Endpoint::new("only", template.endpoint.clone(), [op])]);
+    let warm = routed.bind(op, timeout).await.unwrap();
+    let exchange = operation().exchange().unwrap();
+    warm.cached_connection().execute(&exchange).await.unwrap();
+    let member = warm
+        .cached_connection()
+        .shared_connection
+        .current()
+        .await
+        .unwrap();
+    for expired in [false, true] {
+        let dl = RequestDeadline::after(timeout).unwrap();
+        let permit = OperationQueueBudget::new(1)
+            .reserve(dl)
+            .unwrap()
+            .into_dispatch_permit(dl)
+            .unwrap();
+        let binding = permit
+            .scope_wire_activation(routed.bind(op, timeout))
+            .await
+            .unwrap();
+        let attempt = binding.attempt();
+        assert_eq!(member.pool_selection_metrics().load, 1);
+        let first = if expired {
+            RequestDeadline::after(Duration::ZERO).unwrap()
+        } else {
+            dl
+        };
+        let opened = attempt.open_conversation(first.into()).await;
+        assert_eq!(opened.is_err(), expired);
+        drop(opened);
+        let err = attempt
+            .execute_classified_until(&exchange, dl)
+            .await
+            .unwrap_err();
+        assert_eq!(err.transmission_state(), crate::TransmissionState::NotSent);
+        assert_eq!(member.pool_selection_metrics().load, 0);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn warm_grant_is_not_a_submitted_exchange_until_the_first_packet() {
     let (client, server) = warm_client().await;
     let observation = crate::TransportObservation::default();

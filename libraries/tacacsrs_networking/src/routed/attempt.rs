@@ -41,9 +41,30 @@ pub trait EndpointAttempt: Send + Sync + 'static {
 pub struct NativeAttempt {
     client: Arc<TacacsClient>,
     observation: crate::TransportObservation,
-    // The binding and connector share this attempt. Only the first exchange
-    // takes the grant; dropping an unused attempt releases it.
-    reserved: Mutex<Option<DispatchGrant>>,
+    activation: Mutex<Activation>,
+}
+
+enum Activation {
+    Direct,
+    Reserved(DispatchGrant),
+    Consumed,
+}
+
+impl Activation {
+    fn take(&mut self) -> anyhow::Result<Option<DispatchGrant>> {
+        match std::mem::replace(self, Self::Consumed) {
+            Self::Direct => {
+                *self = Self::Direct;
+                Ok(None)
+            }
+            Self::Consumed => Err(crate::PacketNotSent::new(
+                tacacsrs_logging::FaultCode::InvalidClientRequest,
+                "The routed attempt has already consumed its dispatch grant",
+            )
+            .into()),
+            Self::Reserved(grant) => Ok(Some(grant)),
+        }
+    }
 }
 
 impl NativeAttempt {
@@ -53,16 +74,22 @@ impl NativeAttempt {
         Self {
             client,
             observation: crate::TransportObservation::default(),
-            reserved: Mutex::new(None),
+            activation: Mutex::new(Activation::Direct),
         }
     }
 
     pub(super) async fn try_dispatch(&self) -> anyhow::Result<Option<CapacityWait>> {
         match self.client.try_dispatch_session(&self.observation).await? {
             DispatchCapacity::Granted(grant) => {
-                let mut reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
-                anyhow::ensure!(reserved.is_none(), "The attempt already holds a dispatch grant");
-                *reserved = Some(grant);
+                let mut activation = self
+                    .activation
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                anyhow::ensure!(
+                    matches!(*activation, Activation::Direct),
+                    "The attempt already received a dispatch grant"
+                );
+                *activation = Activation::Reserved(grant);
                 Ok(None)
             }
             DispatchCapacity::Busy(changed) => Ok(Some(changed)),
@@ -74,10 +101,10 @@ impl NativeAttempt {
         deadline: ExchangeDeadline,
     ) -> anyhow::Result<Option<crate::session::ClientSession>> {
         let grant = self
-            .reserved
+            .activation
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
+            .take()?;
         let Some(grant) = grant else {
             return Ok(None);
         };
