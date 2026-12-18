@@ -109,6 +109,29 @@ Setting `max-queued-requests` to zero removes the option to wait. A ready reques
 
 Cancellation and expiry end waiting differently. Each entry has a stable slot number and links to its neighbors. When a caller cancels, the scheduler uses that number to unlink the entry and release its capacity immediately. The scheduler also removes expired entries from the front before choosing candidates. A retry never receives a fresh caller deadline. A client that has already disconnected cannot receive an error reply; the agent still releases its local resources.
 
+### Overlapping waits on one request
+
+A request can be waiting for capacity when a new scan encounters a second reason to wait. For example, a library caller can hold a place in the operation queue while another task finishes setting up a backup endpoint. The backup may have a shorter connection deadline than the caller. If that deadline expires, the caller can still use the original endpoint.
+
+The admission slot owns one charge. Each stage holds a guard with its own deadline and the identifier of the current waiting period, called the *epoch*. An expired inner stage records a wait expiry once for the request. While another guard still needs the charge, the inner stage cannot remove the request from the FIFO or let a later arrival take its place.
+
+```mermaid
+sequenceDiagram
+    participant R as Request
+    participant Q as Admission slot
+    participant B as Backup setup
+    R->>Q: Wait for capacity (one charge)
+    R->>B: Wait for setup under a shorter deadline
+    B-->>R: Setup deadline expires
+    Note over Q: Outer wait retains the same FIFO place
+    R->>Q: Activate on the original endpoint
+    Note over Q: End the waiting epoch
+    R->>Q: Begin an eligible retry (new epoch)
+    Note over Q: An old guard cannot release the new charge
+```
+
+Dropping the final guard normally ends the wait. A successful pre-session handoff instead retains the charge until the next stage activates or releases it. The caller deadline and queue closure still apply to the whole request. The agent's dispatcher probes a contended setup lock without awaiting it, so the nested setup example applies to a caller using the library's waiting path.
+
 ## Implementation and ownership
 
 The [dispatcher](../../libraries/tacacsrs_networking/src/admission/dispatch.rs) implements the FIFO links, readiness, rate accounting, and weighted turns. The [operation budget](../../libraries/tacacsrs_networking/src/admission.rs) owns waiting charges and expiry accounting. Both paths meet in the [agent admission registry](../../libraries/tacacsrs_agent/src/upstream/admission.rs). To follow a winning turn to a physical socket, continue with [connection selection](connections.md).

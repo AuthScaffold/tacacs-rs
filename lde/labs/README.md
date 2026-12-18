@@ -47,6 +47,12 @@ Compare each region's session count as well as total throughput. If one mode use
 
 Run `cargo test --locked -p tacacsrs-testkit --example lab_upstream` from the repository root for deterministic checks without Docker. The tests use a virtual clock and bounded byte streams to distinguish a suspended read from a session rejection.
 
+## Exercise mixed direct and routed acquisition
+
+Run `cargo test --locked -p tacacsrs-networking --all-features --test upstream_archetypes mixed_direct_and_routed` from the repository root. This loopback lab runs without Docker so it can control the order in which the callers compete for a socket. It uses one physical permit across a catalog replacement, two routed operation heads, and a direct pooled caller. Cancelling the first grant must let the direct caller proceed before the remaining routed head. The test repeats the sequence with each pool policy.
+
+Use the regional replay below to measure throughput and latency. Its traffic reaches the agent through a proxy, so it cannot establish the order in which a direct library caller and the agent would acquire a shared permit.
+
 ## Replay device arrival rates
 
 Use the open-loop runner to measure what happens when new requests arrive while earlier requests are still waiting. Each simulated device gets an independent single-worker agent with its own queues, rate limits and pool of up to three connections per region. The Rust driver opens a dedicated loopback connection to the appropriate agent for each arrival. It sends 19 authorization requests followed by one accounting request per device. All agents share the same nine TLS backends. The runner needs exclusive control of this Compose project because it resets the proxy settings and reads backend connection summaries after each run.

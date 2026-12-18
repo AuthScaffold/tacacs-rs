@@ -65,11 +65,26 @@ The completion signal is sent after the setup owner releases its lock. Woken req
 
 ### Direct and routed callers sharing a pool
 
+The pooled path applies when a client uses single-connect. For a diagnostic request, [`tacon --dedicated`](../tacon.md#connection-behavior-direct-mode-only) opens a separate connection to the selected server. That path bypasses turn selection, pool ranking, and the shared socket budget. It does not use the agent's dispatcher.
+
 Both paths use the same [session and setup decisions](../../libraries/tacacsrs_networking/src/client/selection.rs). After a scan finds no usable member, the setup owner checks negotiation and pool membership again. A sibling might have restored the pool during the scan. In that case a direct caller can resume selection, while a routed caller can consider another endpoint. Only a caller that still needs a new connection competes for a physical socket.
 
 A direct caller holds a local turn while it waits. A routed request remains at the head of its operation queue and subscribes to changes in the pools it can use. The difference matters even when the pool has free credits. Suppose a connection has eight credits and a direct caller holds the only local turn. A routed probe must defer to that caller. Once the direct caller reserves one session, seven credits remain. Waiting for the first reply would leave all seven unused if no other event woke the probe.
 
 The [turn scheduler](../../libraries/tacacsrs_networking/src/scheduler.rs) selects a successor while holding its lock and sends the notification after releasing it. If another direct ticket is eligible, that ticket receives the turn. Otherwise, the routed probes can compete again. Cancelling the selected ticket follows the same handoff rule without spending its scheduling weight.
+
+### When another caller can follow setup
+
+A routed grant reserves the right to establish a connection. The grant can expire or be dropped before the caller starts a dial. Publishing a pending connection at reservation time would give followers an attempt to wait for even though the owner might never start it.
+
+The [setup lease](../../libraries/tacacsrs_networking/src/client/selection.rs) publishes progress when the routed caller activates the grant. A direct setup owner can publish earlier because it already owns the attempt while waiting for a physical permit. In both paths the lease associates one setup owner with one progress record. Direct followers can observe that record, while routed probes remain free to check other endpoints.
+
+| Event | Follower behavior |
+| --- | --- |
+| Routed grant reserved but unused | Wait for a change or try another eligible pool. No transport origin exists yet. |
+| Dial starts | A direct follower can observe the owner's transport origin and wait for the result. |
+| Owner cancels during a transport poll | The old progress record stays published until the poll settles. A new owner cannot replace it early. |
+| Setup releases ownership | The pool wakes eligible callers after it releases the setup lock. Each caller checks capacity again. |
 
 ## Destination identity and pool compatibility
 
@@ -121,6 +136,21 @@ sequenceDiagram
 ```
 
 If B grants a session instead, the binding releases its demand on A. A deadline, cancellation, or a scan that no longer needs a socket on A also releases that demand. The physical permit stays with the connection until the transport releases it.
+
+### Fairness when several routed heads overlap
+
+The destination budget gives each direct setup owner its own entry. Routed heads share a single entry so the destination does not duplicate the dispatcher's operation queues. If one routed head arrives before another leaves, that shared entry could remain at the front indefinitely. The budget therefore moves it behind the registered direct owners after it wins a physical permit.
+
+| Event | Destination order, first to last |
+| --- | --- |
+| Routed request A needs a socket | Routed |
+| Direct setup D registers | Routed, D |
+| Routed request B joins A | Routed, D |
+| A wins a permit | D, Routed |
+| A cancels before activation | D, Routed |
+| D takes the returned permit and releases its demand | Routed |
+
+This rule bounds overtaking in **physical grants**, not elapsed time. A registered direct owner can have at most one successful routed grant ahead of it, plus any older direct owners. The rule does not force an active connection to close, guarantee a response from a server, or change the operation weights. Failed probes and rescans leave the order unchanged.
 
 ## Connection ranking behind a load balancer
 
