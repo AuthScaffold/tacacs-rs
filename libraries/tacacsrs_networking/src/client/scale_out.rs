@@ -68,7 +68,12 @@ impl TacacsClient {
                 .await;
 
             #[cfg(test)]
-            PoolTasks::pause(&tasks, |tasks| tasks.scale_out_result_pause.take(), ()).await;
+            super::test_hooks::PoolHooks::pause(
+                &tasks,
+                |hooks| hooks.scale_out_result_pause.take(),
+                (),
+            )
+            .await;
 
             match result {
                 Ok(transport) => {

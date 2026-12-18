@@ -37,15 +37,15 @@ async fn routed_probe_waits_for_negotiation_without_bypassing_a_direct_turn() {
         .round_trip(accounting_packet(owner.session_id().unwrap()))
         .await
         .unwrap();
-    assert!(futures::poll!(&mut negotiated).is_ready());
+    assert!(futures::poll!(&mut negotiated.signal).is_ready());
     let DispatchCapacity::Busy(mut blocked) =
         client.try_dispatch_session(&observation).await.unwrap()
     else {
         panic!("a routed probe must respect the selected direct ticket");
     };
-    assert!(futures::poll!(&mut blocked).is_pending());
+    assert!(futures::poll!(&mut blocked.signal).is_pending());
     let _direct = direct.await.unwrap();
-    assert!(futures::poll!(&mut blocked).is_ready());
+    assert!(futures::poll!(&mut blocked.signal).is_ready());
     assert!(matches!(
         client.try_dispatch_session(&observation).await.unwrap(),
         DispatchCapacity::Granted(DispatchGrant::Shared(_))

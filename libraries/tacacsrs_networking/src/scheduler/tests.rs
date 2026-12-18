@@ -1,5 +1,43 @@
 use super::*;
 
+impl TurnScheduler {
+    async fn wait_for_socket(&self, changed: tokio::sync::futures::OwnedNotified) {
+        let wait = self.socket_wait(changed);
+        let mut demands = DispatchDemands::default();
+        demands.refresh(wait.budget.iter());
+        wait.signal.await;
+    }
+}
+
+#[tokio::test]
+async fn unrelated_rescan_preserves_global_socket_priority() {
+    let budget = PhysicalSocketBudget::new(1);
+    let global = TurnScheduler::with_budget(budget.clone(), Arc::default());
+    let direct = TurnScheduler::with_budget(budget, Arc::default());
+    let held = direct.try_dispatch_socket().unwrap();
+    let mut demands = DispatchDemands::default();
+    let mut wait = global.socket_wait(global.capacity_changed());
+    demands.refresh(wait.budget.iter());
+    assert!(futures::poll!(&mut wait.signal).is_pending());
+    let ticket = direct.enqueue(OperationKind::Accounting).unwrap();
+    let _demand = ticket.request_socket();
+    for _ in 0..8 {
+        drop(wait);
+        wait = global.socket_wait(global.capacity_changed());
+        demands.refresh(wait.budget.iter());
+        assert!(futures::poll!(&mut wait.signal).is_pending());
+    }
+    drop(held);
+    assert!(futures::poll!(&mut wait.signal).is_ready());
+    let permit = global.try_dispatch_socket().unwrap();
+    demands.refresh(std::iter::empty());
+    drop(permit);
+    assert!(direct
+        .try_claim_connection_for_turn(ticket.operation(), ticket.id())
+        .unwrap()
+        .is_some());
+}
+
 #[tokio::test]
 async fn cancelling_last_direct_turn_wakes_routed_probe() {
     let scheduler = TurnScheduler::new(1, Arc::default());

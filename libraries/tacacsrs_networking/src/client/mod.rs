@@ -47,10 +47,12 @@ mod exchange;
 pub(crate) use exchange::execute_session_until;
 mod lifecycle;
 mod maintenance;
+#[cfg(test)]
+mod test_hooks;
 mod preflight;
 mod scale_out;
 mod selection;
-pub(crate) use selection::{CapacityWait, DispatchCapacity, DispatchGrant};
+pub(crate) use selection::{DispatchCapacity, DispatchGrant};
 
 #[cfg(test)]
 mod tests;

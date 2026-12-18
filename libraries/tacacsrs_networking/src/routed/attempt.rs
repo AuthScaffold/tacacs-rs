@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tacacsrs_protocol::exchange::FixedExchange;
 
 use crate::{ClientConversation, ExchangeDeadline, FixedExchangeError, ObservedTransport, TacacsClient};
-use crate::client::{CapacityWait, DispatchCapacity, DispatchGrant};
+use crate::client::{DispatchCapacity, DispatchGrant};
+use crate::scheduler::CapacityWait;
 
 /// A routed attempt that identifies its session, setup, or failed transport.
 ///

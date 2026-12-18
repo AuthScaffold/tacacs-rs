@@ -28,7 +28,7 @@ use crate::ExchangeDeadline;
 use crate::connection::MultiplexedConnection;
 use crate::exchange_error::PacketNotSent;
 use crate::routed::OperationKind;
-use crate::scheduler::{ConnectionSlotPermit, SocketDemand, TurnTicket};
+use crate::scheduler::{CapacityWait, ConnectionSlotPermit, SocketDemand, TurnTicket};
 use crate::session::{ClientConversation, ClientSession, DedicatedSession};
 use crate::single_connect::{
     FirstReplyPublication, PooledAcquire, ReplacementDialGuard, SingleConnectionState,
@@ -63,8 +63,6 @@ pub(crate) enum DispatchGrant {
     Dedicated,
     Setup(PoolSetupGuard, ConnectionSlotPermit),
 }
-
-pub(crate) type CapacityWait = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 pub(crate) enum DispatchCapacity {
     Granted(DispatchGrant),
@@ -166,7 +164,7 @@ impl TacacsClient {
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
         ticket: &TurnTicket<'_>,
-        mut demand: SocketDemand<'_>,
+        mut demand: SocketDemand,
     ) -> anyhow::Result<ConnectionSlotAcquisition> {
         let operation = ticket.operation();
         loop {
@@ -297,20 +295,20 @@ impl TacacsClient {
             .await?
         {
             SessionChoice::Dedicated => Ok(DispatchCapacity::Granted(DispatchGrant::Dedicated)),
-            SessionChoice::Negotiating => Ok(DispatchCapacity::Busy(Box::pin(negotiated))),
+            SessionChoice::Negotiating => Ok(DispatchCapacity::Busy(CapacityWait::new(negotiated))),
             SessionChoice::Shared(session) => {
                 let mut session = session.with_counters(self.endpoint.counters());
                 session.observe(observation)?;
                 Ok(DispatchCapacity::Granted(DispatchGrant::Shared(session)))
             }
-            SessionChoice::Busy => Ok(DispatchCapacity::Busy(Box::pin(changed))),
+            SessionChoice::Busy => Ok(DispatchCapacity::Busy(CapacityWait::new(changed))),
             SessionChoice::Setup => Ok(self.try_dispatch_setup(changed)),
         }
     }
 
     fn try_dispatch_setup(&self, changed: tokio::sync::futures::OwnedNotified) -> DispatchCapacity {
         let Some(owner) = self.try_setup_owner() else {
-            return DispatchCapacity::Busy(Box::pin(changed));
+            return DispatchCapacity::Busy(CapacityWait::new(changed));
         };
         let negotiated = self.single_connection_state.changed();
         match self.single_connection_state() {
@@ -318,20 +316,17 @@ impl TacacsClient {
                 return DispatchCapacity::Granted(DispatchGrant::Dedicated)
             }
             SingleConnectionState::Negotiating => {
-                return DispatchCapacity::Busy(Box::pin(negotiated))
+                return DispatchCapacity::Busy(CapacityWait::new(negotiated))
             }
             SingleConnectionState::Supported if self.shared_connection.live_pooled_count() != 0 => {
-                return DispatchCapacity::Busy(Box::pin(changed));
+                return DispatchCapacity::Busy(CapacityWait::new(changed));
             }
             SingleConnectionState::Initial | SingleConnectionState::Supported => {}
         }
         if let Some(permit) = self.turn_scheduler.try_dispatch_socket() {
             return DispatchCapacity::Granted(DispatchGrant::Setup(owner, permit));
         }
-        let scheduler = Arc::clone(&self.turn_scheduler);
-        DispatchCapacity::Busy(Box::pin(async move {
-            scheduler.wait_for_socket(changed).await;
-        }))
+        DispatchCapacity::Busy(self.turn_scheduler.socket_wait(changed))
     }
 
     pub(crate) async fn open_grant(
@@ -517,8 +512,12 @@ impl TacacsClient {
             };
 
             #[cfg(test)]
-            super::PoolTasks::pause(&self.pool_tasks, |tasks| tasks.owner_recheck_pause.take(), ())
-                .await;
+            super::test_hooks::PoolHooks::pause(
+                &self.pool_tasks,
+                |hooks| hooks.owner_recheck_pause.take(),
+                (),
+            )
+            .await;
 
             self.lifecycle.ensure_open()?;
             if let Some(deadline) = deadline {

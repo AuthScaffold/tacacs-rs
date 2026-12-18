@@ -24,7 +24,7 @@ pub(super) struct CachedConnection<Connection: ?Sized> {
 
 pub(super) enum Acquisition<Connection: ?Sized> {
     Ready(CachedConnection<Connection>),
-    Busy(crate::client::CapacityWait),
+    Busy(crate::scheduler::CapacityWait),
     Unavailable,
 }
 
@@ -423,7 +423,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         let guard = match self.connect_lock.clone().try_lock_owned() {
             Ok(guard) => guard,
             Err(_) if admission.mode == crate::admission::AcquisitionMode::Probe => {
-                return Ok(Acquisition::Busy(Box::pin(changed)));
+                return Ok(Acquisition::Busy(crate::scheduler::CapacityWait::new(changed)));
             }
             Err(_) => {
                 let caller_dl = admission.caller;
@@ -531,7 +531,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                             source,
                             kind: AcquireFailureKind::Establishment,
                         })?;
-                    return Ok(Acquisition::Busy(Box::pin(changed)));
+                    return Ok(Acquisition::Busy(crate::scheduler::CapacityWait::new(changed)));
                 }
             }
         } else {

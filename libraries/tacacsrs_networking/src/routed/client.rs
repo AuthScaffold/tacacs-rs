@@ -438,6 +438,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         admission: AdmissionContext,
     ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
         let mut capacity = Vec::new();
+        let mut demands = crate::scheduler::DispatchDemands::default();
         let mut waiting = None;
         loop {
             let result = self
@@ -451,10 +452,11 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             }
             let deadline = admission.caller.map(crate::ExchangeDeadline::from);
             crate::admission::WireWaitGuard::enter_or_resume(&mut waiting, deadline)?;
+            demands.refresh(capacity.iter().filter_map(|wait| wait.budget.as_ref()));
             let changed = std::future::poll_fn(|cx| {
                 if capacity
                     .iter_mut()
-                    .any(|changed| changed.as_mut().poll(cx).is_ready())
+                    .any(|wait| wait.signal.as_mut().poll(cx).is_ready())
                 {
                     std::task::Poll::Ready(())
                 } else {
@@ -475,7 +477,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         request: &RoutedRequest<Connector>,
         recovery_interval: Duration,
         admission: AdmissionContext,
-        capacity: &mut Vec<crate::client::CapacityWait>,
+        capacity: &mut Vec<crate::scheduler::CapacityWait>,
     ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
         self.runtime.ensure_open()?;
         let operation = request.operation;
@@ -574,7 +576,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         admission: AdmissionContext,
         revision: u64,
         binding: &BoundEndpoint<Connector>,
-        capacity: &mut Vec<crate::client::CapacityWait>,
+        capacity: &mut Vec<crate::scheduler::CapacityWait>,
     ) -> anyhow::Result<bool> {
         let Some(deadline) = admission.caller else {
             return Ok(true);
@@ -606,7 +608,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 } else if super::is_anyhow_setup_cancelled(&source)
                     && binding.allow_rebind_after_setup_cancel()
                 {
-                    capacity.push(Box::pin(std::future::ready(())));
+                    capacity.push(crate::scheduler::CapacityWait::new(std::future::ready(())));
                 }
             }
         }

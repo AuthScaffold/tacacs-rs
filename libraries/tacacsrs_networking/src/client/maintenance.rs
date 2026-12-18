@@ -10,7 +10,7 @@ use crate::single_connect::{NegotiationState, SharedConnectionCache};
 use super::TacacsClient;
 
 #[cfg(test)]
-type Pause<T> = (tokio::sync::oneshot::Sender<T>, tokio::sync::oneshot::Receiver<()>);
+use super::test_hooks::PoolHooks;
 
 /// Serializes pooled setup and owns scale-out maintenance tasks.
 #[derive(Default)]
@@ -21,13 +21,7 @@ pub(super) struct PoolTasks {
     pub(super) pruner_running: bool,
     pub(super) tasks: Vec<Arc<DriverTask>>,
     #[cfg(test)]
-    pub(super) prune_pause: Option<Pause<usize>>,
-    #[cfg(test)]
-    pub(super) owner_recheck_pause: Option<Pause<()>>,
-    #[cfg(test)]
-    pub(super) scale_out_result_pause: Option<Pause<()>>,
-    #[cfg(test)]
-    pub(super) registration_pause: Option<Box<dyn FnOnce() + Send>>,
+    pub(super) hooks: PoolHooks,
 }
 
 pub(super) enum PoolTaskKind {
@@ -36,31 +30,13 @@ pub(super) enum PoolTaskKind {
 }
 
 impl PoolTasks {
-    #[cfg(test)]
-    pub(super) async fn pause<T>(
-        state: &Mutex<Self>,
-        hook: impl FnOnce(&mut Self) -> Option<Pause<T>>,
-        value: T,
-    ) {
-        let pause = hook(&mut state.lock().unwrap());
-        if let Some((observed, resume)) = pause {
-            let _ = observed.send(value);
-            let _ = resume.await;
-        }
-    }
-
     pub(super) fn spawn(
         state: &Arc<Mutex<Self>>,
         kind: PoolTaskKind,
         future: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
     ) {
         #[cfg(test)]
-        {
-            let pause = state.lock().unwrap().registration_pause.take();
-            if let Some(pause) = pause {
-                pause();
-            }
-        }
+        PoolHooks::before_registration(state);
         let mut tasks = state.lock().unwrap_or_else(PoisonError::into_inner);
         if tasks.closed || (matches!(kind, PoolTaskKind::Pruner) && tasks.pruner_running) {
             drop(tasks);
@@ -189,7 +165,7 @@ pub(super) fn ensure_pruner(
                 })
                 .await;
             #[cfg(test)]
-            PoolTasks::pause(&_guard.0, |tasks| tasks.prune_pause.take(), _remaining).await;
+            PoolHooks::pause(&_guard.0, |hooks| hooks.prune_pause.take(), _remaining).await;
         }
         Ok(())
     });

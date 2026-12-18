@@ -101,8 +101,12 @@ async fn close_fences_scale_out_and_pruner_task_registration() {
         let client = std::sync::Arc::new(client);
         let (setup_ready, setup_reached) = oneshot::channel();
         let (resume_setup, paused_setup) = oneshot::channel();
-        client.pool_tasks.lock().unwrap().scale_out_result_pause =
-            Some((setup_ready, paused_setup));
+        client
+            .pool_tasks
+            .lock()
+            .unwrap()
+            .hooks
+            .scale_out_result_pause = Some((setup_ready, paused_setup));
         let (at_registration, registration_reached) = oneshot::channel();
         let (resume_registration, paused_registration) = std::sync::mpsc::channel();
         let pause: Box<dyn FnOnce() + Send> = Box::new(move || {
@@ -114,11 +118,11 @@ async fn close_fences_scale_out_and_pruner_task_registration() {
         let publisher = if pruner {
             client.maybe_spawn_scale_out();
             setup_reached.await.unwrap();
-            client.pool_tasks.lock().unwrap().registration_pause = Some(pause);
+            client.pool_tasks.lock().unwrap().hooks.registration_pause = Some(pause);
             resume_setup.send(()).unwrap();
             None
         } else {
-            client.pool_tasks.lock().unwrap().registration_pause = Some(pause);
+            client.pool_tasks.lock().unwrap().hooks.registration_pause = Some(pause);
             let owner = client.clone();
             Some((tokio::task::spawn_blocking(move || owner.maybe_spawn_scale_out()), resume_setup))
         };
@@ -376,7 +380,12 @@ async fn pruner_cannot_consume_a_failed_dials_failure_evidence() {
     client.endpoint = client.endpoint.clone().with_connection_guard(RejectDial);
     let (observed, reached) = oneshot::channel();
     let (resume, resumed) = oneshot::channel();
-    client.pool_tasks.lock().unwrap().scale_out_result_pause = Some((observed, resumed));
+    client
+        .pool_tasks
+        .lock()
+        .unwrap()
+        .hooks
+        .scale_out_result_pause = Some((observed, resumed));
     client.maybe_spawn_scale_out();
     reached.await.unwrap();
     server.abort();
@@ -420,7 +429,7 @@ async fn publication_cannot_lose_pruner_ownership() {
     wait_for_pool(&client, 2).await;
     let (observed, first_tick) = oneshot::channel();
     let (resume, paused) = oneshot::channel();
-    client.pool_tasks.lock().unwrap().prune_pause = Some((observed, paused));
+    client.pool_tasks.lock().unwrap().hooks.prune_pause = Some((observed, paused));
     tokio::time::advance(Duration::from_secs(20)).await;
     assert_eq!(first_tick.await.unwrap(), 1);
     assert!(client.pool_tasks.lock().unwrap().pruner_running);
@@ -429,7 +438,7 @@ async fn publication_cannot_lose_pruner_ownership() {
     wait_for_pool(&client, 2).await;
     let (observed, next_tick) = oneshot::channel();
     let (finish, paused) = oneshot::channel();
-    client.pool_tasks.lock().unwrap().prune_pause = Some((observed, paused));
+    client.pool_tasks.lock().unwrap().hooks.prune_pause = Some((observed, paused));
     resume.send(()).unwrap();
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(20)).await;

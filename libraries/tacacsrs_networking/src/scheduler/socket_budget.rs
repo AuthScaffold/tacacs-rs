@@ -212,31 +212,22 @@ impl PhysicalSocketBudget {
         }
     }
 
-    pub(super) async fn wait_for_dispatch(&self, changed: tokio::sync::futures::OwnedNotified) {
-        let handoff = self.dispatch_demand.notified();
-        let mut demand = self.request_socket(&self.dispatch_demand);
-        demand.reclaim();
-        tokio::select! {
-            () = changed => {}
-            () = handoff => {}
-        }
+    pub(super) fn dispatch_changed(&self) -> tokio::sync::futures::OwnedNotified {
+        self.dispatch_demand.clone().notified_owned()
     }
 
-    pub(super) fn request_socket<'a>(&'a self, notify: &'a Arc<Notify>) -> SocketDemand<'a> {
+    pub(super) fn request_socket(self: &Arc<Self>, notify: &Arc<Notify>) -> SocketDemand {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if Arc::ptr_eq(notify, &self.dispatch_demand) {
+        let global = Arc::ptr_eq(notify, &self.dispatch_demand);
+        if global {
             state.dispatch_waiters += 1;
-            if state.dispatch_waiters > 1 {
-                return SocketDemand {
-                    budget: self,
-                    notify,
-                };
-            }
         }
-        state.demand.push_back(Arc::clone(notify));
+        if !global || state.dispatch_waiters == 1 {
+            state.demand.push_back(Arc::clone(notify));
+        }
         SocketDemand {
-            budget: self,
-            notify,
+            budget: Arc::clone(self),
+            notify: Arc::clone(notify),
         }
     }
 
@@ -285,9 +276,35 @@ impl PhysicalSocketBudget {
 
 /// Direct setup owners have individual entries. The global dispatcher shares
 /// one entry across all of its waiting operation heads at this destination.
-pub(crate) struct SocketDemand<'a> {
-    budget: &'a PhysicalSocketBudget,
-    notify: &'a Arc<Notify>,
+pub(crate) struct SocketDemand {
+    budget: Arc<PhysicalSocketBudget>,
+    notify: Arc<Notify>,
+}
+
+/// One binding's continuous demand, independent of individual notification futures.
+#[derive(Default)]
+pub(crate) struct DispatchDemands(Vec<SocketDemand>);
+
+impl DispatchDemands {
+    pub(crate) fn refresh<'a>(
+        &mut self,
+        budgets: impl Iterator<Item = &'a Arc<PhysicalSocketBudget>> + Clone,
+    ) {
+        self.0
+            .retain(|entry| budgets.clone().any(|b| Arc::ptr_eq(b, &entry.budget)));
+        for budget in budgets {
+            if !self
+                .0
+                .iter()
+                .any(|entry| Arc::ptr_eq(&entry.budget, budget))
+            {
+                self.0.push(budget.request_socket(&budget.dispatch_demand));
+            }
+        }
+        for demand in &mut self.0 {
+            demand.reclaim();
+        }
+    }
 }
 
 /// Only the front entry can drain a member. Serialize its callbacks separately
@@ -298,7 +315,7 @@ struct SocketHandoff {
     retiring: Weak<MultiplexedConnection>,
 }
 
-impl SocketDemand<'_> {
+impl SocketDemand {
     pub(crate) fn reclaim(&mut self) {
         let mut handoff = self
             .budget
@@ -322,7 +339,7 @@ impl SocketDemand<'_> {
                 || !state
                     .demand
                     .front()
-                    .is_some_and(|head| Arc::ptr_eq(head, self.notify))
+                    .is_some_and(|head| Arc::ptr_eq(head, &self.notify))
             {
                 return;
             }
@@ -374,7 +391,7 @@ impl SocketHandoff {
     }
 }
 
-impl Drop for SocketDemand<'_> {
+impl Drop for SocketDemand {
     fn drop(&mut self) {
         let mut handoff = self
             .budget
@@ -386,7 +403,7 @@ impl Drop for SocketDemand<'_> {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if Arc::ptr_eq(self.notify, &self.budget.dispatch_demand) {
+        if Arc::ptr_eq(&self.notify, &self.budget.dispatch_demand) {
             state.dispatch_waiters -= 1;
             if state.dispatch_waiters != 0 {
                 return;
@@ -395,7 +412,7 @@ impl Drop for SocketDemand<'_> {
         let Some(index) = state
             .demand
             .iter()
-            .position(|entry| Arc::ptr_eq(entry, self.notify))
+            .position(|entry| Arc::ptr_eq(entry, &self.notify))
         else {
             return;
         };

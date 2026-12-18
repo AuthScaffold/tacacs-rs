@@ -51,7 +51,7 @@ mod socket_budget;
 mod weighted_round_robin;
 mod weights;
 pub use socket_budget::PhysicalSocketBudget;
-pub(crate) use socket_budget::{ConnectionSlotPermit, SocketDemand};
+pub(crate) use socket_budget::{ConnectionSlotPermit, DispatchDemands, SocketDemand};
 pub use weighted_round_robin::SmoothWrr;
 pub use weights::{DEFAULT_OPERATION_WEIGHTS, OperationWeights, SharedOperationWeights};
 
@@ -153,6 +153,21 @@ impl TurnWake {
         match self {
             Self::Direct(waiter) => waiter.notify_one(),
             Self::Routed => scheduler.capacity.notify_waiters(),
+        }
+    }
+}
+
+/// A subscription lasts one scan. The binding retains any destination demand separately.
+pub(crate) struct CapacityWait {
+    pub(crate) signal: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    pub(crate) budget: Option<Arc<PhysicalSocketBudget>>,
+}
+
+impl CapacityWait {
+    pub(crate) fn new(signal: impl std::future::Future<Output = ()> + Send + 'static) -> Self {
+        Self {
+            signal: Box::pin(signal),
+            budget: None,
         }
     }
 }
@@ -292,9 +307,17 @@ impl TurnScheduler {
         self.budget.try_dispatch()
     }
 
-    /// Only request a handoff if the route scan found no other ready pool.
-    pub(crate) async fn wait_for_socket(&self, changed: tokio::sync::futures::OwnedNotified) {
-        self.budget.wait_for_dispatch(changed).await;
+    pub(crate) fn socket_wait(&self, changed: tokio::sync::futures::OwnedNotified) -> CapacityWait {
+        let handoff = self.budget.dispatch_changed();
+        CapacityWait {
+            budget: Some(Arc::clone(&self.budget)),
+            signal: Box::pin(async move {
+                tokio::select! {
+                    () = changed => {}
+                    () = handoff => {}
+                }
+            }),
+        }
     }
 
     /// Wake the global dispatcher and the selected direct-client waiter.
@@ -479,7 +502,7 @@ impl TurnScheduler {
 }
 
 impl TurnTicket<'_> {
-    pub(crate) fn request_socket(&self) -> SocketDemand<'_> {
+    pub(crate) fn request_socket(&self) -> SocketDemand {
         self.scheduler.budget.request_socket(&self.notify)
     }
 

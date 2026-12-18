@@ -159,7 +159,12 @@ async fn replacement_waits_for_the_existing_sibling_setup() {
     let primary = client.shared_connection.current().await.unwrap();
     let (observed, reached) = oneshot::channel();
     let (resume, resumed) = oneshot::channel();
-    client.pool_tasks.lock().unwrap().scale_out_result_pause = Some((observed, resumed));
+    client
+        .pool_tasks
+        .lock()
+        .unwrap()
+        .hooks
+        .scale_out_result_pause = Some((observed, resumed));
     client.maybe_spawn_scale_out();
     reached.await.unwrap();
     client
@@ -397,7 +402,12 @@ async fn correlated_loss_does_not_count_the_evicted_permit() {
     let mut held = client.open_conversation().await.unwrap();
     let (observed, reached) = oneshot::channel();
     let (resume, resumed) = oneshot::channel();
-    client.pool_tasks.lock().unwrap().scale_out_result_pause = Some((observed, resumed));
+    client
+        .pool_tasks
+        .lock()
+        .unwrap()
+        .hooks
+        .scale_out_result_pause = Some((observed, resumed));
     client.maybe_spawn_scale_out();
     reached.await.unwrap();
     // Publish the loss while the driver still owns both halves, then allow

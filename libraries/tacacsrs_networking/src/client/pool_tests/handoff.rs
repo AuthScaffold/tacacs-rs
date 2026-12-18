@@ -17,7 +17,7 @@ async fn setup_owner_retains_fifo_when_a_sibling_repopulates() {
         .await;
     let (observed, mut reached) = oneshot::channel();
     let (resume, resumed) = oneshot::channel();
-    client.pool_tasks.lock().unwrap().owner_recheck_pause = Some((observed, resumed));
+    client.pool_tasks.lock().unwrap().hooks.owner_recheck_pause = Some((observed, resumed));
     client.turn_scheduler.wake_selected_waiter();
     assert!(futures::poll!(&mut older).is_pending());
     reached
@@ -82,6 +82,39 @@ async fn paused_window_is_not_usable_headroom() {
     primary.yield_capacity(false);
     assert_eq!(primary.pool_selection_metrics().window, original);
     assert_eq!(window(), Some(u64::try_from(original).unwrap()));
+    server.abort();
+}
+
+#[tokio::test]
+async fn repeated_routed_scans_keep_the_incumbent_draining_until_cancellation() {
+    let (first, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
+        crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),
+    ))
+    .await;
+    let second = TacacsClient::from_prepared(first.endpoint.clone());
+    let _held = first.open_conversation().await.unwrap();
+    let mut resumed = Box::pin(first.turn_scheduler.capacity_changed());
+    let mut demands = crate::scheduler::DispatchDemands::default();
+    for _ in 0..4 {
+        let crate::client::DispatchCapacity::Busy(wait) = second
+            .try_dispatch_session(&crate::TransportObservation::default())
+            .await
+            .unwrap()
+        else {
+            panic!("the physical connection is still occupied")
+        };
+        demands.refresh(wait.budget.iter());
+        drop(wait);
+        assert!(futures::poll!(&mut resumed).is_pending());
+        assert!(first
+            .shared_connection
+            .current()
+            .await
+            .unwrap()
+            .yielding_capacity());
+    }
+    drop(demands);
+    assert!(futures::poll!(&mut resumed).is_ready());
     server.abort();
 }
 
@@ -284,7 +317,7 @@ async fn check_repopulation_admission(competing: bool) {
             client.shared_connection.clear_if_same(&conn, || {}).await;
             let (observed, mut owner_paused) = oneshot::channel();
             let (resume, paused) = oneshot::channel();
-            client.pool_tasks.lock().unwrap().owner_recheck_pause = Some((observed, paused));
+            client.pool_tasks.lock().unwrap().hooks.owner_recheck_pause = Some((observed, paused));
             client.turn_scheduler.wake_selected_waiter();
             assert!(futures::poll!(&mut waiting).is_pending());
             owner_paused

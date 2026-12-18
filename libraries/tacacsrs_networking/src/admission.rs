@@ -60,8 +60,23 @@ mod rate;
 pub use dispatch::DispatchScheduler;
 
 #[cfg(test)]
-std::thread_local! {
-    pub(crate) static BEFORE_ACTIVATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+tokio::task_local! {
+    static BEFORE_ACTIVATION: std::cell::Cell<Option<Box<dyn FnOnce() + Send>>>;
+}
+
+#[cfg(test)]
+pub(crate) async fn check_activation<F: Future>(
+    check: impl FnOnce() + Send + 'static,
+    future: F,
+) -> F::Output {
+    BEFORE_ACTIVATION
+        .scope(std::cell::Cell::new(Some(Box::new(check))), async {
+            let output = future.await;
+            BEFORE_ACTIVATION
+                .with(|hook| assert!(hook.take().is_none(), "activation was not observed"));
+            output
+        })
+        .await
 }
 
 struct QueueBudgetState {
@@ -793,11 +808,9 @@ pub(crate) fn enter_wire_wait_guard(
 /// once a physical wire or dedicated connection slot is acquired.
 pub fn notify_wire_slot_acquired() {
     #[cfg(test)]
-    BEFORE_ACTIVATION.with(|hook| {
-        if let Some(check) = hook.take() {
-            check();
-        }
-    });
+    if let Ok(Some(check)) = BEFORE_ACTIVATION.try_with(std::cell::Cell::take) {
+        check();
+    }
     let _ = with_slot(|slot| slot.mark_wire_active());
 }
 

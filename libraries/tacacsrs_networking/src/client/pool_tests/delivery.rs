@@ -4,15 +4,17 @@ use super::*;
 async fn warm_activation_runs_outside_the_pool_turn_lock() {
     let (client, server) = warm_client().await;
     let scheduler = client.turn_scheduler.clone();
-    crate::admission::BEFORE_ACTIVATION.with(|hook| {
-        hook.replace(Some(Box::new(move || {
+    let _session = crate::admission::check_activation(
+        move || {
             assert!(
                 scheduler.turn_lock_available(),
                 "admission accounting nested under the turn lock"
             );
-        })))
-    });
-    let _session = client.open_conversation().await.unwrap();
+        },
+        client.open_conversation(),
+    )
+    .await
+    .unwrap();
     server.abort();
 }
 
