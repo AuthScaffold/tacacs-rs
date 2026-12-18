@@ -12,7 +12,7 @@
 //! - `SharedConnectionCache::slots` (`tokio::sync::RwLock`) -> `TransportEpoch::current`
 //!   -> `SharedConnectionCache::transport_failure` / `ClientLifecycle::state` / `PoolTasks` (leaf).
 //! - `SessionManager::state` -> `ServerCounters` (leaf) / `QueueBudgetInner::state` (leaf).
-//! - `SharedConnectionCache::slots` -> optional `SharedConnectionCache::next_tie`
+//! - `SharedConnectionCache::slots` -> optional least-outstanding cursor
 //!   -> `TurnScheduler::state` -> `SessionManager::state`.
 //! - `PendingConnect` (`std::sync::Mutex`) -> `TurnScheduler::state`
 //!   -> `PhysicalSocketBudget::state` / `QueueBudgetInner::state` (leaf).

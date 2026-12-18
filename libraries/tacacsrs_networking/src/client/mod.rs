@@ -152,7 +152,7 @@ impl TacacsClient {
         let turn_scheduler = TurnScheduler::with_budget(endpoint.socket_budget(), weights);
         Self {
             shared_connection: Arc::new(SharedConnectionCache::new(
-                endpoint.pool_options().congestion_control(),
+                endpoint.pool_options().policy().selection,
             )),
             endpoint,
             lifecycle: Arc::default(),

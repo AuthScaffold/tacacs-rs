@@ -23,7 +23,7 @@ use crate::session::SharedSession;
 use crate::single_connect::SingleConnectionState;
 
 mod ranking;
-use ranking::{Candidate, Ranking};
+use ranking::{Candidate, Selector};
 
 /// Post-publish window (`500ms`) within which an abrupt mid-flight I/O reset of an
 /// incumbent socket is correlated with plain-TCP accept-new / evict-old connection caps.
@@ -180,8 +180,7 @@ impl PoolMeta {
 pub(crate) struct SharedConnectionCache {
     /// Active pooled shared connections in warm-packing preference order.
     slots: RwLock<Vec<Arc<MultiplexedConnection>>>,
-    /// Next slot to prefer on equal load, only for least-outstanding pools.
-    next_tie: Option<Mutex<usize>>,
+    selector: Selector,
     /// Synchronized pool metadata, mirrors, retiring set, and dial/close fences.
     meta: Mutex<PoolMeta>,
     transport_failure: Mutex<Option<crate::TransportOrigin>>,
@@ -191,11 +190,9 @@ pub(crate) struct SharedConnectionCache {
 }
 
 impl SharedConnectionCache {
-    pub(crate) fn new(mode: crate::CongestionControl) -> Self {
+    pub(crate) fn new(policy: crate::pool::SelectionPolicy) -> Self {
         let mut cache = Self::default();
-        if mode == crate::CongestionControl::LeastOutstanding {
-            cache.next_tie = Some(Mutex::new(0));
-        }
+        cache.selector = Selector::new(policy);
         cache
     }
 
@@ -442,10 +439,7 @@ impl SharedConnectionCache {
             return PoolSelection::Ready(PooledAcquire::Empty);
         }
         // Serialize the snapshot and cursor advance even for callers without a queued turn.
-        let mut cursor = self
-            .next_tie
-            .as_ref()
-            .map(|next| next.lock().unwrap_or_else(PoisonError::into_inner));
+        let turn = self.selector.begin(slots.len());
         let mut storage = [Candidate::default(); CAPACITY];
         #[cfg(test)]
         self.ranking_scratch_slots
@@ -474,9 +468,7 @@ impl SharedConnectionCache {
         }
 
         let candidates = &mut storage[..count];
-        let ranking = Ranking::new(candidates, cursor.as_deref().copied(), slots.len());
-        let should_scale_out = !negotiating && ranking.should_expand(candidates, viable);
-        ranking.sort(candidates);
+        let should_scale_out = turn.rank(candidates, viable) && !negotiating;
 
         let mut needs_prune = viable < slots.len();
         for chosen in candidates {
@@ -485,9 +477,7 @@ impl SharedConnectionCache {
             }
             match claim.reserve(|| slots[chosen.index].try_create_session_within_window()) {
                 Ok(Some(session)) => {
-                    if let Some(index) = cursor.as_deref_mut() {
-                        *index = chosen.index + 1;
-                    }
+                    turn.commit(chosen.index);
                     return PoolSelection::Ready(PooledAcquire::Acquired {
                         session,
                         should_scale_out,

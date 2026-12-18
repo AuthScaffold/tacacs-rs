@@ -25,7 +25,7 @@ use tacacsrs_logging::{FaultCode, ResultFaultExt};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::oneshot;
 use tacacsrs_secrets::SecretBytes;
-use crate::congestion::PoolOptions;
+use crate::PoolOptions;
 use crate::connection::failure::ConnectionFailure;
 use crate::connection::task::DriverTask;
 

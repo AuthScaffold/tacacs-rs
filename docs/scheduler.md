@@ -75,6 +75,22 @@ The distinction between rate and concurrency is apparent from their units. A rat
 
 The *congestion window* sets the outstanding count at which the writer stops sending initial packets on a pooled connection. For example, sustaining 256 authorization checks per second at a mean exchange time of 10 ms requires about 2.6 outstanding checks on average. At 200 ms, the same rate requires about 51. A window of 48 leaves ample room in the first case but cannot sustain the second workload on one connection. Increasing queue capacity would allow more clients to wait while leaving the completion rate unchanged. The [analysis of latency and throughput](scheduling/congestion.md) derives this relationship and explains how the controller estimates a suitable window from the replies it receives.
 
+## Connection selection and window sizing
+
+Each server's `tacacsrs:congestion-control` setting answers two questions. The pool needs to know which connection should receive the next session. Each connection needs to know how many requests it can leave unanswered. The first decision compares sockets at one instant. The second uses the history of a single socket, which may reach a different backend from its siblings.
+
+| Configured mode | How the pool ranks connections | How each socket sets its ordinary window |
+| --- | --- | --- |
+| `adaptive` (default) | Latency and packing headroom | Compares reply timing with a low-load baseline and can briefly restrict new traffic to refresh it |
+| `fixed` | The same latency and packing policy | Keeps the configured ordinary ceiling |
+| `least-outstanding` | Smallest committed load, with round-robin ties | Uses observed delivery and delay to adjust capacity without periodic drains |
+
+Suppose connections A1 and A2 have committed loads of 12 and 4. A1 has the shorter round-trip time and both sockets are below their packing thresholds. The latency policy can prefer A1 while the least-outstanding policy prefers A2. If A2's window falls to four, neither policy can reserve another ordinary request there until a credit returns or the window grows. The window limits the choices available to the selector. The selector cannot grant extra credits.
+
+The [pool presets](../libraries/tacacsrs_networking/src/pool.rs) pair the two policies. The [selector](../libraries/tacacsrs_networking/src/single_connect/cache/ranking.rs) orders snapshots without owning the sockets. The pool rechecks the chosen connection and advances the tie-break cursor only after a successful reservation. The [window controller](../libraries/tacacsrs_networking/src/congestion.rs) receives timing and completion counts when the reader matches a reply on that socket. It cannot open a socket, select a different server or reorder the global queues.
+
+This separation also affects how to interpret an experiment. Comparing `adaptive` with `fixed` holds the ranking policy constant. Comparing either with `least-outstanding` changes both policies, so the measured difference cannot be attributed to ranking alone. The [performance case study](scheduling/performance.md) compares the resulting traffic distributions and waiting times.
+
 ## Capacity spillover during a burst
 
 The agent checks eligible servers in preference order. For example, if A1 has no spare credits and A2 is still negotiating whether it can carry concurrent sessions, the agent can dispatch an accounting record to B1. This use of an alternative server for **capacity spillover** does not count as a failed attempt on A.

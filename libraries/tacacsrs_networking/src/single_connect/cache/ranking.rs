@@ -1,9 +1,14 @@
 //! Pool selection uses one load snapshot per connection. The cache owns the
 //! reservation and rechecks capacity before handing the session to the caller.
 
+use crate::pool::SelectionPolicy;
 use crate::session::PoolSelectionMetrics;
 
-const FAST_BAND_JITTER_NS: u64 = 2_000_000;
+mod latency;
+mod least_outstanding;
+
+use latency::Latency;
+use least_outstanding::{LeastOutstanding, Rotation};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Candidate {
@@ -11,49 +16,60 @@ pub(super) struct Candidate {
     pub(super) metrics: PoolSelectionMetrics,
 }
 
-/// A ranking policy for one stable view of the pool slots.
-pub(super) enum Ranking {
-    LeastOutstanding {
-        first: usize,
-        slots: usize,
-    },
-    Latency {
-        fast_limit_ns: Option<u64>,
-        fallback_ns: u64,
-    },
+/// Persistent selection state belongs to a pool, never to an individual socket.
+#[derive(Default)]
+pub(super) enum Selector {
+    #[default]
+    Latency,
+    LeastOutstanding(Rotation),
 }
 
-impl Ranking {
-    pub(super) fn new(candidates: &[Candidate], cursor: Option<usize>, slots: usize) -> Self {
-        if let Some(first) = cursor {
-            return Self::LeastOutstanding {
-                first: first % slots,
-                slots,
-            };
-        }
-        let fastest = candidates.iter().filter_map(|c| c.metrics.srtt_ns).min();
-        Self::Latency {
-            fast_limit_ns: fastest
-                .map(|ns| (ns.saturating_mul(5) / 4).saturating_add(FAST_BAND_JITTER_NS)),
-            fallback_ns: fastest.unwrap_or(1_000_000).max(1),
+impl Selector {
+    pub(super) fn new(policy: SelectionPolicy) -> Self {
+        match policy {
+            SelectionPolicy::Latency => Self::Latency,
+            SelectionPolicy::LeastOutstanding => Self::LeastOutstanding(Rotation::default()),
         }
     }
 
-    fn in_fast_band(&self, rtt_ns: Option<u64>) -> bool {
-        match (self, rtt_ns) {
-            (
-                Self::Latency {
-                    fast_limit_ns: Some(limit),
-                    ..
-                },
-                Some(rtt),
-            ) => rtt <= *limit,
-            // All sockets qualify under least-outstanding, as do unmeasured sockets.
-            _ => true,
+    pub(super) fn begin(&self, slots: usize) -> Turn<'_> {
+        match self {
+            Self::Latency => Turn::Latency,
+            Self::LeastOutstanding(rotation) => Turn::LeastOutstanding(rotation.begin(slots)),
+        }
+    }
+}
+
+pub(super) enum Turn<'a> {
+    Latency,
+    LeastOutstanding(LeastOutstanding<'a>),
+}
+
+impl Turn<'_> {
+    /// Orders the snapshot and reports whether the pool could use another connection.
+    pub(super) fn rank(&self, candidates: &mut [Candidate], viable: usize) -> bool {
+        match self {
+            Self::Latency => Latency::new(candidates).rank(candidates, viable),
+            Self::LeastOutstanding(policy) => policy.rank(candidates, viable),
         }
     }
 
-    pub(super) fn should_expand(&self, candidates: &[Candidate], viable: usize) -> bool {
+    pub(super) fn commit(self, slot: usize) {
+        if let Self::LeastOutstanding(policy) = self {
+            policy.commit(slot);
+        }
+    }
+}
+
+/// The concrete key type keeps sorting statically dispatched and allocation-free.
+trait Ranking {
+    type Key: Ord;
+
+    fn key(&self, candidate: &Candidate) -> Self::Key;
+
+    fn considers_headroom(&self, metrics: PoolSelectionMetrics) -> bool;
+
+    fn should_expand(&self, candidates: &[Candidate], viable: usize) -> bool {
         let Some(first) = candidates.first() else {
             return false;
         };
@@ -67,32 +83,16 @@ impl Ranking {
             let m = candidate.metrics;
             // A short RTT probe lowers the wire window but preserves the packing
             // threshold. It cannot, by itself, justify opening another socket.
-            self.in_fast_band(m.srtt_ns)
+            self.considers_headroom(m)
                 && !m.orphan_saturated
                 && (m.load < m.soft_pack || m.window < m.soft_pack)
         })
     }
 
-    pub(super) fn sort(&self, candidates: &mut [Candidate]) {
-        match *self {
-            Self::LeastOutstanding { first, slots } => {
-                candidates
-                    .sort_unstable_by_key(|c| (c.metrics.load, (c.index + slots - first) % slots));
-            }
-            Self::Latency { fallback_ns, .. } => {
-                candidates.sort_unstable_by_key(|c| {
-                    let m = c.metrics;
-                    let rtt = u128::from(m.srtt_ns.unwrap_or(fallback_ns));
-                    if m.srtt_ns.is_none() && m.load == 0 {
-                        (0, 0, c.index)
-                    } else if self.in_fast_band(m.srtt_ns) && m.load < m.soft_pack {
-                        (1, rtt, c.index)
-                    } else {
-                        (2, rtt.saturating_mul(m.load as u128 + 1), c.index)
-                    }
-                });
-            }
-        }
+    fn rank(&self, candidates: &mut [Candidate], viable: usize) -> bool {
+        let expand = self.should_expand(candidates, viable);
+        candidates.sort_unstable_by_key(|candidate| self.key(candidate));
+        expand
     }
 }
 
@@ -116,17 +116,17 @@ mod tests {
     #[test]
     fn slow_sibling_with_headroom_prevents_expansion_only_for_load_based_selection() {
         let mut candidates = [measured(0, 36, 10), measured(1, 3, 20)];
-        let latency = Ranking::new(&candidates, None, 2);
-        let load = Ranking::new(&candidates, Some(0), 2);
-        assert!(latency.should_expand(&candidates, 2));
-        assert!(!load.should_expand(&candidates, 2));
-        latency.sort(&mut candidates);
+        let latency = Latency::new(&candidates);
+        let rotation = Rotation::default();
+        let load = rotation.begin(2);
+        assert!(latency.rank(&mut candidates, 2));
         assert_eq!(candidates[0].index, 1);
+        assert!(!load.should_expand(&candidates, 2));
 
         candidates[1].metrics.load -= 1;
-        latency.sort(&mut candidates);
+        latency.rank(&mut candidates, 2);
         assert_eq!(candidates[0].index, 0);
-        load.sort(&mut candidates);
+        load.rank(&mut candidates, 2);
         assert_eq!(candidates[0].index, 1);
     }
 
@@ -134,9 +134,26 @@ mod tests {
     fn probe_headroom_and_orphan_pressure_have_distinct_expansion_rules() {
         let mut candidate = measured(0, 2, 10);
         candidate.metrics.window = 2;
-        let ranking = Ranking::new(&[candidate], None, 1);
+        let ranking = Latency::new(&[candidate]);
         assert!(!ranking.should_expand(&[candidate], 1));
         candidate.metrics.orphan_saturated = true;
         assert!(ranking.should_expand(&[candidate], 1));
+    }
+
+    #[test]
+    fn dropping_a_turn_preserves_ties_and_a_smaller_pool_wraps_the_cursor() {
+        let selector = Selector::new(SelectionPolicy::LeastOutstanding);
+        let mut candidates = [measured(0, 0, 10), measured(1, 0, 50), measured(2, 0, 20)];
+        selector.begin(3).commit(1);
+        selector.begin(3).rank(&mut candidates, 3);
+        assert_eq!(candidates[0].index, 2);
+        let turn = selector.begin(3);
+        turn.rank(&mut candidates, 3);
+        assert_eq!(candidates[0].index, 2);
+        turn.commit(2);
+
+        let mut smaller = [measured(0, 0, 1), measured(1, 0, 100)];
+        selector.begin(2).rank(&mut smaller, 2);
+        assert_eq!(smaller[0].index, 1);
     }
 }

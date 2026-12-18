@@ -27,6 +27,12 @@ The [dispatcher tests](../../libraries/tacacsrs_networking/src/admission/dispatc
 
 The distinction between **selection** and **commitment** is another test boundary. A probe can discover that a server is busy after winning a chance to check it. With one aggregate token left, a blocked or failed probe must leave the token available for another operation. Separate tests offer a single credit at a time and poll the lowest-weight task first. This arrangement can expose a scheduler that rewards runtime polling order instead of the configured weights.
 
+## Checking the two policies independently
+
+The [ranking tests](../../libraries/tacacsrs_networking/src/single_connect/cache/ranking.rs) supply a snapshot of connection loads, available credits and smoothed round-trip times. These tests can change the order of equally loaded slots, abandon a turn before reserving a session or remove a socket between turns. The next successful selection must follow the last committed cursor. No simulated reply timing is needed to test this property.
+
+The [window comparison tests](../../libraries/tacacsrs_networking/src/congestion/tests/comparison.rs) exercise the same credit bounds across all presets. A separate worker simulation lets each controller change the number of requests in flight. A reduction in the window then changes the queue the next group of replies will encounter. Replaying an identical list of timing samples is useful for checking that a refactor preserves decisions, but that replay cannot establish how the decisions affect future traffic.
+
 ## Scope of the verification methods
 
 A *state machine* represents the information needed to decide which actions are possible and how each action changes the system. For example, a minimal queue model might record the order of the waiting entries, the available capacity, and the current owner of a grant. An arrival, a cancellation, or a release then moves the model to another state. Proptest generates sequences of such actions and compares the implementation with a reference model. Stateright explores the states reachable under the rules of a bounded model. A counterexample in either case supplies a sequence of events that can be turned into a focused regression test.

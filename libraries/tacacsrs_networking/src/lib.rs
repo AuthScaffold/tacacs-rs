@@ -47,6 +47,7 @@ const _: () = assert!(
 mod client;
 pub mod admission;
 mod congestion;
+mod pool;
 mod deadline;
 mod codec;
 mod endpoint;
@@ -68,7 +69,7 @@ mod statistics;
 mod transport_observation;
 
 pub use client::TacacsClient;
-pub use congestion::{
+pub use pool::{
     CongestionControl, DEFAULT_MAX_CONNECTIONS_PER_SERVER, DEFAULT_MAX_IN_FLIGHT_PER_CONNECTION,
     MAX_CONNECTIONS_PER_SERVER_LIMIT, PoolOptions,
 };

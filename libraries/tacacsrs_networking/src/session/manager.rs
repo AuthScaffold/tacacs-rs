@@ -11,7 +11,8 @@ use tacacsrs_protocol::packet::{Packet, PacketTrait};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
-use crate::congestion::{CongestionController, PoolOptions};
+use crate::PoolOptions;
+use crate::congestion::CongestionController;
 use crate::exchange_error::{PacketNotSent, copy_protocol_failure, protocol_reply_failure};
 use crate::single_connect::SingleConnectionState;
 
