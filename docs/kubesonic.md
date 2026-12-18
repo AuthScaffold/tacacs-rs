@@ -10,10 +10,10 @@ The following table summarizes the differences:
 
 | Aspect | `--sonic` | `--kubesonic` |
 | --- | --- | --- |
-| ConfigDB tables | `TACPLUS\|global`, `TACPLUS_SERVER\|*`, `TACPLUS_SERVER_TLS\|*`, `TACPLUS_FORWARDER\|global` | `TACPLUS_SERVER\|*` only, and only its `tcp_port` and `priority` fields |
+| ConfigDB tables | `TACPLUS\|global`, `TACPLUS_SERVER\|*`, `TACPLUS_SERVER_TLS\|*`, `TACPLUS_AGENT\|global` | `TACPLUS_SERVER\|*` only, and only its `tcp_port` and `priority` fields |
 | Upstream transport | TCP with a shared secret, or TLS 1.3 with an external PSK | TLS 1.3 with a client certificate and required server certificate verification |
-| Credentials | `passkey` fields and EPSK files under `/etc/sonic/tacacs/credentials/epsk/` | Mounted certificate, private key, and CA files |
-| Local listeners | `TACPLUS_FORWARDER\|global` row | `TACACSD_SERVICES_` environment variables |
+| Credentials | `passkey` fields, SSL profiles and approved mTLS files | Mounted certificate, private key, and CA files |
+| Local listeners | `TACPLUS_AGENT\|global` row | `TACACSD_SERVICES_` environment variables |
 | Runtime controls | Command-line flags | `TACACSD_` environment variables only |
 | Loopback server rows | Kept; the runtime filters proxy self-targets | Excluded on every port |
 

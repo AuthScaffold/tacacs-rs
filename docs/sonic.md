@@ -2,7 +2,7 @@
 
 This chapter explains how TACACS-rs runs on a SONiC switch, where `tacacsrs-agentd` reads its TACACS+ configuration from CONFIG_DB and serves local clients. It starts with the roles of the components on the switch and the ConfigDB integration, including the schema mapping. It then explains how to run the daemon on SONiC, how the daemon handles startup and supervision, hot reload, and secrets, and which operational commands help you inspect it. Later sections cover the systemd unit, the Bash command authorization plugin, the Docker container, building for SONiC, and a local Redis smoke test. For Kubernetes-managed switches with mounted client certificates, see [KubeSONiC](kubesonic.md).
 
-The diagram shows the SONiC deployment. The daemon reads the TACPLUS tables from CONFIG_DB. Legacy clients such as `pam_tacplus` and `audisp-tacplus` send classic TACACS+ to the loopback proxy that `TACPLUS_FORWARDER|global` configures. The Bash plugin and `tacon` use the Client API IPC socket. The daemon forwards requests to the upstream servers over TLS 1.3 for `TACPLUS_SERVER_TLS` rows, or over TCP with a shared secret for compatibility `TACPLUS_SERVER` rows.
+The diagram shows the SONiC deployment. The daemon reads the TACPLUS tables from CONFIG_DB. Legacy clients such as `pam_tacplus` and `audisp-tacplus` send classic TACACS+ to the loopback proxy that `TACPLUS_AGENT|global` configures. The Bash plugin and `tacon` use the Client API IPC socket. The daemon forwards requests to the upstream servers over TLS 1.3 for `TACPLUS_SERVER_TLS` rows, or over TCP with a shared secret for compatibility `TACPLUS_SERVER` rows.
 
 ```mermaid
 flowchart LR
@@ -44,7 +44,7 @@ The agent does not depend directly on Redis. The `tacacsrs_config::source::Confi
               +------------------+                   +-----------------------+
 ```
 
-`tacacsrs_config::source::CliFileDatastore` handles file-based and CLI-based configuration. CLI-only input returns one snapshot. Watched YANG, certificate, and key files emit change events. `SonicConfigDb` reads `TACPLUS|global`, `TACPLUS_SERVER|*`, `TACPLUS_SERVER_TLS|*`, and `TACPLUS_FORWARDER|global`, and opportunistically reads `DEVICE_METADATA|localhost` (`hostname`, `hwsku`, `type`, `deployment_id`, `subtype`) to enrich structured JSON log events with switch inventory metadata. It emits change events when a TACPLUS-prefixed key changes, subject to the configured debounce window.
+`tacacsrs_config::source::CliFileDatastore` handles file-based and CLI-based configuration. CLI-only input returns one snapshot. Watched YANG, certificate, and key files emit change events. `SonicConfigDb` reads `TACPLUS|global`, `TACPLUS_SERVER|*`, `TACPLUS_SERVER_TLS|*`, and `TACPLUS_AGENT|*`. When available, it reads `DEVICE_METADATA|localhost` (`hostname`, `hwsku`, `type`, `deployment_id`, `subtype`) to enrich structured JSON log events with switch inventory metadata. It emits change events when a watched key changes, subject to the configured debounce window.
 
 ### ConfigDB schema mapping
 
@@ -85,18 +85,37 @@ The mapper preserves these controls in canonical YANG. Linux applies them during
 
 The bridge tolerates unknown compatibility fields and logs their names. It does not log their values. Compatibility rows reject `use_tls`, `domain_name`, and `sni_enabled`. Put TLS configuration in `TACPLUS_SERVER_TLS`.
 
-#### Version-1 TLS and forwarder tables
+#### TLS credentials and transport selection
 
-Each `TACPLUS_SERVER_TLS|<addr>` row defines one TLS 1.3 external PSK (EPSK) server:
+Set `transport_mode` in `TACPLUS_AGENT|global` to `tls`, `tcp`, or `both`. With `tls`, an outage cannot send requests to a staged TCP row. Each `TACPLUS_SERVER_TLS|<addr>` row selects exactly one credential layout. Replace the entire row atomically when changing layouts so that obsolete fields cannot remain in Redis.
+
+| Layout | Required fields |
+| --- | --- |
+| mTLS profile | `tls_profile_id` names a directory containing `ca-bundle.pem`, `cert.pem` and `key.pem` under `/etc/sonic/ssl-certs/`. |
+| Separate mTLS files | `tls_ca_certificate`, `tls_client_certificate` and `tls_client_private_key` contain absolute paths. |
+| Combined client PEM | `tls_ca_certificate` and `tls_client_pem` contain absolute paths. The client file contains the leaf, intermediates in issuer order and exactly one matching private key. |
+| External PSK | `psk_identity` (1–255 bytes) and `psk_secret_ref` (profile ID) select the external identity and `psk.bin`. |
+
+Use only ASCII letters, digits, dots, underscores and hyphens for mTLS profile IDs. Exclude `.`, `..` and `gnxi`. EPSK IDs must start with a letter or digit, exclude dots and `gnxi`, and contain at most 64 characters. Provision `psk.bin` with 16–4096 raw bytes. The agent no longer reads flat EPSK objects.
+
+Provision credential directories as `root:ssl-certs` with mode `0750` and regular files as `root:ssl-certs` with mode `0640`. Use single-link files and avoid symlinks. By default, explicit files must also reside under `/etc/sonic/ssl-certs`. To authorize another dedicated credential tree, use `sudo systemctl edit tacacsrs-agentd.service` to add a vendor drop-in:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/tacacsrs-agentd --sonic --host-integration systemd -vv --sonic-credential-root /etc/credentials
+```
+
+Repeat `--sonic-credential-root` for additional directories. The option applies only to explicit files. Reload systemd and restart the service during a maintenance window to change the allowlist. Replacing files within an approved directory triggers credential revalidation without a restart.
+
+The following fields control the TLS connection. Use `psk_*` options only with EPSK.
 
 | Key | Requirement |
 |-----|-------------|
-| `psk_identity` | Required external identity |
-| `psk_secret_ref` | Required opaque EPSK object ID |
 | `priority` | Optional value from `1` through `64`; default `1` |
 | `tcp_port` | Optional TLS port; default `300` |
 | `timeout` | Optional timeout from `1` through `60` seconds; default `5` |
-| `domain_name` | Optional SNI name |
+| `domain_name` | Expected server DNS identity for mTLS and optional SNI name |
 | `sni_enabled` | Optional boolean; requires `domain_name` when true |
 | `single_connection` | Optional boolean; default false |
 | `psk_hash` | `sha-256` or `sha-384`; default `sha-256` |
@@ -108,13 +127,7 @@ The client accepts a connection only when the negotiated PSK key exchange matche
 
 The omitted TLS port now defaults to 300, as specified by RFC 9887 and the pinned YANG module. This replaces the previous SONiC TLS default of 449. An explicit `tcp_port` remains unchanged. Compatibility server rows and the local forwarder still default to legacy TCP port 49.
 
-The production resolver reads `psk_secret_ref` from `/etc/sonic/tacacs/credentials/epsk/<id>`. The credential file must satisfy the ownership, permission, link-count, and size checks in [`tacacsrs-sonic`](../libraries/tacacsrs_sonic/README.md).
-
-`TACPLUS_FORWARDER|global` controls the local raw TACACS+ proxy listener. Its `local_listen_address` field is required and must be loopback. `local_listen_port` is optional and defaults to `49`. The TLS and forwarder tables reject unknown fields.
-
-`SonicForwarderSettings::local_services` produces the canonical `tacacsrs:local-services` resource. It enables both services and selects downstream credentials from the local proxy row. The generated YANG model supplies default IPC paths and socket permissions. The daemon no longer duplicates these SONiC profile choices. Equivalent CLI, SONiC, and YANG inputs use the same listener preparation checks.
-
-Canonical server snapshots now retain rows that target the local forwarder, including their mapped shared secrets. The runtime filter removes classic self-targets only after downstream credential preparation. It rejects TLS self-targets before publication. Previously, mapper-side deletion could remove the row needed by `local-proxy-row` policy. The mapper no longer treats all loopback addresses as aliases. `127.0.0.1`, `127.0.0.2`, and `::1` can identify different destinations.
+`TACPLUS_AGENT|global` replaces the former forwarder table. The proxy defaults to enabled and requires a loopback `local_listen_address`; `local_listen_port` defaults to `49`. Set `proxy_credential_source` to `none` (default) or `global` to use the `TACPLUS|global` passkey. The Client API defaults to `/run/tacacs/tacacs.sock` with `unix_socket_mode` set to `0660`. Other-user permissions are rejected.
 
 ## Running on SONiC
 
@@ -130,26 +143,29 @@ redis-cli -n 4 CONFIG SET notify-keyspace-events KEA
 
 ### Configure the local forwarder
 
-The daemon reads its proxy listener from `TACPLUS_FORWARDER|global`. The Client API binds at once. The proxy listener binds after the daemon reads a valid row. A later change to the row moves the proxy at runtime:
+On a test switch with the `aaa-east` profile provisioned, configure the allowed CRL distribution points and TLS server before selecting TLS. Substitute the actual server address, DNS identity and distribution points. These Redis commands assume empty rows. Keep `use_agent=false` while verifying the service so that a host integration implementing the HLD continues to route existing clients directly.
 
 ```bash
-redis-cli -n 4 HSET 'TACPLUS_FORWARDER|global' \
-    local_listen_address 127.0.0.1 local_listen_port 49
+redis-cli -n 4 HSET 'TACPLUS_AGENT|certificate_revocation' \
+    enforcement hard-fail allowed_distribution_point@ 'http://pki.example.net/crl/*'
+redis-cli -n 4 HSET 'TACPLUS_SERVER_TLS|192.0.2.30' \
+    tls_profile_id aaa-east domain_name aaa.example.net sni_enabled true priority 60
+redis-cli -n 4 HSET 'TACPLUS_AGENT|global' \
+    enabled true use_agent false transport_mode tls local_listen_address 127.0.0.1
 ```
 
 ### Install the systemd unit
 
-The repository ships an example unit file at [`sonic/tacacsrs-agentd.service`](sonic/tacacsrs-agentd.service).
+Follow the [Debian package instructions](install.md) to install the [SONiC service](sonic/tacacsrs-agentd.service). Before starting it, check for a local unit in `/etc/systemd/system` that takes precedence over the package. Preserve any required custom settings as drop-ins and verify the effective command before continuing.
 
 ```bash
-sudo install -m 0644 \
-    docs/sonic/tacacsrs-agentd.service \
-    /etc/systemd/system/tacacsrs-agentd.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now tacacsrs-agentd.service
+systemctl show -p FragmentPath tacacsrs-agentd.service
+systemctl cat tacacsrs-agentd.service
+sudo systemctl start tacacsrs-agentd.service
+sudo tacacsrs-agent-health --endpoint /run/tacacs/tacacs.sock --check readiness
 ```
 
-The unit ordering pulls in `database.service` so the daemon starts only after CONFIG_DB is available.
+Check a test transaction and the upstream server's authenticated client identity before redirecting traffic. A successful systemd start confirms listener startup. It does not verify the upstream TLS handshake.
 
 ### Register in the SONiC `FEATURE` table
 
@@ -180,15 +196,15 @@ tacacsrs-agentd --sonic \
 
 ## Startup and supervision
 
-SONiC ConfigDB is supervised differently from local CLI or file input. The daemon does not read ConfigDB at startup. The Client API and the health service bind at once. The raw TACACS+ proxy listener reports `pending` until the daemon reads a valid `TACPLUS_FORWARDER|global` row. The proxy then binds to the loopback address and port of that row. While the row is missing, the server configuration applies and the proxy waits. An invalid row rejects the ConfigDB candidate, and the active configuration and listeners stay. SONiC mode always hosts both the Client API and proxy. A conflicting `--proxy-endpoint` or non-`both` service mode is rejected.
+The daemon starts the Client API and health service while it waits for Redis. The proxy stays pending until a valid snapshot supplies its endpoint. A missing or invalid `TACPLUS_AGENT|global` rejects the snapshot. Use `tacacs_proxy_enabled` and `client_api_enabled` to select the listeners.
 
-After forwarder bootstrap, the daemon binds both listeners with an empty upstream configuration and reports startup and readiness as not serving. It then retries server and credential dependencies with capped jittered backoff. Each candidate is loaded, filtered, bundle-enumerated, completely resolved through the SONiC provider, materialized into generated inline server fields, and validated before one atomic apply. A missing provider root or object therefore cannot apply a partial server list.
+The agent resolves and validates all selected servers before publishing a configuration. A missing credential prevents partial activation. `credential_refresh_interval_seconds` defaults to 60 seconds and `credential_stale_timeout_seconds` defaults to 300 seconds.
 
 When Redis and every referenced credential become available, the same process applies the first complete snapshot and becomes ready. Subscription failures and ended streams trigger a fresh load before resubscription. Invalid ConfigDB or credential candidates leave the previous known-good runtime configuration active and mark health degraded. The reload-safe provider reopens the root for each candidate. This lets a credential mount that appears after startup, or an explicitly replaced provider root, recover without a process restart.
 
 The daemon validates forwarder changes against the same complete ConfigDB snapshot as live upstream changes. Server and credential updates continue to apply.
 
-A change to the forwarder row moves the proxy at runtime. The proxy binds the new endpoint first, and then stops the old endpoint and drains its connections. If the two endpoints use the same port, the proxy stops the old endpoint first. If the new endpoint cannot bind, the old endpoint continues to serve, and the proxy tries again after 1 s, with a delay that doubles up to 30 s. A removed row stops the proxy, and the proxy reports `pending`.
+A change to the proxy endpoint moves the listener at runtime. The proxy binds the new endpoint first, and then stops the old endpoint and drains its connections. If the two endpoints use the same port, the proxy stops the old endpoint first. To disable the proxy, set `tacacs_proxy_enabled=false` and omit the proxy address, port and credential source.
 
 ## Hot reload behavior
 
@@ -198,7 +214,7 @@ When a TACPLUS-prefixed key changes in CONFIG_DB, the runtime:
 2. Tries to read and validate all four supported tables up to three times.
 3. If validation fails, emits `CandidateRejected` and keeps the active server set.
 4. If the server configuration changed, emits `Changed`.
-5. Maps the forwarder row to the `tacacsrs:local-services` resource of the change. Without a forwarder row, the proxy is enabled and has no endpoint. An invalid forwarder row rejects the candidate.
+5. Maps `TACPLUS_AGENT|global` to the `tacacsrs:local-services` resource of the change.
 6. Filters proxy self-loops against the new local services, and atomically applies a valid changed server set.
 7. Publishes the new local services after the server set. The proxy listener binds the new endpoint before it stops the old endpoint. If the two endpoints use the same port, the listener stops the old endpoint first.
 
@@ -209,8 +225,6 @@ The agent supplements this publication-time snapshot with a live connection guar
 A forwarder-only change does not replace the server set. It changes only the local services. After a rejected reload, the datastore waits for the next ConfigDB notification.
 
 If the new endpoint cannot bind, the old endpoint continues to serve. The listener tries the bind again after 1 s, and doubles the delay up to 30 s.
-
-The daemon does not wait for Redis at startup. The Client API and the health service bind at once. While Redis is unavailable, the datastore reports `unavailable` and the proxy listener reports `pending`. The configuration supervisor retries with capped backoff. While the `TACPLUS_FORWARDER|global` row is missing, the server set applies and the proxy listener reports `pending`. After the first valid row, the proxy binds to its endpoint. A later change to the row moves the proxy.
 
 After listener startup, invalid server candidates leave the previous known-good configuration active and mark runtime health stale or degraded. A valid snapshot satisfies the configuration part of startup. Readiness also requires at least one eligible server. Subscription setup errors and ended streams mark the snapshot stale, trigger a fresh load, and resubscribe without exiting.
 
@@ -234,23 +248,7 @@ journalctl -u tacacsrs-agentd.service -f
 
 ## systemd interaction
 
-Only `tacacsrs-agentd` needs a systemd unit on SONiC. A typical unit file looks like this:
-
-```ini
-[Unit]
-Description=TACACS+ client agent for local IPC consumers
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/tacacsrs-agentd --config /etc/tacacsrs/tacacs.json
-Restart=on-failure
-RestartSec=2s
-
-[Install]
-WantedBy=multi-user.target
-```
+The [packaged unit](sonic/tacacsrs-agentd.service) uses `Type=notify` and starts after the database and network targets. If `shutdown_timeout_seconds` exceeds the default 30 seconds, increase `TimeoutStopSec` in a drop-in to allow the requested drain plus cleanup time. The packaged stop timeout is 45 seconds.
 
 Enable it before testing any wrapper or plugin flow:
 
@@ -356,11 +354,11 @@ The container needs access to the SONiC Redis socket and to the same outbound ne
 Before you start the container, add the required proxy listener row to CONFIG_DB:
 
 ```bash
-redis-cli -n 4 HSET 'TACPLUS_FORWARDER|global' \
-    local_listen_address 127.0.0.1 local_listen_port 49
+redis-cli -n 4 HSET 'TACPLUS_AGENT|global' \
+    transport_mode tcp local_listen_address 127.0.0.1 local_listen_port 49
 ```
 
-The Client API and the health service bind at once. The proxy listener reports `pending` until the daemon reads a valid row, and then binds to its endpoint. If you change the row, the proxy binds the new endpoint and then stops the old endpoint. If you remove the row, the proxy stops and reports `pending` again.
+The Client API and the health service bind at once. The proxy listener reports `pending` until the daemon reads a valid snapshot, and then binds to its endpoint.
 
 ### Run the container
 
@@ -384,7 +382,7 @@ The flags mean:
 | `-p 127.0.0.1:49:49` | Harmless with host networking, but ignored by Docker because there is no separate container network namespace to publish from. |
 | `--sonic` | Load TACACS+ server and local forwarder configuration from SONiC CONFIG_DB, database `4`. |
 | `--host-integration none` | Disable systemd notification inside the container. |
-| `TACPLUS_FORWARDER|global` | Supplies the loopback proxy endpoint. The proxy binds after the daemon reads this row. |
+| `TACPLUS_AGENT|global` | Supplies the loopback proxy endpoint. The proxy binds after the daemon reads this row. |
 | `-v /run/tacacs:/run/tacacs` | Expose the Client API UDS and standard gRPC health service to host consumers and exec probes. |
 | `-vv` | Enable info-level logging. |
 
@@ -407,7 +405,7 @@ With `--network host`, the container shares the host network namespace. Exposure
 The forwarder row in the example configures a loopback-only proxy endpoint:
 
 ```bash
-redis-cli -n 4 HGETALL 'TACPLUS_FORWARDER|global'
+redis-cli -n 4 HGETALL 'TACPLUS_AGENT|global'
 ```
 
 That means the proxy is reachable from local processes on the SONiC host, but not from remote hosts through the management or front-panel interfaces. You can make sure that the bind succeeded after startup:
@@ -438,9 +436,9 @@ If `tcpdump` shows traffic leaving an external interface with a Docker bridge so
 
 ### CONFIG_DB requirements
 
-The `--sonic` mode reads `TACPLUS|global`, `TACPLUS_SERVER|*`, `TACPLUS_SERVER_TLS|*`, and `TACPLUS_FORWARDER|global` from CONFIG_DB. The forwarder row gives the TACACS+ proxy endpoint. At least one server row must be present for upstream TACACS+ traffic. For the schema mapping and Redis notification details, see [ConfigDB integration](#configdb-integration).
+The `--sonic` mode reads `TACPLUS|global`, `TACPLUS_SERVER|*`, `TACPLUS_SERVER_TLS|*`, and `TACPLUS_AGENT|global` from CONFIG_DB. The forwarder row gives the TACACS+ proxy endpoint. At least one server row must be present for upstream TACACS+ traffic. For the schema mapping and Redis notification details, see [ConfigDB integration](#configdb-integration).
 
-The process does not wait for Redis at startup. The client API and health serve at once. The proxy listener reports `Pending` until a candidate with a valid forwarder row arrives. A candidate without a forwarder row applies its server set, and the proxy waits. The initial server load and subscription recovery retry unavailable snapshots with capped backoff. A later reload gets three attempts. If the candidate is still invalid, the daemon retains the active configuration and waits for another ConfigDB notification. A valid snapshot and at least one eligible server make the same process ready without a restart. Upstream reachability does not gate readiness.
+The process starts while Redis is unavailable and retries the initial load. A missing `TACPLUS_AGENT|global` row rejects the candidate. See [Startup and supervision](#startup-and-supervision) for the distinction between listener startup and upstream readiness.
 
 Use the standard exec probe in the image:
 
@@ -617,8 +615,8 @@ for key in $(redis-cli -n 4 --raw KEYS 'TACPLUS_SERVER|*'); do
     redis-cli -n 4 DEL "$key"
 done
 
-redis-cli -n 4 HSET 'TACPLUS_FORWARDER|global' \
-    local_listen_address 127.0.0.1 local_listen_port 49
+redis-cli -n 4 HSET 'TACPLUS_AGENT|global' \
+    transport_mode tcp local_listen_address 127.0.0.1 local_listen_port 49
 redis-cli -n 4 HSET 'TACPLUS|global' \
     timeout 5 passkey shared-secret auth_type pap
 redis-cli -n 4 HSET 'TACPLUS_SERVER|192.0.2.10' \

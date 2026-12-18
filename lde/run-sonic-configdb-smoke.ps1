@@ -221,6 +221,7 @@ try {
     Write-Host 'Add the SONiC ConfigDB rows.'
     Invoke-Redis @('CONFIG', 'SET', 'notify-keyspace-events', 'KEA') | Out-Null
     Invoke-Redis @('DEL', 'TACPLUS|global') | Out-Null
+    Invoke-Redis @('HSET', 'TACPLUS_AGENT|global', 'transport_mode', 'tcp', 'tacacs_proxy_enabled', 'false') | Out-Null
     $serverKeys = Invoke-Redis @('KEYS', 'TACPLUS_SERVER|*')
     foreach ($key in $serverKeys) {
         if ($key) { Invoke-Redis @('DEL', $key) | Out-Null }
@@ -252,7 +253,7 @@ try {
         -RedirectStandardError $stderrPath -PassThru
 
     try {
-        Wait-ForOutputText -Path $stdoutPath -Text 'watching for TACPLUS keyspace notifications'
+        Wait-ForOutputText -Path $stdoutPath -Text 'watching for TACPLUS, TACPLUS_AGENT and server keyspace notifications'
 
         Write-Host 'Change Redis rows to cause add, modify, and remove events.'
         Invoke-Redis @(

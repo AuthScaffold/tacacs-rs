@@ -104,6 +104,12 @@ Write-Host 'Prepare the SONiC ConfigDB TACACS+ rows.'
 $prepScript = @"
 set -e
 redis-cli -n 4 CONFIG SET notify-keyspace-events KEA >/dev/null
+if [ "`$(redis-cli -n 4 EXISTS 'TACPLUS_AGENT|global')" = 0 ]; then
+  redis-cli -n 4 HSET 'TACPLUS_AGENT|global' transport_mode tcp tacacs_proxy_enabled false >/dev/null
+elif [ "`$(redis-cli -n 4 HGET 'TACPLUS_AGENT|global' transport_mode)" != tcp ]; then
+  echo 'The ConfigDB watcher test requires transport_mode=tcp on an isolated test image.' >&2
+  exit 1
+fi
 for key in `$(redis-cli -n 4 --scan --pattern 'TACPLUS_SERVER|*'); do
   redis-cli -n 4 DEL "`$key" >/dev/null
 done
@@ -115,7 +121,7 @@ Invoke-Guest -Command $prepScript -ScriptText | Out-Null
 
 Write-Host 'Start configdb_watch in the guest.'
 Invoke-Guest "nohup $quotedWatcherPath --max-events 3 --debounce-ms $DebounceMs > $stdoutPath 2> $stderrPath < /dev/null & echo `$! > $pidPath" | Out-Null
-Wait-ForGuestOutputText -Path $stdoutPath -Text 'watching for TACPLUS keyspace notifications' | Out-Null
+Wait-ForGuestOutputText -Path $stdoutPath -Text 'watching for TACPLUS, TACPLUS_AGENT and server keyspace notifications' | Out-Null
 
 Write-Host 'Run the TACACS+ server add-and-remove sequence.'
 Invoke-Guest "sudo config tacacs add -a pap -o 49 -t 1 $SecondaryServer" | Out-Null

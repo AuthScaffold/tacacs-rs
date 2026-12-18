@@ -16,6 +16,10 @@ macro_rules! registered_sources {
                         "proxy_credential_source",
                         "service_mode",
                     ]))
+                .arg(clap::Arg::new("sonic_credential_root").long("sonic-credential-root")
+                    .action(clap::ArgAction::Append).requires("sonic")
+                    .value_name("DIRECTORY").value_parser(clap::value_parser!(std::path::PathBuf))
+                    .help("Allow explicit mTLS files beneath an additional absolute directory (repeatable)"))
                 .arg(clap::Arg::new("sonic_redis_url").long("sonic-redis-url")
                     .value_name("URL").requires("sonic")
                     .help("Override the SONiC ConfigDB Redis URL (default: unix:///var/run/redis/redis.sock?db=4)"))

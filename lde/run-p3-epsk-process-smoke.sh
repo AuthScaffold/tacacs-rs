@@ -16,8 +16,8 @@ set -euo pipefail
 #   * tac_plus-ng interprets `tls psk key` as hexadecimal data. The EPSK
 #     credential object contains the 16 raw bytes from the container key.
 #   * If tac_plus-ng interprets the key as ASCII, run with `PSK_RAW=1`.
-#   * In SONiC mode, the proxy listener uses `local-proxy-row` obfuscation from
-#     `TACPLUS_SERVER|127.0.0.1`, so tacon connects with `-k`.
+#   * The proxy uses the global passkey, so tacon connects with `-k`.
+#   * The host must provide the ssl-certs group.
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
@@ -40,7 +40,7 @@ redis_pidfile="/tmp/tacacsrs-p3-redis.pid"
 redis_log="/tmp/tacacsrs-p3-redis.log"
 agent_log="/tmp/tacacsrs-p3-agent.log"
 tacon_log="/tmp/tacacsrs-p3-tacon.log"
-epsk_root="/etc/sonic/tacacs/credentials/epsk"
+epsk_root="/etc/sonic/ssl-certs"
 agent_pid=""
 container_started=0
 
@@ -75,10 +75,9 @@ cleanup() {
     rm -f "$socket_path" "$redis_pidfile" "$redis_log" "$agent_log" "$tacon_log"
     # Remove only the files and directories that this test created.
     # `rmdir` keeps a nonempty shared parent directory.
-    rm -f "$epsk_root"/object-* "$epsk_root"/.object-* 2>/dev/null || true
+    rm -f "$epsk_root"/object-{a,b}/psk.bin "$epsk_root/.object-b.tmp"
+    rmdir "$epsk_root"/object-{a,b} 2>/dev/null || true
     rmdir "$epsk_root" 2>/dev/null || true
-    rmdir "/etc/sonic/tacacs/credentials" 2>/dev/null || true
-    rmdir "/etc/sonic/tacacs" 2>/dev/null || true
     if [[ "$container_started" -eq 1 ]]; then
         timeout 60 podman compose -f "$compose_file" down >/dev/null 2>&1 || true
     fi
@@ -136,11 +135,14 @@ wait_for_readiness() {
 # Store the EPSK object as the raw key bytes that the server requires.
 write_object() {
     local name="$1"
+    install -d -m 0750 -g ssl-certs "$epsk_root/$name"
+    name="$name/psk.bin"
     if [[ "${PSK_RAW:-0}" -eq 1 ]]; then
         printf '%s' "$psk_hex" >"$epsk_root/$name"
     else
         printf '%s' "$psk_hex" | xxd -r -p >"$epsk_root/$name"
     fi
+    chgrp ssl-certs "$epsk_root/$name"
     chmod 0640 "$epsk_root/$name"
 }
 
@@ -166,8 +168,7 @@ tacon="$target_dir/debug/tacon"
 
 ensure_upstream
 
-mkdir -p "$epsk_root"
-chmod 0750 "$epsk_root"
+install -d -m 0750 -g ssl-certs "$epsk_root"
 write_object object-a
 
 redis-server \
@@ -181,13 +182,11 @@ redis-server \
 redis-cli -p "$redis_port" PING | grep -q PONG
 redis-cli -p "$redis_port" -n "$redis_db" CONFIG SET notify-keyspace-events KEA >/dev/null
 redis-cli -p "$redis_port" -n "$redis_db" HSET \
-    'TACPLUS_FORWARDER|global' \
+    'TACPLUS_AGENT|global' transport_mode tls proxy_credential_source global \
     local_listen_address 127.0.0.1 \
     local_listen_port "$proxy_port" >/dev/null
 redis-cli -p "$redis_port" -n "$redis_db" HSET \
-    'TACPLUS_SERVER|127.0.0.1' \
-    priority 64 \
-    tcp_port "$proxy_port" \
+    'TACPLUS|global' \
     passkey "$proxy_passkey" >/dev/null
 redis-cli -p "$redis_port" -n "$redis_db" HSET \
     "TACPLUS_SERVER_TLS|${upstream_host}" \
@@ -225,8 +224,9 @@ if [[ "${PSK_RAW:-0}" -eq 1 ]]; then
 else
     printf '%s' "$psk_hex" | xxd -r -p >"$temporary"
 fi
+chgrp ssl-certs "$temporary"
 chmod 0640 "$temporary"
-mv -f "$temporary" "$epsk_root/object-b"
+mv -f "$temporary" "$epsk_root/object-b/psk.bin"
 wait_for_log_count 3 '"event":"config.publication.applied".*"server_count":1'
 wait_for_readiness
 tacacs_exchange "same-ID atomic replacement"

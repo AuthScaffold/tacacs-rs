@@ -204,7 +204,7 @@ Check these items:
 
 ### Raw proxy listener reports pending
 
-If `tacacsrs-agent-health details` shows the proxy listener as `Pending`, the proxy has no endpoint yet. On SONiC, the endpoint comes from a valid `TACPLUS_FORWARDER|global` row, and the proxy waits until that row exists. With the `local-proxy-row` credential source, the proxy also rejects connections until the first valid configuration generation. Check the forwarder row as [configure the local forwarder](sonic.md#configure-the-local-forwarder) describes. If the row is invalid, the log shows that the candidate was rejected, and the previous listeners stay active.
+If `tacacsrs-agent-health details` shows the proxy listener as `Pending`, the proxy has no endpoint yet. On SONiC, the endpoint comes from a valid `TACPLUS_AGENT|global` row, and the proxy waits until that row exists. With the `local-proxy-row` credential source, the proxy also rejects connections until the first valid configuration generation. Check the forwarder row as [configure the local forwarder](sonic.md#configure-the-local-forwarder) describes. If the row is invalid, the log shows that the candidate was rejected, and the previous listeners stay active.
 
 ### All servers fail
 
