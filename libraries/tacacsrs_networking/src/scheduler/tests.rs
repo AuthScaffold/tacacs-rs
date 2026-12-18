@@ -1,6 +1,21 @@
 use super::*;
 
 #[tokio::test]
+async fn cancelling_last_direct_turn_wakes_routed_probe() {
+    let scheduler = TurnScheduler::new(1, Arc::default());
+    let ticket = scheduler.enqueue(OperationKind::Accounting).unwrap();
+    let mut changed = Box::pin(scheduler.capacity_changed());
+    assert!(scheduler
+        .pool_claim(None)
+        .reserve(|| Ok(Some(())))
+        .unwrap()
+        .is_none());
+    assert!(futures::poll!(&mut changed).is_pending());
+    drop(ticket);
+    assert!(futures::poll!(&mut changed).is_ready());
+}
+
+#[tokio::test]
 async fn cancelling_one_global_waiter_preserves_the_other_socket_handoff() {
     let budget = PhysicalSocketBudget::new(1);
     let incumbent = TurnScheduler::with_budget(budget.clone(), Arc::default());
@@ -149,6 +164,9 @@ proptest::proptest! {
                     }
                     2 | 3 if !tickets.is_empty() => {
                         if let Some(ticket) = tickets[index].1.take() {
+                            let owner = tickets[index].0;
+                            let mut changed = Box::pin(schedulers[owner].capacity_changed());
+                            let last = !tickets.iter().any(|(other, live)| *other == owner && live.is_some());
                             if action == 2 {
                                 let scheduler = &schedulers[tickets[index].0];
                                 let selected = scheduler.is_turn(ticket.operation(), ticket.id()).unwrap();
@@ -157,6 +175,8 @@ proptest::proptest! {
                                 assert_eq!(claimed, selected);
                                 scheduler.finish_turn(&ticket);
                             }
+                            drop(ticket);
+                            assert_eq!(futures::poll!(&mut changed).is_ready(), last);
                         }
                         drop(permits[index].take());
                     }

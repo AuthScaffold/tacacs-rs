@@ -136,6 +136,25 @@ impl TurnState {
             .front()
             .map(|(_, notify)| Arc::clone(notify))
     }
+
+    fn handoff(&mut self) -> TurnWake {
+        self.next_wakeup()
+            .map_or(TurnWake::Routed, TurnWake::Direct)
+    }
+}
+
+enum TurnWake {
+    Direct(Arc<Notify>),
+    Routed,
+}
+
+impl TurnWake {
+    fn send(self, scheduler: &TurnScheduler) {
+        match self {
+            Self::Direct(waiter) => waiter.notify_one(),
+            Self::Routed => scheduler.capacity.notify_waiters(),
+        }
+    }
 }
 
 /// Per-[`crate::TacacsClient`] Smooth WRR turn coordinator backed by a shared [`PhysicalSocketBudget`].
@@ -177,15 +196,13 @@ impl PoolClaim<'_> {
             state.queue.dispatch(turn.operation, turn.ticket);
             turn.active
                 .store(false, std::sync::atomic::Ordering::Release);
-            state.next_wakeup()
+            Some(state.handoff())
         } else {
             None
         };
         drop(state);
-        if let Some(notify) = next {
-            notify.notify_one();
-        }
-        if reserved.is_some() && self.turn.is_some() {
+        if let Some(wake) = next {
+            wake.send(self.scheduler);
             crate::admission::notify_wire_slot_acquired();
         }
         Ok(reserved)
@@ -424,7 +441,7 @@ impl TurnScheduler {
         Ok(state.select() == Some((operation, ticket)))
     }
 
-    /// Marks the active SWRR turn complete and wakes only the next selected waiter (`O(1)`).
+    /// Hands off to the next direct turn or reopens the pool to routed probes.
     pub(crate) fn finish_turn(&self, ticket: &TurnTicket<'_>) {
         if !ticket
             .active
@@ -441,24 +458,22 @@ impl TurnScheduler {
             {
                 state.queue.cancel(ticket.operation, ticket.ticket);
             }
-            state.next_wakeup()
+            state.handoff()
         };
-        if let Some(notify) = next_notify {
-            notify.notify_one();
-        }
+        next_notify.send(self);
     }
 
     fn cancel_ticket(&self, operation: OperationKind, ticket: u64) {
         let next_notify = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.queue.cancel(operation, ticket) {
-                state.next_wakeup()
+                Some(state.handoff())
             } else {
                 None
             }
         };
-        if let Some(notify) = next_notify {
-            notify.notify_one();
+        if let Some(wake) = next_notify {
+            wake.send(self);
         }
     }
 }
