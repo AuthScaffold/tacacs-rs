@@ -106,7 +106,7 @@ async fn timed_out_in_flight_session_retains_orphan_slot_and_session_id_until_la
     ));
     assert_eq!(manager.orphaned_in_flight(), 0);
     assert_eq!(manager.wire_in_flight(), 1);
-    assert!(!manager.lock_state().routes.contains_key(&id1));
+    assert!(!manager.lock_state().table.routes.contains_key(&id1));
 
     // Complete CONTINUE reply so wire_in_flight drops to 0 < new_session_limit (1).
     manager
@@ -124,7 +124,7 @@ async fn timed_out_in_flight_session_retains_orphan_slot_and_session_id_until_la
 #[tokio::test]
 async fn writer_preserves_order_of_eligible_initial_and_continuation_packets() {
     let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
-    manager.lock_state().next_ticket = u64::MAX;
+    manager.lock_state().table.next_ticket = u64::MAX;
     let first = manager.create_session().unwrap();
     let second = manager.create_session().unwrap();
     let (_, _initial) = manager
@@ -416,11 +416,11 @@ async fn cancellation_work_is_linear_in_queued_requests() {
     }
     let state = manager.lock_state();
     assert!(
-        state.queued_removal_visits <= 3 * QUEUED,
+        state.table.queued_removal_visits <= 3 * QUEUED,
         "cancellation scanned {} queue entries",
-        state.queued_removal_visits
+        state.table.queued_removal_visits
     );
-    assert_eq!(state.express_queue.len(), 0);
+    assert_eq!(state.table.express_queue.len(), 0);
 }
 
 #[tokio::test]
@@ -447,7 +447,7 @@ async fn blocked_continuation_work_is_linear() {
         sessions.push(session);
         receivers.push(receiver);
     }
-    manager.express_scan_visits.store(0, Ordering::Relaxed);
+    manager.lock_state().table.express_scan_visits = 0;
     const WAITERS: usize = 128;
     for _ in 0..WAITERS {
         let session = manager.create_session().unwrap();
@@ -467,6 +467,6 @@ async fn blocked_continuation_work_is_linear() {
     };
     assert_eq!(packet.packet.header().session_id, abort.session_id());
     drop(write);
-    let visits = manager.express_scan_visits.load(Ordering::Relaxed);
+    let visits = manager.lock_state().table.express_scan_visits;
     assert!(visits <= WAITERS + 2, "blocked continuation burst rescanned {visits} entries");
 }

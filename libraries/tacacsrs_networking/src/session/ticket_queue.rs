@@ -97,6 +97,24 @@ impl TicketQueue {
     }
 
     #[cfg(test)]
+    pub(super) fn assert_members(&self, mut expected: std::collections::BTreeSet<Ticket>) {
+        assert_eq!(self.nodes.len(), expected.len());
+        assert_eq!(self.index.len(), expected.len());
+        let mut previous = None;
+        let mut current = self.head;
+        while let Some(index) = current {
+            let node = &self.nodes[index];
+            assert!(expected.remove(&node.ticket), "unexpected ticket {:?}", node.ticket);
+            assert_eq!(self.index.get(&node.ticket), Some(&index));
+            assert_eq!(node.previous, previous);
+            previous = current;
+            current = node.next;
+        }
+        assert_eq!(self.tail, previous);
+        assert!(expected.is_empty(), "missing tickets: {expected:?}");
+    }
+
+    #[cfg(test)]
     pub(super) fn visits(&self) -> usize {
         self.visits.get()
     }

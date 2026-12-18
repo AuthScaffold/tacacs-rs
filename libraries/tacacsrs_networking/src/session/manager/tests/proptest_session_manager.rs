@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use proptest::prelude::*;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 
@@ -166,7 +168,7 @@ impl StateMachineTest for SessionMgrMachine {
                         let was_in_flight = {
                             let st = sut.mgr.lock_state();
                             matches!(
-                                st.routes.get(&slot.session_id).map(|r| &r.phase),
+                                st.table.routes.get(&slot.session_id).map(|r| &r.phase),
                                 Some(RoutePhase::InFlight { ticket: t, .. }) if *t == ticket
                             )
                         };
@@ -185,6 +187,7 @@ impl StateMachineTest for SessionMgrMachine {
             }
             MgrAction::PullOutbound => {
                 if let OutboundPoll::Ready(mut pulled, guard) = sut.mgr.poll_next_outbound() {
+                    check_routes(&sut.mgr.lock_state().table);
                     if let Some(done) = pulled.abort_written.take() {
                         let _ = done.send(());
                     }
@@ -195,7 +198,7 @@ impl StateMachineTest for SessionMgrMachine {
                 if let Some(slot) = sut.slots.get(i) {
                     let expected_seq = {
                         let st = sut.mgr.lock_state();
-                        match st.routes.get(&slot.session_id).map(|r| &r.phase) {
+                        match st.table.routes.get(&slot.session_id).map(|r| &r.phase) {
                             Some(RoutePhase::InFlight { expected, .. })
                             | Some(RoutePhase::Orphaned { expected, .. }) => Some(expected.seq_no),
                             _ => None,
@@ -227,35 +230,71 @@ impl StateMachineTest for SessionMgrMachine {
         sut: &Self::SystemUnderTest,
         _: &<Self::Reference as ReferenceStateMachine>::State,
     ) {
-        let st = sut.mgr.lock_state();
-        let expected_orphans = st
-            .routes
-            .iter()
-            .filter_map(|(&id, route)| match route.phase {
-                RoutePhase::Orphaned { orphaned_at, .. } => Some((orphaned_at, id)),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
-        assert_eq!(st.orphan_order, expected_orphans);
-        assert_eq!(st.orphaned_in_flight, expected_orphans.len());
-        let ground_truth_live = st.routes.values().filter(|r| r.is_live_session()).count();
-        assert_eq!(
-            st.live_sessions, ground_truth_live,
-            "O(1) live_sessions counter drifted from ground-truth routes"
-        );
-        assert!(
-            st.initial_queue.len() <= st.routes.len(),
-            "initial_queue ({}) exceeded routes.len() ({}) — leaked cancelled entries!",
-            st.initial_queue.len(),
-            st.routes.len()
-        );
-        assert!(
-            st.express_queue.len() + st.abort_queue.len() <= st.routes.len(),
-            "express_queue ({}) exceeded routes.len() ({}) — leaked cancelled entries!",
-            st.express_queue.len(),
-            st.routes.len()
-        );
+        check_routes(&sut.mgr.lock_state().table);
     }
+}
+
+fn check_routes(st: &RouteTable) {
+    let mut live = 0;
+    let mut wire = 0;
+    let mut unstarted = 0;
+    let mut answered_idle = 0;
+    let mut initial = BTreeSet::new();
+    let mut express = BTreeSet::new();
+    let mut abort = BTreeSet::new();
+    let mut orphans = BTreeSet::new();
+    for (&id, route) in &st.routes {
+        match &route.phase {
+            RoutePhase::Idle => {
+                if !route.session_closed {
+                    live += 1;
+                    unstarted += usize::from(!route.answered);
+                    answered_idle += usize::from(route.answered);
+                }
+            }
+            RoutePhase::Queued {
+                ticket,
+                lane,
+                packet,
+                ..
+            } => {
+                live += 1;
+                assert_eq!(packet.header().session_id, id);
+                if packet.header().seq_no >= 3 {
+                    assert_eq!(*lane, OutboundLane::Express);
+                    express.insert((id, *ticket));
+                } else {
+                    assert_eq!(*lane, OutboundLane::Initial);
+                    initial.insert((id, *ticket));
+                }
+            }
+            RoutePhase::InFlight { .. } => {
+                live += 1;
+                wire += 1;
+            }
+            RoutePhase::Orphaned { orphaned_at, .. } => {
+                wire += 1;
+                orphans.insert((*orphaned_at, id));
+            }
+            // ABORT keeps the route live even if its handle has closed.
+            RoutePhase::AbortQueued { ticket, packet, .. } => {
+                live += 1;
+                assert_eq!(packet.header().session_id, id);
+                abort.insert((id, *ticket));
+            }
+            RoutePhase::AbortWriting => live += 1,
+        }
+    }
+    assert_eq!(st.live_sessions, live);
+    assert_eq!(st.wire_in_flight, wire);
+    assert_eq!(st.unstarted_sessions, unstarted);
+    assert_eq!(st.answered_idle, answered_idle);
+    assert_eq!(st.queued_initial_live, initial.len());
+    assert_eq!(st.orphaned_in_flight, orphans.len());
+    assert_eq!(st.orphan_order, orphans);
+    st.initial_queue.assert_members(initial);
+    st.express_queue.assert_members(express);
+    st.abort_queue.assert_members(abort);
 }
 
 prop_state_machine! {

@@ -73,7 +73,7 @@ async fn test_session_complete_removes_from_registry() {
     // Make sure that the registry contains the session.
     let contains_session = {
         let state = session_manager.lock_state();
-        state.routes.contains_key(&session_id)
+        state.table.routes.contains_key(&session_id)
     };
     assert!(contains_session);
 
@@ -83,7 +83,7 @@ async fn test_session_complete_removes_from_registry() {
     // Make sure that the registry no longer contains the session.
     let contains_session = {
         let state = session_manager.lock_state();
-        state.routes.contains_key(&session_id)
+        state.table.routes.contains_key(&session_id)
     };
     assert!(!contains_session);
 }
@@ -100,6 +100,7 @@ async fn test_dropping_session_removes_it_from_registry() {
 
     assert!(!session_manager
         .lock_state()
+        .table
         .routes
         .contains_key(&session_id));
 }
@@ -168,6 +169,7 @@ async fn reply_for_cancelled_request_is_dropped_and_session_stays_usable() {
     ));
     assert!(session_manager
         .lock_state()
+        .table
         .routes
         .contains_key(&session_id));
 
@@ -178,6 +180,25 @@ async fn reply_for_cancelled_request_is_dropped_and_session_stays_usable() {
         .send_message_to_session(accounting_packet(session_id, 2))
         .unwrap();
     assert_eq!(reply.await.unwrap().unwrap().header().seq_no, 2);
+}
+
+#[tokio::test]
+async fn dropping_a_receiver_cannot_replace_an_outstanding_reply() {
+    let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
+    let session = manager.create_session().unwrap();
+    let id = session.session_id();
+    let expected = ExpectedResponseHeader::for_request(&accounting_packet(id, 1));
+    drop(manager.arm_reply(id, expected).unwrap());
+    assert!(manager
+        .enqueue_round_trip(id, accounting_packet(id, 3))
+        .is_err());
+    assert!(manager.enqueue_abort(id, accounting_packet(id, 3)).is_err());
+    assert_eq!(manager.wire_in_flight(), 1);
+    assert!(matches!(
+        manager.send_message_to_session(accounting_packet(id, 2)),
+        Err(PacketDispatchError::SessionClosed(_))
+    ));
+    assert_eq!(manager.load_window_and_soft_pack().0, 0);
 }
 
 #[tokio::test]

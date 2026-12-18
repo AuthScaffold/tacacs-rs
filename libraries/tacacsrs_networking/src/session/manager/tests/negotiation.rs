@@ -374,7 +374,7 @@ async fn test_remove_session_and_create_session_no_race_on_close() {
         let notifications = close_notifications.load(Ordering::SeqCst);
 
         // Read the current session count.
-        let session_count = session_manager.lock_state().routes.len();
+        let session_count = session_manager.lock_state().table.routes.len();
 
         // If no sessions remain, make sure that one close notification occurred.
         if session_count == 0 {
@@ -427,6 +427,6 @@ async fn test_close_not_signaled_while_sessions_exist() {
     assert!(result.is_err(), "the connection must not close while a session is active");
 
     // Make sure that the registry still contains session2.
-    let session_count = session_manager.lock_state().routes.len();
+    let session_count = session_manager.lock_state().table.routes.len();
     assert_eq!(session_count, 1, "session2 must remain in the registry");
 }

@@ -237,7 +237,7 @@ async fn orphan_deadline_index_tracks_out_of_order_replies_and_capacity_exhausti
         orphans.push((Instant::now(), id));
         tokio::time::advance(Duration::from_millis(100)).await;
     }
-    assert_eq!(manager.lock_state().orphan_order.first(), Some(&orphans[0]));
+    assert_eq!(manager.lock_state().table.orphan_order.first(), Some(&orphans[0]));
     let mut wedged = Box::pin(manager.wait_for_orphan_wedge());
     assert!(futures::poll!(&mut wedged).is_pending());
     tokio::time::advance(Duration::from_secs(5)).await;
@@ -246,10 +246,14 @@ async fn orphan_deadline_index_tracks_out_of_order_replies_and_capacity_exhausti
         assert!(manager
             .send_message_to_session(accounting_packet(orphans[index].1, 2))
             .is_err());
-        assert!(!manager.lock_state().orphan_order.contains(&orphans[index]));
+        assert!(!manager
+            .lock_state()
+            .table
+            .orphan_order
+            .contains(&orphans[index]));
         assert!(manager.orphan_wedge_deadline().is_none(), "headroom protects the prompt");
     }
-    assert!(manager.lock_state().orphan_order.is_empty());
+    assert!(manager.lock_state().table.orphan_order.is_empty());
     drop(prompt);
 }
 
