@@ -267,6 +267,20 @@ impl PhysicalSocketBudget {
             return None;
         }
         state.connections_in_use += 1;
+        // Overlapping routed heads share one entry. Once it wins a permit,
+        // let already registered direct owners go before that entry wins again.
+        let next = if state.demand.len() > 1
+            && requester.is_some_and(|request| Arc::ptr_eq(request, &self.dispatch_demand))
+        {
+            state.demand.rotate_left(1);
+            state.demand.front().cloned()
+        } else {
+            None
+        };
+        drop(state);
+        if let Some(next) = next {
+            self.wake_demand(&next);
+        }
         Some(ConnectionSlotPermit {
             budget: Arc::clone(self),
             evicted: false,

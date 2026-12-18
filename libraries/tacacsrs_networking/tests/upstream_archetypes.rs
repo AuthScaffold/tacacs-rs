@@ -49,6 +49,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Barrier, Notify, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
+#[path = "upstream_archetypes/coordination.rs"]
+mod coordination;
+
 fn accounting_exchange(tag: &str) -> AccountingExchange {
     AccountingExchange::new(AccountingRequest {
         flags: TacacsAccountingFlags::START,

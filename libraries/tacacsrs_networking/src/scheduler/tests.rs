@@ -10,6 +10,51 @@ impl TurnScheduler {
 }
 
 #[tokio::test]
+async fn overlapping_routed_heads_cannot_take_two_grants_ahead_of_a_direct_owner() {
+    for cap in [1, 2] {
+        let budget = PhysicalSocketBudget::new(cap);
+        let routed = TurnScheduler::with_budget(budget.clone(), Arc::default());
+        let direct = TurnScheduler::with_budget(budget.clone(), Arc::default());
+        let mut held: Vec<_> = (0..cap)
+            .map(|_| routed.try_dispatch_socket().unwrap())
+            .collect();
+        let mut first = DispatchDemands::default();
+        let mut second = DispatchDemands::default();
+        first.refresh(std::iter::once(&budget));
+        let ticket = direct.enqueue(OperationKind::Accounting).unwrap();
+        let demand = ticket.request_socket();
+        second.refresh(std::iter::once(&budget));
+        drop(held.pop());
+        let _ = ticket.notified().await;
+        let mut wake = std::pin::pin!(ticket.notified());
+        assert!(futures::poll!(&mut wake).is_pending());
+        assert!(direct
+            .try_claim_connection_for_turn(ticket.operation(), ticket.id())
+            .unwrap()
+            .is_none());
+        let winner = routed.try_dispatch_socket().unwrap();
+        drop(first);
+        if cap == 1 {
+            drop(winner);
+        } else {
+            drop(held.pop());
+        }
+        assert!(
+            routed.try_dispatch_socket().is_none(),
+            "the other routed head bypassed the direct claimant"
+        );
+        assert!(futures::poll!(&mut wake).is_ready());
+        let permit = direct
+            .try_claim_connection_for_turn(ticket.operation(), ticket.id())
+            .unwrap()
+            .unwrap();
+        drop(demand);
+        drop(permit);
+        assert!(routed.try_dispatch_socket().is_some());
+    }
+}
+
+#[tokio::test]
 async fn unrelated_rescan_preserves_global_socket_priority() {
     let budget = PhysicalSocketBudget::new(1);
     let global = TurnScheduler::with_budget(budget.clone(), Arc::default());
