@@ -38,7 +38,6 @@
 //! Routing publication and transport-origin fences have separate constraints;
 //! see the outcome and single-connect cache modules.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tacacsrs_logging::FaultCode;
@@ -48,6 +47,7 @@ use tokio::time::Instant;
 
 use crate::connection::MultiplexedConnection;
 use crate::exchange_error::PacketNotSent;
+use crate::indexed_fifo::{IndexedFifo, Ticket};
 use crate::routed::OperationKind;
 
 mod socket_budget;
@@ -64,8 +64,8 @@ pub use weights::{DEFAULT_OPERATION_WEIGHTS, OperationWeights, SharedOperationWe
 struct DispatchQueue<T> {
     next_ticket: u64,
     wrr: SmoothWrr,
-    lanes: [VecDeque<(u64, T)>; 3],
-    selected: Option<(OperationKind, u64)>,
+    lanes: [IndexedFifo<T>; 3],
+    selected: Option<(OperationKind, Ticket)>,
     after_dispatch: SmoothWrr,
 }
 
@@ -74,20 +74,19 @@ impl<T> DispatchQueue<T> {
         Self {
             next_ticket: 1,
             wrr: SmoothWrr::default(),
-            lanes: std::array::from_fn(|_| VecDeque::with_capacity(1)),
+            lanes: Default::default(),
             selected: None,
             after_dispatch: SmoothWrr::default(),
         }
     }
 
-    fn push(&mut self, op: OperationKind, item: T) -> u64 {
+    fn push(&mut self, op: OperationKind, item: T) -> Ticket {
         let id = self.next_ticket;
         self.next_ticket = id.wrapping_add(1);
-        self.lanes[op.index()].push_back((id, item));
-        id
+        self.lanes[op.index()].push(id, item)
     }
 
-    fn select(&mut self, weights: OperationWeights) -> Option<(OperationKind, u64)> {
+    fn select(&mut self, weights: OperationWeights) -> Option<(OperationKind, Ticket)> {
         if self.selected.is_none() {
             self.after_dispatch = self.wrr;
             let ready = self.lanes.each_ref().map(|lane| !lane.is_empty());
@@ -97,7 +96,7 @@ impl<T> DispatchQueue<T> {
         self.selected
     }
 
-    fn dispatch(&mut self, op: OperationKind, id: u64) -> Option<T> {
+    fn dispatch(&mut self, op: OperationKind, id: Ticket) -> Option<T> {
         if self.selected != Some((op, id)) {
             return None;
         }
@@ -106,15 +105,10 @@ impl<T> DispatchQueue<T> {
         self.lanes[op.index()].pop_front().map(|(_, item)| item)
     }
 
-    fn cancel(&mut self, op: OperationKind, id: u64) -> bool {
-        let lane = &mut self.lanes[op.index()];
-        if self.selected == Some((op, id)) {
+    fn cancel(&mut self, op: OperationKind, id: Ticket) -> bool {
+        if self.lanes[op.index()].remove(id).is_some() && self.selected == Some((op, id)) {
             self.selected = None;
-            lane.pop_front();
             return true;
-        }
-        if let Some(index) = lane.iter().position(|(ticket, _)| *ticket == id) {
-            lane.remove(index);
         }
         false
     }
@@ -129,7 +123,7 @@ struct TurnState {
 }
 
 impl TurnState {
-    fn select(&mut self) -> Option<(OperationKind, u64)> {
+    fn select(&mut self) -> Option<(OperationKind, Ticket)> {
         self.queue.select(self.weights.load())
     }
 
@@ -247,7 +241,7 @@ pub(crate) struct TurnTicket<'sched> {
     scheduler: &'sched TurnScheduler,
     admission: crate::admission::AdmissionContext,
     operation: OperationKind,
-    ticket: u64,
+    ticket: Ticket,
     notify: Arc<Notify>,
     active: std::sync::atomic::AtomicBool,
 }
@@ -370,21 +364,17 @@ impl TurnScheduler {
 
     /// Permanently closes this client's turn queue and wakes any waiters on this client.
     pub(crate) fn close(&self) {
-        let all: Vec<Arc<Notify>> = {
+        let lanes = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.closed = true;
             state.queue.selected = None;
-            let mut notifications = Vec::new();
-            for queue in &mut state.queue.lanes {
-                for (_, notify) in queue.drain(..) {
-                    notifications.push(notify);
-                }
-            }
-            notifications
+            std::mem::take(&mut state.queue.lanes)
         };
         self.capacity.notify_waiters();
-        for notify in all {
-            notify.notify_one();
+        for queue in lanes {
+            for (_, notify) in queue.iter() {
+                notify.notify_one();
+            }
         }
     }
 
@@ -423,7 +413,7 @@ impl TurnScheduler {
     pub(crate) fn try_claim_connection_for_turn(
         self: &Arc<Self>,
         operation: OperationKind,
-        ticket: u64,
+        ticket: Ticket,
     ) -> anyhow::Result<Option<ConnectionSlotPermit>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
@@ -481,7 +471,7 @@ impl TurnScheduler {
     }
 
     /// Checks whether `(operation, ticket)` holds the next Smooth WRR turn.
-    pub(crate) fn is_turn(&self, operation: OperationKind, ticket: u64) -> anyhow::Result<bool> {
+    pub(crate) fn is_turn(&self, operation: OperationKind, ticket: Ticket) -> anyhow::Result<bool> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
             return Err(PacketNotSent::new(
@@ -514,20 +504,6 @@ impl TurnScheduler {
         };
         next_notify.send(self);
     }
-
-    fn cancel_ticket(&self, operation: OperationKind, ticket: u64) {
-        let next_notify = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.queue.cancel(operation, ticket) {
-                Some(state.handoff())
-            } else {
-                None
-            }
-        };
-        if let Some(wake) = next_notify {
-            wake.send(self);
-        }
-    }
 }
 
 impl TurnTicket<'_> {
@@ -535,7 +511,7 @@ impl TurnTicket<'_> {
         self.scheduler.budget.request_socket(&self.notify)
     }
 
-    pub(crate) const fn id(&self) -> u64 {
+    pub(crate) const fn id(&self) -> Ticket {
         self.ticket
     }
 
@@ -550,17 +526,25 @@ impl TurnTicket<'_> {
 
 impl Drop for TurnTicket<'_> {
     fn drop(&mut self) {
-        if self.active.load(std::sync::atomic::Ordering::Acquire) {
-            self.scheduler.cancel_ticket(self.operation, self.ticket);
+        // Retain a warm burst's worth of notifiers, not the largest backlog ever seen.
+        const MAX_CACHED_NOTIFIERS: usize = 256;
+        let mut state = self
+            .scheduler
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let handoff = self.active.load(std::sync::atomic::Ordering::Acquire)
+            && state.queue.cancel(self.operation, self.ticket);
+        if !state.closed && state.available_notifiers.len() < MAX_CACHED_NOTIFIERS {
+            if let Some(unused) = Arc::get_mut(&mut self.notify) {
+                *unused = Notify::new();
+                state.available_notifiers.push(Arc::clone(&self.notify));
+            }
         }
-        if let Some(unused) = Arc::get_mut(&mut self.notify) {
-            *unused = Notify::new();
-            self.scheduler
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .available_notifiers
-                .push(Arc::clone(&self.notify));
+        if handoff {
+            let wake = state.handoff();
+            drop(state);
+            wake.send(self.scheduler);
         }
     }
 }

@@ -20,7 +20,6 @@ mod dedicated;
 mod handle;
 mod id;
 mod manager;
-mod ticket_queue;
 mod shared;
 
 pub use conversation::{ClientConversation, InvalidConversationRequest};

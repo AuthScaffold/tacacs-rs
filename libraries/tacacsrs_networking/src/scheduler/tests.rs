@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use super::*;
 
 #[test]
@@ -74,6 +76,30 @@ async fn overlapping_routed_heads_cannot_take_two_grants_ahead_of_a_direct_owner
         drop(permit);
         assert!(routed.try_dispatch_socket().is_some());
     }
+}
+
+#[tokio::test]
+async fn non_selected_cancellation_is_bounded_and_does_not_wake_a_successor() {
+    let scheduler = TurnScheduler::new(1, Arc::default());
+    let op = OperationKind::Authorization;
+    let first = scheduler.enqueue(op).unwrap();
+    let mut turns: Vec<_> = (0..16_384)
+        .map(|_| scheduler.enqueue(op).unwrap())
+        .collect();
+    let mut changed = Box::pin(scheduler.capacity_changed());
+    let cancelled = turns.swap_remove(8192);
+    let stale = cancelled.id();
+    drop(cancelled);
+    let fresh = scheduler.enqueue(op).unwrap();
+    assert!(!scheduler.is_turn(op, stale).unwrap());
+    assert!(scheduler.is_turn(op, first.id()).unwrap());
+    assert!(scheduler.state.lock().unwrap().queue.lanes[op.index()].visits() <= 3);
+    drop(turns);
+    assert!(futures::poll!(&mut changed).is_pending());
+    drop(first);
+    assert!(scheduler.is_turn(op, fresh.id()).unwrap());
+    drop(fresh);
+    assert!(futures::poll!(&mut changed).is_ready());
 }
 
 #[tokio::test]

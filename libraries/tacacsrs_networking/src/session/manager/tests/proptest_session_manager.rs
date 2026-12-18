@@ -289,12 +289,22 @@ fn check_routes(st: &RouteTable) {
     assert_eq!(st.wire_in_flight, wire);
     assert_eq!(st.unstarted_sessions, unstarted);
     assert_eq!(st.answered_idle, answered_idle);
-    assert_eq!(st.queued_initial_live, initial.len());
     assert_eq!(st.orphaned_in_flight, orphans.len());
     assert_eq!(st.orphan_order, orphans);
-    st.initial_queue.assert_members(initial);
-    st.express_queue.assert_members(express);
-    st.abort_queue.assert_members(abort);
+    for (queue, expected) in [
+        (&st.queues.initial, initial),
+        (&st.queues.express, express),
+        (&st.queues.abort, abort),
+    ] {
+        assert_eq!(queue.len(), expected.len());
+        assert_eq!(
+            queue
+                .iter()
+                .map(|(ticket, &id)| (id, ticket))
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
+    }
 }
 
 prop_state_machine! {

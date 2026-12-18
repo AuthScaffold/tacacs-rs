@@ -60,6 +60,7 @@ pub mod retry;
 pub mod revocation;
 pub mod routed;
 mod scheduler;
+mod indexed_fifo;
 mod connection;
 mod session;
 mod single_connect;

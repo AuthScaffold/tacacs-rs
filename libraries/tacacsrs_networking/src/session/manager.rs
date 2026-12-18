@@ -680,7 +680,7 @@ impl SessionManager {
             && std::mem::take(&mut state.retry_yield_after_prompt);
         let became_empty = matches!(reason, Withdrawal::CloseSession) && state.idle();
         let orphaned = matches!(change, RouteChange::Orphaned);
-        let notify_write = orphaned && !state.table.initial_queue.is_empty();
+        let notify_write = orphaned && !state.table.queues.initial.is_empty();
         let notify_cap = match change {
             RouteChange::Orphaned => {
                 self.publish_wire_state(&state);

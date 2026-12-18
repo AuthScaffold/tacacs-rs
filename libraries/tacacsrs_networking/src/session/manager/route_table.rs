@@ -9,8 +9,8 @@ use tacacsrs_logging::FaultCode;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
 use crate::exchange_error::PacketNotSent;
+use crate::indexed_fifo::{IndexedFifo, Ticket};
 use crate::session::ReservedSessionId;
-use crate::session::ticket_queue::TicketQueue;
 
 use super::{ExpectedResponseHeader, OutboundLane, PacketDispatchError, PulledOutbound, ReplySender};
 
@@ -18,7 +18,7 @@ use super::{ExpectedResponseHeader, OutboundLane, PacketDispatchError, PulledOut
 pub(super) enum RoutePhase {
     Idle,
     Queued {
-        ticket: u64,
+        ticket: Ticket,
         lane: OutboundLane,
         expected: ExpectedResponseHeader,
         packet: Packet,
@@ -38,7 +38,7 @@ pub(super) enum RoutePhase {
         expected: ExpectedResponseHeader,
     },
     AbortQueued {
-        ticket: u64,
+        ticket: Ticket,
         packet: Packet,
         abort_written: oneshot::Sender<()>,
     },
@@ -69,21 +69,34 @@ pub(super) enum RouteChange {
 }
 
 #[derive(Debug, Default)]
+pub(super) struct OutboundQueues {
+    pub(super) initial: IndexedFifo<u32>,
+    pub(super) express: IndexedFifo<u32>,
+    pub(super) abort: IndexedFifo<u32>,
+}
+
+impl OutboundQueues {
+    fn lane(&mut self, lane: OutboundLane) -> &mut IndexedFifo<u32> {
+        match lane {
+            OutboundLane::Initial => &mut self.initial,
+            OutboundLane::Express => &mut self.express,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 pub(super) struct RouteTable {
     #[cfg(test)]
     pub(super) express_scan_visits: usize,
     #[cfg(test)]
     pub(super) queued_removal_visits: usize,
     pub(super) routes: HashMap<u32, SessionRoute>,
-    pub(super) express_queue: TicketQueue,
-    pub(super) abort_queue: TicketQueue,
-    pub(super) initial_queue: TicketQueue,
+    pub(super) queues: OutboundQueues,
     pub(super) next_ticket: u64,
     pub(super) live_sessions: usize,
     pub(super) wire_in_flight: usize,
     pub(super) orphaned_in_flight: usize,
     pub(super) orphan_order: BTreeSet<(Instant, u32)>,
-    pub(super) queued_initial_live: usize,
     pub(super) unstarted_sessions: usize,
     pub(super) answered_idle: usize,
 }
@@ -111,7 +124,7 @@ impl RouteTable {
 
     pub(super) fn load(&self) -> usize {
         self.wire_in_flight
-            .saturating_add(self.queued_initial_live)
+            .saturating_add(self.queues.initial.len())
             .saturating_add(self.unstarted_sessions)
     }
 
@@ -120,14 +133,11 @@ impl RouteTable {
     }
 
     pub(super) fn drain(&mut self) -> HashMap<u32, SessionRoute> {
-        self.express_queue.clear();
-        self.abort_queue.clear();
-        self.initial_queue.clear();
+        self.queues = OutboundQueues::default();
         self.live_sessions = 0;
         self.wire_in_flight = 0;
         self.orphaned_in_flight = 0;
         self.orphan_order.clear();
-        self.queued_initial_live = 0;
         self.unstarted_sessions = 0;
         self.answered_idle = 0;
         std::mem::take(&mut self.routes)
@@ -168,7 +178,7 @@ impl RouteTable {
     fn start_request(
         &mut self,
         session_id: u32,
-        phase: impl FnOnce(u64, usize) -> RoutePhase,
+        phase: impl FnOnce(u64, &mut OutboundQueues) -> RoutePhase,
     ) -> anyhow::Result<u64> {
         let ticket = self.next_ticket;
         self.next_ticket = ticket.wrapping_add(1);
@@ -190,7 +200,7 @@ impl RouteTable {
             )
             .into());
         }
-        route.phase = phase(ticket, self.wire_in_flight);
+        route.phase = phase(ticket, &mut self.queues);
         self.leave_idle(answered);
         Ok(ticket)
     }
@@ -203,21 +213,13 @@ impl RouteTable {
         packet: Packet,
         reply: ReplySender,
     ) -> anyhow::Result<u64> {
-        let ticket = self.start_request(session_id, |ticket, _| RoutePhase::Queued {
-            ticket,
+        self.start_request(session_id, |sequence, queues| RoutePhase::Queued {
+            ticket: queues.lane(lane).push(sequence, session_id),
             lane,
             expected,
             packet,
             reply,
-        })?;
-        match lane {
-            OutboundLane::Express => self.express_queue.push_back((session_id, ticket)),
-            OutboundLane::Initial => {
-                self.queued_initial_live += 1;
-                self.initial_queue.push_back((session_id, ticket));
-            }
-        }
-        Ok(ticket)
+        })
     }
 
     pub(super) fn enqueue_abort(
@@ -226,12 +228,11 @@ impl RouteTable {
         packet: Packet,
         abort_written: oneshot::Sender<()>,
     ) -> anyhow::Result<()> {
-        let ticket = self.start_request(session_id, |ticket, _| RoutePhase::AbortQueued {
-            ticket,
+        self.start_request(session_id, |sequence, queues| RoutePhase::AbortQueued {
+            ticket: queues.abort.push(sequence, session_id),
             packet,
             abort_written,
         })?;
-        self.abort_queue.push_back((session_id, ticket));
         Ok(())
     }
 
@@ -243,7 +244,8 @@ impl RouteTable {
         reply: ReplySender,
         delivered_at_send: u64,
     ) -> anyhow::Result<()> {
-        self.start_request(session_id, |ticket, wire| RoutePhase::InFlight {
+        let wire = self.wire_in_flight;
+        self.start_request(session_id, |ticket, _| RoutePhase::InFlight {
             ticket,
             sent_at: Instant::now(),
             in_flight_at_send: wire + 1,
@@ -260,8 +262,12 @@ impl RouteTable {
     pub(super) fn withdraw(&mut self, session_id: u32, reason: Withdrawal) -> Option<RouteChange> {
         let route = self.routes.get_mut(&session_id)?;
         if let Withdrawal::CancelTicket(expected) = reason {
-            if !matches!(route.phase, RoutePhase::Queued { ticket, .. } | RoutePhase::InFlight { ticket, .. } if ticket == expected)
-            {
+            let current = match route.phase {
+                RoutePhase::Queued { ticket, .. } => ticket.sequence,
+                RoutePhase::InFlight { ticket, .. } => ticket,
+                _ => return None,
+            };
+            if current != expected {
                 return None;
             }
         }
@@ -314,38 +320,33 @@ impl RouteTable {
         Some(change)
     }
 
-    fn remove_queued_ticket(&mut self, lane: OutboundLane, session_id: u32, ticket: u64) {
-        let queue = match lane {
-            OutboundLane::Initial => {
-                self.queued_initial_live -= 1;
-                &mut self.initial_queue
-            }
-            OutboundLane::Express => &mut self.express_queue,
-        };
+    fn remove_queued_ticket(&mut self, lane: OutboundLane, session_id: u32, ticket: Ticket) {
+        let queue = self.queues.lane(lane);
         #[cfg(test)]
         let before = queue.visits();
-        queue.remove((session_id, ticket));
+        let removed = queue.remove(ticket);
+        debug_assert_eq!(removed, Some(session_id));
         #[cfg(test)]
         {
             self.queued_removal_visits += queue.visits() - before;
         }
     }
 
-    fn pop_eligible(&mut self, ordinary_limit: usize, hard_limit: usize) -> Option<(u32, u64)> {
+    fn pop_eligible(&mut self, ordinary_limit: usize, hard_limit: usize) -> Option<(Ticket, u32)> {
         // Compare ticket ages so FIFO order survives the counter wrapping.
         let next = self.next_ticket;
         [
-            (self.wire_in_flight < ordinary_limit, &mut self.initial_queue),
-            (self.wire_in_flight < hard_limit, &mut self.express_queue),
-            (true, &mut self.abort_queue),
+            (self.wire_in_flight < ordinary_limit, &mut self.queues.initial),
+            (self.wire_in_flight < hard_limit, &mut self.queues.express),
+            (true, &mut self.queues.abort),
         ]
         .into_iter()
         .filter_map(|(eligible, queue)| {
             if !eligible {
                 return None;
             }
-            let (_, ticket) = *queue.front()?;
-            Some((next.wrapping_sub(ticket), queue))
+            let (ticket, _) = queue.front()?;
+            Some((next.wrapping_sub(ticket.sequence), queue))
         })
         .max_by_key(|(age, _)| *age)
         .and_then(|(_, queue)| queue.pop_front())
@@ -357,7 +358,7 @@ impl RouteTable {
         hard_limit: usize,
         delivered_at_send: u64,
     ) -> Option<(u32, PulledOutbound)> {
-        while let Some((id, ticket)) = self.pop_eligible(ordinary_limit, hard_limit) {
+        while let Some((ticket, id)) = self.pop_eligible(ordinary_limit, hard_limit) {
             #[cfg(test)]
             {
                 self.express_scan_visits += 1;
@@ -387,12 +388,8 @@ impl RouteTable {
                     expected,
                     packet,
                     reply,
-                    lane,
                     ..
                 } => {
-                    if lane == OutboundLane::Initial {
-                        self.queued_initial_live -= 1;
-                    }
                     if reply.is_closed() {
                         if route.session_closed {
                             self.live_sessions -= 1;
@@ -405,7 +402,7 @@ impl RouteTable {
                     }
                     self.wire_in_flight += 1;
                     route.phase = RoutePhase::InFlight {
-                        ticket,
+                        ticket: ticket.sequence,
                         sent_at: Instant::now(),
                         in_flight_at_send: self.wire_in_flight,
                         delivered_at_send,

@@ -420,7 +420,7 @@ async fn cancellation_work_is_linear_in_queued_requests() {
         "cancellation scanned {} queue entries",
         state.table.queued_removal_visits
     );
-    assert_eq!(state.table.express_queue.len(), 0);
+    assert_eq!(state.table.queues.express.len(), 0);
 }
 
 #[tokio::test]
