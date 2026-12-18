@@ -462,6 +462,32 @@ enum FailureKind {
     Transport,
 }
 
+impl FailureKind {
+    fn evidence(self, operation_health: bool) -> Option<super::OperationFailureKind> {
+        if !operation_health {
+            return None;
+        }
+        match self {
+            Self::Server => Some(super::OperationFailureKind::ServerTimeout),
+            Self::TrialError | Self::ProvisionalError => {
+                Some(super::OperationFailureKind::ServerError)
+            }
+            Self::Operation | Self::CapacityTimeout | Self::SetupTimeout | Self::Transport => None,
+        }
+    }
+
+    fn operation_circuit_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Server => Some("server_timeout"),
+            Self::TrialError => Some("trial_server_error"),
+            Self::Operation => Some("operation_failure"),
+            Self::CapacityTimeout => Some("capacity_timeout"),
+            Self::SetupTimeout => Some("setup_timeout"),
+            Self::ProvisionalError | Self::Transport => None,
+        }
+    }
+}
+
 struct OutcomeRoutes<'a, Connector: EndpointConnector> {
     published: Vec<(Arc<Catalog<Connector>>, usize)>,
     pool_catalogs: Vec<Arc<Catalog<Connector>>>,
@@ -781,35 +807,26 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         {
             return None;
         }
-        let evidence_kind = match kind {
-            FailureKind::Server => Some(super::OperationFailureKind::ServerTimeout),
-            FailureKind::TrialError | FailureKind::ProvisionalError => {
-                Some(super::OperationFailureKind::ServerError)
-            }
-            FailureKind::Operation
-            | FailureKind::CapacityTimeout
-            | FailureKind::SetupTimeout
-            | FailureKind::Transport => None,
-        };
-        let aggregate_evidence = evidence_kind.and_then(|evidence_kind| {
-            if !policy.operation_health
-                || state
+        let aggregate_evidence = kind
+            .evidence(policy.operation_health)
+            .and_then(|evidence_kind| {
+                if state
                     .connection
                     .as_ref()
                     .is_none_or(|cached| cached.generation != failed_generation)
-            {
-                return None;
-            }
-            let origin = origin?;
-            state.health.operation_failure(
-                failed_generation,
-                origin.shared_epoch(),
-                operation,
-                evidence_kind,
-                OperationKind::ALL.map(|kind| routes.pool_supports(self, kind)),
-                policy.recovery_interval,
-            )
-        });
+                {
+                    return None;
+                }
+                let origin = origin?;
+                state.health.operation_failure(
+                    failed_generation,
+                    origin.shared_epoch(),
+                    operation,
+                    evidence_kind,
+                    OperationKind::ALL.map(|kind| routes.pool_supports(self, kind)),
+                    policy.recovery_interval,
+                )
+            });
         if let Some(evidence) = aggregate_evidence {
             let transport_epoch = origin
                 .and_then(crate::TransportOrigin::shared_epoch)
@@ -838,23 +855,14 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                     aggregate_evidence: Some(evidence),
                 }),
             })
-        } else if kind == FailureKind::ProvisionalError {
-            None
         } else {
+            let reason = kind.operation_circuit_reason()?;
             let circuit = self.circuit(operation);
             let mut check_unused = false;
             let transition = circuit.open_if_unchanged(revision);
             if transition.changed() {
                 check_unused = routes.advance(operation, operation);
             }
-            let reason = match kind {
-                FailureKind::Server => "server_timeout",
-                FailureKind::TrialError => "trial_server_error",
-                FailureKind::Operation => "operation_failure",
-                FailureKind::CapacityTimeout => "capacity_timeout",
-                FailureKind::SetupTimeout => "setup_timeout",
-                FailureKind::ProvisionalError | FailureKind::Transport => "transport",
-            };
             Some(FailureEffect {
                 detached: None,
                 check_unused,

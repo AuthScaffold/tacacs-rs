@@ -895,11 +895,6 @@ impl QueueTicket {
         self.slot.enter_wait(Some(deadline), false)
     }
 
-    /// Records a wait expiry once on this ticket and returns [`AdmissionError::Expired`].
-    pub fn record_expiry(&mut self) -> AdmissionError {
-        self.slot.record_expiry()
-    }
-
     /// Transfers the FIFO place to the dispatcher without releasing it.
     ///
     /// The returned [`ActivePermit`] retains its waiting place until setup

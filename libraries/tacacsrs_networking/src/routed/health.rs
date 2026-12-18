@@ -39,6 +39,31 @@ struct FailureEvidence {
     kind: OperationFailureKind,
 }
 
+/// A shared transport can be retired only when every supported operation
+/// has fresh evidence. An endpoint that supports just one operation is exempt.
+fn aggregate_failures(
+    failures: &[Option<FailureEvidence>; 3],
+    supported: [bool; 3],
+    now: Instant,
+    interval: Duration,
+) -> Option<[Option<(OperationFailureKind, u64)>; 3]> {
+    let mut summary = [None; 3];
+    let mut count = 0;
+    for (index, eligible) in supported.into_iter().enumerate() {
+        if !eligible {
+            continue;
+        }
+        let failure = failures[index]?;
+        let age = now.saturating_duration_since(failure.at);
+        if age > interval {
+            return None;
+        }
+        count += 1;
+        summary[index] = Some((failure.kind, u64::try_from(age.as_millis()).unwrap_or(u64::MAX)));
+    }
+    (count >= MIN_AGGREGATE_OPERATIONS).then_some(summary)
+}
+
 pub(super) struct HealthSnapshot {
     pub(super) reconnect: ReconnectSnapshot,
     pub(super) failures: [Option<OperationFailureSnapshot>; 3],
@@ -212,32 +237,9 @@ impl EndpointHealth {
         }
         let now = Instant::now();
         state.failures[operation.index()] = Some(FailureEvidence { at: now, kind });
-        let all_failed = supported.into_iter().filter(|eligible| *eligible).count()
-            >= MIN_AGGREGATE_OPERATIONS
-            && supported.into_iter().enumerate().all(|(index, eligible)| {
-                !eligible
-                    || state.failures[index]
-                        .is_some_and(|failure| now.duration_since(failure.at) <= interval)
-            });
-        if all_failed {
-            state.refresh_required = true;
-            let mut summary = [None; 3];
-            for (index, eligible) in supported.into_iter().enumerate() {
-                if eligible {
-                    if let Some(failure) = state.failures[index] {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let age_ms = now
-                            .saturating_duration_since(failure.at)
-                            .as_millis()
-                            .min(u128::from(u64::MAX)) as u64;
-                        summary[index] = Some((failure.kind, age_ms));
-                    }
-                }
-            }
-            Some(summary)
-        } else {
-            None
-        }
+        let summary = aggregate_failures(&state.failures, supported, now, interval)?;
+        state.refresh_required = true;
+        Some(summary)
     }
 
     pub(super) fn completed(
@@ -269,6 +271,35 @@ impl EndpointHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aggregate_requires_all_supported_operations_through_the_exact_expiry_boundary() {
+        use OperationFailureKind::{ServerError, ServerTimeout};
+        let start = Instant::now();
+        let interval = Duration::from_secs(2);
+        let now = start + interval;
+        let evidence = [
+            Some(FailureEvidence {
+                at: start,
+                kind: ServerError,
+            }),
+            None,
+            Some(FailureEvidence {
+                at: now,
+                kind: ServerTimeout,
+            }),
+        ];
+        let pair = [true, false, true];
+        assert_eq!(
+            aggregate_failures(&evidence, pair, now, interval),
+            Some([Some((ServerError, 2000)), None, Some((ServerTimeout, 0))])
+        );
+        assert!(
+            aggregate_failures(&evidence, pair, now + Duration::from_nanos(1), interval).is_none()
+        );
+        assert!(aggregate_failures(&evidence, [true; 3], now, interval).is_none());
+        assert!(aggregate_failures(&evidence, [false, false, true], now, interval).is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn slow_handshake_does_not_count_toward_one_second_stability_threshold() {
