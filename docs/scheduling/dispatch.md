@@ -135,3 +135,22 @@ Dropping the final guard normally ends the wait. A successful pre-session handof
 ## Implementation and ownership
 
 The [dispatcher](../../libraries/tacacsrs_networking/src/admission/dispatch.rs) implements the FIFO links, readiness, rate accounting, and weighted turns. The [operation budget](../../libraries/tacacsrs_networking/src/admission.rs) owns waiting charges and expiry accounting. Both paths meet in the [agent admission registry](../../libraries/tacacsrs_agent/src/upstream/admission.rs). To follow a winning turn to a physical socket, continue with [connection selection](connections.md).
+
+### Work that depends on queue depth
+
+Ordinary scheduling decisions should examine eligible heads and the resources they can use. A request farther back in a queue should not make every earlier decision more expensive. This rule also applies to cancellation: if each of *n* callers must search the remaining queue to withdraw, a timeout burst can require work proportional to *n*².
+
+| Operation | Work as the backlog grows |
+| --- | --- |
+| Choose a dispatch candidate | Inspect at most six FIFO heads and three operation weights, apart from expired entries. |
+| Cancel a direct turn or queued packet | Look up its slot and unlink at most two neighbors. |
+| Check a shared dial for expiry | Compare the owner, any expiry retained during a transport poll, and the earliest follower deadline. |
+| Register or remove a follower deadline | At most logarithmic in the number of distinct deadlines. Equal deadlines share a count. |
+| Reclaim an expired prefix | Remove each expired entry once, then signal the first surviving head. |
+| Close a scheduler | Notify every affected waiter. |
+
+Direct turns and outbound packets use the same [indexed FIFO](../../libraries/tacacsrs_networking/src/indexed_fifo.rs). Each ticket identifies a slot and a sequence number. When the queue reuses a slot, an old ticket cannot remove its new occupant. The outbound route stores the ticket alongside the packet, so cancellation needs no second hash table. Admission keeps its own index because several owners can retire the same head. It checks the identity of the shared head before unlinking it.
+
+The storage can grow during a burst. Insertion has constant amortized cost, and an empty lane releases its storage if capacity exceeded 1,024 entries. Each direct scheduler retains at most 256 reusable notification objects. These are memory retention thresholds, not admission limits.
+
+An ordinary middle cancellation does not wake unrelated dispatch heads. When a pool member retires, the selected direct turn and routed probes can reconsider capacity. Terminal closure and negotiation changes can affect every waiter, so they can still require a broadcast. Selecting among eligible servers and ranking connections depend on the route and pool sizes, independently of the number of queued requests.

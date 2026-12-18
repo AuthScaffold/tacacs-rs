@@ -73,6 +73,26 @@ cargo test -p tacacsrs-networking --all-features \
 
 Start with the first command when changing queue selection or token charging. The second command adds generated histories, explicit-state exploration, and real socket peers. For a failure, retain the minimized action sequence or model trace along with the revision and command. A compilation failure is not evidence that a behavioral assertion caught a defect.
 
+### Measuring the cost of a backlog
+
+Use a release build and run the manual measurements serially. Each test exercises depths of 1, 16, 256, 1,024 and 16,384. The output reports elapsed nanoseconds, allocation events and allocated bytes for each measured block.
+
+```bash
+cargo test --release --locked -p tacacsrs-networking --lib --all-features backlog_cost -- --ignored --nocapture --test-threads=1
+```
+
+The following measurements compare the original implementation at `f43a74b7` with indexed cancellation on the same development host. The original column shows two runs. The revised column shows the median of five runs. Each row measures a whole batch at a depth of 16,384, not a single request.
+
+| Batch | Original elapsed time | Revised elapsed time |
+| --- | ---: | ---: |
+| Cancel setup followers in reverse order, all deadlines distinct | 156.8–163.6 ms | 1.79 ms |
+| Cancel direct turns in reverse order | 83.9–106.5 ms | 1.01 ms |
+| Reclaim an expired FIFO prefix during admission | 1.65–1.87 ms | 1.72 ms |
+
+The ordered index trades more expensive registration for cheaper checks and cancellation. Registering 16,384 distinct deadlines took about 2.89 ms in the revised implementation, compared with 0.86–0.99 ms originally. The revised implementation allocates no tree nodes when all followers share a deadline. Unlinking the direct turns with the lock already held took 0.68 ms for the batch; this measures work inside the critical section, not time spent waiting for a contended lock.
+
+Expiry still takes time proportional to the expired prefix. At depth 256 the revised median was about 24 µs. Admission reclaims the whole prefix before applying the queue limit so it cannot refuse a request solely because a cleanup batch stopped early. These synchronous measurements are not a bound on runtime scheduling delay. The automated tests check slot reuse, neighbor visits, wake recipients and deadline attribution separately, without depending on host speed.
+
 ### Interpreting synthetic peers
 
 The peer fixtures change one important behavior at a time. The following examples explain why apparently similar throughput drops require different remedies.

@@ -86,6 +86,10 @@ The [setup lease](../../libraries/tacacsrs_networking/src/client/selection.rs) p
 | Owner cancels during a transport poll | The old progress record stays published until the poll settles. A new owner cannot replace it early. |
 | Setup releases ownership | The pool wakes eligible callers after it releases the setup lock. Each caller checks capacity again. |
 
+Each follower can bring a different server deadline. The [setup owner](../../libraries/tacacsrs_networking/src/transport_observation.rs) keeps the earliest deadline and its count directly in the setup state. Later deadlines occupy an ordered index. If three callers share the earliest deadline, cancellation of one leaves the other two protected. Removing the last one promotes the next group. The transport can therefore check for expiry on every poll without scanning the followers.
+
+An expiry observed during a running transport poll remains relevant even after the follower leaves. The owner retains the earliest such expiry until it can compare it with completion and abandonment times. Once a terminal result is published, withdrawing a follower no longer requires the lifecycle and setup locks.
+
 ## Destination identity and pool compatibility
 
 Separate configuration entries can identify the same network destination. For example, a deployment may give authentication and accounting different server names to maintain independent routing preferences. Counting four connections independently for each name could then open eight sockets to a destination that accepts only four. The agent groups entries by destination and uses the lowest configured limit in the group. Within that group, only entries with compatible transport settings can share established sockets. Figure 3 illustrates the two levels of grouping with three entries and two client identities.
