@@ -171,7 +171,8 @@ async fn check_pre_submission_expiry(pooled: bool, server_first: bool) {
     let routed = RoutedClient::new(vec![Endpoint::new("only", endpoint, [op])]);
     let timeout = Duration::from_secs(5);
     let caller = RequestDeadline::after(timeout).unwrap();
-    let permit = OperationQueueBudget::new(1)
+    let budget = OperationQueueBudget::new(1);
+    let permit = budget
         .reserve(caller)
         .unwrap()
         .into_dispatch_permit(caller)
@@ -180,11 +181,18 @@ async fn check_pre_submission_expiry(pooled: bool, server_first: bool) {
         .scope_wire_activation(routed.bind(op, timeout))
         .await
         .unwrap();
-    let mut conversation = bound
-        .attempt()
-        .open_conversation_for(op, caller.into())
+    let unrelated = OperationQueueBudget::new(1);
+    let other = unrelated
+        .reserve(caller)
+        .unwrap()
+        .into_dispatch_permit(caller)
+        .unwrap();
+    let mut conversation = other
+        .scope_wire_activation(bound.attempt().open_conversation_for(op, caller.into()))
         .await
         .unwrap();
+    assert_eq!(budget.snapshot().active, 1);
+    assert_eq!(unrelated.snapshot().queued, 1);
     let (peer, _) = listener.accept().await.unwrap();
     let expired = RequestDeadline::at(tokio::time::Instant::now());
     let (caller, server) = if server_first {
@@ -224,7 +232,12 @@ async fn typed_exchange_expiring_after_setup_is_not_sent() {
     };
     let deadline = RequestDeadline::after(Duration::from_secs(5)).unwrap();
     let session = client
-        .open_grant(grant, deadline.into(), &observation)
+        .open_grant(
+            grant,
+            deadline.into(),
+            &observation,
+            &crate::admission::AdmissionContext::current(),
+        )
         .await
         .unwrap();
     let expired = RequestDeadline::at(tokio::time::Instant::now());
@@ -339,7 +352,12 @@ async fn warm_grant_is_not_a_submitted_exchange_until_the_first_packet() {
     };
     let expired = RequestDeadline::at(tokio::time::Instant::now());
     assert!(client
-        .open_grant(grant, expired.into(), &observation)
+        .open_grant(
+            grant,
+            expired.into(),
+            &observation,
+            &crate::admission::AdmissionContext::current()
+        )
         .await
         .is_err());
     assert_eq!(observation.observed().unwrap().phase, crate::TransportPhase::Connected);
@@ -352,7 +370,12 @@ async fn warm_grant_is_not_a_submitted_exchange_until_the_first_packet() {
     };
     let deadline = RequestDeadline::after(Duration::from_secs(2)).unwrap();
     let session = client
-        .open_grant(grant, deadline.into(), &observation)
+        .open_grant(
+            grant,
+            deadline.into(),
+            &observation,
+            &crate::admission::AdmissionContext::current(),
+        )
         .await
         .unwrap();
     assert_eq!(observation.observed().unwrap().phase, crate::TransportPhase::Connected);

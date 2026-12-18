@@ -585,7 +585,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         let Some(native) = binding.attempt().native_attempt() else {
             return Ok(true);
         };
-        match native.try_dispatch().await {
+        match native.try_dispatch(admission).await {
             Ok(None) => return Ok(true),
             Ok(Some(changed)) => capacity.push(changed),
             Err(source) => {

@@ -8,6 +8,58 @@ fn deadline() -> RequestDeadline {
 }
 
 #[tokio::test]
+async fn stale_wait_cannot_release_a_fresh_charge_after_activation() {
+    let queue = OperationQueueBudget::new(1);
+    let dl = deadline();
+    let permit = queue.reserve(dl).unwrap().into_dispatch_permit(dl).unwrap();
+    permit
+        .scope_wire_activation(async {
+            let context = AdmissionContext::current();
+            let old = context.wait(Some(dl.into())).unwrap();
+            context
+                .wait(Some(dl.into()))
+                .unwrap()
+                .finish_pre_session_wait();
+            notify_wire_slot_acquired();
+            let fresh = context.wait(Some(dl.into())).unwrap();
+            drop(old);
+            assert_eq!(queue.snapshot().queued, 1);
+            drop(fresh);
+            assert_eq!(queue.snapshot().active, 1);
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_waits_keep_independent_deadlines_in_either_drop_order() {
+    for short_first in [true, false] {
+        let queue = OperationQueueBudget::new(1);
+        let dl = deadline();
+        let permit = queue.reserve(dl).unwrap().into_dispatch_permit(dl).unwrap();
+        permit
+            .scope_wire_activation(async {
+                let context = AdmissionContext::current();
+                let short = RequestDeadline::after(Duration::from_secs(1)).unwrap();
+                let a = context.wait(Some(short.into())).unwrap();
+                let b = context.wait(Some(dl.into())).unwrap();
+                let (first, last) = if short_first {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                tokio::time::advance(Duration::from_secs(2)).await;
+                drop(first);
+                assert_eq!(queue.snapshot().queued, 1);
+                assert_eq!(queue.snapshot().wait_expiries, u64::from(short_first));
+                drop(last);
+                assert_eq!(queue.snapshot().wait_expiries, 1);
+                assert_eq!(queue.snapshot().active, 1);
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
 async fn captured_wait_and_setup_keep_the_initiating_slot_across_nested_scopes() {
     let first = OperationQueueBudget::new(1);
     let second = OperationQueueBudget::new(1);
@@ -115,12 +167,12 @@ proptest::proptest! {
                         refused = false;
                     }
                     4 if refused => {
-                        preserve_validated_reply();
+                        AdmissionContext::current().preserve_validated_reply();
                         alternate = false;
                         refused = false;
                     }
                     5 if queued => {
-                        permit.slot.unwind_aborted_or_expired_wait();
+                        permit.slot.finish_wait(None, false);
                         queued = false;
                     }
                     _ => {}
@@ -224,6 +276,31 @@ async fn arrival_order_survives_pacing_until_dispatch_or_cancellation() {
             continue;
         }
         waiting.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn closed_budget_terminates_expired_stage_even_without_a_queue() {
+    for limit in [0, 1] {
+        let dl = deadline();
+        let budget = OperationQueueBudget::new(limit);
+        let permit = budget
+            .reserve(dl)
+            .unwrap()
+            .into_dispatch_permit(dl)
+            .unwrap();
+        budget.close();
+        assert_eq!(
+            permit.enter_wire_wait(RequestDeadline::at(Instant::now())),
+            Err(AdmissionError::Closed)
+        );
+        assert_eq!(
+            budget.snapshot(),
+            AdmissionSnapshot {
+                wait_expiries: 1,
+                ..Default::default()
+            }
+        );
     }
 }
 
@@ -338,7 +415,7 @@ async fn refused_retry_after_spill_counts_only_terminal_overload() {
                 assert_eq!(refusal, AdmissionError::Full);
                 budget.record_dispatch_error(refusal);
                 if saved_reply {
-                    preserve_validated_reply();
+                    AdmissionContext::current().preserve_validated_reply();
                 }
             })
             .await;

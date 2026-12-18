@@ -285,7 +285,7 @@ impl OperationQueueBudget {
             initial: (phase == Phase::Queued)
                 .then(|| dispatch::Head::new(deadline, false, owner.clone())),
             deadline,
-            active_wait_deadline: Mutex::new((phase == Phase::Queued).then_some(deadline)),
+            waits: Mutex::default(),
             phase: AtomicU8::new(Phase::Dispatching as u8),
             expired_recorded: std::sync::atomic::AtomicBool::new(false),
             spill_recorded: std::sync::atomic::AtomicBool::new(false),
@@ -334,13 +334,27 @@ enum Phase {
     Released,
 }
 
+#[derive(Default)]
+struct WaitState {
+    epoch: u64,
+    guards: usize,
+    // Only ticket and permit APIs without an RAII guard store a deadline here.
+    unguarded_deadline: Option<RequestDeadline>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitKind {
+    Ticket,
+    Permit,
+    Guard,
+}
+
 struct RequestAdmissionSlot {
     budget: Arc<QueueBudgetInner>,
     initial: Option<Arc<dispatch::Head>>,
     deadline: RequestDeadline,
-    /// Stage-specific wait deadline (e.g. shorter per-server timeout) active only while `Phase::Queued`,
-    /// without shortening `self.deadline` across backup failover attempts.
-    active_wait_deadline: Mutex<Option<RequestDeadline>>,
+    /// When nested, acquire the budget before this lock.
+    waits: Mutex<WaitState>,
     /// Mutated exclusively while holding `budget.state` so `active` and `queued`
     /// counters remain in exact lockstep with slot phases at all times.
     phase: AtomicU8,
@@ -390,6 +404,15 @@ impl RequestAdmissionSlot {
             _ if current == next => return,
             _ => unreachable!("invalid admission transition from {current:?} to {next:?}"),
         }
+        if current == Queued {
+            let mut waits = self
+                .waits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            waits.epoch = waits.epoch.wrapping_add(1);
+            waits.guards = 0;
+            waits.unguarded_deadline = None;
+        }
         self.phase.store(next as u8, Ordering::Release);
     }
 
@@ -400,16 +423,16 @@ impl RequestAdmissionSlot {
         AdmissionError::Expired
     }
 
-    fn enter_wait(
+    fn begin_wait(
         &self,
         stage_deadline: Option<RequestDeadline>,
-        wire_barrier: bool,
-    ) -> Result<(), AdmissionError> {
+        kind: WaitKind,
+    ) -> Result<u64, AdmissionError> {
         let effective = stage_deadline.map_or(self.deadline, |stage| {
             RequestDeadline::at(stage.expires_at().min(self.deadline.expires_at()))
         });
         if effective.check().is_err() {
-            if wire_barrier {
+            if kind != WaitKind::Ticket {
                 return Err(self.leave_wait_on_stage_expiry());
             }
             let err = self.record_expiry();
@@ -426,12 +449,6 @@ impl RequestAdmissionSlot {
                 if state.closed {
                     return Err(AdmissionError::Closed);
                 }
-                drop(state);
-                *self
-                    .active_wait_deadline
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effective);
-                Ok(())
             }
             Phase::Dispatching | Phase::WireActive => {
                 if state.closed {
@@ -440,7 +457,7 @@ impl RequestAdmissionSlot {
                     return Err(AdmissionError::Closed);
                 }
                 if state.queued >= state.queued_limit {
-                    if wire_barrier {
+                    if kind != WaitKind::Ticket {
                         state.wire_wait_refusals = state.wire_wait_refusals.wrapping_add(1);
                         self.transition_locked(&mut state, Phase::Spill);
                         return Err(AdmissionError::Full);
@@ -451,76 +468,85 @@ impl RequestAdmissionSlot {
                     return Err(AdmissionError::Full);
                 }
                 self.transition_locked(&mut state, Phase::Queued);
-                drop(state);
-                *self
-                    .active_wait_deadline
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effective);
-                Ok(())
             }
             Phase::SelectingAlternate => {
                 self.transition_locked(&mut state, Phase::Spill);
-                Err(AdmissionError::Full)
+                return Err(AdmissionError::Full);
             }
-            Phase::Spill => Err(AdmissionError::Full),
-            Phase::Released => Err(AdmissionError::Closed),
+            Phase::Spill => return Err(AdmissionError::Full),
+            Phase::Released => return Err(AdmissionError::Closed),
         }
+        let mut waits = self
+            .waits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kind == WaitKind::Guard {
+            waits.guards += 1;
+        } else {
+            waits.unguarded_deadline = Some(effective);
+        }
+        Ok(waits.epoch)
     }
 
-    /// Handles expiry of a per-server wire wait: records `wait_expiries` once and exits
-    /// `Phase::Queued` back to `Phase::WireActive` while the caller's overall deadline still
-    /// has budget, so subsequent backup failover attempts never see a prematurely released slot.
+    /// An expired stage cannot end another live wait. Caller expiry and
+    /// queue closure still terminate the whole request, even in no-wait mode.
     fn leave_wait_on_stage_expiry(&self) -> AdmissionError {
         let err = self.record_expiry();
-        *self
-            .active_wait_deadline
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if self.deadline.check().is_err() {
             self.release();
             return err;
         }
-        self.end_wait().err().unwrap_or(err)
-    }
-
-    /// Unwinds a `Phase::Queued` wait on timeout, error, or cancellation: records `wait_expiries`
-    /// if the active wait deadline elapsed, and restores `Phase::WireActive` while caller budget remains.
-    fn unwind_aborted_or_expired_wait(&self) {
-        let wait_dl = self
-            .active_wait_deadline
+        if self
+            .budget
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if wait_dl.unwrap_or(self.deadline).check().is_err() {
-            let _ = self.record_expiry();
-        }
-        if self.deadline.check().is_err() {
+            .closed
+        {
             self.release();
-            return;
+            return AdmissionError::Closed;
         }
-        let _ = self.end_wait();
+        self.finish_wait(None, false);
+        err
     }
 
-    fn end_wait(&self) -> Result<(), AdmissionError> {
+    fn finish_wait(&self, guard: Option<(u64, RequestDeadline)>, handoff: bool) {
         let mut state = self
             .budget
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.closed {
-            drop(state);
-            self.release();
-            return Err(AdmissionError::Closed);
+        if self.phase() != Phase::Queued {
+            return;
         }
-        if self.phase() == Phase::Queued {
-            self.transition_locked(&mut state, Phase::WireActive);
-            let next = state.remove(self);
-            drop(state);
-            if let Some(next) = next {
-                next.wake.notify_one();
+        let mut waits = self
+            .waits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((epoch, deadline)) = guard {
+            if waits.epoch != epoch {
+                return;
+            }
+            waits.guards -= 1;
+            if !handoff && deadline.check().is_err() {
+                self.record_expiry();
             }
         }
-        Ok(())
+        let expired = self.deadline.check().is_err();
+        if !expired && !state.closed && (handoff || waits.guards != 0) {
+            return;
+        }
+        drop(waits);
+        if expired || state.closed {
+            self.release_locked(&mut state, expired);
+        } else {
+            self.transition_locked(&mut state, Phase::WireActive);
+        }
+        let next = state.remove(self);
+        drop(state);
+        if let Some(next) = next {
+            next.wake.notify_one();
+        }
     }
 
     fn mark_wire_active(&self) {
@@ -530,10 +556,6 @@ impl RequestAdmissionSlot {
         {
             return;
         }
-        *self
-            .active_wait_deadline
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let mut state = self
             .budget
             .state
@@ -564,18 +586,17 @@ impl RequestAdmissionSlot {
         if self.phase() == Phase::Released {
             return;
         }
-        let wait_deadline = self
-            .active_wait_deadline
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let expired_now = wait_deadline.unwrap_or(self.deadline).check().is_err();
         let mut state = self
             .budget
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.release_locked(&mut state, expired_now);
+        let wait_deadline = self
+            .waits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unguarded_deadline;
+        self.release_locked(&mut state, wait_deadline.unwrap_or(self.deadline).check().is_err());
         let next = state.remove(self);
         drop(state);
         if let Some(next) = next {
@@ -612,6 +633,7 @@ pub(crate) enum AcquisitionMode {
 
 /// A dispatcher can probe without a caller permit. A permit can also
 /// bound a direct wait outside the dispatcher.
+#[derive(Clone)]
 pub(crate) struct AdmissionContext {
     pub(crate) mode: AcquisitionMode,
     slot: Option<Arc<RequestAdmissionSlot>>,
@@ -629,6 +651,16 @@ impl AdmissionContext {
 
     pub(crate) fn caller(&self) -> Option<RequestDeadline> {
         self.slot.as_ref().map(|slot| slot.deadline)
+    }
+
+    pub(crate) fn activate(&self) {
+        #[cfg(test)]
+        if let Ok(Some(check)) = BEFORE_ACTIVATION.try_with(std::cell::Cell::take) {
+            check();
+        }
+        if let Some(slot) = &self.slot {
+            slot.mark_wire_active();
+        }
     }
 
     pub(crate) fn setup_deadline(
@@ -657,11 +689,7 @@ impl AdmissionContext {
         &self,
         deadline: Option<crate::ExchangeDeadline>,
     ) -> anyhow::Result<WireWaitGuard> {
-        enter_wait(self.slot.as_deref(), deadline)?;
-        Ok(WireWaitGuard {
-            slot: self.slot.clone(),
-            armed: true,
-        })
+        enter_wait(self.slot.as_ref(), deadline)
     }
 
     pub(crate) fn enter_or_resume(
@@ -669,12 +697,10 @@ impl AdmissionContext {
         guard: &mut Option<WireWaitGuard>,
         deadline: Option<crate::ExchangeDeadline>,
     ) -> anyhow::Result<()> {
-        if let Some(existing) = guard {
-            enter_wait(existing.slot.as_deref(), deadline)
-        } else {
-            *guard = Some(self.wait(deadline)?);
-            Ok(())
+        if let Some(previous) = guard.replace(self.wait(deadline)?) {
+            previous.finish_pre_session_wait();
         }
+        Ok(())
     }
 
     pub(crate) fn record_capacity_spill(&self) {
@@ -727,8 +753,11 @@ fn wire_wait_refused() -> bool {
 
 /// A failed alternate can refuse a wait without rejecting the original
 /// operation. Preserve the refusal metric but not a terminal rejection.
-pub(crate) fn preserve_validated_reply() {
-    let _ = with_slot(|slot| {
+impl AdmissionContext {
+    pub(crate) fn preserve_validated_reply(&self) {
+        let Some(slot) = &self.slot else {
+            return;
+        };
         let mut state = slot
             .budget
             .state
@@ -737,7 +766,7 @@ pub(crate) fn preserve_validated_reply() {
         if slot.phase() == Phase::Spill {
             slot.transition_locked(&mut state, Phase::WireActive);
         }
-    });
+    }
 }
 
 /// Charges the caller before suspending on upstream contention.
@@ -746,9 +775,9 @@ pub(crate) fn preserve_validated_reply() {
 /// Returns [`PacketNotSent`](crate::PacketNotSent) wrapping [`QueueFullError`] or
 /// [`DeadlineElapsed`](crate::DeadlineElapsed) when the queue is full, closed, or expired.
 fn enter_wait(
-    slot: Option<&RequestAdmissionSlot>,
+    slot: Option<&Arc<RequestAdmissionSlot>>,
     deadline: Option<crate::ExchangeDeadline>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<WireWaitGuard> {
     use tacacsrs_logging::{FaultClassified as _, FaultCode};
     if let Some(d) = deadline {
         if let Err(elapsed) = d.check() {
@@ -759,11 +788,8 @@ fn enter_wait(
         }
     }
     let req_deadline = deadline.map(crate::ExchangeDeadline::deadline);
-    let Some(slot) = slot else {
-        return Ok(());
-    };
-    match slot.enter_wait(req_deadline, true) {
-        Ok(()) => Ok(()),
+    match WireWaitGuard::acquire(slot, req_deadline) {
+        Ok(guard) => Ok(guard),
         Err(AdmissionError::RateLimited) => {
             unreachable!("wire admission does not pace packets")
         }
@@ -788,43 +814,42 @@ fn enter_wait(
 
 /// RAII guard for a contended wire, negotiation, setup, or bind wait.
 ///
-/// Unless disarmed via [`Self::finish_pre_session_wait`] or promoted by
-/// [`notify_wire_slot_acquired`], dropping this guard records `wait_expiries` if the
-/// stage/caller deadline elapsed and restores `Phase::WireActive` while caller budget
-/// remains for backup failover.
+/// Each stage owns its deadline. Only the final guard of the current queue
+/// epoch may unwind the charge. Activation invalidates every older guard.
 pub(crate) struct WireWaitGuard {
-    slot: Option<Arc<RequestAdmissionSlot>>,
-    armed: bool,
+    owner: Option<(Arc<RequestAdmissionSlot>, u64, RequestDeadline)>,
+    handoff: bool,
 }
 
 impl WireWaitGuard {
+    fn acquire(
+        slot: Option<&Arc<RequestAdmissionSlot>>,
+        deadline: Option<RequestDeadline>,
+    ) -> Result<Self, AdmissionError> {
+        let owner = if let Some(slot) = slot {
+            let epoch = slot.begin_wait(deadline, WaitKind::Guard)?;
+            Some((Arc::clone(slot), epoch, deadline.unwrap_or(slot.deadline)))
+        } else {
+            None
+        };
+        Ok(Self {
+            owner,
+            handoff: false,
+        })
+    }
+
     /// Transfers a queued reservation to the next pre-session stage without releasing it.
     pub(crate) fn finish_pre_session_wait(mut self) {
-        self.armed = false;
-        if let Some(ref slot) = self.slot {
-            *slot
-                .active_wait_deadline
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        }
+        self.handoff = true;
     }
 }
 
 impl Drop for WireWaitGuard {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if let Some(ref slot) = self.slot {
-            if slot.phase() == Phase::Queued {
-                slot.unwind_aborted_or_expired_wait();
-            }
+        if let Some((slot, epoch, deadline)) = &self.owner {
+            slot.finish_wait(Some((*epoch, *deadline)), self.handoff);
         }
     }
-}
-
-pub(crate) fn has_caller_slot() -> bool {
-    with_slot(|_| ()).is_ok()
 }
 
 /// Enters the current task's operation wait queue and returns an RAII [`WireWaitGuard`]
@@ -839,11 +864,7 @@ pub(crate) fn enter_wire_wait_guard(
 /// Promotes any deferred [`ActivePermit`] in the current task to `WireActive`
 /// once a physical wire or dedicated connection slot is acquired.
 pub fn notify_wire_slot_acquired() {
-    #[cfg(test)]
-    if let Ok(Some(check)) = BEFORE_ACTIVATION.try_with(std::cell::Cell::take) {
-        check();
-    }
-    let _ = with_slot(|slot| slot.mark_wire_active());
+    AdmissionContext::current().activate();
 }
 
 /// Bounded pre-dispatch ticket that tracks whether a request is waiting (`queued`) or `active`.
@@ -892,7 +913,9 @@ impl QueueTicket {
     /// earlier tickets, [`AdmissionError::Closed`]
     /// if closed, or [`AdmissionError::Expired`] if `deadline` elapsed.
     pub fn enter_wait(&mut self, deadline: RequestDeadline) -> Result<(), AdmissionError> {
-        self.slot.enter_wait(Some(deadline), false)
+        self.slot
+            .begin_wait(Some(deadline), WaitKind::Ticket)
+            .map(|_| ())
     }
 
     /// Transfers the FIFO place to the dispatcher without releasing it.
@@ -927,10 +950,10 @@ impl QueueTicket {
             slot.release();
             return Err(AdmissionError::Closed);
         }
-        *slot
-            .active_wait_deadline
+        slot.waits
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unguarded_deadline = None;
         Ok(ActivePermit { slot })
     }
 }
@@ -960,7 +983,9 @@ impl ActivePermit {
     /// or [`AdmissionError::Expired`]. A shorter stage expiry leaves a live caller's
     /// permit available for a backup attempt.
     pub fn enter_wire_wait(&self, stage_deadline: RequestDeadline) -> Result<(), AdmissionError> {
-        self.slot.enter_wait(Some(stage_deadline), true)
+        self.slot
+            .begin_wait(Some(stage_deadline), WaitKind::Permit)
+            .map(|_| ())
     }
 
     /// Transitions the permit to `WireActive` once an upstream session or mock connection is bound.

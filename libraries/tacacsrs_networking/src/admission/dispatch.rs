@@ -42,7 +42,6 @@ impl DispatchState {
         if !paid {
             self.local[index].charge();
             self.aggregate.charge();
-            let _ = super::with_slot(|slot| slot.charged.store(true, Ordering::Release));
         }
     }
 }
@@ -239,6 +238,8 @@ struct WaitingHead<'a> {
     operation: OperationKind,
     head: Arc<Head>,
     polling: bool,
+    admission: super::AdmissionContext,
+    wait: Option<super::WireWaitGuard>,
 }
 
 impl OperationQueueBudget {
@@ -246,20 +247,24 @@ impl OperationQueueBudget {
         &self,
         deadline: RequestDeadline,
         allow_wait: bool,
+        admission: &super::AdmissionContext,
     ) -> Result<Arc<Head>, AdmissionError> {
-        let (paid, initial, owner) = super::with_slot(|slot| {
-            let paid = slot.charged.load(Ordering::Acquire);
-            if !Arc::ptr_eq(&slot.budget, &self.0) {
-                return (paid, None, Weak::new());
-            }
-            if !paid {
-                if let Some(head) = slot.initial.as_ref().filter(|head| !head.retired()) {
-                    return (false, Some(Arc::clone(head)), Weak::new());
+        let (paid, initial, owner) = admission
+            .slot
+            .as_ref()
+            .map(|slot| {
+                let paid = slot.charged.load(Ordering::Acquire);
+                if !Arc::ptr_eq(&slot.budget, &self.0) {
+                    return (paid, None, Weak::new());
                 }
-            }
-            (paid, None, Arc::downgrade(slot))
-        })
-        .unwrap_or_default();
+                if !paid {
+                    if let Some(head) = slot.initial.as_ref().filter(|head| !head.retired()) {
+                        return (false, Some(Arc::clone(head)), Weak::new());
+                    }
+                }
+                (paid, None, Arc::downgrade(slot))
+            })
+            .unwrap_or_default();
         if let Some(head) = initial {
             return Ok(head);
         }
@@ -288,21 +293,22 @@ impl OperationQueueBudget {
 
 impl WaitingHead<'_> {
     fn enter_wait(
-        &self,
+        &mut self,
         deadline: RequestDeadline,
         allow_wait: bool,
     ) -> Result<(), AdmissionError> {
         if !allow_wait {
             return Err(AdmissionError::Full);
         }
-        if self.head.paid {
-            super::with_slot(|slot| slot.enter_wait(Some(deadline), true)).unwrap_or(Ok(()))?;
+        if self.head.paid && self.wait.is_none() {
+            self.wait =
+                Some(super::WireWaitGuard::acquire(self.admission.slot.as_ref(), Some(deadline))?);
         }
         Ok(())
     }
 
     async fn wait_for_front(
-        &self,
+        &mut self,
         deadline: RequestDeadline,
         allow_wait: bool,
     ) -> Result<(), AdmissionError> {
@@ -391,13 +397,7 @@ impl Drop for WaitingHead<'_> {
             .lanes
             .retire(&self.head);
         drop(state);
-        if self.head.paid {
-            if let Some(owner) = self.head.owner.upgrade() {
-                if owner.phase() == super::Phase::Queued {
-                    owner.unwind_aborted_or_expired_wait();
-                }
-            }
-        }
+        drop(self.wait.take());
         if let Some(next) = next {
             next.wake.notify_one();
         }
@@ -507,12 +507,17 @@ impl DispatchScheduler {
     ) -> Result<Result<T, E>, AdmissionError> {
         deadline.check().map_err(|_| AdmissionError::Expired)?;
         let index = operation.index();
-        let head = self.queue(operation).dispatch_head(deadline, allow_wait)?;
+        let admission = super::AdmissionContext::current();
+        let head = self
+            .queue(operation)
+            .dispatch_head(deadline, allow_wait, &admission)?;
         let mut ticket = WaitingHead {
             scheduler: self,
             operation,
             head,
             polling: false,
+            admission,
+            wait: None,
         };
         ticket.wait_for_front(deadline, allow_wait).await?;
         let waker = Waker::from(ticket.head.clone());
@@ -534,6 +539,9 @@ impl DispatchScheduler {
                         deadline.check().map_err(|_| AdmissionError::Expired)?;
                         if result.is_ok() {
                             state.commit(index, next, ticket.head.paid);
+                            if let Some(slot) = &ticket.admission.slot {
+                                slot.charged.store(true, Ordering::Release);
+                            }
                         }
                         return Ok(result);
                     }

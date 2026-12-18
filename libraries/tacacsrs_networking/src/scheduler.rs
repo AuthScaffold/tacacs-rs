@@ -229,14 +229,14 @@ impl PoolClaim<'_> {
             state.queue.dispatch(turn.operation, turn.ticket);
             turn.active
                 .store(false, std::sync::atomic::Ordering::Release);
-            Some(state.handoff())
+            Some((state.handoff(), &turn.admission))
         } else {
             None
         };
         drop(state);
-        if let Some(wake) = next {
+        if let Some((wake, admission)) = next {
             wake.send(self.scheduler);
-            crate::admission::notify_wire_slot_acquired();
+            admission.activate();
         }
         Ok(reserved)
     }
@@ -245,6 +245,7 @@ impl PoolClaim<'_> {
 /// RAII registration for one queued caller awaiting a connection or wire window slot.
 pub(crate) struct TurnTicket<'sched> {
     scheduler: &'sched TurnScheduler,
+    admission: crate::admission::AdmissionContext,
     operation: OperationKind,
     ticket: u64,
     notify: Arc<Notify>,
@@ -441,7 +442,16 @@ impl TurnScheduler {
         Ok(self.budget.try_claim_turn(notify))
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue(&self, operation: OperationKind) -> anyhow::Result<TurnTicket<'_>> {
+        self.enqueue_admitted(operation, crate::admission::AdmissionContext::current())
+    }
+
+    pub(crate) fn enqueue_admitted(
+        &self,
+        operation: OperationKind,
+        admission: crate::admission::AdmissionContext,
+    ) -> anyhow::Result<TurnTicket<'_>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
             return Err(PacketNotSent::new(
@@ -462,6 +472,7 @@ impl TurnScheduler {
         }
         Ok(TurnTicket {
             scheduler: self,
+            admission,
             operation,
             ticket,
             notify,

@@ -85,6 +85,7 @@ pub async fn run_with_failover<Runner>(
 where
     Runner: FailoverAttempt + ?Sized,
 {
+    let admission = crate::admission::AdmissionContext::current();
     let mut last_rejection = None;
     for attempt_index in 0..plan.max_attempts() {
         let completed_attempts = attempt_index + 1;
@@ -93,7 +94,7 @@ where
             Attempt::Aborted(error) => return FailoverOutcome::Aborted(error),
             Attempt::NoCapacity(error) => {
                 if let Some(reply) = last_rejection {
-                    crate::admission::preserve_validated_reply();
+                    admission.preserve_validated_reply();
                     return FailoverOutcome::Rejected(reply);
                 }
                 return FailoverOutcome::Aborted(error);

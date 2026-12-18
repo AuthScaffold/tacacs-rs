@@ -25,6 +25,7 @@ use std::time::Duration;
 use tacacsrs_logging::FaultClassified as _;
 
 use crate::ExchangeDeadline;
+use crate::admission::AdmissionContext;
 use crate::connection::MultiplexedConnection;
 use crate::exchange_error::PacketNotSent;
 use crate::routed::OperationKind;
@@ -150,14 +151,15 @@ impl TacacsClient {
         observation: Option<&crate::TransportObservation>,
     ) -> anyhow::Result<ClientSession> {
         self.lifecycle.ensure_open()?;
+        let admission = AdmissionContext::current();
         let mut session = self
-            .create_open_session(operation, deadline, observation)
+            .create_open_session(operation, deadline, observation, &admission)
             .await?;
         if let Some(observation) = observation {
             session.observe(observation)?;
         }
         self.lifecycle.ensure_open()?;
-        crate::admission::notify_wire_slot_acquired();
+        admission.activate();
         Ok(session.with_counters(self.endpoint.counters()))
     }
 
@@ -411,13 +413,14 @@ impl TacacsClient {
         grant: DispatchGrant,
         deadline: ExchangeDeadline,
         observation: &crate::TransportObservation,
+        admission: &AdmissionContext,
     ) -> anyhow::Result<ClientSession> {
         deadline.check()?;
         self.lifecycle.ensure_open()?;
         let mut session = match grant {
             DispatchGrant::Shared(session) => return Ok(session),
             DispatchGrant::Dedicated => ClientSession::dedicated(
-                self.create_fresh_dedicated_session(Some(deadline), Some(observation))
+                self.create_fresh_dedicated_session(Some(deadline), Some(observation), admission)
                     .await?,
             ),
             DispatchGrant::Setup(_owner, permit) => {
@@ -431,6 +434,7 @@ impl TacacsClient {
                     permit,
                     Some(deadline),
                     Some(observation),
+                    admission,
                 )
                 .await?
             }
@@ -444,18 +448,20 @@ impl TacacsClient {
         operation: OperationKind,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
+        admission: &AdmissionContext,
     ) -> anyhow::Result<ClientSession> {
         if !self.endpoint.single_connection() {
             self.check_recorded_transport_failure(observation)?;
             let session = self
-                .create_fresh_dedicated_session(deadline, observation)
+                .create_fresh_dedicated_session(deadline, observation, admission)
                 .await?;
             return Ok(ClientSession::dedicated(session));
         }
 
-        let admission = crate::admission::AdmissionContext::current();
         let mut session_wait_guard = None;
-        let turn = self.turn_scheduler.enqueue(operation)?;
+        let turn = self
+            .turn_scheduler
+            .enqueue_admitted(operation, admission.clone())?;
         let ticket = &turn;
 
         loop {
@@ -470,7 +476,7 @@ impl TacacsClient {
                 match choice {
                     SessionChoice::Dedicated => {
                         let session = self
-                            .create_fresh_dedicated_session(deadline, observation)
+                            .create_fresh_dedicated_session(deadline, observation, admission)
                             .await?;
                         return Ok(ClientSession::dedicated(session));
                     }
@@ -506,7 +512,7 @@ impl TacacsClient {
             }
 
             let (attempt, _setup_guard, socket) =
-                match self.direct_setup(ticket, deadline, &admission, &mut session_wait_guard)? {
+                match self.direct_setup(ticket, deadline, admission, &mut session_wait_guard)? {
                     DirectSetup::Rescan => continue,
                     DirectSetup::Establish(attempt, owner, socket) => (attempt, owner, socket),
                     DirectSetup::WaitForTurn => {
@@ -562,7 +568,7 @@ impl TacacsClient {
                 drop(socket);
                 drop(_guard);
                 let session = self
-                    .create_fresh_dedicated_session(deadline, observation)
+                    .create_fresh_dedicated_session(deadline, observation, admission)
                     .await?;
                 return Ok(ClientSession::dedicated(session));
             }
@@ -579,7 +585,7 @@ impl TacacsClient {
                         ConnectionSlotAcquisition::Dedicated => {
                             drop(_guard);
                             let session = self
-                                .create_fresh_dedicated_session(deadline, observation)
+                                .create_fresh_dedicated_session(deadline, observation, admission)
                                 .await?;
                             return Ok(ClientSession::dedicated(session));
                         }
@@ -596,7 +602,13 @@ impl TacacsClient {
             }
 
             let session = self
-                .establish_negotiating_session(attempt, slot_permit, deadline, observation)
+                .establish_negotiating_session(
+                    attempt,
+                    slot_permit,
+                    deadline,
+                    observation,
+                    admission,
+                )
                 .await?;
             self.turn_scheduler.finish_turn(ticket);
             return Ok(session);
@@ -609,6 +621,7 @@ impl TacacsClient {
         slot_permit: ConnectionSlotPermit,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
+        admission: &AdmissionContext,
     ) -> anyhow::Result<ClientSession> {
         let replacement_dial_guard = self.shared_connection.begin_replacement_dial();
         let origin = if self.report_transport_failure {
@@ -635,7 +648,7 @@ impl TacacsClient {
         }
         // A speculative permit can still be returned to a restored pool.
         // Release the queue reservation only when committing to this dial.
-        crate::admission::notify_wire_slot_acquired();
+        admission.activate();
         let endpoint = self.endpoint.for_dial();
         let transport = self
             .lifecycle
@@ -779,11 +792,12 @@ impl TacacsClient {
         &self,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
+        admission: &AdmissionContext,
     ) -> anyhow::Result<DedicatedSession> {
         if let Some(deadline) = deadline {
             deadline.check()?;
         }
-        crate::admission::notify_wire_slot_acquired();
+        admission.activate();
         let cache = self
             .report_transport_failure
             .then_some(&self.shared_connection);

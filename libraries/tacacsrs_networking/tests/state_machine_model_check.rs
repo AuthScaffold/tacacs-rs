@@ -54,6 +54,8 @@ use stateright::{Checker, Model, Property};
 mod pool_failure;
 #[path = "state_machine_model_check/destination.rs"]
 mod destination;
+#[path = "state_machine_model_check/coordination.rs"]
+mod coordination;
 
 // ============================================================================
 // Model 1: Bounded admission, FIFO dispatch and wire contention

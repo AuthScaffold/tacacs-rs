@@ -6,6 +6,7 @@ use tacacsrs_protocol::exchange::FixedExchange;
 
 use crate::{ClientConversation, ExchangeDeadline, FixedExchangeError, ObservedTransport, TacacsClient};
 use crate::client::{DispatchCapacity, DispatchGrant};
+use crate::admission::AdmissionContext;
 use crate::scheduler::CapacityWait;
 
 /// A routed attempt that identifies its session, setup, or failed transport.
@@ -49,12 +50,12 @@ pub struct NativeAttempt {
 
 enum Activation {
     Direct,
-    Reserved(DispatchGrant),
+    Reserved(DispatchGrant, AdmissionContext),
     Consumed,
 }
 
 impl Activation {
-    fn take(&mut self) -> anyhow::Result<Option<DispatchGrant>> {
+    fn take(&mut self) -> anyhow::Result<Option<(DispatchGrant, AdmissionContext)>> {
         match std::mem::replace(self, Self::Consumed) {
             Self::Direct => {
                 *self = Self::Direct;
@@ -65,7 +66,7 @@ impl Activation {
                 "The routed attempt has already consumed its dispatch grant",
             )
             .into()),
-            Self::Reserved(grant) => Ok(Some(grant)),
+            Self::Reserved(grant, admission) => Ok(Some((grant, admission))),
         }
     }
 }
@@ -81,7 +82,10 @@ impl NativeAttempt {
         }
     }
 
-    pub(super) async fn try_dispatch(&self) -> anyhow::Result<Option<CapacityWait>> {
+    pub(super) async fn try_dispatch(
+        &self,
+        admission: &AdmissionContext,
+    ) -> anyhow::Result<Option<CapacityWait>> {
         match self.client.try_dispatch_session(&self.observation).await? {
             DispatchCapacity::Granted(grant) => {
                 let mut activation = self
@@ -92,7 +96,7 @@ impl NativeAttempt {
                     matches!(*activation, Activation::Direct),
                     "The attempt already received a dispatch grant"
                 );
-                *activation = Activation::Reserved(grant);
+                *activation = Activation::Reserved(grant, admission.clone());
                 Ok(None)
             }
             DispatchCapacity::Busy(changed) => Ok(Some(changed)),
@@ -108,11 +112,11 @@ impl NativeAttempt {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()?;
-        let Some(grant) = grant else {
+        let Some((grant, admission)) = grant else {
             return Ok(None);
         };
         self.client
-            .open_grant(grant, deadline, &self.observation)
+            .open_grant(grant, deadline, &self.observation, &admission)
             .await
             .map(Some)
     }

@@ -87,13 +87,14 @@ pub struct FailureObservation<'binding, Connector: EndpointConnector = NativeCon
     report: &'binding OutcomeReporter<Connector>,
     deadline: crate::RequestDeadline,
     server_authoritative: bool,
+    admitted: bool,
     armed: bool,
 }
 
 impl<Connector: EndpointConnector> FailureObservation<'_, Connector> {
     fn transport_failure(&self) {
         self.report.report(ObservedOutcome::TransportFailure {
-            admitted: crate::admission::has_caller_slot(),
+            admitted: self.admitted,
         });
     }
 
@@ -181,6 +182,9 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             report: &self.report,
             deadline,
             server_authoritative: true,
+            admitted: crate::admission::AdmissionContext::current()
+                .caller()
+                .is_some(),
             armed: true,
         }
     }

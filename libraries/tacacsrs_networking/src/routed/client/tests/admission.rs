@@ -81,6 +81,59 @@ async fn preflight_owner_does_not_consume_followers_queue_rank() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn setup_timeout_does_not_release_an_enclosing_capacity_wait() {
+    let endpoint = PreparedEndpoint::new(
+        crate::ServerAddress::parse("127.0.0.1:49", 49).unwrap(),
+        crate::PreparedTransport::Tcp,
+        false,
+        None,
+        ConnectOptions::default().with_timeout(Duration::from_secs(1)),
+    );
+    let client = RoutedClient::with_connector(
+        vec![Endpoint::new("primary", endpoint, OperationKind::ALL)],
+        ControlledConnector {
+            block_first: true,
+            ..Default::default()
+        },
+    );
+    let op = OperationKind::Accounting;
+    let mut owner = Box::pin(client.bind(op, HOLD));
+    assert!(futures::poll!(&mut owner).is_pending());
+    let dl = crate::RequestDeadline::after(Duration::from_secs(30)).unwrap();
+    let budget = crate::admission::OperationQueueBudget::new(2);
+    let permit = budget
+        .reserve(dl)
+        .unwrap()
+        .into_dispatch_permit(dl)
+        .unwrap();
+    let younger = budget.reserve(dl).unwrap();
+    permit
+        .scope_wire_activation(async {
+            let admission = AdmissionContext::current();
+            let mut outer = None;
+            admission
+                .enter_or_resume(&mut outer, Some(dl.into()))
+                .unwrap();
+            let error = client.bind(op, HOLD).await.err().unwrap();
+            assert!(error
+                .downcast_ref::<crate::DeadlineElapsed>()
+                .unwrap()
+                .is_server_authoritative());
+            assert_eq!(budget.snapshot().wait_expiries, 1);
+            assert_eq!(budget.snapshot().queued, 2);
+            assert!(futures::poll!(Box::pin(younger.wait_for_front(dl))).is_pending());
+            budget.update(1);
+            admission
+                .enter_or_resume(&mut outer, Some(dl.into()))
+                .unwrap();
+            assert_eq!(budget.snapshot().wire_wait_refusals, 0);
+            drop(outer);
+            assert!(futures::poll!(Box::pin(younger.wait_for_front(dl))).is_ready());
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn connect_lock_preserves_caller_deadline() {
     let client = controlled_client(ControlledConnector {
         block_first: true,
