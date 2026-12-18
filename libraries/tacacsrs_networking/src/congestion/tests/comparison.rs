@@ -62,40 +62,71 @@ fn least_outstanding_tracks_processing_capacity_under_independent_jitter() {
     check_worker_jitter(CongestionControl::LeastOutstanding);
 }
 
-fn check_worker_jitter(mode: CongestionControl) {
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
+#[test]
+fn a_slow_single_connect_reply_does_not_set_the_sustained_window() {
+    for initial_ms in [10, 30, 55, 95] {
+        for workers in [1, 4, 8, 16, 48] {
+            let typical = simulated_window(
+                CongestionControl::LeastOutstanding,
+                workers,
+                69,
+                Some(initial_ms),
+            );
+            assert!(
+                (workers..=workers + 6).contains(&typical),
+                "initial={initial_ms}ms, workers={workers}, median={typical}"
+            );
+        }
+    }
+}
 
-    for (workers, mut seed) in [1, 4, 8, 48]
+fn check_worker_jitter(mode: CongestionControl) {
+    for (workers, seed) in [1, 4, 8, 48]
         .into_iter()
         .flat_map(|n| [69_u32, 344, 1].map(|s| (n, s)))
     {
-        let mut ctrl = CongestionController::new(PoolOptions::new(3, 56, mode).unwrap());
-        let mut now = Instant::now();
-        let mut free = BinaryHeap::from(vec![Reverse(now); workers]);
-        let mut pending = BinaryHeap::new();
-        let mut delivered = 0_u64;
-        let mut windows = Vec::new();
-        let end = now + Duration::from_secs(120);
-        while now < end {
-            while pending.len() < ctrl.effective_window_at(now) {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let service = Duration::from_millis(5 + u64::from(seed % 41));
-                let Reverse(available) = free.pop().unwrap();
-                let finish = available.max(now) + service;
-                free.push(Reverse(finish));
-                pending.push(Reverse((finish, now, pending.len() + 1, delivered)));
-            }
-            let Reverse((finish, sent, occupancy, previous)) = pending.pop().unwrap();
-            now = finish;
-            delivered += 1;
-            ctrl.on_reply(now, now - sent, occupancy, delivered - previous);
-            if end.saturating_duration_since(now) < Duration::from_secs(60) {
-                windows.push(ctrl.scheduling_window());
-            }
-        }
-        windows.sort_unstable();
-        let typical = windows[windows.len() / 2];
+        let typical = simulated_window(mode, workers, seed, None);
         assert!((workers..=workers + 6).contains(&typical), "workers={workers}, median={typical}");
     }
+}
+
+fn simulated_window(
+    mode: CongestionControl,
+    workers: usize,
+    mut seed: u32,
+    initial_ms: Option<u64>,
+) -> usize {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let mut ctrl = CongestionController::new(PoolOptions::new(3, 56, mode).unwrap());
+    let mut now = Instant::now();
+    if let Some(ms) = initial_ms {
+        // Single-connect negotiation completes before multiplexed work starts.
+        ctrl.on_reply(now, Duration::from_millis(ms), 1, 1);
+    }
+    let mut free = BinaryHeap::from(vec![Reverse(now); workers]);
+    let mut pending = BinaryHeap::new();
+    let mut delivered = 0_u64;
+    let mut windows = Vec::new();
+    let end = now + Duration::from_secs(120);
+    while now < end {
+        while pending.len() < ctrl.effective_window_at(now) {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let service = Duration::from_millis(5 + u64::from(seed % 41));
+            let Reverse(available) = free.pop().unwrap();
+            let finish = available.max(now) + service;
+            free.push(Reverse(finish));
+            pending.push(Reverse((finish, now, pending.len() + 1, delivered)));
+        }
+        let Reverse((finish, sent, occupancy, previous)) = pending.pop().unwrap();
+        now = finish;
+        delivered += 1;
+        ctrl.on_reply(now, now - sent, occupancy, delivered - previous);
+        if end.saturating_duration_since(now) < Duration::from_secs(60) {
+            windows.push(ctrl.scheduling_window());
+        }
+    }
+    windows.sort_unstable();
+    windows[windows.len() / 2]
 }

@@ -24,6 +24,10 @@ pub(super) struct Reduction {
 }
 
 impl Reduction {
+    pub(super) fn substantial(&self, current: usize) -> bool {
+        current * 5 <= self.previous * 4
+    }
+
     /// A uniform increase that persists after a cut can indicate a path change.
     pub(super) fn path_changed(&self, observed: &Measurement) -> bool {
         observed.min_ns > self.long_rtt_ns.saturating_mul(2)
@@ -76,7 +80,7 @@ impl Feedback {
         false
     }
 
-    fn rebase(&mut self, rtt_ns: u64) {
+    pub(super) fn rebase(&mut self, rtt_ns: u64) {
         self.baseline_ns = rtt_ns;
         self.deviation_ns = 0;
         self.long_rtt_ns = rtt_ns;
@@ -100,6 +104,25 @@ impl Feedback {
         growth: usize,
         useful: usize,
     ) -> Option<Reduction> {
+        self.adjust_with_policy(observed, growth, useful, observed.min_ns < self.baseline_ns)
+            .filter(|cut| cut.substantial(self.current))
+    }
+
+    pub(super) fn adjust_passive(
+        &mut self,
+        observed: &Measurement,
+        useful: usize,
+    ) -> Option<Reduction> {
+        self.adjust_with_policy(observed, self.current.div_ceil(4), useful, false)
+    }
+
+    fn adjust_with_policy(
+        &mut self,
+        observed: &Measurement,
+        growth: usize,
+        useful: usize,
+        mixed: bool,
+    ) -> Option<Reduction> {
         let long_rtt_ns = self.long_rtt_ns;
         self.long_rtt_ns = (long_rtt_ns * 7 + observed.mean_ns) / 8;
         if !observed.utilized {
@@ -113,14 +136,14 @@ impl Feedback {
             self.current = (self.current + growth).min(self.ceiling);
             return None;
         }
-        if observed.min_ns < self.baseline_ns && delay < self.baseline_ns {
+        if mixed && delay < self.baseline_ns {
             return None;
         }
         let previous = self.current;
         let target = useful.saturating_add(2).max(MIN_WINDOW);
         let floor = (previous / 2).max(MIN_WINDOW);
         self.current = usize::midpoint(previous, target).clamp(floor, self.ceiling);
-        (self.current * 5 <= previous * 4).then_some(Reduction {
+        (self.current < previous).then_some(Reduction {
             previous,
             long_rtt_ns,
             peak_ns: observed.max_ns,

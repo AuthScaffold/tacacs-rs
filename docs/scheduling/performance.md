@@ -66,9 +66,27 @@ In an earlier diagnostic run with the same eight-slot service and offered rate, 
 
 Keeping that implementation and reducing only the hard limit from 56 to 16 changed the ordinary ceiling from 48 to 14. Mean outstanding work at the first VIP fell from 141.0 to 39.5, and the end-to-end 99th percentile fell from 189.1 to 75.4 ms. The preferred VIP also served slightly less traffic, about 905/s rather than 921/s. The measurements support upstream waiting as the principal explanation for this run. They do not establish a bound on lock contention with more runtime workers, or show that a hard limit of 16 is appropriate on a long network path. The temporary timing code is not part of the regular lab.
 
+### Why the first replies mattered
+
+In a later investigation we repeated the eight-slot workload with the same arrival schedule and different sequences of server processing times. The emulator normally chooses a sequence by connection number, which also advances on load-balancer health checks. Repeating the arrival schedule alone therefore does not reproduce the first few service times. For these trials we fixed the service seed on every connection. This deliberately correlates the peers and makes the experiment a sensitivity test rather than an estimate of production latency.
+
+The table shows two runs per seed and implementation. The original implementation here is `482902ad`. The revised implementation uses the [startup and delivery checks](congestion.md#passive-sizing-for-least-outstanding) and `TCP_NODELAY` on least-outstanding pooled connections. Each run offered 22,528 requests at 1,024/s. All 270,336 requests succeeded, and backend counts reconciled in every run.
+
+| Service seed | First service time | Original p99 (ms) | Revised p99 (ms) | Original median window at VIP 1 | Revised median window at VIP 1 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 26 ms | 116.3, 138.5 | 93.9, 82.7 | 20, 23 | 15, 14 |
+| 9 | 44 ms | 162.4, 122.3 | 89.0, 95.4 | 27, 24 | 16, 15 |
+| 13 | 10 ms | 73.1, 73.9 | 90.2, 97.6 | 12, 12 | 15, 16 |
+
+The median of the six run p99s fell from 119.3 to 92.0 ms. The fastest original sequence became slower, while the other two sequences improved. The revised client sent 88.5% of requests to the preferred VIP, compared with 87.8% originally. The lower median therefore did not depend on diverting more traffic to the backup. Changing the seed changes the entire sequence, not just the first reply. The [controller simulation](../../libraries/tacacsrs_networking/src/congestion/tests/comparison.rs) varies the negotiation delay separately while holding the subsequent service sequence constant.
+
+Two additional instrumented runs of the original policy gave a scale for local costs. Across the first 25,000 pool scans in each run, the mean elapsed time around the rotation lock was 53–65 ns. Ranking and reservation together averaged 3.5–4.7 μs and recorded 40–57 allocation events in total. The broader dispatch poll averaged 13–15 μs and 5.6–6.0 allocations per poll over the first 20,000 polls. These measurements overlap and include instrumentation overhead. They do not cover the full lifetime of a request. In the slower run, VIP 1 averaged 76 unanswered requests at about 910 completions/s, corresponding to about 84 ms of residence. This explains why the investigation focused on the size of the outstanding queue rather than removing the lock.
+
+To repeat the sensitivity test, follow the [arrival replay setup](../../lde/labs/README.md#replay-device-arrival-rates) with the constrained settings below. Set `LAB_DELAY_SEED` before starting the emulator overlay and recreate the peers after changing it. Use `--mode least-outstanding` for each seed. Leave `LAB_DELAY_SEED` unset for independent connection sequences.
+
 ## Comparing the tail and the traffic distribution
 
-The main comparison used three runs of each current mode. Each run started a fresh agent and scheduled 22,528 requests. The modes took turns running first, second and third. All 202,752 requests completed successfully, and the backend reply totals matched the agent's regional session counts in every run. The generator's 99th-percentile delay in starting requests ranged from 1.95 to 2.12 ms.
+The original three-mode comparison predates the startup changes above. Each run started a fresh agent and scheduled 22,528 requests. The modes took turns running first, second and third. All 202,752 requests completed successfully, and the backend reply totals matched the agent's regional session counts in every run. The generator's 99th-percentile delay in starting requests ranged from 1.95 to 2.12 ms.
 
 Figure 3 shows each run separately. For example, in the first least-outstanding trial, 99% of requests completed within about 125 ms of their scheduled arrival. In another run of the same schedule that threshold was about 100 ms. Reporting only the fastest run would conceal this variation.
 

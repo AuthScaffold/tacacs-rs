@@ -40,6 +40,15 @@ async fn least_outstanding_rotates_ties_and_skips_occupied_and_retired_members()
     for i in [0, 1, 2, 0, 1, 2] {
         assert_eq!(acquire().await, i);
     }
+    // Reuse all three warmed route tables. Count allocation events, not
+    // just the bytes retained after releasing each session.
+    let allocations = allocation_counter::measure(|| {
+        use futures::FutureExt as _;
+        for i in 0..96 {
+            assert_eq!(acquire().now_or_never(), Some(i % 3));
+        }
+    });
+    assert_eq!(allocations.count_total, 0);
     let held = members[0].create_session().unwrap();
     for i in [1, 2, 1, 2] {
         assert_eq!(acquire().await, i);

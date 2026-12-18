@@ -45,6 +45,26 @@ fn least_outstanding_reverses_unproductive_reductions_without_draining() {
 }
 
 #[test]
+fn a_loaded_rollback_does_not_become_the_new_low_load_baseline() {
+    let mut ctrl = CongestionController::new(
+        PoolOptions::new(3, 56, CongestionControl::LeastOutstanding).unwrap(),
+    );
+    let mut now = Instant::now();
+    ctrl.on_reply(now, Duration::from_millis(12), 1, 1);
+    // The smaller window loses throughput, but the path still has a wide
+    // spread of response times. Restoring credits must not normalize the queue.
+    for (window, delays) in [(16, [30, 70]), (11, [25, 65]), (16, [30, 70])] {
+        assert_eq!(ctrl.effective_window(), window);
+        for i in 0..128 {
+            let rtt = Duration::from_millis(delays[i % 2]);
+            now += rtt / u32::try_from(window).unwrap();
+            ctrl.on_reply(now, rtt, window, window as u64);
+        }
+    }
+    assert!(ctrl.effective_window() < INITIAL_WINDOW);
+}
+
+#[test]
 fn least_outstanding_sheds_backlog_and_recovers_when_processing_capacity_returns() {
     let mut ctrl = CongestionController::new(
         PoolOptions::new(3, 56, CongestionControl::LeastOutstanding).unwrap(),
