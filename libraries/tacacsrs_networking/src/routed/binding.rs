@@ -91,6 +91,12 @@ pub struct FailureObservation<'binding, Connector: EndpointConnector = NativeCon
 }
 
 impl<Connector: EndpointConnector> FailureObservation<'_, Connector> {
+    fn transport_failure(&self) {
+        self.report.report(ObservedOutcome::TransportFailure {
+            admitted: crate::admission::has_caller_slot(),
+        });
+    }
+
     /// Marks a valid response or local validation failure as non-interrupted.
     pub fn disarm(&mut self) {
         self.armed = false;
@@ -109,7 +115,7 @@ impl<Connector: EndpointConnector> FailureObservation<'_, Connector> {
             self.report
                 .report(ObservedOutcome::ServerDeadline(self.deadline));
         } else {
-            self.report.report(ObservedOutcome::TransportFailure);
+            self.transport_failure();
         }
     }
 
@@ -125,7 +131,7 @@ impl<Connector: EndpointConnector> Drop for FailureObservation<'_, Connector> {
             return;
         }
         if self.report.setup_failed() {
-            self.report.report(ObservedOutcome::TransportFailure);
+            self.transport_failure();
         } else if self.server_authoritative && self.deadline.check().is_err() {
             self.report
                 .report(ObservedOutcome::ServerDeadline(self.deadline));
@@ -239,7 +245,8 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             match result {
                 Ok(_) => observation.disarm(),
                 Err(_) if self.report.setup_failed() => {
-                    observation.report(ObservedOutcome::TransportFailure);
+                    observation.disarm();
+                    observation.transport_failure();
                 }
                 Err(error) => match classify_error(error) {
                     ExchangeFailure::LocalRejection => observation.disarm(),

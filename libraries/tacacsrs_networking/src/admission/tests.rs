@@ -8,6 +8,35 @@ fn deadline() -> RequestDeadline {
 }
 
 #[tokio::test]
+async fn captured_wait_and_setup_keep_the_initiating_slot_across_nested_scopes() {
+    let first = OperationQueueBudget::new(1);
+    let second = OperationQueueBudget::new(1);
+    let dl = deadline();
+    let a = first.reserve(dl).unwrap().into_dispatch_permit(dl).unwrap();
+    let b = second
+        .reserve(dl)
+        .unwrap()
+        .into_dispatch_permit(dl)
+        .unwrap();
+    a.mark_wire_active();
+    let captured = a
+        .scope_wire_activation(async { AdmissionContext::current() })
+        .await;
+    b.scope_wire_activation(async {
+        let _wait = captured.wait(Some(dl.into())).unwrap();
+        assert_eq!(first.snapshot().queued, 1);
+        captured
+            .caller_setup(async { notify_wire_slot_acquired() })
+            .await;
+        assert_eq!(first.snapshot().active, 1);
+        assert_eq!(second.snapshot().queued, 1);
+        notify_wire_slot_acquired();
+        assert_eq!(second.snapshot().active, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn dispatcher_mode_and_caller_ownership_are_independent() {
     let rate = NonZeroU32::new(10).unwrap();
     let scheduler = DispatchScheduler::new([rate; 3], rate);
@@ -22,13 +51,13 @@ async fn dispatcher_mode_and_caller_ownership_are_independent() {
                 .dispatch(op, dl, true, async {
                     let probe = AdmissionContext::current();
                     assert_eq!(probe.mode, AcquisitionMode::Probe);
-                    assert_eq!(probe.caller.is_some(), admitted);
+                    assert_eq!(probe.caller().is_some(), admitted);
                     assert!(probe.defer_recovery());
                     pool_factory(async {
-                        assert!(AdmissionContext::current().caller.is_none());
+                        assert!(AdmissionContext::current().caller().is_none());
                     })
                     .await;
-                    assert_eq!(AdmissionContext::current().caller.is_some(), admitted);
+                    assert_eq!(AdmissionContext::current().caller().is_some(), admitted);
                     Ok::<_, ()>(())
                 })
                 .await
@@ -81,7 +110,7 @@ proptest::proptest! {
                         refused = false;
                     }
                     3 if refused => {
-                        begin_alternate_selection();
+                        AdmissionContext::current().begin_alternate_selection();
                         alternate = true;
                         refused = false;
                     }
@@ -295,7 +324,7 @@ async fn refused_retry_after_spill_counts_only_terminal_overload() {
                 scheduler.acquire(op, dl).await.unwrap();
                 notify_wire_slot_acquired();
                 assert!(enter_wire_wait_guard(Some(dl.into())).is_err());
-                begin_alternate_selection();
+                AdmissionContext::current().begin_alternate_selection();
                 notify_wire_slot_acquired();
                 let refusal = scheduler
                     .dispatch(
@@ -334,14 +363,14 @@ async fn spill_is_sticky_across_alternate_activation_and_retry() {
         permit
             .scope_wire_activation(async {
                 assert!(enter_wire_wait_guard(Some(dl.into())).is_err());
-                begin_alternate_selection();
+                AdmissionContext::current().begin_alternate_selection();
                 notify_wire_slot_acquired();
                 budget.update(new_limit);
                 assert!(
                     enter_wire_wait_guard(Some(dl.into())).is_err(),
                     "retry joined a queue after spill"
                 );
-                begin_alternate_selection();
+                AdmissionContext::current().begin_alternate_selection();
                 notify_wire_slot_acquired();
             })
             .await;
@@ -449,10 +478,10 @@ async fn owned_setup_inherits_admission_without_resurrecting_a_cancelled_owner()
         let mut task = None;
         permit
             .scope_wire_activation(async {
-                task = Some(tokio::spawn(with_setup_admission(async move {
+                task = Some(tokio::spawn(AdmissionContext::current().caller_setup(async move {
                     resumed.await.unwrap();
                     assert_eq!(
-                        current_slot_deadline().unwrap().expires_at(),
+                        AdmissionContext::current().caller().unwrap().expires_at(),
                         deadline.expires_at()
                     );
                     notify_wire_slot_acquired();
@@ -572,7 +601,7 @@ async fn shorter_stage_wait_deadline_records_wait_expiry_without_shortening_call
         .unwrap();
     permit2
         .scope_wire_activation(async {
-            crate::admission::enter_wire_wait_queue(Some(server1)).unwrap();
+            let _wait = AdmissionContext::current().wait(Some(server1)).unwrap();
             tokio::time::advance(Duration::from_secs(2)).await;
             // Acquired wire on primary at t=2s, then failed over to backup at t=6s (past server1, within caller2):
             crate::admission::notify_wire_slot_acquired();
@@ -581,7 +610,8 @@ async fn shorter_stage_wait_deadline_records_wait_expiry_without_shortening_call
                 caller2,
                 RequestDeadline::after(Duration::from_secs(5)).unwrap(),
             );
-            crate::admission::enter_wire_wait_queue(Some(server2))
+            let _wait = AdmissionContext::current()
+                .wait(Some(server2))
                 .expect("backup wire wait at t=6s must still have 24s of caller budget");
             crate::admission::notify_wire_slot_acquired();
         })

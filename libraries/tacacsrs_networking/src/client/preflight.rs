@@ -32,12 +32,7 @@ impl TacacsClient {
             .connection_timeout()
             .map(crate::RequestDeadline::after)
             .transpose()?;
-        let deadline = match (crate::admission::current_slot_deadline(), server) {
-            (Some(caller), Some(server)) => Some(crate::ExchangeDeadline::earliest(caller, server)),
-            (Some(caller), None) => Some(caller.into()),
-            (None, Some(server)) => Some(crate::ExchangeDeadline::for_server(server)),
-            (None, None) => None,
-        };
+        let deadline = crate::admission::AdmissionContext::current().setup_deadline(server);
         let exchange = AccountingExchange::new(accounting_watchdog_preflight_request())?;
         let reply = match deadline {
             Some(deadline) => self

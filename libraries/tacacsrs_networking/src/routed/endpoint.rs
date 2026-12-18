@@ -406,7 +406,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         operation: OperationKind,
         recovery_interval: Duration,
         catalog: &Catalog<Connector>,
-        admission: crate::admission::AdmissionContext,
+        admission: &crate::admission::AdmissionContext,
     ) -> Result<Acquisition<Connector::Connection>, AcquireFailure> {
         self.lifecycle
             .ensure_open()
@@ -426,26 +426,17 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 return Ok(Acquisition::Busy(crate::scheduler::CapacityWait::new(changed)));
             }
             Err(_) => {
-                let caller_dl = admission.caller;
                 let server_dl = self
                     .endpoint
                     .prepared()
                     .connection_timeout()
                     .and_then(|d| crate::RequestDeadline::after(d).ok());
-                let stage_dl = match (caller_dl, server_dl) {
-                    (Some(c), Some(s)) => Some(crate::ExchangeDeadline::earliest(c, s)),
-                    (Some(c), None) => Some(crate::ExchangeDeadline::from(c)),
-                    (None, Some(s)) => Some(crate::ExchangeDeadline::for_server(s)),
-                    (None, None) => None,
-                };
-                let wait_guard =
-                    crate::admission::enter_wire_wait_guard(stage_dl).map_err(|source| {
-                        AcquireFailure {
-                            generation: self.generation(),
-                            source,
-                            kind: AcquireFailureKind::AdmissionRejected,
-                        }
-                    })?;
+                let stage_dl = admission.setup_deadline(server_dl);
+                let wait_guard = admission.wait(stage_dl).map_err(|source| AcquireFailure {
+                    generation: self.generation(),
+                    source,
+                    kind: AcquireFailureKind::AdmissionRejected,
+                })?;
                 let lock_fut = self.connect_lock.clone().lock_owned();
                 let guard = match stage_dl {
                     Some(dl) => dl.run(lock_fut).await.map_err(|elapsed| AcquireFailure {
@@ -488,7 +479,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             };
             generation
         };
-        crate::admission::begin_alternate_selection();
+        admission.begin_alternate_selection();
         let mut prepared = self.endpoint.prepared().clone();
         prepared.pool_identity = Some(Arc::clone(&self.log_identity));
         if catalog.endpoints.iter().any(|member| {
@@ -535,7 +526,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 }
             }
         } else {
-            self.lifecycle.connect(prepared, operation).await
+            self.lifecycle.connect(prepared, operation, admission).await
         };
         let mut state = self.state();
         let pending = match result {

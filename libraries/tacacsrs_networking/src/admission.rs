@@ -612,10 +612,9 @@ pub(crate) enum AcquisitionMode {
 
 /// A dispatcher can probe without a caller permit. A permit can also
 /// bound a direct wait outside the dispatcher.
-#[derive(Clone, Copy)]
 pub(crate) struct AdmissionContext {
     pub(crate) mode: AcquisitionMode,
-    pub(crate) caller: Option<RequestDeadline>,
+    slot: Option<Arc<RequestAdmissionSlot>>,
 }
 
 impl AdmissionContext {
@@ -624,25 +623,64 @@ impl AdmissionContext {
             mode: DISPATCHING
                 .try_with(|()| AcquisitionMode::Probe)
                 .unwrap_or(AcquisitionMode::Wait),
-            caller: current_slot_deadline(),
+            slot: with_slot(Arc::clone).ok(),
         }
     }
 
-    pub(crate) fn defer_recovery(self) -> bool {
-        self.mode == AcquisitionMode::Probe || self.caller.is_some()
+    pub(crate) fn caller(&self) -> Option<RequestDeadline> {
+        self.slot.as_ref().map(|slot| slot.deadline)
     }
-}
 
-pub(crate) fn pool_factory<F: Future>(future: F) -> impl Future<Output = F::Output> {
-    ADMISSION.scope(None, future)
-}
+    pub(crate) fn setup_deadline(
+        &self,
+        server: Option<RequestDeadline>,
+    ) -> Option<crate::ExchangeDeadline> {
+        match (self.caller(), server) {
+            (Some(caller), Some(server)) => Some(crate::ExchangeDeadline::earliest(caller, server)),
+            (Some(caller), None) => Some(caller.into()),
+            (None, Some(server)) => Some(crate::ExchangeDeadline::for_server(server)),
+            (None, None) => None,
+        }
+    }
 
-pub(crate) fn wire_wait_refused() -> bool {
-    with_slot(|slot| slot.phase() == Phase::Spill).unwrap_or(false)
-}
+    pub(crate) fn defer_recovery(&self) -> bool {
+        self.mode == AcquisitionMode::Probe || self.slot.is_some()
+    }
 
-pub(crate) fn record_capacity_spill() {
-    let _ = with_slot(|slot| {
+    pub(crate) fn wire_wait_refused(&self) -> bool {
+        self.slot
+            .as_ref()
+            .is_some_and(|slot| slot.phase() == Phase::Spill)
+    }
+
+    pub(crate) fn wait(
+        &self,
+        deadline: Option<crate::ExchangeDeadline>,
+    ) -> anyhow::Result<WireWaitGuard> {
+        enter_wait(self.slot.as_deref(), deadline)?;
+        Ok(WireWaitGuard {
+            slot: self.slot.clone(),
+            armed: true,
+        })
+    }
+
+    pub(crate) fn enter_or_resume(
+        &self,
+        guard: &mut Option<WireWaitGuard>,
+        deadline: Option<crate::ExchangeDeadline>,
+    ) -> anyhow::Result<()> {
+        if let Some(existing) = guard {
+            enter_wait(existing.slot.as_deref(), deadline)
+        } else {
+            *guard = Some(self.wait(deadline)?);
+            Ok(())
+        }
+    }
+
+    pub(crate) fn record_capacity_spill(&self) {
+        let Some(slot) = &self.slot else {
+            return;
+        };
         let mut state = slot
             .budget
             .state
@@ -651,7 +689,40 @@ pub(crate) fn record_capacity_spill() {
         if !slot.spill_recorded.swap(true, Ordering::Relaxed) {
             state.capacity_spillovers = state.capacity_spillovers.wrapping_add(1);
         }
-    });
+    }
+
+    /// An alternate attempt supersedes the refusal but cannot queue again.
+    pub(crate) fn begin_alternate_selection(&self) {
+        let Some(slot) = &self.slot else {
+            return;
+        };
+        if slot.phase() == Phase::Spill {
+            let mut state = slot
+                .budget
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.phase() == Phase::Spill {
+                slot.transition_locked(&mut state, Phase::SelectingAlternate);
+            }
+        }
+    }
+
+    /// Only setup cancelled with its caller inherits that caller's admission.
+    pub(crate) fn caller_setup<F: Future>(
+        &self,
+        future: F,
+    ) -> impl Future<Output = F::Output> + use<F> {
+        ADMISSION.scope(self.slot.clone(), future)
+    }
+}
+
+pub(crate) fn pool_factory<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    ADMISSION.scope(None, future)
+}
+
+fn wire_wait_refused() -> bool {
+    with_slot(|slot| slot.phase() == Phase::Spill).unwrap_or(false)
 }
 
 /// A failed alternate can refuse a wait without rejecting the original
@@ -669,70 +740,45 @@ pub(crate) fn preserve_validated_reply() {
     });
 }
 
-/// An actual alternate attempt supersedes the prior refusal. The request
-/// still owns one active charge and may not wait again.
-pub(crate) fn begin_alternate_selection() {
-    let _ = with_slot(|slot| {
-        if slot.phase() == Phase::Spill {
-            let mut state = slot
-                .budget
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.phase() == Phase::Spill {
-                slot.transition_locked(&mut state, Phase::SelectingAlternate);
-            }
-        }
-    });
-}
-
-/// Carries admission through a factory task owned and cancelled by its initiating caller.
-pub(crate) fn with_setup_admission<F: Future>(future: F) -> impl Future<Output = F::Output> {
-    let owner = with_slot(Arc::clone).ok();
-    async move {
-        match owner {
-            Some(owner) => ADMISSION.scope(Some(owner), future).await,
-            None => future.await,
-        }
-    }
-}
-
-/// Enters the current task's operation wait queue before suspending on upstream contention.
+/// Charges the caller before suspending on upstream contention.
 ///
 /// # Errors
 /// Returns [`PacketNotSent`](crate::PacketNotSent) wrapping [`QueueFullError`] or
 /// [`DeadlineElapsed`](crate::DeadlineElapsed) when the queue is full, closed, or expired.
-pub(crate) fn enter_wire_wait_queue(
+fn enter_wait(
+    slot: Option<&RequestAdmissionSlot>,
     deadline: Option<crate::ExchangeDeadline>,
 ) -> anyhow::Result<()> {
     use tacacsrs_logging::{FaultClassified as _, FaultCode};
     if let Some(d) = deadline {
         if let Err(elapsed) = d.check() {
-            let _ = with_slot(|slot| {
+            if let Some(slot) = slot {
                 let _ = slot.leave_wait_on_stage_expiry();
-            });
+            }
             return Err(crate::PacketNotSent::from_source(elapsed.fault_code(), elapsed).into());
         }
     }
     let req_deadline = deadline.map(crate::ExchangeDeadline::deadline);
-    let outcome = with_slot(|slot| slot.enter_wait(req_deadline, true));
-    match outcome {
-        Ok(Ok(())) | Err(_) => Ok(()),
-        Ok(Err(AdmissionError::RateLimited)) => {
+    let Some(slot) = slot else {
+        return Ok(());
+    };
+    match slot.enter_wait(req_deadline, true) {
+        Ok(()) => Ok(()),
+        Err(AdmissionError::RateLimited) => {
             unreachable!("wire admission does not pace packets")
         }
-        Ok(Err(AdmissionError::Full)) => Err(crate::PacketNotSent::with_reason_and_source(
+        Err(AdmissionError::Full) => Err(crate::PacketNotSent::with_reason_and_source(
             FaultCode::AdmissionQueueFull,
             "The TACACS+ request admission queue is full",
             QueueFullError,
         )
         .into()),
-        Ok(Err(AdmissionError::Closed)) => Err(crate::PacketNotSent::new(
+        Err(AdmissionError::Closed) => Err(crate::PacketNotSent::new(
             FaultCode::ServiceClosed,
             "The TACACS+ admission pool is closed",
         )
         .into()),
-        Ok(Err(AdmissionError::Expired)) => {
+        Err(AdmissionError::Expired) => {
             let elapsed = deadline
                 .map_or_else(crate::DeadlineElapsed::caller, crate::ExchangeDeadline::elapsed);
             Err(crate::PacketNotSent::from_source(elapsed.fault_code(), elapsed).into())
@@ -752,18 +798,6 @@ pub(crate) struct WireWaitGuard {
 }
 
 impl WireWaitGuard {
-    pub(crate) fn enter_or_resume(
-        guard: &mut Option<Self>,
-        deadline: Option<crate::ExchangeDeadline>,
-    ) -> anyhow::Result<()> {
-        if guard.is_some() {
-            enter_wire_wait_queue(deadline)
-        } else {
-            *guard = Some(enter_wire_wait_guard(deadline)?);
-            Ok(())
-        }
-    }
-
     /// Transfers a queued reservation to the next pre-session stage without releasing it.
     pub(crate) fn finish_pre_session_wait(mut self) {
         self.armed = false;
@@ -789,19 +823,17 @@ impl Drop for WireWaitGuard {
     }
 }
 
-/// Returns the current task's overall caller admission deadline, if scoped.
-pub(crate) fn current_slot_deadline() -> Option<RequestDeadline> {
-    with_slot(|slot| slot.deadline).ok()
+pub(crate) fn has_caller_slot() -> bool {
+    with_slot(|_| ()).is_ok()
 }
 
 /// Enters the current task's operation wait queue and returns an RAII [`WireWaitGuard`]
 /// that unwinds `Phase::Queued` and records stage-deadline expiries on any early exit.
+#[cfg(test)]
 pub(crate) fn enter_wire_wait_guard(
     deadline: Option<crate::ExchangeDeadline>,
 ) -> anyhow::Result<WireWaitGuard> {
-    enter_wire_wait_queue(deadline)?;
-    let slot = with_slot(Arc::clone).ok();
-    Ok(WireWaitGuard { slot, armed: true })
+    AdmissionContext::current().wait(deadline)
 }
 
 /// Promotes any deferred [`ActivePermit`] in the current task to `WireActive`

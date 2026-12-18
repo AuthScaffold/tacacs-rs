@@ -41,7 +41,7 @@ pub enum AttemptOutcome {
 
 pub(super) enum ObservedOutcome {
     Reply(AttemptOutcome),
-    TransportFailure,
+    TransportFailure { admitted: bool },
     ServerDeadline(RequestDeadline),
     UnsentDeadline,
 }
@@ -276,13 +276,13 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
             ObservedOutcome::Reply(AttemptOutcome::OperationFailure) => {
                 self.fail(state.revision, origin, FailureKind::Operation);
             }
-            ObservedOutcome::TransportFailure => {
+            ObservedOutcome::TransportFailure { admitted } => {
                 // A discovery packet can lose its socket before the first
                 // reply confirms single-connect on that pool member.
                 if observed.phase == crate::TransportPhase::Unsent
                     && origin.raw_epoch().is_some()
                     && self.endpoint().prepared().single_connection()
-                    && crate::admission::current_slot_deadline().is_some()
+                    && admitted
                 {
                     // The next bind competes in the paid retry FIFO. Normal
                     // route preference and reconnect backoff still apply.

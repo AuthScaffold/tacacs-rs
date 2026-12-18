@@ -205,10 +205,11 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         self: &Arc<Self>,
         endpoint: PreparedEndpoint,
         operation: OperationKind,
+        admission: &crate::admission::AdmissionContext,
     ) -> anyhow::Result<PendingConnection<Connector>> {
         let (sender, receiver) = oneshot::channel();
         let factory = self.factory(endpoint, operation);
-        let task = self.spawn_setup(crate::admission::with_setup_admission(async move {
+        let task = self.spawn_setup(admission.caller_setup(async move {
             let _delivered = sender.send(factory.await);
             Ok(())
         }))?;
@@ -750,7 +751,9 @@ mod tests {
             None,
             ConnectOptions::default(),
         );
-        let mut pending = Box::pin(lifecycle.connect(endpoint, OperationKind::Accounting));
+        let admission = crate::admission::AdmissionContext::current();
+        let mut pending =
+            Box::pin(lifecycle.connect(endpoint, OperationKind::Accounting, &admission));
         std::future::poll_fn(|context| {
             assert!(pending.as_mut().poll(context).is_pending());
             std::task::Poll::Ready(())
@@ -790,6 +793,7 @@ mod tests {
                     ConnectOptions::default(),
                 ),
                 OperationKind::Accounting,
+                &crate::admission::AdmissionContext::current(),
             ))
             .unwrap();
         drop(pending);
@@ -827,7 +831,9 @@ mod tests {
                 None,
                 ConnectOptions::default().with_preflight(ConnectPreflight::AccountingWatchdog),
             );
-            let mut pending = Box::pin(lifecycle.connect(endpoint, OperationKind::Accounting));
+            let admission = crate::admission::AdmissionContext::current();
+            let mut pending =
+                Box::pin(lifecycle.connect(endpoint, OperationKind::Accounting, &admission));
             std::future::poll_fn(|context| {
                 assert!(pending.as_mut().poll(context).is_pending());
                 std::task::Poll::Ready(())

@@ -57,7 +57,7 @@ async fn late_connection_failure_cannot_evict_a_new_connection() {
             OperationKind::Accounting,
             HOLD,
             &client.catalog,
-            AdmissionContext::current(),
+            &AdmissionContext::current(),
         )
         .await
         .err()
@@ -145,7 +145,7 @@ async fn stale_cached_failure_does_not_retire_a_new_transport() {
             OperationKind::Accounting,
             HOLD,
             &client.catalog,
-            AdmissionContext::current(),
+            &AdmissionContext::current(),
         )
         .await
         .err()
@@ -184,7 +184,7 @@ async fn cached_failure_report_does_not_apply_a_different_failure_record() {
             OperationKind::Accounting,
             HOLD,
             &client.catalog,
-            AdmissionContext::current(),
+            &AdmissionContext::current(),
         )
         .await
         .err()

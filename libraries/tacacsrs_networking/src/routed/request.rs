@@ -72,7 +72,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
         let admission = crate::admission::AdmissionContext::current();
         if let Some(binding) = self
             .client
-            .bind_attempt(self, recovery_interval, admission)
+            .bind_attempt(self, recovery_interval, &admission)
             .await?
         {
             return Ok(binding);
@@ -105,7 +105,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
             }
             if let Some(binding) = self
                 .client
-                .bind_attempt(self, recovery_interval, admission)
+                .bind_attempt(self, recovery_interval, &admission)
                 .await?
             {
                 return Ok(binding);
@@ -135,8 +135,8 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
                 Poll::Ready(false) => break,
                 Poll::Pending => {}
             }
-            let caller_dl = admission.caller.map(crate::ExchangeDeadline::from);
-            let wait_guard = crate::admission::enter_wire_wait_guard(caller_dl)?;
+            let caller_dl = admission.caller().map(crate::ExchangeDeadline::from);
+            let wait_guard = admission.wait(caller_dl)?;
             let retry = match caller_dl {
                 Some(dl) => dl.run(wait_fut).await.map_err(anyhow::Error::from)?,
                 None => wait_fut.await,
@@ -147,7 +147,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
             }
         }
         let setup_wait_error = self.lock_state().setup_wait_error.take();
-        if crate::admission::wire_wait_refused() {
+        if admission.wire_wait_refused() {
             return Err(crate::PacketNotSent::with_reason_and_source(
                 tacacsrs_logging::FaultCode::AdmissionQueueFull,
                 "The TACACS+ request admission queue is full",

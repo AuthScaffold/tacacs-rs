@@ -323,6 +323,7 @@ impl TacacsClient {
         &self,
         ticket: &TurnTicket<'_>,
         deadline: Option<ExchangeDeadline>,
+        admission: &crate::admission::AdmissionContext,
         waiting: &mut Option<crate::admission::WireWaitGuard>,
     ) -> anyhow::Result<DirectSetup> {
         let mut pending = self
@@ -335,7 +336,7 @@ impl TacacsClient {
         let owner = match self.choose_setup(Some(ticket))? {
             SetupChoice::Owner(owner) => owner,
             SetupChoice::Busy => {
-                crate::admission::WireWaitGuard::enter_or_resume(waiting, deadline)?;
+                admission.enter_or_resume(waiting, deadline)?;
                 return Ok(DirectSetup::WaitForTurn);
             }
             SetupChoice::Dedicated | SetupChoice::Negotiating | SetupChoice::Restored => {
@@ -349,7 +350,7 @@ impl TacacsClient {
         {
             Some(permit) => SetupSocket::Ready(permit),
             None => {
-                crate::admission::WireWaitGuard::enter_or_resume(waiting, deadline)?;
+                admission.enter_or_resume(waiting, deadline)?;
                 SetupSocket::Waiting(claim)
             }
         };
@@ -452,7 +453,8 @@ impl TacacsClient {
             return Ok(ClientSession::dedicated(session));
         }
 
-        let mut session_wait_guard: Option<crate::admission::WireWaitGuard> = None;
+        let admission = crate::admission::AdmissionContext::current();
+        let mut session_wait_guard = None;
         let turn = self.turn_scheduler.enqueue(operation)?;
         let ticket = &turn;
 
@@ -474,10 +476,7 @@ impl TacacsClient {
                     }
                     SessionChoice::Shared(session) => return Ok(session),
                     SessionChoice::Busy => {
-                        crate::admission::WireWaitGuard::enter_or_resume(
-                            &mut session_wait_guard,
-                            deadline,
-                        )?;
+                        admission.enter_or_resume(&mut session_wait_guard, deadline)?;
                         match deadline {
                             Some(deadline) => {
                                 deadline.run(&mut notified).await.map_err(|elapsed| {
@@ -496,10 +495,7 @@ impl TacacsClient {
                         if let Some(observation) = observation {
                             observation.transport(origin)?;
                         }
-                        crate::admission::WireWaitGuard::enter_or_resume(
-                            &mut session_wait_guard,
-                            deadline,
-                        )?;
+                        admission.enter_or_resume(&mut session_wait_guard, deadline)?;
                         self.single_connection_state
                             .wait_for_negotiation(id, || self.lifecycle.ensure_open(), deadline)
                             .await?;
@@ -510,7 +506,7 @@ impl TacacsClient {
             }
 
             let (attempt, _setup_guard, socket) =
-                match self.direct_setup(ticket, deadline, &mut session_wait_guard)? {
+                match self.direct_setup(ticket, deadline, &admission, &mut session_wait_guard)? {
                     DirectSetup::Rescan => continue,
                     DirectSetup::Establish(attempt, owner, socket) => (attempt, owner, socket),
                     DirectSetup::WaitForTurn => {
@@ -521,10 +517,7 @@ impl TacacsClient {
                         continue;
                     }
                     DirectSetup::Follow(attempt) => {
-                        crate::admission::WireWaitGuard::enter_or_resume(
-                            &mut session_wait_guard,
-                            deadline,
-                        )?;
+                        admission.enter_or_resume(&mut session_wait_guard, deadline)?;
                         attempt
                             .wait(
                                 || self.lifecycle.ensure_open().is_ok(),
