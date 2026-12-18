@@ -122,7 +122,10 @@ classDiagram
     TransportPool --> EndpointLifecycle
     RoutedRequest --> RoutedClient
     RoutedRequest --> BoundEndpoint : one per attempt
-    BoundEndpoint --> EndpointSlot
+    BoundEndpoint --> OutcomeReporter
+    OutcomeReporter --> EndpointSlot : generation fence
+    OutcomeReporter --> NativeAttempt : native connector
+    NativeAttempt --> DispatchGrant : consumes once
 ```
 
 [`RoutedClient`](../../libraries/tacacsrs_networking/src/routed/client.rs) owns one `Catalog` and shares one `RoutingRuntime` across reloads. The catalog holds one [`EndpointSlot`](../../libraries/tacacsrs_networking/src/routed/endpoint.rs) for each configured endpoint and one route for each operation. `RoutingRuntime` owns the live idle timeout and tracks published catalogs through weak references, so publication history never keeps an obsolete catalog alive or creates an ownership cycle. Only the exact current published catalog can commit a request's provisional rejections into shared circuits or promote an ordinary fallback preference; staged candidates created by `with_endpoints` carry no publication authority before publication. When a candidate is created or published, preference inheritance selects the first eligible endpoint with a closed circuit and falls back to the previous active endpoint's position only when every eligible circuit is open. Immediate and deferred failures, along with recovery completions, reconcile every live published catalog that retains the same `EndpointSlot` by identity, including older draining catalogs within their retirement grace period after a newer reload removes the endpoint. Idle eviction checks the newest live published catalog that retains the slot.
@@ -139,7 +142,9 @@ The [`EndpointConnector`](../../libraries/tacacsrs_networking/src/routed/connect
 
 When a request binds, it captures two independent facts: whether the dispatcher is probing capacity and whether the caller holds an admission permit. The first determines who waits for a busy endpoint. The second supplies the caller deadline and tells the native client to reserve capacity before returning the binding. A direct caller can hold a permit, and the dispatcher can run a probe without one.
 
-The native attempt holds the grant until a typed exchange or a raw conversation takes it. Dropping the attempt before use releases the grant. If a probe starts shared setup, the pool owns that work and can finish it after the request leaves. Setup that belongs exclusively to one caller inherits that caller's admission permit and cancellation instead.
+The [native attempt](../../libraries/tacacsrs_networking/src/routed/attempt.rs) distinguishes direct acquisition from a reserved grant. A typed exchange or raw conversation consumes the grant before activation can suspend. A second use of that attempt fails locally, even if the first activation expired. A permitted retry needs a new binding and competes for capacity again. Dropping an unused attempt releases its grant.
+
+The binding captures the initiating admission slot once. Its capacity waits, spill accounting and caller-owned setup continue to use that slot even inside another admission scope. A pool-owned factory runs without a caller slot because the pool can finish setup after the request leaves. The scoped activation callback remains available to custom connectors when they obtain physical capacity.
 
 The retry policy determines whether another attempt is permitted, and the routed client determines which endpoint receives the next attempt. The following sequence shows a typed Client API request under ordered safe retry in which the preferred server A returns `ERROR` and the backup server B completes the request.
 

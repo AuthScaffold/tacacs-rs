@@ -27,6 +27,12 @@ The [dispatcher tests](../../libraries/tacacsrs_networking/src/admission/dispatc
 
 The distinction between **selection** and **commitment** is another test boundary. A probe can discover that a server is busy after winning a chance to check it. With one aggregate token left, a blocked or failed probe must leave the token available for another operation. Separate tests offer a single credit at a time and poll the lowest-weight task first. This arrangement can expose a scheduler that rewards runtime polling order instead of the configured weights.
 
+## Checking progress after a wakeup
+
+An immediate second probe can hide a missing notification. To test the [handoff between direct and routed callers](connections.md#direct-and-routed-callers-sharing-a-pool), retain the exact future returned to the blocked routed caller. Check that it is pending, let the last direct caller reserve a session or cancel its turn, then poll the retained future before sending any reply. The [negotiation test](../../libraries/tacacsrs_networking/src/client/pool_tests/negotiation.rs) checks successful acquisition. The [turn model](../../libraries/tacacsrs_networking/src/scheduler/tests.rs) checks generated histories of completion and cancellation against the remaining direct tickets.
+
+Destination handoff requires a complementary test. Replace the notification several times while a later direct caller competes for the same socket. When the socket becomes available, the earlier routed demand must still be eligible. The [pool handoff tests](../../libraries/tacacsrs_networking/src/client/pool_tests/handoff.rs) also monitor the incumbent connection during rescans. A temporary resume followed by a second pause would leave the same final window, but the resume would wake the incumbent's waiter and expose the interruption.
+
 ## Checking the two policies independently
 
 The [ranking tests](../../libraries/tacacsrs_networking/src/single_connect/cache/ranking.rs) supply a snapshot of connection loads, available credits and smoothed round-trip times. These tests can change the order of equally loaded slots, abandon a turn before reserving a session or remove a socket between turns. The next successful selection must follow the last committed cursor. No simulated reply timing is needed to test this property.

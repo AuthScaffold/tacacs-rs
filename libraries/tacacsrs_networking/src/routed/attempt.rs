@@ -38,6 +38,9 @@ pub trait EndpointAttempt: Send + Sync + 'static {
 }
 
 /// A native client attempt whose sessions capture their transport origin.
+///
+/// A routed grant can open one exchange or conversation. Activation consumes
+/// the grant even if it fails or is cancelled. Obtain a new binding for a retry.
 pub struct NativeAttempt {
     client: Arc<TacacsClient>,
     observation: crate::TransportObservation,

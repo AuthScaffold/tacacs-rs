@@ -63,6 +63,14 @@ sequenceDiagram
 
 The completion signal is sent after the setup owner releases its lock. Woken requests can therefore check the published result immediately. If setup fails, the pool records the failure against its generation and applies the [reconnection policy](recovery.md#four-clocks-that-can-delay-recovery). A late result cannot replace a newer client.
 
+### Direct and routed callers sharing a pool
+
+Both paths use the same [session and setup decisions](../../libraries/tacacsrs_networking/src/client/selection.rs). After a scan finds no usable member, the setup owner checks negotiation and pool membership again. A sibling might have restored the pool during the scan. In that case a direct caller can resume selection, while a routed caller can consider another endpoint. Only a caller that still needs a new connection competes for a physical socket.
+
+A direct caller holds a local turn while it waits. A routed request remains at the head of its operation queue and subscribes to changes in the pools it can use. The difference matters even when the pool has free credits. Suppose a connection has eight credits and a direct caller holds the only local turn. A routed probe must defer to that caller. Once the direct caller reserves one session, seven credits remain. Waiting for the first reply would leave all seven unused if no other event woke the probe.
+
+The [turn scheduler](../../libraries/tacacsrs_networking/src/scheduler.rs) selects a successor while holding its lock and sends the notification after releasing it. If another direct ticket is eligible, that ticket receives the turn. Otherwise, the routed probes can compete again. Cancelling the selected ticket follows the same handoff rule without spending its scheduling weight.
+
 ## Destination identity and pool compatibility
 
 Separate configuration entries can identify the same network destination. For example, a deployment may give authentication and accounting different server names to maintain independent routing preferences. Counting four connections independently for each name could then open eight sockets to a destination that accepts only four. The agent groups entries by destination and uses the lowest configured limit in the group. Within that group, only entries with compatible transport settings can share established sockets. Figure 3 illustrates the two levels of grouping with three entries and two client identities.
@@ -93,6 +101,26 @@ Suppose the cap is one and Pool P holds the socket. If the audit route uses P, i
 A pause appears as an `effective-window` of zero. A live prompt still needs its connection, so the coordinator protects the prompt and reconsiders other sockets. A different socket may become idle first. A permit changes hands only after its owner releases it.
 
 The global scheduler represents all requests waiting for the same destination with one handoff. For example, if both authentication and accounting need a socket in Q, cancelling the accounting request leaves P draining for authentication. If the last waiter leaves before retirement, the coordinator lifts the pause and P can accept new sessions again. The requests retain their places in their respective operation queues throughout the handoff.
+
+The [binding loop](../../libraries/tacacsrs_networking/src/routed/client.rs) replaces its notification subscriptions after each scan. It retains destination demand across those scans for as long as the destination still needs a socket. Consider two destinations, A and B. A signal from B can prompt a new scan even when B has no capacity by the time the request runs. Releasing A's demand at that point would let a later caller take its place and could interrupt a drain already in progress.
+
+```mermaid
+sequenceDiagram
+    participant R as Routed request
+    participant A as Destination A
+    participant B as Destination B
+    R->>A: Register demand after a scan finds no grant
+    Note over A: An existing connection starts draining
+    B-->>R: Capacity changed
+    R->>B: Check again
+    B-->>R: Still busy
+    R->>A: Renew notification, retain demand
+    Note over A: The same drain continues
+    A-->>R: Socket released
+    R->>A: Claim the permit and release demand
+```
+
+If B grants a session instead, the binding releases its demand on A. A deadline, cancellation, or a scan that no longer needs a socket on A also releases that demand. The physical permit stays with the connection until the transport releases it.
 
 ## Connection ranking behind a load balancer
 

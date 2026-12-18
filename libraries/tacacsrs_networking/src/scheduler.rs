@@ -22,12 +22,15 @@
 //! - Pool selection holds the slots read guard and, for least-outstanding, the
 //!   rotation guard. A reservation checks the turn before entering session state.
 //!   The turn and cursor advance only when the reservation succeeds.
+//!   When the selected direct ticket leaves, choose its successor under the
+//!   turn lock. After unlocking, wake that ticket or the routed probes.
 //! - Direct setup takes the turn lock before the destination budget. A permit
 //!   remains charged until the transport drops it, even after an eviction.
 //!   Collect wake targets under the budget lock and notify them after releasing it.
 //! - Handoff takes its own lock before inspecting the budget. It releases the
 //!   budget lock before asking a connection to yield or retire. Cancelling one
-//!   global waiter cannot release another waiter's demand.
+//!   global waiter cannot release another waiter's demand. The binding owns
+//!   demand across rescans; replacing a notification must not restart a drain.
 //! - Session state protects the routes, queues and their derived counts together.
 //!   When nested, session state precedes connection state, then publication.
 //!   Release session state before waking turn waiters.
