@@ -58,6 +58,26 @@ enum SessionChoice {
     Setup,
 }
 
+enum SetupChoice {
+    Dedicated,
+    Negotiating,
+    Restored,
+    Busy,
+    Owner(PoolSetupGuard),
+}
+
+enum SetupSocket {
+    Ready(ConnectionSlotPermit),
+    Waiting(SocketDemand),
+}
+
+enum DirectSetup {
+    Rescan,
+    WaitForTurn,
+    Follow(Arc<SetupProgress>),
+    Establish(Arc<SetupProgress>, PoolSetupGuard, SetupSocket),
+}
+
 pub(crate) enum DispatchGrant {
     Shared(ClientSession),
     Dedicated,
@@ -273,8 +293,69 @@ impl TacacsClient {
         }
     }
 
-    fn try_setup_owner(&self) -> Option<PoolSetupGuard> {
-        PoolSetupGuard::try_acquire(&self.pool_tasks, &self.turn_scheduler, true)
+    fn choose_setup(&self, ticket: Option<&TurnTicket<'_>>) -> anyhow::Result<SetupChoice> {
+        if let Some(ticket) = ticket {
+            if !self
+                .turn_scheduler
+                .is_turn(ticket.operation(), ticket.id())?
+            {
+                return Ok(SetupChoice::Busy);
+            }
+        }
+        let Some(owner) = PoolSetupGuard::try_acquire(&self.pool_tasks, &self.turn_scheduler, true)
+        else {
+            return Ok(SetupChoice::Busy);
+        };
+        // A sibling may have restored capacity between the scan and the setup claim.
+        Ok(match self.single_connection_state() {
+            SingleConnectionState::NotSupported => SetupChoice::Dedicated,
+            SingleConnectionState::Negotiating => SetupChoice::Negotiating,
+            SingleConnectionState::Supported if self.shared_connection.live_pooled_count() != 0 => {
+                SetupChoice::Restored
+            }
+            SingleConnectionState::Initial | SingleConnectionState::Supported => {
+                SetupChoice::Owner(owner)
+            }
+        })
+    }
+
+    fn direct_setup(
+        &self,
+        ticket: &TurnTicket<'_>,
+        deadline: Option<ExchangeDeadline>,
+        waiting: &mut Option<crate::admission::WireWaitGuard>,
+    ) -> anyhow::Result<DirectSetup> {
+        let mut pending = self
+            .pending_connect
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(attempt) = pending.as_ref() {
+            return Ok(DirectSetup::Follow(Arc::clone(attempt)));
+        }
+        let owner = match self.choose_setup(Some(ticket))? {
+            SetupChoice::Owner(owner) => owner,
+            SetupChoice::Busy => {
+                crate::admission::WireWaitGuard::enter_or_resume(waiting, deadline)?;
+                return Ok(DirectSetup::WaitForTurn);
+            }
+            SetupChoice::Dedicated | SetupChoice::Negotiating | SetupChoice::Restored => {
+                return Ok(DirectSetup::Rescan)
+            }
+        };
+        let claim = ticket.request_socket();
+        let socket = match self
+            .turn_scheduler
+            .try_claim_connection_for_turn(ticket.operation(), ticket.id())?
+        {
+            Some(permit) => SetupSocket::Ready(permit),
+            None => {
+                crate::admission::WireWaitGuard::enter_or_resume(waiting, deadline)?;
+                SetupSocket::Waiting(claim)
+            }
+        };
+        let attempt = self.setup_attempt(deadline);
+        *pending = Some(Arc::clone(&attempt));
+        Ok(DirectSetup::Establish(attempt, owner, socket))
     }
 
     fn setup_attempt(&self, deadline: Option<ExchangeDeadline>) -> Arc<SetupProgress> {
@@ -302,31 +383,26 @@ impl TacacsClient {
                 Ok(DispatchCapacity::Granted(DispatchGrant::Shared(session)))
             }
             SessionChoice::Busy => Ok(DispatchCapacity::Busy(CapacityWait::new(changed))),
-            SessionChoice::Setup => Ok(self.try_dispatch_setup(changed)),
+            SessionChoice::Setup => self.try_dispatch_setup(changed),
         }
     }
 
-    fn try_dispatch_setup(&self, changed: tokio::sync::futures::OwnedNotified) -> DispatchCapacity {
-        let Some(owner) = self.try_setup_owner() else {
-            return DispatchCapacity::Busy(CapacityWait::new(changed));
-        };
+    fn try_dispatch_setup(
+        &self,
+        changed: tokio::sync::futures::OwnedNotified,
+    ) -> anyhow::Result<DispatchCapacity> {
         let negotiated = self.single_connection_state.changed();
-        match self.single_connection_state() {
-            SingleConnectionState::NotSupported => {
-                return DispatchCapacity::Granted(DispatchGrant::Dedicated)
+        Ok(match self.choose_setup(None)? {
+            SetupChoice::Dedicated => DispatchCapacity::Granted(DispatchGrant::Dedicated),
+            SetupChoice::Negotiating => DispatchCapacity::Busy(CapacityWait::new(negotiated)),
+            SetupChoice::Restored | SetupChoice::Busy => {
+                DispatchCapacity::Busy(CapacityWait::new(changed))
             }
-            SingleConnectionState::Negotiating => {
-                return DispatchCapacity::Busy(CapacityWait::new(negotiated))
-            }
-            SingleConnectionState::Supported if self.shared_connection.live_pooled_count() != 0 => {
-                return DispatchCapacity::Busy(CapacityWait::new(changed));
-            }
-            SingleConnectionState::Initial | SingleConnectionState::Supported => {}
-        }
-        if let Some(permit) = self.turn_scheduler.try_dispatch_socket() {
-            return DispatchCapacity::Granted(DispatchGrant::Setup(owner, permit));
-        }
-        DispatchCapacity::Busy(self.turn_scheduler.socket_wait(changed))
+            SetupChoice::Owner(owner) => match self.turn_scheduler.try_dispatch_socket() {
+                Some(permit) => DispatchCapacity::Granted(DispatchGrant::Setup(owner, permit)),
+                None => DispatchCapacity::Busy(self.turn_scheduler.socket_wait(changed)),
+            },
+        })
     }
 
     pub(crate) async fn open_grant(
@@ -433,78 +509,35 @@ impl TacacsClient {
                 }
             }
 
-            let mut demand = None;
-            let acquisition = {
-                let mut pending = self
-                    .pending_connect
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(attempt) = pending.as_ref() {
-                    Some((Arc::clone(attempt), false, None, None))
-                } else {
-                    match self.single_connection_state() {
-                        SingleConnectionState::NotSupported
-                        | SingleConnectionState::Negotiating => {
-                            drop(pending);
-                            continue;
+            let (attempt, _setup_guard, socket) =
+                match self.direct_setup(ticket, deadline, &mut session_wait_guard)? {
+                    DirectSetup::Rescan => continue,
+                    DirectSetup::Establish(attempt, owner, socket) => (attempt, owner, socket),
+                    DirectSetup::WaitForTurn => {
+                        match deadline {
+                            Some(deadline) => deadline.run(ticket.notified()).await?,
+                            None => ticket.notified().await,
                         }
-                        SingleConnectionState::Initial | SingleConnectionState::Supported => {
-                            let setup = if self.turn_scheduler.is_turn(operation, ticket.id())? {
-                                self.try_setup_owner()
-                            } else {
-                                None
-                            };
-                            if let Some(setup) = setup {
-                                let claim = ticket.request_socket();
-                                let permit = self
-                                    .turn_scheduler
-                                    .try_claim_connection_for_turn(operation, ticket.id())?;
-                                if permit.is_none() {
-                                    demand = Some(claim);
-                                    crate::admission::WireWaitGuard::enter_or_resume(
-                                        &mut session_wait_guard,
-                                        deadline,
-                                    )?;
-                                }
-                                let attempt = self.setup_attempt(deadline);
-                                *pending = Some(Arc::clone(&attempt));
-                                Some((attempt, true, permit, Some(setup)))
-                            } else {
-                                crate::admission::WireWaitGuard::enter_or_resume(
-                                    &mut session_wait_guard,
-                                    deadline,
-                                )?;
-                                None
-                            }
-                        }
+                        continue;
                     }
-                }
-            };
-            let Some((attempt, owner, permit, _setup_guard)) = acquisition else {
-                match deadline {
-                    Some(deadline) => deadline.run(ticket.notified()).await?,
-                    None => ticket.notified().await,
-                }
-                continue;
-            };
-
-            if !owner {
-                crate::admission::WireWaitGuard::enter_or_resume(
-                    &mut session_wait_guard,
-                    deadline,
-                )?;
-                attempt
-                    .wait(
-                        || self.lifecycle.ensure_open().is_ok(),
-                        deadline,
-                        || match observation {
-                            Some(observation) => observation.pending(Arc::clone(&attempt)),
-                            None => Ok(()),
-                        },
-                    )
-                    .await?;
-                continue;
-            }
+                    DirectSetup::Follow(attempt) => {
+                        crate::admission::WireWaitGuard::enter_or_resume(
+                            &mut session_wait_guard,
+                            deadline,
+                        )?;
+                        attempt
+                            .wait(
+                                || self.lifecycle.ensure_open().is_ok(),
+                                deadline,
+                                || match observation {
+                                    Some(observation) => observation.pending(Arc::clone(&attempt)),
+                                    None => Ok(()),
+                                },
+                            )
+                            .await?;
+                        continue;
+                    }
+                };
 
             let _guard = ConnectAttemptGuard {
                 client: self,
@@ -533,7 +566,7 @@ impl TacacsClient {
             }
 
             if self.single_connection_state() == SingleConnectionState::NotSupported {
-                drop(permit);
+                drop(socket);
                 drop(_guard);
                 let session = self
                     .create_fresh_dedicated_session(deadline, observation)
@@ -541,18 +574,11 @@ impl TacacsClient {
                 return Ok(ClientSession::dedicated(session));
             }
 
-            let slot_permit = match permit {
-                Some(permit) => permit,
-                None => {
+            let slot_permit = match socket {
+                SetupSocket::Ready(permit) => permit,
+                SetupSocket::Waiting(demand) => {
                     match self
-                        .acquire_connection_slot(
-                            deadline,
-                            observation,
-                            ticket,
-                            demand.expect(
-                                "a setup owner without a permit retains destination demand",
-                            ),
-                        )
+                        .acquire_connection_slot(deadline, observation, ticket, demand)
                         .await?
                     {
                         ConnectionSlotAcquisition::Permit(permit) => permit,

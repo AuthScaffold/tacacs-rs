@@ -320,7 +320,7 @@ async fn existing_reservation_survives_window_reduction_without_bypassing_the_wr
                 .unwrap();
             let reserved = scheduler
                 .pool_claim(Some(&turn))
-                .reserve(|| manager.try_create_session_within_window())
+                .reserve_for_test(|| manager.try_create_session_within_window())
                 .unwrap()
                 .unwrap();
             manager.start_probe_for_test();

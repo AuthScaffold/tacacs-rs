@@ -187,7 +187,22 @@ pub(crate) struct PoolClaim<'a> {
 }
 
 impl PoolClaim<'_> {
-    pub(crate) fn reserve<T>(
+    pub(crate) fn reserve_session(
+        &self,
+        connection: &Arc<MultiplexedConnection>,
+    ) -> anyhow::Result<Option<crate::session::SharedSession>> {
+        self.reserve(|| connection.try_create_session_within_window())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_for_test<T>(
+        &self,
+        reserve: impl FnOnce() -> anyhow::Result<Option<T>>,
+    ) -> anyhow::Result<Option<T>> {
+        self.reserve(reserve)
+    }
+
+    fn reserve<T>(
         &self,
         reserve: impl FnOnce() -> anyhow::Result<Option<T>>,
     ) -> anyhow::Result<Option<T>> {

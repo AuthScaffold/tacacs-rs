@@ -475,7 +475,7 @@ impl SharedConnectionCache {
             if chosen.metrics.load >= chosen.metrics.window {
                 continue;
             }
-            match claim.reserve(|| slots[chosen.index].try_create_session_within_window()) {
+            match claim.reserve_session(&slots[chosen.index]) {
                 Ok(Some(session)) => {
                     turn.commit(chosen.index);
                     return PoolSelection::Ready(PooledAcquire::Acquired {
