@@ -104,27 +104,7 @@ impl Feedback {
         growth: usize,
         useful: usize,
     ) -> Option<Reduction> {
-        self.adjust_with_policy(observed, growth, useful, observed.min_ns < self.baseline_ns)
-            .filter(|cut| cut.substantial(self.current))
-    }
-
-    pub(super) fn adjust_passive(
-        &mut self,
-        observed: &Measurement,
-        useful: usize,
-    ) -> Option<Reduction> {
-        self.adjust_with_policy(observed, self.current.div_ceil(4), useful, false)
-    }
-
-    fn adjust_with_policy(
-        &mut self,
-        observed: &Measurement,
-        growth: usize,
-        useful: usize,
-        mixed: bool,
-    ) -> Option<Reduction> {
-        let long_rtt_ns = self.long_rtt_ns;
-        self.long_rtt_ns = (long_rtt_ns * 7 + observed.mean_ns) / 8;
+        let long_rtt_ns = self.record_long_rtt(observed);
         if !observed.utilized {
             return None;
         }
@@ -136,17 +116,57 @@ impl Feedback {
             self.current = (self.current + growth).min(self.ceiling);
             return None;
         }
-        if mixed && delay < self.baseline_ns {
+        if observed.min_ns < self.baseline_ns && delay < self.baseline_ns {
             return None;
         }
+        self.reduce(useful.saturating_add(2), long_rtt_ns, observed.max_ns)
+            .filter(|cut| cut.substantial(self.current))
+    }
+
+    pub(super) fn adjust_passive(
+        &mut self,
+        observed: &Measurement,
+        useful: usize,
+    ) -> Option<Reduction> {
+        let long_rtt_ns = self.record_long_rtt(observed);
+        if observed.mean_ns < self.baseline_ns {
+            self.baseline_ns = (self.baseline_ns * 3 + observed.mean_ns) / 4;
+        }
+        if !observed.utilized {
+            return None;
+        }
+        let delay = observed.mean_ns.saturating_sub(self.baseline_ns);
+        let noise = QUEUE_NOISE_FLOOR_NS
+            .max(self.deviation_ns / 4)
+            .max(self.baseline_ns / 5);
+        if delay <= noise {
+            // The reciprocal of the 20% delay allowance is 5/6. When the
+            // entire RTT fits within the noise floor, rely on saturation.
+            let room_to_grow = observed.mean_ns <= QUEUE_NOISE_FLOOR_NS
+                || useful.saturating_mul(6) >= self.current.saturating_mul(5);
+            if observed.saturated && room_to_grow {
+                self.current = (self.current + self.current.div_ceil(8)).min(self.ceiling);
+            }
+            return None;
+        }
+        self.reduce(useful.saturating_add(1), long_rtt_ns, observed.max_ns)
+    }
+
+    fn record_long_rtt(&mut self, observed: &Measurement) -> u64 {
+        let previous = self.long_rtt_ns;
+        self.long_rtt_ns = (previous * 7 + observed.mean_ns) / 8;
+        previous
+    }
+
+    fn reduce(&mut self, target: usize, long_rtt_ns: u64, peak_ns: u64) -> Option<Reduction> {
         let previous = self.current;
-        let target = useful.saturating_add(2).max(MIN_WINDOW);
+        let target = target.max(MIN_WINDOW);
         let floor = (previous / 2).max(MIN_WINDOW);
         self.current = usize::midpoint(previous, target).clamp(floor, self.ceiling);
         (self.current < previous).then_some(Reduction {
             previous,
             long_rtt_ns,
-            peak_ns: observed.max_ns,
+            peak_ns,
         })
     }
 }

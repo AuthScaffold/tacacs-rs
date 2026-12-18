@@ -60,22 +60,28 @@ fn independent_service_jitter_distinguishes_limited_workers_from_parallel_peers(
 #[test]
 fn least_outstanding_tracks_processing_capacity_under_independent_jitter() {
     check_worker_jitter(CongestionControl::LeastOutstanding);
+    for seed in [69_u32, 344, 1] {
+        let typical = simulated_window(CongestionControl::LeastOutstanding, 16, seed, None);
+        assert!((16..=22).contains(&typical), "workers=16, seed={seed}, median={typical}");
+    }
 }
 
 #[test]
 fn a_slow_single_connect_reply_does_not_set_the_sustained_window() {
     for initial_ms in [10, 30, 55, 95] {
         for workers in [1, 4, 8, 16, 48] {
-            let typical = simulated_window(
-                CongestionControl::LeastOutstanding,
-                workers,
-                69,
-                Some(initial_ms),
-            );
-            assert!(
-                (workers..=workers + 6).contains(&typical),
-                "initial={initial_ms}ms, workers={workers}, median={typical}"
-            );
+            for seed in [69_u32, 344, 1] {
+                let typical = simulated_window(
+                    CongestionControl::LeastOutstanding,
+                    workers,
+                    seed,
+                    Some(initial_ms),
+                );
+                assert!(
+                    (workers..=workers + 6).contains(&typical),
+                    "initial={initial_ms}ms, workers={workers}, seed={seed}, median={typical}"
+                );
+            }
         }
     }
 }

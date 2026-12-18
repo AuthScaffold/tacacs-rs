@@ -117,7 +117,7 @@ impl PassiveWindow {
         let completions = std::mem::take(&mut self.completions);
         if let Some(ramp) = self.ramp.take().filter(|_| observed.utilized) {
             if let Some(baseline) = ramp.baseline() {
-                self.feedback.rebase(baseline);
+                self.feedback.rebase(baseline.min(observed.mean_ns));
             }
         }
         let rate = u64::try_from(u128::from(completions) * 1_000_000_000 / observed.sum_ns)

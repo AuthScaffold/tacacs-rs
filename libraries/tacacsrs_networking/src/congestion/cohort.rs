@@ -23,6 +23,7 @@ pub(super) struct ReplyCohort {
     sum_ns: u128,
     samples: usize,
     utilized: usize,
+    saturated: usize,
 }
 
 impl Default for ReplyCohort {
@@ -33,6 +34,7 @@ impl Default for ReplyCohort {
             sum_ns: 0,
             samples: 0,
             utilized: 0,
+            saturated: 0,
         }
     }
 }
@@ -43,6 +45,7 @@ pub(super) struct Measurement {
     pub(super) mean_ns: u64,
     pub(super) sum_ns: u128,
     pub(super) utilized: bool,
+    pub(super) saturated: bool,
 }
 
 impl ReplyCohort {
@@ -57,6 +60,8 @@ impl ReplyCohort {
         self.sum_ns += u128::from(sample.rtt_ns);
         self.samples += 1;
         self.utilized += usize::from(sample.in_flight.saturating_mul(2) >= window);
+        self.saturated +=
+            usize::from(sample.in_flight.saturating_mul(4) >= window.saturating_mul(3));
         if self.samples < target {
             return None;
         }
@@ -67,6 +72,7 @@ impl ReplyCohort {
             sum_ns: cohort.sum_ns,
             mean_ns: u64::try_from(cohort.sum_ns / cohort.samples as u128).unwrap_or(u64::MAX / 8),
             utilized: cohort.utilized * 2 >= cohort.samples,
+            saturated: cohort.saturated * 2 >= cohort.samples,
         })
     }
 }

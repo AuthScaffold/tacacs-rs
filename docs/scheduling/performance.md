@@ -84,6 +84,22 @@ Two additional instrumented runs of the original policy gave a scale for local c
 
 To repeat the sensitivity test, follow the [arrival replay setup](../../lde/labs/README.md#replay-device-arrival-rates) with the constrained settings below. Set `LAB_DELAY_SEED` before starting the emulator overlay and recreate the peers after changing it. Use `--mode least-outstanding` for each seed. Leave `LAB_DELAY_SEED` unset for independent connection sequences.
 
+### Limiting growth after a fast group of replies
+
+The startup correction reduced sensitivity to a slow first reply, but a half-full window could still grow by 25% after a fast group of replies. A slower group could then leave more work waiting at the server. We repeated the eight-slot experiment with `331de2a4` as the baseline and the [revised passive growth rule](congestion.md#passive-sizing-for-least-outstanding). Both versions used the same limit of 56, the same arrival schedule and a fresh agent per run. Each row ran in the order baseline, revised, revised, baseline to reduce the influence of changes in host load.
+
+| Service seed | Baseline p99 (ms) | Revised p99 (ms) | Baseline median window at VIP 1 | Revised median window at VIP 1 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 81.9, 82.4 | 73.9, 73.6 | 14, 15 | 13, 13 |
+| 13 | 89.9, 109.2 | 69.7, 73.1 | 16, 17 | 13, 13 |
+| 9 | 95.1, 84.2 | 70.6, 76.0 | 16, 15 | 12, 14 |
+
+All 270,336 requests succeeded and backend counts reconciled. The median of the six run p99s fell from 87.1 to 73.4 ms. Using the same seconds 4 through 21 as above, the median of the run means at VIP 1 fell from 44.1 to 36.7 outstanding requests. VIP 1 received 120,182 requests before and 119,839 after the change. The remote VIP received six in each group.
+
+End-to-end latency matters for a caller waiting for a reply before sending another request. The driver allowed requests to overlap, so taking the reciprocal of p99 would understate throughput. Counting completions across all regions during the same steady interval gave a median of 1,024/s for both versions. This measures the offered workload, not maximum sustainable capacity.
+
+With 1,000 processing slots, 1 ms service time and 1 ms jitter, two runs per version at the same arrival rate gave p99s of 11.0–12.4 ms before and 11.2–12.7 ms after the change. These ranges overlap. Smaller growth steps take more replies to fill a long, uncongested path. The [controller tests](../../libraries/tacacsrs_networking/src/congestion/tests/passive.rs) check recovery to the configured ceiling under sustained demand. The lab results do not establish a latency bound for other workloads.
+
 ## Comparing the tail and the traffic distribution
 
 The original three-mode comparison predates the startup changes above. Each run started a fresh agent and scheduled 22,528 requests. The modes took turns running first, second and third. All 202,752 requests completed successfully, and the backend reply totals matched the agent's regional session counts in every run. The generator's 99th-percentile delay in starting requests ranged from 1.95 to 2.12 ms.
