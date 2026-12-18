@@ -140,6 +140,11 @@ impl<T> IndexedFifo<T> {
     }
 
     #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.nodes.capacity()
+    }
+
+    #[cfg(test)]
     pub(crate) fn visits(&self) -> usize {
         self.visits.get()
     }

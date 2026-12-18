@@ -6,47 +6,8 @@ use super::*;
 mod negotiation;
 mod proptest_session_manager;
 mod prompts;
+mod route_cost;
 mod wire_credits;
-
-#[tokio::test]
-async fn retiring_one_member_wakes_the_selected_turn_but_terminal_close_wakes_everyone() {
-    let turns = crate::scheduler::TurnScheduler::new(2, Arc::default());
-    let manager = SessionManager::new_pooled(
-        SingleConnectionState::Supported,
-        None,
-        None,
-        PoolOptions::default(),
-        Duration::from_secs(10),
-        Some(turns.clone()),
-    );
-    let tickets: Vec<_> = (0..256)
-        .map(|_| {
-            turns
-                .enqueue(crate::routed::OperationKind::Accounting)
-                .unwrap()
-        })
-        .collect();
-    tickets[0].notified().await;
-    let mut signals: Vec<_> = tickets
-        .iter()
-        .map(|ticket| Box::pin(ticket.notified()))
-        .collect();
-    for signal in &mut signals {
-        assert!(futures::poll!(signal).is_pending());
-    }
-    let mut global = Box::pin(turns.capacity_changed());
-    assert!(manager.retire_for_scale_in());
-    assert!(futures::poll!(&mut global).is_ready());
-    assert!(futures::poll!(&mut signals[0]).is_ready());
-    for signal in &mut signals[1..] {
-        assert!(futures::poll!(signal).is_pending());
-    }
-    manager.begin_driver_close();
-    manager.close_all_sessions_with_error(None);
-    for signal in &mut signals[1..] {
-        assert!(futures::poll!(signal).is_ready());
-    }
-}
 
 #[tokio::test]
 async fn test_insert_route() {

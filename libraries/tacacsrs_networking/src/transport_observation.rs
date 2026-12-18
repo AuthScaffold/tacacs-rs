@@ -1256,77 +1256,123 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn expired_follower_survives_removal_while_poll_settles() {
-        let setup = SetupProgress::default();
-        let now = Instant::now();
-        let early = now + Duration::from_secs(1);
-        let later = now + Duration::from_secs(2);
-        let poll = setup.hold_ready_poll();
-        let waiter = setup
-            .observe_deadline(
-                Some(ExchangeDeadline::for_server(RequestDeadline::at(early))),
-                || true,
-            )
-            .unwrap();
-        let _later = setup
-            .observe_deadline(
-                Some(ExchangeDeadline::for_server(RequestDeadline::at(later))),
-                || true,
-            )
-            .unwrap();
-        tokio::time::advance(Duration::from_secs(1)).await;
-        drop(waiter);
-        {
+        for depth in crate::complexity::DEPTHS {
+            let setup = SetupProgress::default();
+            let now = Instant::now();
+            let early = now + Duration::from_secs(1);
+            let later = now + Duration::from_secs(2);
+            let poll = setup.hold_ready_poll();
+            let mut followers: Vec<_> = (0..depth)
+                .map(|index| {
+                    let at = if index == 0 {
+                        early
+                    } else {
+                        later
+                    };
+                    let deadline = ExchangeDeadline::for_server(RequestDeadline::at(at));
+                    setup.observe_deadline(Some(deadline), || true).unwrap()
+                })
+                .collect();
+            tokio::time::advance(Duration::from_secs(1)).await;
+            drop(followers.swap_remove(0));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            drop(followers);
             let mut state = setup.state.lock().unwrap();
             assert_eq!(setup.due_expiry(&state, later), Some(early));
             state.abandoned_at = Some(now);
             assert_eq!(setup.due_expiry(&state, later), None);
             state.abandoned_at = Some(early);
             assert_eq!(setup.due_expiry(&state, later), Some(early));
+            drop(state);
+            drop(poll);
         }
-        drop(poll);
     }
 
     #[test]
     fn completed_setup_drops_followers_without_rechecking_client_lifecycle() {
-        let setup = SetupProgress::default();
-        setup.start(TransportEpoch::default().advance()).unwrap();
-        let deadline = RequestDeadline::after(Duration::from_secs(30)).unwrap();
-        let follower = setup
-            .observe_deadline(Some(ExchangeDeadline::for_server(deadline)), || {
-                panic!("a settled dial must not reacquire the client lifecycle lock")
-            })
-            .unwrap();
-        setup.complete(SetupCompletion::Connected(Instant::now()));
-        drop(follower);
-        setup.release(true);
-        assert!(setup
-            .state
-            .lock()
-            .unwrap()
-            .server_deadlines
-            .earliest
-            .is_none());
+        for depth in crate::complexity::DEPTHS {
+            for outcome in [
+                SetupCompletion::Connected(Instant::now()),
+                SetupCompletion::Failed,
+                SetupCompletion::Expired,
+                SetupCompletion::Cancelled,
+            ] {
+                let setup = SetupProgress::default();
+                setup.start(TransportEpoch::default().advance()).unwrap();
+                let deadline = ExchangeDeadline::for_server(
+                    RequestDeadline::after(Duration::from_secs(30)).unwrap(),
+                );
+                let open = || panic!("a settled dial must not reacquire the client lifecycle lock");
+                let followers: Vec<_> = (0..depth)
+                    .map(|_| setup.observe_deadline(Some(deadline), open).unwrap())
+                    .collect();
+                setup.complete(outcome);
+                drop(followers);
+                setup.release(true);
+                assert!(setup
+                    .state
+                    .lock()
+                    .unwrap()
+                    .server_deadlines
+                    .earliest
+                    .is_none());
+            }
+        }
     }
 
     #[test]
     fn duplicate_deadlines_share_inline_storage_and_promote_as_a_group() {
-        let mut deadlines = FollowerDeadlines::default();
-        let now = Instant::now();
-        let later = now + Duration::from_secs(1);
-        let allocations = allocation_counter::measure(|| {
-            for _ in 0..16_384 {
-                deadlines.insert(later);
+        for depth in crate::complexity::DEPTHS {
+            let mut deadlines = FollowerDeadlines::default();
+            let now = Instant::now();
+            let later = now + Duration::from_secs(1);
+            let allocations = allocation_counter::measure(|| {
+                for _ in 0..depth {
+                    deadlines.insert(later);
+                }
+            });
+            assert_eq!(allocations.count_total, 0);
+            deadlines.insert(now);
+            deadlines.remove(now);
+            for count in (1..=depth).rev() {
+                assert_eq!(deadlines.earliest, Some((later, count)));
+                deadlines.remove(later);
             }
-        });
-        assert_eq!(allocations.count_total, 0);
-        deadlines.insert(now);
-        deadlines.remove(later);
-        deadlines.remove(now);
-        assert_eq!(deadlines.earliest, Some((later, 16_383)));
-        for _ in 0..16_383 {
-            deadlines.remove(later);
+            assert_eq!(deadlines.earliest, None);
         }
-        assert_eq!(deadlines.earliest, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn withdrawing_the_minimum_promotes_deadlines_in_time_order() {
+        for depth in crate::complexity::DEPTHS {
+            let now = Instant::now();
+            for descending in [false, true] {
+                let setup = SetupProgress::default();
+                let at = |i: usize| now + Duration::from_millis(i as u64 + 1);
+                let mut followers: Vec<_> = (0..depth)
+                    .map(|i| {
+                        let index = if descending {
+                            depth - 1 - i
+                        } else {
+                            i
+                        };
+                        let dl = ExchangeDeadline::for_server(RequestDeadline::at(at(index)));
+                        setup.observe_deadline(Some(dl), || true).unwrap()
+                    })
+                    .collect();
+                if !descending {
+                    followers.reverse();
+                }
+                for i in 0..depth {
+                    assert_eq!(
+                        setup.due_expiry(&setup.state.lock().unwrap(), at(depth)),
+                        Some(at(i))
+                    );
+                    drop(followers.pop().unwrap());
+                }
+                assert_eq!(setup.due_expiry(&setup.state.lock().unwrap(), at(depth)), None);
+            }
+        }
     }
 
     #[test]

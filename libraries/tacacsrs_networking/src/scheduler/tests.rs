@@ -3,6 +3,38 @@ use std::collections::VecDeque;
 use super::*;
 
 #[test]
+fn direct_turns_reuse_warmed_storage_and_bound_idle_retention() {
+    for depth in crate::complexity::DEPTHS {
+        let scheduler = TurnScheduler::new(1, Arc::default());
+        let op = OperationKind::Accounting;
+        let mut turns = Vec::with_capacity(depth);
+        let fill = |turns: &mut Vec<_>| {
+            for _ in 0..depth {
+                turns.push(scheduler.enqueue(op).unwrap());
+            }
+        };
+        fill(&mut turns);
+        turns.clear();
+        if depth <= 256 {
+            let allocations = allocation_counter::measure(|| {
+                fill(&mut turns);
+                for turn in turns.drain(..) {
+                    scheduler.finish_turn(&turn);
+                }
+                fill(&mut turns);
+                while turns.pop().is_some() {}
+            });
+            assert_eq!(allocations.count_total, 0, "depth={depth}");
+        }
+        let state = scheduler.state.lock().unwrap();
+        let queue = &state.queue.lanes[op.index()];
+        assert!(queue.is_empty());
+        assert!(queue.capacity() <= crate::indexed_fifo::MAX_IDLE_CAPACITY);
+        assert!(state.available_notifiers.len() <= 256);
+    }
+}
+
+#[test]
 #[ignore = "manual scheduler complexity measurement"]
 fn backlog_cost_direct_turns() {
     use crate::complexity::{DEPTHS, measure};
@@ -21,6 +53,17 @@ fn backlog_cost_direct_turns() {
             }
         });
         assert!(!scheduler.has_waiters());
+        let first = scheduler.enqueue(OperationKind::Accounting).unwrap();
+        let mut middle: Vec<_> = (0..depth)
+            .map(|_| Some(scheduler.enqueue(OperationKind::Accounting).unwrap()))
+            .collect();
+        measure("turn-middle-cancel", depth, depth, || {
+            for index in 0..depth {
+                drop(middle[index * 4051 % depth].take());
+            }
+        });
+        assert!(scheduler.is_turn(first.operation(), first.id()).unwrap());
+        drop(first);
         let mut queue = scheduler.state.lock().unwrap();
         let op = OperationKind::Accounting;
         let ids: Vec<_> = (0..depth)

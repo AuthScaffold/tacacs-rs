@@ -5,9 +5,16 @@ use super::*;
 #[tokio::test(start_paused = true)]
 #[ignore = "manual scheduler complexity measurement"]
 async fn backlog_cost_middle_dispatch_cancellation() {
-    use crate::complexity::{DEPTHS, measure};
+    check_middle_cancellation(true).await;
+}
 
-    for depth in DEPTHS {
+#[tokio::test(start_paused = true)]
+async fn middle_cancellation_neither_locks_dispatch_nor_wakes_other_heads() {
+    check_middle_cancellation(false).await;
+}
+
+async fn check_middle_cancellation(measured: bool) {
+    for depth in crate::complexity::DEPTHS {
         let rate = NonZeroU32::MIN;
         let scheduler = DispatchScheduler::new([rate; 3], rate);
         let op = OperationKind::Accounting;
@@ -27,8 +34,54 @@ async fn backlog_cost_middle_dispatch_cancellation() {
         }
         let mut changed = std::pin::pin!(scheduler.changed.notified());
         assert!(futures::poll!(&mut changed).is_pending());
-        measure("dispatch-cancel", depth, depth, || followers.clear());
+        let locks = scheduler.state_locks.load(Ordering::Relaxed);
+        if measured {
+            crate::complexity::measure("dispatch-cancel", depth, depth, || followers.clear());
+        } else {
+            followers.clear();
+        }
+        assert_eq!(scheduler.state_locks.load(Ordering::Relaxed), locks);
         assert!(futures::poll!(&mut changed).is_pending());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefix_expiry_notifies_each_expired_waiter_and_the_new_front_once() {
+    for depth in crate::complexity::DEPTHS {
+        for retry in [false, true] {
+            let budget = OperationQueueBudget::new(depth + 2);
+            let now = Instant::now();
+            let heads: Vec<_> = (0..depth + 2)
+                .map(|i| {
+                    let at = if i < depth {
+                        now
+                    } else {
+                        now + Duration::from_secs(1)
+                    };
+                    Head::new(RequestDeadline::at(at), retry, Weak::new())
+                })
+                .collect();
+            let mut signals: Vec<_> = heads
+                .iter()
+                .map(|head| Box::pin(head.wake.notified()))
+                .collect();
+            for signal in &mut signals {
+                assert!(futures::poll!(signal).is_pending());
+            }
+            {
+                let mut state = budget.0.state.lock().unwrap();
+                for head in &heads {
+                    state.lanes.push(head);
+                }
+                state.expire_fronts(now);
+            }
+            for (index, signal) in signals.iter_mut().enumerate() {
+                assert_eq!(futures::poll!(signal).is_ready(), index <= depth);
+                // A second notify_one after the registered waiter was woken
+                // would leave a stored permit for another wait.
+                assert!(futures::poll!(Box::pin(heads[index].wake.notified())).is_pending());
+            }
+        }
     }
 }
 

@@ -234,6 +234,8 @@ impl Wake for Head {
 /// A poll that returns pending releases the turn before the task sleeps.
 pub struct DispatchScheduler {
     state: Mutex<DispatchState>,
+    #[cfg(test)]
+    state_locks: AtomicUsize,
     queues: [OperationQueueBudget; 3],
     changed: Notify,
     weights: Arc<SharedOperationWeights>,
@@ -347,11 +349,7 @@ impl WaitingHead<'_> {
         &mut self,
         deadline: RequestDeadline,
     ) -> Result<(Option<SmoothWrr>, Duration), AdmissionError> {
-        let mut state = self
-            .scheduler
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.scheduler.lock_state();
         deadline.check().map_err(|_| AdmissionError::Expired)?;
         if state.closed {
             return Err(AdmissionError::Closed);
@@ -389,11 +387,7 @@ impl WaitingHead<'_> {
 impl Drop for WaitingHead<'_> {
     fn drop(&mut self) {
         if self.polling {
-            self.scheduler
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .polling = false;
+            self.scheduler.lock_state().polling = false;
         }
         // A probe may already have retired its own head on activation.
         // A middle cancellation changes neither eligibility nor token state.
@@ -420,11 +414,19 @@ impl Drop for WaitingHead<'_> {
 }
 
 impl DispatchScheduler {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, DispatchState> {
+        #[cfg(test)]
+        self.state_locks.fetch_add(1, Ordering::Relaxed);
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Creates one-second burst buckets in [`OperationKind::ALL`] order.
     #[must_use]
     pub fn new(operations: [NonZeroU32; 3], aggregate: NonZeroU32) -> Self {
         let now = Instant::now();
         Self {
+            #[cfg(test)]
+            state_locks: AtomicUsize::new(0),
             state: Mutex::new(DispatchState {
                 local: operations.map(|rate| TokenBucket::new(rate, now)),
                 aggregate: TokenBucket::new(aggregate, now),
@@ -453,7 +455,7 @@ impl DispatchScheduler {
 
     /// Updates rates in place without replacing pending FIFO queues.
     pub fn update(&self, operations: [NonZeroU32; 3], aggregate: NonZeroU32) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.lock_state();
         let now = Instant::now();
         for (bucket, rate) in state.local.iter_mut().zip(operations) {
             bucket.update(rate, now);
@@ -465,10 +467,7 @@ impl DispatchScheduler {
 
     /// Permanently closes every bucket and wakes pending admissions.
     pub fn close(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .closed = true;
+        self.lock_state().closed = true;
         for queue in &self.queues {
             queue.close();
         }
@@ -548,7 +547,7 @@ impl DispatchScheduler {
                 ticket.head.runnable.store(false, Ordering::Release);
                 let result = probe.as_mut().poll(&mut Context::from_waker(&waker));
                 {
-                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut state = self.lock_state();
                     state.polling = false;
                     ticket.polling = false;
                     if let Poll::Ready(result) = result {

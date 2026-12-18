@@ -73,6 +73,24 @@ cargo test -p tacacsrs-networking --all-features \
 
 Start with the first command when changing queue selection or token charging. The second command adds generated histories, explicit-state exploration, and real socket peers. For a failure, retain the minimized action sequence or model trace along with the revision and command. A compilation failure is not evidence that a behavioral assertion caught a defect.
 
+### Who wakes when a connection retires
+
+The [driver tests](../../libraries/tacacsrs_networking/src/connection/multiplexed/tests/fanout.rs) register a notification for each direct turn and wait for the affected drivers to exit. Waiting through route cleanup matters: the original scale-in path signaled only the selected turn at first, then woke the entire queue during cleanup. The tests count full queue walks separately because repeated signals can produce a single executor wake.
+
+Each case runs with 1, 16, 256, 1,024 and 16,384 direct turns. The counts below apply before the selected caller runs again.
+
+| Event | Direct turns signaled | Full queue walks |
+| --- | ---: | ---: |
+| Scale-in, idle end of stream or orphan rotation with a survivor | 1 | 0 |
+| One or two active connections fail in a three-member pool | 1 | 0 |
+| All three active connections fail together | All | 1 |
+| The pool publishes a single-connect denial | All | 1 |
+| The direct scheduler shuts down | All | 1 |
+
+With a survivor, the routed capacity probe also wakes. The selected turn can acquire a session, and only its successor becomes ready at handoff. A separate [client test](../../libraries/tacacsrs_networking/src/client/pool_tests/handoff.rs) blocks 1,024 acquisitions while the surviving socket is busy. Losing two peers produces one executor wake before the caller polls again. Releasing the surviving credit produces a second wake, and handing off the turn produces a third. A caller that polls between events can receive several signals.
+
+The [bounded model](../../libraries/tacacsrs_networking/tests/state_machine_model_check/pool_failure.rs) explores two members in one transport epoch. It checks that no driver broadcasts while a viable sibling remains and that a failure episode causes at most one broadcast. Both checks find counterexamples when the model deliberately broadcasts on every drain or repeats a failure broadcast, respectively. The model covers the specified interleavings; the driver tests exercise the implementation, including three threads that disable all members before any records failure.
+
 ### Measuring the cost of a backlog
 
 Use a release build and run the manual measurements serially. Each test exercises depths of 1, 16, 256, 1,024 and 16,384. The output reports elapsed nanoseconds, allocation events and allocated bytes for each measured block.
@@ -92,6 +110,20 @@ The following measurements compare the original implementation at `f43a74b7` wit
 The ordered index trades more expensive registration for cheaper checks and cancellation. Registering 16,384 distinct deadlines took about 2.89 ms in the revised implementation, compared with 0.86–0.99 ms originally. The revised implementation allocates no tree nodes when all followers share a deadline. Unlinking the direct turns with the lock already held took 0.68 ms for the batch; this measures work inside the critical section, not time spent waiting for a contended lock.
 
 Expiry still takes time proportional to the expired prefix. At depth 256 the revised median was about 24 µs. Admission reclaims the whole prefix before applying the queue limit so it cannot refuse a request solely because a cleanup batch stopped early. These synchronous measurements are not a bound on runtime scheduling delay. The automated tests check slot reuse, neighbor visits, wake recipients and deadline attribution separately, without depending on host speed.
+
+The [route benchmark](../../libraries/tacacsrs_networking/src/session/manager/tests/route_cost.rs) prepares packets, reply channels and session IDs before timing the queue operations. The following times are medians of five release runs for each whole batch. Enqueue starts with an empty, unwarmed queue. Withdrawal visits tickets out of order, and the writer pulls a separate batch in FIFO order.
+
+| Entries | Enqueue | Withdraw | Pull and finish writes |
+| ---: | ---: | ---: | ---: |
+| 1 | 6.4 µs | 1.5 µs | 6.6 µs |
+| 16 | 1.2 µs | 1.3 µs | 1.9 µs |
+| 256 | 10.6 µs | 12.0 µs | 25.3 µs |
+| 1,024 | 40.5 µs | 49.7 µs | 102.1 µs |
+| 16,384 | 2.70 ms | 2.05 ms | 2.42 ms |
+
+Withdrawal and pull allocated no memory at any measured depth. Cold enqueue grew the queue storage, with 13 allocations at 16,384 entries. Automated tests require zero allocations for warmed direct turns and route queues at depths 1, 16 and 256. Larger bursts can exceed the notifier cache or the storage retained after a lane drains.
+
+At all five depths, the tests also check that middle cancellations skip the global dispatch lock and leave other heads asleep. Expiring a prefix in either lane signals each expired waiter and the first survivor once. Setup tests cover duplicate and distinct deadlines, expiry during an active poll, and follower cleanup after success, failure, timeout or cancellation.
 
 ### Interpreting synthetic peers
 
