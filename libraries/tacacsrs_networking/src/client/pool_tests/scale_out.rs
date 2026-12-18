@@ -218,7 +218,7 @@ async fn scale_out_clamp_counts_other_destination_owners() {
     client.endpoint = client.endpoint.clone().with_connection_guard(RejectDial);
     client.maybe_spawn_scale_out();
     tokio::time::timeout(Duration::from_secs(1), async {
-        while client.pool_tasks.lock().unwrap().dialling {
+        while client.pool_tasks.lock().unwrap().dialling() {
             tokio::task::yield_now().await;
         }
     })
@@ -262,7 +262,7 @@ async fn scale_out_publication_uses_the_current_shared_cap() {
         }
         drop(lock);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while client.pool_tasks.lock().unwrap().dialling {
+            while client.pool_tasks.lock().unwrap().dialling() {
                 tokio::task::yield_now().await;
             }
         })
@@ -416,7 +416,7 @@ async fn correlated_loss_does_not_count_the_evicted_permit() {
         .shared_connection
         .record_connection_failure(&primary, &primary.transport_origin());
     resume.send(()).unwrap();
-    while client.pool_tasks.lock().unwrap().dialling {
+    while client.pool_tasks.lock().unwrap().dialling() {
         tokio::task::yield_now().await;
     }
     assert_eq!(client.shared_connection.live_pooled_count(), 1);

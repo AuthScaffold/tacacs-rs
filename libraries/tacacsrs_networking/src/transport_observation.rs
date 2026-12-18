@@ -649,6 +649,21 @@ impl SetupProgress {
         self.changed.notify_waiters();
     }
 
+    pub(crate) async fn wait_released(&self) {
+        loop {
+            let changed = self.changed.notified();
+            if self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .released
+            {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     pub(crate) fn cancel(&self, open: bool) {
         let mut state = self
             .state

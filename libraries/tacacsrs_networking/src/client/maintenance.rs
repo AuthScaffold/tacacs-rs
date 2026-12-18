@@ -16,12 +16,19 @@ use super::test_hooks::PoolHooks;
 #[derive(Default)]
 pub(super) struct PoolTasks {
     closed: bool,
-    pub(super) dialling: bool,
-    deferred_setup: bool,
+    dial: DialState,
     pub(super) pruner_running: bool,
     pub(super) tasks: Vec<Arc<DriverTask>>,
     #[cfg(test)]
     pub(super) hooks: PoolHooks,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum DialState {
+    #[default]
+    Idle,
+    Reserved,
+    WakeOnRelease,
 }
 
 pub(super) enum PoolTaskKind {
@@ -30,6 +37,11 @@ pub(super) enum PoolTaskKind {
 }
 
 impl PoolTasks {
+    #[cfg(test)]
+    pub(super) fn dialling(&self) -> bool {
+        self.dial != DialState::Idle
+    }
+
     pub(super) fn spawn(
         state: &Arc<Mutex<Self>>,
         kind: PoolTaskKind,
@@ -83,6 +95,13 @@ pub(crate) struct PoolSetupGuard {
 }
 
 impl PoolSetupGuard {
+    pub(super) fn publish(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dial = DialState::WakeOnRelease;
+    }
+
     pub(super) fn try_acquire(
         state: &Arc<Mutex<PoolTasks>>,
         scheduler: &Arc<TurnScheduler>,
@@ -92,12 +111,14 @@ impl PoolSetupGuard {
         if tasks.closed {
             return None;
         }
-        if tasks.dialling {
-            tasks.deferred_setup |= defer_setup;
+        if tasks.dial != DialState::Idle {
+            if defer_setup {
+                tasks.dial = DialState::WakeOnRelease;
+            }
             return None;
         }
         tasks.tasks.retain(|task| !task.is_finished());
-        tasks.dialling = true;
+        tasks.dial = DialState::Reserved;
         Some(Self {
             state: Arc::clone(state),
             scheduler: Arc::downgrade(scheduler),
@@ -107,12 +128,11 @@ impl PoolSetupGuard {
 
 impl Drop for PoolSetupGuard {
     fn drop(&mut self) {
-        let deferred = {
+        let previous = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.dialling = false;
-            std::mem::take(&mut state.deferred_setup)
+            std::mem::take(&mut state.dial)
         };
-        if deferred {
+        if previous == DialState::WakeOnRelease {
             if let Some(scheduler) = self.scheduler.upgrade() {
                 scheduler.wake_selected_waiter();
             }

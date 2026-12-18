@@ -40,9 +40,35 @@ use crate::transport_observation::SetupProgress;
 use super::maintenance::PoolSetupGuard;
 use super::TacacsClient;
 
-struct ConnectAttemptGuard<'client> {
+/// The pool owns one published dial. A routed reservation has no progress
+/// or deadline to publish until the caller actually activates its grant.
+struct SetupLease<'client> {
     client: &'client TacacsClient,
     attempt: Arc<SetupProgress>,
+    _owner: PoolSetupGuard,
+}
+
+impl<'client> SetupLease<'client> {
+    fn publish(
+        client: &'client TacacsClient,
+        pending: &mut Option<Arc<SetupProgress>>,
+        owner: PoolSetupGuard,
+        deadline: Option<ExchangeDeadline>,
+    ) -> Self {
+        debug_assert!(pending.is_none());
+        let attempt = Arc::new(SetupProgress::shared(
+            &client.shared_connection,
+            &client.pending_connect,
+            deadline,
+        ));
+        *pending = Some(Arc::clone(&attempt));
+        owner.publish();
+        Self {
+            client,
+            attempt,
+            _owner: owner,
+        }
+    }
 }
 
 enum ConnectionSlotAcquisition {
@@ -72,11 +98,11 @@ enum SetupSocket {
     Waiting(SocketDemand),
 }
 
-enum DirectSetup {
+enum DirectSetup<'client> {
     Rescan,
     WaitForTurn,
     Follow(Arc<SetupProgress>),
-    Establish(Arc<SetupProgress>, PoolSetupGuard, SetupSocket),
+    Establish(SetupLease<'client>, SetupSocket),
 }
 
 pub(crate) enum DispatchGrant {
@@ -90,11 +116,10 @@ pub(crate) enum DispatchCapacity {
     Busy(CapacityWait),
 }
 
-impl Drop for ConnectAttemptGuard<'_> {
+impl Drop for SetupLease<'_> {
     fn drop(&mut self) {
         self.attempt
             .release(self.client.lifecycle.ensure_open().is_ok());
-        self.client.turn_scheduler.wake_selected_waiter();
     }
 }
 
@@ -327,7 +352,7 @@ impl TacacsClient {
         deadline: Option<ExchangeDeadline>,
         admission: &crate::admission::AdmissionContext,
         waiting: &mut Option<crate::admission::WireWaitGuard>,
-    ) -> anyhow::Result<DirectSetup> {
+    ) -> anyhow::Result<DirectSetup<'_>> {
         let mut pending = self
             .pending_connect
             .lock()
@@ -356,13 +381,7 @@ impl TacacsClient {
                 SetupSocket::Waiting(claim)
             }
         };
-        let attempt = self.setup_attempt(deadline);
-        *pending = Some(Arc::clone(&attempt));
-        Ok(DirectSetup::Establish(attempt, owner, socket))
-    }
-
-    fn setup_attempt(&self, deadline: Option<ExchangeDeadline>) -> Arc<SetupProgress> {
-        Arc::new(SetupProgress::shared(&self.shared_connection, &self.pending_connect, deadline))
+        Ok(DirectSetup::Establish(SetupLease::publish(self, &mut pending, owner, deadline), socket))
     }
 
     /// A routed queue head probes each pool without joining a server queue.
@@ -401,10 +420,27 @@ impl TacacsClient {
             SetupChoice::Restored | SetupChoice::Busy => {
                 DispatchCapacity::Busy(CapacityWait::new(changed))
             }
-            SetupChoice::Owner(owner) => match self.turn_scheduler.try_dispatch_socket() {
-                Some(permit) => DispatchCapacity::Granted(DispatchGrant::Setup(owner, permit)),
-                None => DispatchCapacity::Busy(self.turn_scheduler.socket_wait(changed)),
-            },
+            SetupChoice::Owner(owner) => {
+                // A cancelled owner can leave one transport poll settling.
+                // Do not replace its publication until the poll releases it.
+                if let Some(previous) = self
+                    .pending_connect
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                {
+                    return Ok(DispatchCapacity::Busy(CapacityWait::new(async move {
+                        tokio::select! {
+                            () = previous.wait_released() => {}
+                            () = changed => {}
+                        }
+                    })));
+                }
+                match self.turn_scheduler.try_dispatch_socket() {
+                    Some(permit) => DispatchCapacity::Granted(DispatchGrant::Setup(owner, permit)),
+                    None => DispatchCapacity::Busy(self.turn_scheduler.socket_wait(changed)),
+                }
+            }
         })
     }
 
@@ -423,20 +459,18 @@ impl TacacsClient {
                 self.create_fresh_dedicated_session(Some(deadline), Some(observation), admission)
                     .await?,
             ),
-            DispatchGrant::Setup(_owner, permit) => {
-                let attempt = self.setup_attempt(Some(deadline));
-                let _guard = ConnectAttemptGuard {
-                    client: self,
-                    attempt: Arc::clone(&attempt),
+            DispatchGrant::Setup(owner, permit) => {
+                let lease = {
+                    let mut pending = self
+                        .pending_connect
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    SetupLease::publish(self, &mut pending, owner, Some(deadline))
                 };
-                self.establish_negotiating_session(
-                    attempt,
-                    permit,
-                    Some(deadline),
-                    Some(observation),
-                    admission,
-                )
-                .await?
+                // Direct callers that encountered the unactivated reservation
+                // can now follow the published setup.
+                self.turn_scheduler.wake_selected_waiter();
+                lease.activate(permit, Some(observation), admission).await?
             }
         };
         session.observe(observation)?;
@@ -511,10 +545,10 @@ impl TacacsClient {
                 }
             }
 
-            let (attempt, _setup_guard, socket) =
+            let (lease, socket) =
                 match self.direct_setup(ticket, deadline, admission, &mut session_wait_guard)? {
                     DirectSetup::Rescan => continue,
-                    DirectSetup::Establish(attempt, owner, socket) => (attempt, owner, socket),
+                    DirectSetup::Establish(lease, socket) => (lease, socket),
                     DirectSetup::WaitForTurn => {
                         match deadline {
                             Some(deadline) => deadline.run(ticket.notified()).await?,
@@ -537,11 +571,6 @@ impl TacacsClient {
                         continue;
                     }
                 };
-
-            let _guard = ConnectAttemptGuard {
-                client: self,
-                attempt: Arc::clone(&attempt),
-            };
 
             #[cfg(test)]
             super::test_hooks::PoolHooks::pause(
@@ -566,7 +595,7 @@ impl TacacsClient {
 
             if self.single_connection_state() == SingleConnectionState::NotSupported {
                 drop(socket);
-                drop(_guard);
+                drop(lease);
                 let session = self
                     .create_fresh_dedicated_session(deadline, observation, admission)
                     .await?;
@@ -583,7 +612,7 @@ impl TacacsClient {
                         ConnectionSlotAcquisition::Permit(permit) => permit,
                         ConnectionSlotAcquisition::Restored => continue,
                         ConnectionSlotAcquisition::Dedicated => {
-                            drop(_guard);
+                            drop(lease);
                             let session = self
                                 .create_fresh_dedicated_session(deadline, observation, admission)
                                 .await?;
@@ -597,35 +626,29 @@ impl TacacsClient {
             // physical permit. Release the unused permit before resuming selection.
             if self.shared_connection.live_pooled_count() > 0 {
                 drop(slot_permit);
-                drop(_guard);
+                drop(lease);
                 continue;
             }
 
-            let session = self
-                .establish_negotiating_session(
-                    attempt,
-                    slot_permit,
-                    deadline,
-                    observation,
-                    admission,
-                )
-                .await?;
+            let session = lease.activate(slot_permit, observation, admission).await?;
             self.turn_scheduler.finish_turn(ticket);
             return Ok(session);
         }
     }
+}
 
-    async fn establish_negotiating_session(
+impl SetupLease<'_> {
+    async fn activate(
         &self,
-        attempt: Arc<SetupProgress>,
         slot_permit: ConnectionSlotPermit,
-        deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
         admission: &AdmissionContext,
     ) -> anyhow::Result<ClientSession> {
-        let replacement_dial_guard = self.shared_connection.begin_replacement_dial();
-        let origin = if self.report_transport_failure {
+        let deadline = self.attempt.exchange_deadline();
+        let replacement_dial_guard = self.client.shared_connection.begin_replacement_dial();
+        let origin = if self.client.report_transport_failure {
             match self
+                .client
                 .shared_connection
                 .join_or_begin_transport_unless_failed()
             {
@@ -640,32 +663,35 @@ impl TacacsClient {
                 }
             }
         } else {
-            self.shared_connection.join_or_begin_transport()
+            self.client.shared_connection.join_or_begin_transport()
         };
-        attempt.start(origin.clone())?;
+        self.attempt.start(origin.clone())?;
         if let Some(observation) = observation {
-            observation.pending(Arc::clone(&attempt))?;
+            observation.pending(Arc::clone(&self.attempt))?;
         }
         // A speculative permit can still be returned to a restored pool.
         // Release the queue reservation only when committing to this dial.
         admission.activate();
-        let endpoint = self.endpoint.for_dial();
+        let endpoint = self.client.endpoint.for_dial();
         let transport = self
+            .client
             .lifecycle
-            .establish(endpoint.clone(), attempt, Some(slot_permit))
+            .establish(endpoint.clone(), Arc::clone(&self.attempt), Some(slot_permit))
             .await;
         if let Some(deadline) = deadline {
             deadline.check()?;
         }
 
-        self.start_negotiating_session_with_transport(
+        self.client.start_negotiating_session_with_transport(
             transport?,
             origin,
             Some(replacement_dial_guard),
             &endpoint,
         )
     }
+}
 
+impl TacacsClient {
     /// Opens a sequential packet conversation for transparent proxying and
     /// interactive TACACS+ authentication.
     ///

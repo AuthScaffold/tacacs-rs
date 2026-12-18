@@ -187,7 +187,7 @@ async fn background_setup_timeout_is_server_authoritative() {
         .clone()
         .with_connection_guard(ExpireDuringPoll);
     client.maybe_spawn_scale_out();
-    while client.pool_tasks.lock().unwrap().dialling {
+    while client.pool_tasks.lock().unwrap().dialling() {
         tokio::task::yield_now().await;
     }
     assert_eq!(
@@ -407,7 +407,7 @@ async fn pruner_cannot_consume_a_failed_dials_failure_evidence() {
     );
     resume.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
-        while client.pool_tasks.lock().unwrap().dialling {
+        while client.pool_tasks.lock().unwrap().dialling() {
             tokio::task::yield_now().await;
         }
     })
