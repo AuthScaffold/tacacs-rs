@@ -65,7 +65,7 @@ classDiagram
     }
     class EndpointSlot {
         endpoint
-        operations: OperationSlot[3]
+        circuits: OperationCircuit[3]
     }
     class TransportPool {
         state: Mutex~EndpointState~
@@ -136,6 +136,10 @@ The fork at `EndpointSlot` in the diagram is important. Each slot has an [`Opera
 The [`EndpointConnector`](../../libraries/tacacsrs_networking/src/routed/connector.rs) trait is the seam between routing and transports. The native connector opens TACACS+ clients. The agent supplies its own connector so that it can add admission, statistics, and revocation. The connector reports the transport origin of each attempt and the shared transport epoch of a cached connection, and it closes and retires connections that routing detaches.
 
 ## How a request makes attempts
+
+When a request binds, it captures two independent facts: whether the dispatcher is probing capacity and whether the caller holds an admission permit. The first determines who waits for a busy endpoint. The second supplies the caller deadline and tells the native client to reserve capacity before returning the binding. A direct caller can hold a permit, and the dispatcher can run a probe without one.
+
+The native attempt holds the grant until a typed exchange or a raw conversation takes it. Dropping the attempt before use releases the grant. If a probe starts shared setup, the pool owns that work and can finish it after the request leaves. Setup that belongs exclusively to one caller inherits that caller's admission permit and cancellation instead.
 
 The retry policy determines whether another attempt is permitted, and the routed client determines which endpoint receives the next attempt. The following sequence shows a typed Client API request under ordered safe retry in which the preferred server A returns `ERROR` and the backup server B completes the request.
 

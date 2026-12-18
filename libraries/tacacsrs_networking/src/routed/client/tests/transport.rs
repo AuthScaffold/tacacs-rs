@@ -52,7 +52,13 @@ async fn late_connection_failure_cannot_evict_a_new_connection() {
     });
     let slot = &client.catalog.endpoints[0];
     let failure = slot
-        .acquire(&client.connector, OperationKind::Accounting, HOLD, &client.catalog)
+        .acquire(
+            &client.connector,
+            OperationKind::Accounting,
+            HOLD,
+            &client.catalog,
+            AdmissionContext::current(),
+        )
         .await
         .err()
         .unwrap();
@@ -66,7 +72,7 @@ async fn late_connection_failure_cannot_evict_a_new_connection() {
         .bind(OperationKind::Accounting, Duration::from_secs(30))
         .await
         .unwrap();
-    let revision = slot.operation(OperationKind::Accounting).circuit.revision();
+    let revision = slot.circuit(OperationKind::Accounting).revision();
     let request = client.request(OperationKind::Accounting);
     client.note_connect_failure(0, OperationKind::Accounting, failure, revision, &request.state);
     let current = client
@@ -134,7 +140,13 @@ async fn stale_cached_failure_does_not_retire_a_new_transport() {
     let slot = &client.catalog.endpoints[0];
     client.connector.set_transport_failed(true);
     let failure = slot
-        .acquire(&client.connector, OperationKind::Accounting, HOLD, &client.catalog)
+        .acquire(
+            &client.connector,
+            OperationKind::Accounting,
+            HOLD,
+            &client.catalog,
+            AdmissionContext::current(),
+        )
         .await
         .err()
         .unwrap();
@@ -145,7 +157,7 @@ async fn stale_cached_failure_does_not_retire_a_new_transport() {
         0,
         OperationKind::Accounting,
         failure,
-        slot.operation(OperationKind::Accounting).circuit.revision(),
+        slot.circuit(OperationKind::Accounting).revision(),
         &request.state,
     );
     let snapshot = client.endpoint_diagnostics(HOLD).next().unwrap();
@@ -167,7 +179,13 @@ async fn cached_failure_report_does_not_apply_a_different_failure_record() {
     let slot = &client.catalog.endpoints[0];
     client.connector.set_transport_failed(true);
     let failure = slot
-        .acquire(&client.connector, OperationKind::Accounting, HOLD, &client.catalog)
+        .acquire(
+            &client.connector,
+            OperationKind::Accounting,
+            HOLD,
+            &client.catalog,
+            AdmissionContext::current(),
+        )
         .await
         .err()
         .unwrap();
@@ -179,7 +197,7 @@ async fn cached_failure_report_does_not_apply_a_different_failure_record() {
         0,
         OperationKind::Accounting,
         failure,
-        slot.operation(OperationKind::Accounting).circuit.revision(),
+        slot.circuit(OperationKind::Accounting).revision(),
         &request.state,
     );
     let snapshot = client.endpoint_diagnostics(HOLD).next().unwrap();

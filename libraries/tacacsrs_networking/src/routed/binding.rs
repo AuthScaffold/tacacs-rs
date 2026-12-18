@@ -197,25 +197,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     /// retirement grace deadline is still open.
     #[must_use]
     pub fn allow_rebind_after_setup_cancel(&self) -> bool {
-        let slot = &self.report.client.catalog.endpoints[self.report.index];
-        if slot.lifecycle.ensure_open().is_err() {
-            return false;
-        }
-        let still_current = slot
-            .state()
-            .connection
-            .as_ref()
-            .is_some_and(|c| c.generation == self.cached.generation);
-        if still_current {
-            return false;
-        }
-        self.report
-            .request
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .attempted
-            .retain(|&idx| idx != self.report.index);
-        true
+        self.report.allow_rebind_after_setup_cancel()
     }
 
     /// Runs one upstream exchange bounded by `caller_deadline` and `server_deadline`.
@@ -274,9 +256,9 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                     ExchangeFailure::UnsentTimeout
                         if observation.server_authoritative
                             && server_deadline.check().is_err()
-                            && self.report.attempt.observed_transport().is_some_and(
-                                |observed| observed.phase == crate::TransportPhase::Session,
-                            ) =>
+                            && self.attempt().observed_transport().is_some_and(|observed| {
+                                observed.phase == crate::TransportPhase::Session
+                            }) =>
                     {
                         observation.report(ObservedOutcome::UnsentDeadline);
                     }
@@ -312,7 +294,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     /// Returns the selected prepared endpoint.
     #[must_use]
     pub fn endpoint(&self) -> &Endpoint {
-        &self.report.client.catalog.endpoints[self.report.index].endpoint
+        self.report.endpoint()
     }
 
     /// Returns the selected endpoint's catalog position.
@@ -388,10 +370,6 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
 
 impl<Connector: EndpointConnector> Drop for BoundEndpoint<Connector> {
     fn drop(&mut self) {
-        let slot = &self.report.client.catalog.endpoints[self.report.index];
-        let last_binding = slot.state().release();
-        if last_binding {
-            self.report.client.retire_if_unused(self.report.index);
-        }
+        self.report.release_binding();
     }
 }

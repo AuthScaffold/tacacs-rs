@@ -174,10 +174,7 @@ async fn replacement_prefers_an_earlier_endpoint_with_a_closed_circuit() {
     let client =
         RoutedClient::with_connector(vec![a.clone(), b.clone()], ControlledConnector::default());
     let operation = OperationKind::Authorization;
-    client.catalog.endpoints[0]
-        .operation(operation)
-        .circuit
-        .open();
+    client.catalog.endpoints[0].circuit(operation).open();
     let _advanced = client.catalog.route(operation).advance_if_active(0);
     let active = |client: &RoutedClient<ControlledConnector>, operation| {
         let route = client.catalog.route(operation);
@@ -291,8 +288,7 @@ fn failure_guard_can_be_dropped_outside_runtime_context() {
         .unwrap();
     });
     assert!(client.catalog.endpoints[0]
-        .operation(OperationKind::Accounting)
-        .circuit
+        .circuit(OperationKind::Accounting)
         .is_open());
 }
 

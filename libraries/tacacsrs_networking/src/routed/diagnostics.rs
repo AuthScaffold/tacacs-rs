@@ -253,10 +253,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     operations: OperationKind::ALL.map(|operation| {
                         let eligible = slot.endpoint.supports(operation);
                         let preferred = self.catalog.route(operation).active_index() == Some(index);
-                        let circuit = slot
-                            .operation(operation)
-                            .circuit
-                            .snapshot(now, recovery_interval);
+                        let circuit = slot.circuit(operation).snapshot(now, recovery_interval);
                         OperationRoutingSnapshot {
                             operation,
                             eligible,

@@ -105,10 +105,7 @@ async fn bind_excluding_skips_excluded_endpoints_in_every_selection_pass() {
         .unwrap()
         .observe_failure(crate::RequestDeadline::after(Duration::from_secs(60)).unwrap())
         .fail();
-    assert!(client.catalog.endpoints[0]
-        .operation(operation)
-        .circuit
-        .is_open());
+    assert!(client.catalog.endpoints[0].circuit(operation).is_open());
     let reconnect = client.bind_excluding(operation, HOLD, &[0]).await.unwrap();
     assert_eq!(reconnect.endpoint().name(), "secondary");
 
@@ -240,8 +237,7 @@ async fn preference_inheritance_prefers_first_closed_circuit_and_falls_back_to_p
     let previous_open_active =
         RoutedClient::with_connector(vec![a.clone(), b.clone()], ControlledConnector::default());
     previous_open_active.catalog.endpoints[0]
-        .operation(operation)
-        .circuit
+        .circuit(operation)
         .open();
     assert_eq!(
         previous_open_active
@@ -278,19 +274,10 @@ async fn preference_inheritance_prefers_first_closed_circuit_and_falls_back_to_p
         vec![a.clone(), b.clone(), c.clone()],
         ControlledConnector::default(),
     );
-    all_open.catalog.endpoints[0]
-        .operation(operation)
-        .circuit
-        .open();
+    all_open.catalog.endpoints[0].circuit(operation).open();
     let _ = all_open.catalog.route(operation).advance_if_active(0);
-    all_open.catalog.endpoints[1]
-        .operation(operation)
-        .circuit
-        .open();
-    all_open.catalog.endpoints[2]
-        .operation(operation)
-        .circuit
-        .open();
+    all_open.catalog.endpoints[1].circuit(operation).open();
+    all_open.catalog.endpoints[2].circuit(operation).open();
     assert_eq!(all_open.active_endpoint(operation).await.unwrap().name(), "b");
 
     let retained_all_open = all_open

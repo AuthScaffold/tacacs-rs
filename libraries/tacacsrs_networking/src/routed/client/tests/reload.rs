@@ -338,7 +338,7 @@ async fn recovered_trial_rechecks_closed_revision_and_generation_under_route_loc
         let generation = trial.connection_generation();
 
         let primary_slot = Arc::clone(&original.catalog.endpoints[0]);
-        let circuit_closed = primary_slot.operation(operation).circuit.trial_changed();
+        let circuit_closed = primary_slot.circuit(operation).trial_changed();
         tokio::pin!(circuit_closed);
         circuit_closed.as_mut().enable();
 
@@ -382,8 +382,7 @@ async fn recovered_trial_rechecks_closed_revision_and_generation_under_route_loc
                 // A newer trial closes `primary` at a later revision without route promotion,
                 // while `current` moves on to `third`. Stale `trial` must not match the new closed revision.
                 let newer_permit = primary_slot
-                    .operation(operation)
-                    .circuit
+                    .circuit(operation)
                     .try_begin_recovery(Duration::ZERO)
                     .unwrap();
                 let move_to_third = current.request(operation);

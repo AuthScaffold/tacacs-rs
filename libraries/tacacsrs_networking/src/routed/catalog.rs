@@ -10,7 +10,7 @@
 //!   -> OperationRoute    (one per operation kind, with its active position)
 //!   -> EndpointSlot    (one per endpoint, keyed by cloned Endpoint identity)
 //!        -> CachedConnection    (shared by all operations until reconnect or retirement)
-//!        -> OperationSlot    (one circuit per operation kind)
+//!        -> OperationCircuit (one per operation kind)
 //! ```
 //!
 //! Cloning an [`Endpoint`] retains its route and circuits across catalogs.
@@ -260,7 +260,7 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
             let position = route
                 .indices
                 .iter()
-                .position(|&index| !self.endpoints[index].operation(operation).circuit.is_open())
+                .position(|&index| !self.endpoints[index].circuit(operation).is_open())
                 .or_else(|| {
                     let previous = previous?;
                     route

@@ -27,7 +27,7 @@ async fn server_deadline_during_transport_setup_is_a_connection_failure() {
     let slot = &client.catalog.endpoints[0];
     for operation in OperationKind::ALL {
         assert!(
-            slot.operation(operation).circuit.is_open(),
+            slot.circuit(operation).is_open(),
             "setup expiry must open every operation's circuit, not only {operation:?}"
         );
     }
@@ -113,7 +113,7 @@ async fn deferred_setup_timeout_opens_only_the_current_operation_circuit() {
                 let _new_origin = client.connector.transport_source.advance();
             }
             Case::NewCircuitRevision => {
-                let circuit = &client.catalog.endpoints[0].operation(operation).circuit;
+                let circuit = client.catalog.endpoints[0].circuit(operation);
                 circuit.open();
                 assert!(circuit
                     .try_begin_recovery(Duration::ZERO)
@@ -235,7 +235,7 @@ async fn deferred_setup_timeout_follows_the_published_retained_endpoint() {
         let retained = matches!(case, Case::Retained | Case::SettledBeforePublication);
         for operation in OperationKind::ALL {
             let on_hold = retained && operation == OperationKind::Accounting;
-            assert_eq!(old_slot.operation(operation).circuit.is_open(), on_hold);
+            assert_eq!(old_slot.circuit(operation).is_open(), on_hold);
             assert_eq!(
                 replacement.circuit_open("primary", operation),
                 (!matches!(case, Case::Removed)).then_some(on_hold),
@@ -299,7 +299,7 @@ async fn caller_first_inner_timeout_and_late_poll_preserve_connection_and_circui
         .await;
     assert!(matches!(result, Ok(Err(_))));
     assert!(
-        !client.catalog.endpoints[0].operation(op).circuit.is_open(),
+        !client.catalog.endpoints[0].circuit(op).is_open(),
         "caller-first inner timeout must not open an unproven backup circuit"
     );
     assert_eq!(client.connector.retired.load(Ordering::Acquire), 0);
@@ -328,7 +328,7 @@ async fn caller_first_inner_timeout_and_late_poll_preserve_connection_and_circui
     tokio::time::advance(Duration::from_secs(3)).await;
     assert!(late_exchange.await.is_err());
     assert!(
-        !client.catalog.endpoints[0].operation(op).circuit.is_open(),
+        !client.catalog.endpoints[0].circuit(op).is_open(),
         "resuming after both deadlines must not blame the server when caller_deadline came first"
     );
     assert_eq!(client.connector.retired.load(Ordering::Acquire), 0);
@@ -423,10 +423,7 @@ async fn deferred_setup_timeout_settles_grace_period_catalog_across_two_reloads_
 
     settle(completed_at);
 
-    assert!(primary_slot
-        .operation(OperationKind::Accounting)
-        .circuit
-        .is_open());
+    assert!(primary_slot.circuit(OperationKind::Accounting).is_open());
     assert_eq!(
         intermediate
             .active_endpoint(OperationKind::Accounting)

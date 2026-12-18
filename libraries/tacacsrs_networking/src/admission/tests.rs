@@ -7,6 +7,48 @@ fn deadline() -> RequestDeadline {
     RequestDeadline::after(Duration::from_secs(10)).unwrap()
 }
 
+#[tokio::test]
+async fn dispatcher_mode_and_caller_ownership_are_independent() {
+    let rate = NonZeroU32::new(10).unwrap();
+    let scheduler = DispatchScheduler::new([rate; 3], rate);
+    let op = crate::routed::OperationKind::Accounting;
+    let dl = deadline();
+    for admitted in [false, true] {
+        let exercise = async {
+            let direct = AdmissionContext::current();
+            assert_eq!(direct.mode, AcquisitionMode::Wait);
+            assert_eq!(direct.defer_recovery(), admitted);
+            scheduler
+                .dispatch(op, dl, true, async {
+                    let probe = AdmissionContext::current();
+                    assert_eq!(probe.mode, AcquisitionMode::Probe);
+                    assert_eq!(probe.caller.is_some(), admitted);
+                    assert!(probe.defer_recovery());
+                    pool_factory(async {
+                        assert!(AdmissionContext::current().caller.is_none());
+                    })
+                    .await;
+                    assert_eq!(AdmissionContext::current().caller.is_some(), admitted);
+                    Ok::<_, ()>(())
+                })
+                .await
+                .unwrap()
+                .unwrap();
+        };
+        if admitted {
+            let permit = scheduler
+                .queue(op)
+                .reserve(dl)
+                .unwrap()
+                .into_dispatch_permit(dl)
+                .unwrap();
+            permit.scope_wire_activation(exercise).await;
+        } else {
+            exercise.await;
+        }
+    }
+}
+
 proptest::proptest! {
     #[test]
     fn one_charge_survives_capacity_changes_and_alternate_selection(

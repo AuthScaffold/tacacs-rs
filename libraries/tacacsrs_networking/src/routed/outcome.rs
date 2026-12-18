@@ -45,12 +45,12 @@ pub(super) enum ObservedOutcome {
 }
 
 pub(super) struct OutcomeReporter<Connector: EndpointConnector> {
-    pub(super) client: RoutedClient<Connector>,
+    client: RoutedClient<Connector>,
     pub(super) index: usize,
     operation: OperationKind,
     generation: u64,
     pub(super) attempt: Arc<Connector::Attempt>,
-    pub(super) request: Arc<Mutex<AttemptState>>,
+    request: Arc<Mutex<AttemptState>>,
     state: Mutex<Option<ReportState>>,
 }
 
@@ -119,6 +119,33 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
         }
     }
 
+    fn slot(&self) -> &Arc<EndpointSlot<Connector>> {
+        &self.client.catalog.endpoints[self.index]
+    }
+
+    pub(super) fn endpoint(&self) -> &super::Endpoint {
+        &self.slot().endpoint
+    }
+
+    pub(super) fn release_binding(&self) {
+        let last = self.slot().state().release();
+        if last {
+            self.client.retire_if_unused(self.index);
+        }
+    }
+
+    pub(super) fn allow_rebind_after_setup_cancel(&self) -> bool {
+        if !self.slot().can_rebind(self.generation) {
+            return false;
+        }
+        self.request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attempted
+            .retain(|&index| index != self.index);
+        true
+    }
+
     pub(super) fn claim_recovery(&mut self) -> bool {
         let Some(state) = self
             .state
@@ -127,9 +154,7 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
         else {
             return false;
         };
-        let circuit = &self.client.catalog.endpoints[self.index]
-            .operation(self.operation)
-            .circuit;
+        let circuit = self.client.catalog.endpoints[self.index].circuit(self.operation);
         let Some(permit) = circuit.claim_recovery(state.revision) else {
             return false;
         };
@@ -168,7 +193,7 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 if let Some(state) = state {
-                    let slot = &self.client.catalog.endpoints[self.index];
+                    let slot = self.slot();
                     slot.settle_failure(
                         &self.client.runtime,
                         self.operation,
@@ -253,10 +278,7 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
                 // reply confirms single-connect on that pool member.
                 if observed.phase == crate::TransportPhase::Unsent
                     && origin.raw_epoch().is_some()
-                    && self.client.catalog.endpoints[self.index]
-                        .endpoint
-                        .prepared()
-                        .single_connection()
+                    && self.endpoint().prepared().single_connection()
                     && crate::admission::current_slot_deadline().is_some()
                 {
                     // The next bind competes in the paid retry FIFO. Normal
@@ -318,7 +340,7 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
         kind: FailureKind,
         policy: FailurePolicy,
     ) {
-        let slot = &self.client.catalog.endpoints[self.index];
+        let slot = self.slot();
         slot.settle_failure(
             &self.client.runtime,
             self.operation,
@@ -338,7 +360,7 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
     }
 
     fn complete(&self, state: ReportState, origin: &TransportOrigin) {
-        let slot = &self.client.catalog.endpoints[self.index];
+        let slot = self.slot();
         let (operation_health, has_rejections) = {
             let request = self
                 .request
@@ -370,7 +392,7 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
         let policy = FailurePolicy::from_request(&self.request);
         let request = Arc::downgrade(&self.request);
         let captured_catalog = Arc::downgrade(&self.client.catalog);
-        let slot = Arc::downgrade(&self.client.catalog.endpoints[self.index]);
+        let slot = Arc::downgrade(self.slot());
         let (operation, generation) = (self.operation, self.generation);
         origin.defer_setup_timeout(deadline, move |origin| {
             let Some(slot) = slot.upgrade() else {
@@ -528,7 +550,7 @@ impl<'a, Connector: EndpointConnector> OutcomeRoutes<'a, Connector> {
                 }
                 visited.push(Arc::clone(member));
                 for op in OperationKind::ALL {
-                    if member.endpoint.supports(op) && member.operation(op).circuit.open() {
+                    if member.endpoint.supports(op) && member.circuit(op).open() {
                         opened.push((member.endpoint.prepared().log_identity().clone(), op));
                     }
                 }
@@ -558,7 +580,7 @@ impl<'a, Connector: EndpointConnector> OutcomeRoutes<'a, Connector> {
         }
         if visited.is_empty() {
             for op in OperationKind::ALL {
-                if slot.endpoint.supports(op) && slot.operation(op).circuit.open() {
+                if slot.endpoint.supports(op) && slot.circuit(op).open() {
                     opened.push((slot.endpoint.prepared().log_identity().clone(), op));
                 }
             }
@@ -620,7 +642,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             FailureReport {
                 generation,
                 kind: FailureKind::Transport,
-                revision: self.operation(operation).circuit.revision(),
+                revision: self.circuit(operation).revision(),
                 fence: FailureFence::Establishment,
                 policy: FailurePolicy {
                     recovery_interval,
@@ -808,7 +830,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                     } else if kind == FailureKind::ProvisionalError {
                         None
                     } else {
-                        let circuit = &self.operation(operation).circuit;
+                        let circuit = self.circuit(operation);
                         let mut check_unused = false;
                         let transition = circuit.open_if_unchanged(revision);
                         if transition.changed() {
@@ -976,7 +998,7 @@ fn commit_established_preference<Connector: EndpointConnector>(
     with_attempt_origins(origin, rejected, |rejected_current| {
         let mut active = route.state();
         if !slot.is_current(generation)
-            || slot.operation(operation).circuit.closed_revision() != Some(revision)
+            || slot.circuit(operation).closed_revision() != Some(revision)
         {
             return None;
         }
@@ -995,8 +1017,7 @@ fn commit_established_preference<Connector: EndpointConnector>(
             let rejected_slot = &catalog.endpoints[entry.index];
             if is_current_origin && rejected_slot.is_current(entry.generation) {
                 let transition = rejected_slot
-                    .operation(operation)
-                    .circuit
+                    .circuit(operation)
                     .open_if_unchanged(entry.revision);
                 if transition.changed() {
                     current_rejection = true;
@@ -1008,8 +1029,7 @@ fn commit_established_preference<Connector: EndpointConnector>(
         }
         let current_active_index = route.indices[active.position];
         let current_open = catalog.endpoints[current_active_index]
-            .operation(operation)
-            .circuit
+            .circuit(operation)
             .is_open();
         let mut displaced = Vec::new();
         if active.position != position
@@ -1060,7 +1080,7 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
             };
             let mut active = route.state();
             if !slot.is_current(generation)
-                || slot.operation(operation).circuit.closed_revision() != Some(closed_revision)
+                || slot.circuit(operation).closed_revision() != Some(closed_revision)
             {
                 break;
             }
@@ -1081,8 +1101,7 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
                         let rejected_slot = &catalog.endpoints[entry.index];
                         if is_current_origin && rejected_slot.is_current(entry.generation) {
                             let transition = rejected_slot
-                                .operation(operation)
-                                .circuit
+                                .circuit(operation)
                                 .open_if_unchanged(entry.revision);
                             if transition.changed() {
                                 current_rejection = true;
@@ -1097,8 +1116,7 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
             }
             let current_active_index = route.indices[active.position];
             let current_open = catalog.endpoints[current_active_index]
-                .operation(operation)
-                .circuit
+                .circuit(operation)
                 .is_open();
             if active.position != position
                 && (position < active.position || current_open || current_rejection)

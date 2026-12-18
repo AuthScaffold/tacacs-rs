@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use anyhow::bail;
 
+use crate::admission::AdmissionContext;
+
 use super::{Endpoint, EndpointAttempt, EndpointConnector, NativeConnector, OperationKind};
 use super::binding::BoundEndpoint;
 use super::catalog::Catalog;
@@ -59,14 +61,18 @@ impl SelectionPass {
         }
     }
 
-    fn access(self, circuit: &Arc<OperationCircuit>) -> Option<CircuitAccess> {
+    fn access(
+        self,
+        circuit: &Arc<OperationCircuit>,
+        admission: AdmissionContext,
+    ) -> Option<CircuitAccess> {
         let interval = match self {
             Self::ScheduledRecovery(interval) => interval,
             Self::LastResort => Duration::ZERO,
             Self::Available => return circuit.closed_revision().map(CircuitAccess::Closed),
         };
         // A capacity probe must not supersede an earlier trial parked at a prompt.
-        if crate::admission::dispatching() || crate::admission::current_slot_deadline().is_some() {
+        if admission.defer_recovery() {
             circuit
                 .recovery_revision(interval)
                 .map(CircuitAccess::Deferred)
@@ -128,7 +134,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             .endpoints
             .iter()
             .find(|slot| slot.endpoint.name() == name && slot.endpoint.supports(operation))
-            .map(|slot| slot.operation(operation).circuit.is_open())
+            .map(|slot| slot.circuit(operation).is_open())
     }
 
     /// Creates a routed client with a host-supplied connection factory.
@@ -408,7 +414,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             let Some(slot) = self.untried_endpoint(*index, attempted) else {
                 return false;
             };
-            if slot.operation(operation).circuit.trial_active() {
+            if slot.circuit(operation).trial_active() {
                 return true;
             }
             let state = slot.state();
@@ -429,12 +435,13 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         &self,
         request: &RoutedRequest<Connector>,
         recovery_interval: Duration,
+        admission: AdmissionContext,
     ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
         let mut capacity = Vec::new();
         let mut waiting = None;
         loop {
             let result = self
-                .scan_endpoints(request, recovery_interval, &mut capacity)
+                .scan_endpoints(request, recovery_interval, admission, &mut capacity)
                 .await?;
             if result.is_some() || capacity.is_empty() {
                 if let Some(guard) = waiting {
@@ -442,8 +449,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 }
                 return Ok(result);
             }
-            let deadline =
-                crate::admission::current_slot_deadline().map(crate::ExchangeDeadline::from);
+            let deadline = admission.caller.map(crate::ExchangeDeadline::from);
             crate::admission::WireWaitGuard::enter_or_resume(&mut waiting, deadline)?;
             let changed = std::future::poll_fn(|cx| {
                 if capacity
@@ -468,6 +474,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         &self,
         request: &RoutedRequest<Connector>,
         recovery_interval: Duration,
+        admission: AdmissionContext,
         capacity: &mut Vec<crate::client::CapacityWait>,
     ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
         self.runtime.ensure_open()?;
@@ -490,7 +497,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 let Some(slot) = self.untried_endpoint(index, &attempted) else {
                     continue;
                 };
-                let Some(access) = pass.access(&slot.operation(operation).circuit) else {
+                let Some(access) = pass.access(slot.circuit(operation), admission) else {
                     continue;
                 };
                 let revision = access.revision();
@@ -504,7 +511,13 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     );
                 }
                 let acquired = slot
-                    .acquire(&self.connector, operation, recovery_interval, &self.catalog)
+                    .acquire(
+                        &self.connector,
+                        operation,
+                        recovery_interval,
+                        &self.catalog,
+                        admission,
+                    )
                     .await;
                 match acquired {
                     Ok(Acquisition::Ready(cached)) => {
@@ -519,7 +532,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                             Arc::clone(&request.state),
                         );
                         if !self
-                            .reserve_capacity(request, index, revision, &binding, capacity)
+                            .reserve_capacity(request, admission, revision, &binding, capacity)
                             .await?
                         {
                             continue;
@@ -540,7 +553,9 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     Ok(Acquisition::Busy(changed)) => capacity.push(changed),
                     Err(error) => {
                         request.exclude(&[index]);
-                        self.handle_acquire_failure(request, pass, index, revision, error)?;
+                        self.handle_acquire_failure(
+                            request, admission, pass, index, revision, error,
+                        )?;
                     }
                 }
             }
@@ -556,12 +571,12 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     async fn reserve_capacity(
         &self,
         request: &RoutedRequest<Connector>,
-        index: usize,
+        admission: AdmissionContext,
         revision: u64,
         binding: &BoundEndpoint<Connector>,
         capacity: &mut Vec<crate::client::CapacityWait>,
     ) -> anyhow::Result<bool> {
-        let Some(deadline) = crate::admission::current_slot_deadline() else {
+        let Some(deadline) = admission.caller else {
             return Ok(true);
         };
         deadline.check()?;
@@ -572,6 +587,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             Ok(None) => return Ok(true),
             Ok(Some(changed)) => capacity.push(changed),
             Err(source) => {
+                let index = binding.index();
                 deadline.check()?;
                 self.runtime.ensure_open()?;
                 request.exclude(&[index]);
@@ -600,6 +616,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     fn handle_acquire_failure(
         &self,
         request: &RoutedRequest<Connector>,
+        admission: AdmissionContext,
         pass: SelectionPass,
         index: usize,
         revision: u64,
@@ -616,7 +633,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 }
             }
             AcquireFailureKind::ConnectLockTimeout => {
-                if let Some(caller) = crate::admission::current_slot_deadline() {
+                if let Some(caller) = admission.caller {
                     caller.check()?;
                 }
                 request.remember_setup_timeout(error.source);

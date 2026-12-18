@@ -141,22 +141,10 @@ impl<Connection: ?Sized> EndpointState<Connection> {
     }
 }
 
-pub(super) struct OperationSlot {
-    pub(super) circuit: Arc<OperationCircuit>,
-}
-
-impl Default for OperationSlot {
-    fn default() -> Self {
-        Self {
-            circuit: Arc::new(OperationCircuit::default()),
-        }
-    }
-}
-
 /// Shared state for one endpoint across catalog publications.
 pub(super) struct EndpointSlot<Connector: EndpointConnector> {
     pub(super) endpoint: Endpoint,
-    pub(super) operations: [OperationSlot; 3],
+    circuits: [Arc<OperationCircuit>; 3],
     pool: Arc<TransportPool<Connector>>,
 }
 
@@ -264,7 +252,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             Arc::new(std::sync::RwLock::new(endpoint.prepared().log_identity().clone()));
         Self {
             endpoint,
-            operations: std::array::from_fn(|_| OperationSlot::default()),
+            circuits: Default::default(),
             pool: Arc::new(TransportPool {
                 log_identity,
                 state: Mutex::new(EndpointState::default()),
@@ -281,7 +269,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
     pub(super) fn alias(&self, endpoint: Endpoint) -> Self {
         Self {
             endpoint,
-            operations: std::array::from_fn(|_| OperationSlot::default()),
+            circuits: Default::default(),
             pool: Arc::clone(&self.pool),
         }
     }
@@ -307,8 +295,17 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) fn operation(&self, operation: OperationKind) -> &OperationSlot {
-        &self.operations[operation.index()]
+    pub(super) fn circuit(&self, operation: OperationKind) -> &Arc<OperationCircuit> {
+        &self.circuits[operation.index()]
+    }
+
+    pub(super) fn can_rebind(&self, generation: u64) -> bool {
+        self.lifecycle.ensure_open().is_ok()
+            && self
+                .state()
+                .connection
+                .as_ref()
+                .is_none_or(|cached| cached.generation != generation)
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -409,6 +406,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         operation: OperationKind,
         recovery_interval: Duration,
         catalog: &Catalog<Connector>,
+        admission: crate::admission::AdmissionContext,
     ) -> Result<Acquisition<Connector::Connection>, AcquireFailure> {
         self.lifecycle
             .ensure_open()
@@ -424,11 +422,11 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         let changed = self.setup_changed.clone().notified_owned();
         let guard = match self.connect_lock.clone().try_lock_owned() {
             Ok(guard) => guard,
-            Err(_) if crate::admission::dispatching() => {
+            Err(_) if admission.mode == crate::admission::AcquisitionMode::Probe => {
                 return Ok(Acquisition::Busy(Box::pin(changed)));
             }
             Err(_) => {
-                let caller_dl = crate::admission::current_slot_deadline();
+                let caller_dl = admission.caller;
                 let server_dl = self
                     .endpoint
                     .prepared()
@@ -500,7 +498,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         }) {
             prepared = prepared.with_supports_accounting(true);
         }
-        let result = if crate::admission::dispatching() {
+        let result = if admission.mode == crate::admission::AcquisitionMode::Probe {
             // A lazy native client is usually ready in one poll. If it needs
             // preflight or cleanup, the pool finishes it independently of the
             // request that discovered the cold endpoint.

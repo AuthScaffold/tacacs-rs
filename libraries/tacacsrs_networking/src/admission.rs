@@ -589,8 +589,33 @@ fn with_slot<T>(action: impl FnOnce(&Arc<RequestAdmissionSlot>) -> T) -> Result<
         .ok_or(())
 }
 
-pub(crate) fn dispatching() -> bool {
-    DISPATCHING.try_with(|()| ()).is_ok()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AcquisitionMode {
+    Probe,
+    Wait,
+}
+
+/// A dispatcher can probe without a caller permit. A permit can also
+/// bound a direct wait outside the dispatcher.
+#[derive(Clone, Copy)]
+pub(crate) struct AdmissionContext {
+    pub(crate) mode: AcquisitionMode,
+    pub(crate) caller: Option<RequestDeadline>,
+}
+
+impl AdmissionContext {
+    pub(crate) fn current() -> Self {
+        Self {
+            mode: DISPATCHING
+                .try_with(|()| AcquisitionMode::Probe)
+                .unwrap_or(AcquisitionMode::Wait),
+            caller: current_slot_deadline(),
+        }
+    }
+
+    pub(crate) fn defer_recovery(self) -> bool {
+        self.mode == AcquisitionMode::Probe || self.caller.is_some()
+    }
 }
 
 pub(crate) fn pool_factory<F: Future>(future: F) -> impl Future<Output = F::Output> {

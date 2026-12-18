@@ -208,7 +208,7 @@ async fn background_factory(fail_first: bool) {
     if fail_first {
         deadline
             .run(async {
-                while !client.catalog.endpoints[0].operation(op).circuit.is_open() {
+                while !client.catalog.endpoints[0].circuit(op).is_open() {
                     tokio::task::yield_now().await;
                 }
             })

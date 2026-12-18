@@ -70,10 +70,7 @@ async fn proven_transport_failure_moves_every_operation_to_shared_backup() {
     for operation in OperationKind::ALL {
         let binding = client.bind(operation, HOLD).await.unwrap();
         assert_eq!(binding.endpoint().name(), "secondary");
-        assert!(client.catalog.endpoints[0]
-            .operation(operation)
-            .circuit
-            .is_open());
+        assert!(client.catalog.endpoints[0].circuit(operation).is_open());
         next.push(binding);
     }
     assert!(!Arc::ptr_eq(next[0].cached_connection(), authorization.cached_connection()));
@@ -202,10 +199,7 @@ async fn transport_failure_on_proven_connection_uses_next_endpoint() {
     // The proxy also reports the same attempt as failed. The first report wins.
     failing.note_operation_failure().await;
 
-    assert!(client.catalog.endpoints[0]
-        .operation(operation)
-        .circuit
-        .is_open());
+    assert!(client.catalog.endpoints[0].circuit(operation).is_open());
     let next = client
         .bind(operation, Duration::from_secs(30))
         .await
@@ -345,10 +339,7 @@ async fn transport_failure_on_unproven_connection_opens_circuit() {
         .observe_failure(crate::RequestDeadline::after(Duration::from_secs(60)).unwrap())
         .fail();
 
-    assert!(client.catalog.endpoints[0]
-        .operation(operation)
-        .circuit
-        .is_open());
+    assert!(client.catalog.endpoints[0].circuit(operation).is_open());
     let next = client
         .bind(operation, Duration::from_secs(30))
         .await

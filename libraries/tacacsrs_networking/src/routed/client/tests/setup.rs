@@ -37,7 +37,7 @@ async fn retired_native_owner_does_not_abort_the_dispatch_scan() {
 async fn busy_healthy_pool_prevents_early_last_resort_trial() {
     let client = blocked_factory_pair();
     let op = OperationKind::Accounting;
-    let held = &client.catalog.endpoints[1].operation(op).circuit;
+    let held = &client.catalog.endpoints[1].circuit(op);
     held.open();
     let rate = std::num::NonZeroU32::new(1).unwrap();
     let scheduler = crate::admission::DispatchScheduler::new([rate; 3], rate);
@@ -55,7 +55,7 @@ async fn busy_healthy_pool_prevents_early_last_resort_trial() {
 async fn busy_factory_does_not_supersede_a_challenged_recovery_trial() {
     let client = blocked_factory_pair();
     let op = OperationKind::Authentication;
-    let circuit = &client.catalog.endpoints[0].operation(op).circuit;
+    let circuit = client.catalog.endpoints[0].circuit(op);
     circuit.open();
     let mut trial = circuit.try_begin_recovery(Duration::ZERO).unwrap();
     trial.release_admission();

@@ -5,8 +5,7 @@ async fn stale_failure_guard_cannot_invalidate_recovered_connection() {
     let client = controlled_client(ControlledConnector::default());
     let circuit = || {
         client.catalog.endpoints[0]
-            .operation(OperationKind::Accounting)
-            .circuit
+            .circuit(OperationKind::Accounting)
             .is_open()
     };
     let stale = client
@@ -49,8 +48,7 @@ async fn cancelled_failure_guard_keeps_circuit_closed() {
         .unwrap();
     drop(bound.observe_failure(crate::RequestDeadline::after(Duration::from_secs(60)).unwrap()));
     assert!(!client.catalog.endpoints[0]
-        .operation(OperationKind::Accounting)
-        .circuit
+        .circuit(OperationKind::Accounting)
         .is_open());
     assert_eq!(client.connector.retired.load(Ordering::Acquire), 0);
 
@@ -58,8 +56,7 @@ async fn cancelled_failure_guard_keeps_circuit_closed() {
         .observe_failure(crate::RequestDeadline::after(Duration::from_secs(60)).unwrap())
         .fail();
     assert!(client.catalog.endpoints[0]
-        .operation(OperationKind::Accounting)
-        .circuit
+        .circuit(OperationKind::Accounting)
         .is_open());
 }
 
@@ -68,8 +65,7 @@ async fn only_server_is_used_as_last_resort_and_success_closes_circuit() {
     let client = controlled_client(ControlledConnector::default());
     let circuit = || {
         client.catalog.endpoints[0]
-            .operation(OperationKind::Accounting)
-            .circuit
+            .circuit(OperationKind::Accounting)
             .is_open()
     };
     let first = client
@@ -94,8 +90,7 @@ async fn intermediate_reply_releases_recovery_admission_without_clearing_circuit
     let client = controlled_client(ControlledConnector::default());
     let circuit = || {
         client.catalog.endpoints[0]
-            .operation(OperationKind::Accounting)
-            .circuit
+            .circuit(OperationKind::Accounting)
             .is_open()
     };
     let first = client
@@ -182,8 +177,7 @@ async fn released_trial_failure_cannot_overwrite_a_newer_trial() {
         }
         assert_eq!(client.active_endpoint(operation).await.unwrap().name(), "secondary");
         assert!(client.catalog.endpoints[0]
-            .operation(operation)
-            .circuit
+            .circuit(operation)
             .trial_active());
         newer.note_success().await;
         assert_eq!(client.circuit_open("primary", operation), Some(false));
@@ -209,10 +203,10 @@ async fn last_resort_success_does_not_close_newer_failure() {
         .await
         .unwrap();
     stale.note_success().await;
-    let state = client.catalog.endpoints[0].operation(OperationKind::Accounting);
-    assert!(state.circuit.is_open());
+    let circuit = client.catalog.endpoints[0].circuit(OperationKind::Accounting);
+    assert!(circuit.is_open());
     current.note_success().await;
-    assert!(!state.circuit.is_open());
+    assert!(!circuit.is_open());
 }
 
 #[tokio::test]
@@ -302,10 +296,7 @@ async fn stale_recovery_success_cannot_promote_an_open_circuit() {
     let backup = client.bind(operation, HOLD).await.unwrap();
     backup.note_success().await;
     let trial = client.bind(operation, Duration::ZERO).await.unwrap();
-    client.catalog.endpoints[0]
-        .operation(operation)
-        .circuit
-        .open();
+    client.catalog.endpoints[0].circuit(operation).open();
     trial.note_success().await;
     assert!(client.circuit_open("primary", operation).unwrap());
     assert_eq!(client.active_endpoint(operation).await.unwrap().name(), "secondary");
@@ -404,7 +395,7 @@ async fn bind_retries_when_a_trial_finishes_during_selection() {
         },
     );
     let operation = OperationKind::Authorization;
-    let circuit = &client.catalog.endpoints[0].operation(operation).circuit;
+    let circuit = client.catalog.endpoints[0].circuit(operation);
     circuit.open();
     let trial = circuit.try_begin_recovery(Duration::ZERO).unwrap();
     let waiting = client.bind(operation, HOLD);
