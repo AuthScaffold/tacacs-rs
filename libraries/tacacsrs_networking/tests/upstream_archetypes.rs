@@ -911,25 +911,23 @@ async fn archetype_d_mid_flight_rst_recovers_without_cold_outage_then_backs_off_
     let addr = listener.local_addr().unwrap();
     let rst_first_conn = Arc::new(Notify::new());
     let rst_done = Arc::new(Notify::new());
-    let kill_all_server = Arc::new(Notify::new());
+    let (kill_all_server, mut shutdown) = tokio::sync::watch::channel(false);
 
     let rst_trigger = Arc::clone(&rst_first_conn);
     let rst_ack = Arc::clone(&rst_done);
-    let kill_all = Arc::clone(&kill_all_server);
     let server_task = tokio::spawn(async move {
         let mut conn_num = 0_usize;
+        let mut peers = JoinSet::new();
         loop {
             let accepted = tokio::select! {
-                () = kill_all.notified() => return,
+                _ = shutdown.changed() => break,
                 res = listener.accept() => res,
             };
-            let Ok((stream, _)) = accepted else {
-                return;
-            };
+            let (stream, _) = accepted.unwrap();
             conn_num += 1;
             let trigger = (conn_num == 1).then(|| (Arc::clone(&rst_trigger), Arc::clone(&rst_ack)));
-            let kill_conn = Arc::clone(&kill_all);
-            tokio::spawn(async move {
+            let mut kill_conn = shutdown.clone();
+            peers.spawn(async move {
                 let (mut reader_half, mut writer_half) = stream.into_split();
                 let reader = PacketReader::new(None);
                 let writer = PacketWriter::new(None);
@@ -937,7 +935,7 @@ async fn archetype_d_mid_flight_rst_recovers_without_cold_outage_then_backs_off_
                 loop {
                     if let Some((ref trig, ref ack)) = trigger {
                         tokio::select! {
-                            () = kill_conn.notified() => {
+                            _ = kill_conn.changed() => {
                                 if let Ok(reunited) = reader_half.reunite(writer_half) {
                                     send_rst_and_drop(reunited);
                                 }
@@ -959,7 +957,7 @@ async fn archetype_d_mid_flight_rst_recovers_without_cold_outage_then_backs_off_
                         }
                     } else {
                         tokio::select! {
-                            () = kill_conn.notified() => {
+                            _ = kill_conn.changed() => {
                                 if let Ok(reunited) = reader_half.reunite(writer_half) {
                                     send_rst_and_drop(reunited);
                                 }
@@ -975,6 +973,10 @@ async fn archetype_d_mid_flight_rst_recovers_without_cold_outage_then_backs_off_
                     }
                 }
             });
+        }
+        drop(listener);
+        while let Some(result) = peers.join_next().await {
+            result.unwrap();
         }
     });
 
@@ -1058,9 +1060,10 @@ async fn archetype_d_mid_flight_rst_recovers_without_cold_outage_then_backs_off_
 
     // 4. Shut down listener AND all active connections completely: after 1 immediate replacement
     // failure, exponential ConnectionBackoff engages.
-    kill_all_server.notify_waiters();
-    let _ = server_task.await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    // A writer can be between reads at shutdown. Retain the signal and join
+    // every accepted peer before testing the dead destination.
+    kill_all_server.send(true).unwrap();
+    server_task.await.unwrap();
     for _ in 0..3 {
         if let Ok(bound) = routed.bind(OperationKind::Accounting, hold).await {
             let res = bound
