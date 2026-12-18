@@ -7,6 +7,25 @@ fn deadline() -> RequestDeadline {
     RequestDeadline::after(Duration::from_secs(10)).unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+#[ignore = "manual scheduler complexity measurement"]
+async fn backlog_cost_expired_fronts() {
+    use crate::complexity::{DEPTHS, measure};
+
+    for depth in DEPTHS {
+        let budget = OperationQueueBudget::new(depth);
+        let dl = deadline();
+        let tickets: Vec<_> = (0..depth).map(|_| budget.reserve(dl).unwrap()).collect();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        measure("expire-fronts", depth, depth, || {
+            let next = budget.reserve(deadline()).unwrap();
+            drop(next);
+        });
+        drop(tickets);
+        assert_eq!(budget.snapshot().wait_expiries, depth as u64);
+    }
+}
+
 #[tokio::test]
 async fn stale_wait_cannot_release_a_fresh_charge_after_activation() {
     let queue = OperationQueueBudget::new(1);

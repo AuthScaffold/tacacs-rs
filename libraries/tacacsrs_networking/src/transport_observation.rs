@@ -1,5 +1,6 @@
 //! Session-origin observations that remain fenced across an owner's reconnects.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
@@ -473,9 +474,37 @@ impl TransportOrigin {
     }
 }
 
+/// Equal deadlines belong to independent followers. Only changing the
+/// earliest distinct deadline requires another tree lookup on removal.
+#[derive(Debug, Default)]
+struct FollowerDeadlines {
+    counts: BTreeMap<Instant, usize>,
+    earliest: Option<Instant>,
+}
+
+impl FollowerDeadlines {
+    fn insert(&mut self, deadline: Instant) {
+        *self.counts.entry(deadline).or_default() += 1;
+        self.earliest = Some(self.earliest.map_or(deadline, |at| at.min(deadline)));
+    }
+
+    fn remove(&mut self, deadline: Instant) {
+        let Some(count) = self.counts.get_mut(&deadline) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.counts.remove(&deadline);
+            if self.earliest == Some(deadline) {
+                self.earliest = self.counts.first_key_value().map(|(&at, _)| at);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct SetupState {
-    server_deadlines: Vec<Instant>,
+    server_deadlines: FollowerDeadlines,
     polling: bool,
     abandoned_at: Option<Instant>,
     pending_expiry: Option<Instant>,
@@ -580,14 +609,14 @@ impl SetupProgress {
             .map(RequestDeadline::expires_at)
             .into_iter()
             .chain(state.pending_expiry)
-            .chain(state.server_deadlines.iter().copied())
+            .chain(state.server_deadlines.earliest)
+            .min()
             .filter(|deadline| {
                 *deadline <= now
                     && state
                         .abandoned_at
                         .is_none_or(|abandoned| *deadline <= abandoned)
             })
-            .min()
     }
 
     fn observe_expiry(&self, state: &mut SetupState, now: Instant, open: bool) {
@@ -623,11 +652,13 @@ impl SetupProgress {
             if Instant::now() >= server_deadline {
                 return Err(DeadlineElapsed::server().into());
             }
-            if state
-                .abandoned_at
-                .is_none_or(|abandoned| server_deadline <= abandoned)
+            if !state.released
+                && self.completion().is_none()
+                && state
+                    .abandoned_at
+                    .is_none_or(|abandoned| server_deadline <= abandoned)
             {
-                state.server_deadlines.push(server_deadline);
+                state.server_deadlines.insert(server_deadline);
             } else {
                 return Ok(SetupDeadline {
                     setup: self,
@@ -717,6 +748,7 @@ impl SetupProgress {
             }
         }
         state.released = true;
+        state.server_deadlines = FollowerDeadlines::default();
         self.wake_waiters();
     }
 
@@ -935,6 +967,11 @@ struct SetupDeadline<'setup, Open: Fn() -> bool> {
 impl<Open: Fn() -> bool> Drop for SetupDeadline<'_, Open> {
     fn drop(&mut self) {
         if let Some(deadline) = self.deadline {
+            // A terminal setup cannot acquire a new timeout. The owner clears
+            // the whole index on release, even if followers outlive the dial.
+            if self.setup.completion().is_some() {
+                return;
+            }
             let open = (self.is_open)();
             let mut state = self
                 .setup
@@ -942,13 +979,7 @@ impl<Open: Fn() -> bool> Drop for SetupDeadline<'_, Open> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.setup.observe_expiry(&mut state, Instant::now(), open);
-            if let Some(index) = state
-                .server_deadlines
-                .iter()
-                .position(|entry| *entry == deadline)
-            {
-                state.server_deadlines.swap_remove(index);
-            }
+            state.server_deadlines.remove(deadline);
         }
     }
 }
@@ -1184,6 +1215,117 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_one_of_two_equal_deadlines_keeps_the_other_registered() {
+        let setup = SetupProgress::default();
+        let now = Instant::now();
+        let early = now + Duration::from_secs(1);
+        let later = now + Duration::from_secs(2);
+        let register = |at| {
+            setup
+                .observe_deadline(
+                    Some(ExchangeDeadline::for_server(RequestDeadline::at(at))),
+                    || true,
+                )
+                .unwrap()
+        };
+        let late = register(later);
+        let first = register(early);
+        let second = register(early);
+        drop(first);
+        assert_eq!(setup.due_expiry(&setup.state.lock().unwrap(), later), Some(early));
+        drop(second);
+        assert_eq!(setup.due_expiry(&setup.state.lock().unwrap(), later), Some(later));
+        drop(late);
+        assert_eq!(setup.due_expiry(&setup.state.lock().unwrap(), later), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_follower_survives_removal_while_poll_settles() {
+        let setup = SetupProgress::default();
+        let now = Instant::now();
+        let early = now + Duration::from_secs(1);
+        let later = now + Duration::from_secs(2);
+        let poll = setup.hold_ready_poll();
+        let waiter = setup
+            .observe_deadline(
+                Some(ExchangeDeadline::for_server(RequestDeadline::at(early))),
+                || true,
+            )
+            .unwrap();
+        let _later = setup
+            .observe_deadline(
+                Some(ExchangeDeadline::for_server(RequestDeadline::at(later))),
+                || true,
+            )
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drop(waiter);
+        {
+            let mut state = setup.state.lock().unwrap();
+            assert_eq!(setup.due_expiry(&state, later), Some(early));
+            state.abandoned_at = Some(now);
+            assert_eq!(setup.due_expiry(&state, later), None);
+            state.abandoned_at = Some(early);
+            assert_eq!(setup.due_expiry(&state, later), Some(early));
+        }
+        drop(poll);
+    }
+
+    #[test]
+    fn completed_setup_drops_followers_without_rechecking_client_lifecycle() {
+        let setup = SetupProgress::default();
+        setup.start(TransportEpoch::default().advance()).unwrap();
+        let deadline = RequestDeadline::after(Duration::from_secs(30)).unwrap();
+        let follower = setup
+            .observe_deadline(Some(ExchangeDeadline::for_server(deadline)), || {
+                panic!("a settled dial must not reacquire the client lifecycle lock")
+            })
+            .unwrap();
+        setup.complete(SetupCompletion::Connected(Instant::now()));
+        drop(follower);
+        setup.release(true);
+        assert!(setup
+            .state
+            .lock()
+            .unwrap()
+            .server_deadlines
+            .counts
+            .is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual scheduler complexity measurement"]
+    fn backlog_cost_setup_deadlines() {
+        use crate::complexity::{DEPTHS, measure};
+
+        for depth in DEPTHS {
+            let setup = SetupProgress::default();
+            let now = Instant::now();
+            let mut followers = Vec::with_capacity(depth);
+            measure("setup-register", depth, depth, || {
+                for i in 0..depth {
+                    let at = now + Duration::from_secs(60) + Duration::from_nanos(i as u64);
+                    let deadline = ExchangeDeadline::for_server(RequestDeadline::at(at));
+                    followers.push(setup.observe_deadline(Some(deadline), || true).unwrap());
+                }
+            });
+            {
+                let state = setup.state.lock().unwrap();
+                measure("setup-check", depth, 1024, || {
+                    for _ in 0..1024 {
+                        std::hint::black_box(setup.due_expiry(std::hint::black_box(&state), now));
+                    }
+                });
+            }
+            measure("setup-cancel", depth, depth, || {
+                while let Some(follower) = followers.pop() {
+                    drop(follower);
+                }
+            });
+        }
+    }
 
     #[test]
     fn only_proven_unsent_attempts_can_rebind_to_a_sibling() {

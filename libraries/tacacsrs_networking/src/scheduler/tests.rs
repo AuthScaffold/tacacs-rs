@@ -1,5 +1,27 @@
 use super::*;
 
+#[test]
+#[ignore = "manual scheduler complexity measurement"]
+fn backlog_cost_direct_turns() {
+    use crate::complexity::{DEPTHS, measure};
+
+    for depth in DEPTHS {
+        let scheduler = TurnScheduler::new(1, Arc::default());
+        let mut turns = Vec::with_capacity(depth);
+        measure("turn-register", depth, depth, || {
+            for _ in 0..depth {
+                turns.push(scheduler.enqueue(OperationKind::Accounting).unwrap());
+            }
+        });
+        measure("turn-cancel", depth, depth, || {
+            while let Some(turn) = turns.pop() {
+                drop(turn);
+            }
+        });
+        assert!(!scheduler.has_waiters());
+    }
+}
+
 impl TurnScheduler {
     async fn wait_for_socket(&self, changed: tokio::sync::futures::OwnedNotified) {
         let wait = self.socket_wait(changed);

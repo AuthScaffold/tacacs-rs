@@ -68,6 +68,9 @@ mod transport;
 mod statistics;
 mod transport_observation;
 
+#[cfg(test)]
+mod complexity;
+
 pub use client::TacacsClient;
 pub use pool::{
     CongestionControl, DEFAULT_MAX_CONNECTIONS_PER_SERVER, DEFAULT_MAX_IN_FLIGHT_PER_CONNECTION,
