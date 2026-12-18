@@ -2,6 +2,35 @@ use std::time::Duration;
 
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn burst_refills_in_fifo_order_and_rate_updates_wake_the_head() {
+    let four = NonZeroU32::new(4).unwrap();
+    let scheduler = DispatchScheduler::new([four; 3], four);
+    let op = OperationKind::Accounting;
+    let deadline = RequestDeadline::after(Duration::from_secs(10)).unwrap();
+    let start = Instant::now();
+    for _ in 0..4 {
+        scheduler.acquire(op, deadline).await.unwrap();
+    }
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    let mut first = Box::pin(scheduler.acquire(op, deadline));
+    let mut second = Box::pin(scheduler.acquire(op, deadline));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    tokio::time::advance(Duration::from_millis(250)).await;
+    assert!(futures::poll!(&mut second).is_pending());
+    first.await.unwrap();
+    assert!(futures::poll!(&mut second).is_pending());
+    let six = NonZeroU32::new(6).unwrap();
+    scheduler.update([six; 3], six);
+    second.await.unwrap();
+    assert_eq!(scheduler.try_acquire(op, deadline), Ok(true));
+    assert_eq!(start.elapsed(), Duration::from_millis(250));
+    scheduler.update([four; 3], four);
+    scheduler.acquire(op, deadline).await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_millis(500));
+}
+
 #[test]
 fn deep_retry_backlog_cannot_nominate_a_younger_entry() {
     let deadline = RequestDeadline::after(Duration::from_secs(30)).unwrap();
@@ -86,12 +115,17 @@ async fn cancelling_retry_frees_capacity_while_the_original_permit_is_alive() {
         std::future::pending::<Result<(), ()>>(),
     )));
     assert!(futures::poll!(&mut retry).is_pending());
-    assert_eq!(queue.snapshot().queued, 1);
+    let waiting = queue.snapshot();
+    assert_eq!((waiting.active, waiting.queued), (0, 1));
     drop(retry);
-    assert_eq!(queue.snapshot().queued, 0);
-    let _next = queue.reserve(deadline).unwrap();
+    let resumed = queue.snapshot();
+    assert_eq!((resumed.active, resumed.queued), (1, 0));
+    let next = queue.reserve(deadline).unwrap();
     drop(permit);
-    assert_eq!(queue.snapshot().active, 0);
+    let remaining = queue.snapshot();
+    assert_eq!((remaining.active, remaining.queued), (0, 1));
+    drop(next);
+    assert_eq!(queue.snapshot(), Default::default());
 }
 
 #[tokio::test(start_paused = true)]

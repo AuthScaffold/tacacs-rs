@@ -393,7 +393,7 @@ impl Drop for WaitingHead<'_> {
         drop(state);
         if self.head.paid {
             if let Some(owner) = self.head.owner.upgrade() {
-                if owner.phase.load(Ordering::Acquire) == super::PHASE_QUEUED {
+                if owner.phase() == super::Phase::Queued {
                     owner.unwind_aborted_or_expired_wait();
                 }
             }

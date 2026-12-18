@@ -318,7 +318,7 @@ async fn single_connect_connection_enforces_runtime_session_and_body_limits() {
         )],
     ));
     let mut provider = FakeConversationProvider::new(sessions);
-    provider.admission = tacacsrs_networking::admission::AdmissionPool::new(128, 128);
+    provider.admission = FakeAdmission::new(128, 128);
     provider
         .max_sessions_per_connection
         .store(session_cap, Ordering::Release);

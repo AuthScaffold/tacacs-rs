@@ -116,7 +116,7 @@ async fn check_abort_without_reply(block_continuation_admission: bool, sequence:
         Some(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass as u8)
     );
     if block_continuation_admission {
-        provider.admission.update(0, 0);
+        provider.admission.close();
     }
 
     let abort_body = AuthenticationContinue {

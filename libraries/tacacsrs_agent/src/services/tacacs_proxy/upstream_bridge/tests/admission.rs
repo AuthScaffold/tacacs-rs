@@ -56,7 +56,7 @@ async fn session_flood_is_rejected_before_task_admission_and_cancel_releases_res
     let mut provider = FakeConversationProvider::new(vec![
         FakeProxySession::new(100, vec![]).with_reply_delay(Duration::from_secs(20))
     ]);
-    provider.admission = tacacsrs_networking::admission::AdmissionPool::new(1, 1);
+    provider.admission = FakeAdmission::new(1, 1);
     let provider = Arc::new(provider);
     let (mut peer, stream) = tokio::io::duplex(4096);
     let proxy = tokio::spawn(proxy_multiplexed_connection(
@@ -91,7 +91,7 @@ async fn session_flood_is_rejected_before_task_admission_and_cancel_releases_res
         .is_err());
     drop(peer);
     proxy.await.unwrap().unwrap();
-    provider
+    let _next = provider
         .admission
         .acquire(tacacsrs_networking::RequestDeadline::after(Duration::from_secs(1)).unwrap())
         .await
@@ -492,7 +492,7 @@ async fn stalled_conversation_cleanup_is_bounded_and_releases_admission_immediat
         )
         .with_stalled_complete(),
     ]);
-    provider.admission = tacacsrs_networking::admission::AdmissionPool::new(1, 1);
+    provider.admission = FakeAdmission::new(1, 1);
     let provider = Arc::new(provider);
 
     let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);

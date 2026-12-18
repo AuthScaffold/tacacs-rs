@@ -1,11 +1,9 @@
-//! Bounded FIFO concurrency and token-bucket rate admission shared across routing generations.
+//! Bounded FIFO waiting and token-bucket rate admission shared across routing generations.
 
-use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::RequestDeadline;
@@ -16,9 +14,9 @@ use crate::RequestDeadline;
 /// current gauges without changing reservation or waiter state.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub struct AdmissionSnapshot {
-    /// Reserved concurrency slots currently held.
+    /// Active requests that are not currently charged to the waiting queue.
     pub active: u64,
-    /// Pending FIFO reservations waiting for an active slot.
+    /// Reservations waiting for a dispatch turn, rate allowance or upstream capacity.
     pub queued: u64,
     /// Reservations rejected because the pending queue reached its configured limit.
     pub queue_full_rejections: u64,
@@ -28,304 +26,6 @@ pub struct AdmissionSnapshot {
     pub wire_wait_refusals: u64,
     /// Admission attempts and queued waits whose deadline expired before admission.
     pub wait_expiries: u64,
-}
-
-struct State {
-    active_limit: usize,
-    queued_limit: usize,
-    closed: bool,
-    active: usize,
-    next_ticket: u64,
-    pending: VecDeque<u64>,
-    queue_full_rejections: u64,
-}
-
-struct Pool {
-    state: Mutex<State>,
-    changed: Notify,
-    wait_expiries: AtomicU64,
-}
-
-impl Pool {
-    fn record_expiry(&self) -> AdmissionError {
-        self.wait_expiries.fetch_add(1, Ordering::Relaxed);
-        AdmissionError::Expired
-    }
-}
-
-/// Shared active capacity with a bounded FIFO pending queue.
-///
-/// Clones share capacity. Keep this pool across catalog replacements. Reducing
-/// either limit retains existing active requests and waiters. New waiters are
-/// rejected when the pending count reaches the queued limit. New admissions
-/// wait until the active count is below the active limit.
-#[derive(Clone)]
-pub struct AdmissionPool(Arc<Pool>);
-
-impl AdmissionPool {
-    /// Creates a pool with independent active and queued limits.
-    ///
-    /// A zero queued limit permits only immediate admission. A zero active
-    /// limit pauses admission; requests can still reserve available queue space.
-    #[must_use]
-    pub fn new(active_limit: usize, queued_limit: usize) -> Self {
-        Self(Arc::new(Pool {
-            state: Mutex::new(State {
-                active_limit,
-                queued_limit,
-                active: 0,
-                next_ticket: 0,
-                pending: VecDeque::new(),
-                closed: false,
-                queue_full_rejections: 0,
-            }),
-            changed: Notify::new(),
-            wait_expiries: AtomicU64::new(0),
-        }))
-    }
-
-    /// Reads current gauges and lifetime rejection totals.
-    #[must_use]
-    pub fn snapshot(&self) -> AdmissionSnapshot {
-        let state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        AdmissionSnapshot {
-            active: u64::try_from(state.active).unwrap_or(u64::MAX),
-            queued: u64::try_from(state.pending.len()).unwrap_or(u64::MAX),
-            capacity_spillovers: 0,
-            wire_wait_refusals: 0,
-            queue_full_rejections: state.queue_full_rejections,
-            wait_expiries: self.0.wait_expiries.load(Ordering::Relaxed),
-        }
-    }
-
-    /// Permanently rejects new reservations and wakes pending waiters.
-    pub fn close(&self) {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .closed = true;
-        self.0.changed.notify_waiters();
-    }
-
-    /// Updates both limits atomically without discarding active work or waiters.
-    pub fn update(&self, active_limit: usize, queued_limit: usize) {
-        let mut state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.active_limit = active_limit;
-        state.queued_limit = queued_limit;
-        drop(state);
-        self.0.changed.notify_waiters();
-    }
-
-    /// Admits a request or waits in the bounded queue until its deadline.
-    ///
-    /// # Errors
-    /// Returns [`AdmissionError::Full`] for overload or [`AdmissionError::Expired`]
-    /// when the request budget is exhausted. Cancellation removes the waiter.
-    pub async fn acquire(
-        &self,
-        deadline: RequestDeadline,
-    ) -> Result<AdmissionPermit, AdmissionError> {
-        self.reserve(deadline)?.wait().await
-    }
-
-    /// Reserves active or pending capacity before creating a request task.
-    ///
-    /// # Errors
-    /// Returns overload or expiry without allocating an unbounded waiter.
-    pub fn reserve(
-        &self,
-        deadline: RequestDeadline,
-    ) -> Result<AdmissionReservation, AdmissionError> {
-        deadline.check().map_err(|_| self.0.record_expiry())?;
-        let ticket = {
-            let mut state = self
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.pending.is_empty() && state.active < state.active_limit {
-                if state.closed {
-                    return Err(AdmissionError::Closed);
-                }
-                state.active += 1;
-                return Ok(AdmissionReservation {
-                    deadline,
-                    slot: ReservedSlot::Active(AdmissionPermit(Arc::clone(&self.0))),
-                });
-            }
-            if state.closed {
-                return Err(AdmissionError::Closed);
-            }
-            if state.pending.len() >= state.queued_limit {
-                state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
-                return Err(AdmissionError::Full);
-            }
-            let ticket = state.next_ticket;
-            state.next_ticket = state.next_ticket.wrapping_add(1);
-            state.pending.push_back(ticket);
-            ticket
-        };
-        Ok(AdmissionReservation {
-            deadline,
-            slot: ReservedSlot::Pending(PendingRequest {
-                pool: Arc::clone(&self.0),
-                ticket,
-                deadline,
-                queued: true,
-                expired: false,
-            }),
-        })
-    }
-}
-
-enum ReservedSlot {
-    Active(AdmissionPermit),
-    Pending(PendingRequest),
-}
-
-/// Owns bounded capacity even before its wait future is polled.
-pub struct AdmissionReservation {
-    deadline: RequestDeadline,
-    slot: ReservedSlot,
-}
-
-impl AdmissionReservation {
-    /// Waits for an active slot until the original reservation deadline.
-    ///
-    /// # Errors
-    /// Returns expiry and releases the reservation when its budget is exhausted.
-    pub async fn wait(self) -> Result<AdmissionPermit, AdmissionError> {
-        let deadline = self.deadline;
-        self.wait_until(deadline).await
-    }
-
-    /// Applies an earlier expiry without extending the reservation budget.
-    ///
-    /// # Errors
-    /// Returns expiry if either deadline is exhausted before admission.
-    pub async fn wait_until(
-        self,
-        deadline: RequestDeadline,
-    ) -> Result<AdmissionPermit, AdmissionError> {
-        let deadline = RequestDeadline::at(deadline.expires_at().min(self.deadline.expires_at()));
-        match self.slot {
-            ReservedSlot::Active(permit) => {
-                if deadline.check().is_err() {
-                    return Err(permit.0.record_expiry());
-                }
-                if permit
-                    .0
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .closed
-                {
-                    return Err(AdmissionError::Closed);
-                }
-                Ok(permit)
-            }
-            ReservedSlot::Pending(mut waiting) => {
-                waiting.deadline = deadline;
-                if deadline.check().is_err() {
-                    waiting.expired = true;
-                    return Err(waiting.pool.record_expiry());
-                }
-                loop {
-                    let changed = waiting.pool.changed.notified();
-                    tokio::pin!(changed);
-                    changed.as_mut().enable();
-                    if deadline.check().is_err() {
-                        waiting.expired = true;
-                        return Err(waiting.pool.record_expiry());
-                    }
-                    {
-                        let mut state = waiting
-                            .pool
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if deadline.check().is_err() {
-                            waiting.expired = true;
-                            return Err(waiting.pool.record_expiry());
-                        }
-                        if state.pending.front() == Some(&waiting.ticket)
-                            && state.active < state.active_limit
-                        {
-                            if state.closed {
-                                return Err(AdmissionError::Closed);
-                            }
-                            state.pending.pop_front();
-                            waiting.queued = false;
-                            state.active += 1;
-                            let wake_next =
-                                !state.pending.is_empty() && state.active < state.active_limit;
-                            drop(state);
-                            if wake_next {
-                                waiting.pool.changed.notify_waiters();
-                            }
-                            return Ok(AdmissionPermit(Arc::clone(&waiting.pool)));
-                        }
-                        if state.closed {
-                            return Err(AdmissionError::Closed);
-                        }
-                    }
-                    if deadline.run(changed).await.is_err() {
-                        waiting.expired = true;
-                        return Err(waiting.pool.record_expiry());
-                    }
-                }
-            }
-        }
-    }
-}
-
-struct PendingRequest {
-    pool: Arc<Pool>,
-    ticket: u64,
-    deadline: RequestDeadline,
-    queued: bool,
-    expired: bool,
-}
-
-impl Drop for PendingRequest {
-    fn drop(&mut self) {
-        if !self.queued {
-            return;
-        }
-        if !self.expired && self.deadline.check().is_err() {
-            self.pool.wait_expiries.fetch_add(1, Ordering::Relaxed);
-        }
-        self.pool
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending
-            .retain(|ticket| *ticket != self.ticket);
-        self.pool.changed.notify_waiters();
-    }
-}
-
-/// Owns one active slot and releases it synchronously on drop.
-pub struct AdmissionPermit(Arc<Pool>);
-
-impl Drop for AdmissionPermit {
-    fn drop(&mut self) {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active -= 1;
-        self.0.changed.notify_waiters();
-    }
 }
 
 /// Admission failed before any request transmission.
@@ -358,11 +58,9 @@ mod dispatch;
 mod rate;
 
 pub use dispatch::DispatchScheduler;
-pub use rate::RateLimiter;
 
 #[cfg(test)]
 std::thread_local! {
-    static BEFORE_WAITER_DROP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static BEFORE_ACTIVATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -397,9 +95,8 @@ impl QueueBudgetInner {
 
 /// Work-conserving ingress queue bound and live active execution gauge for one operation.
 ///
-/// Unlike [`AdmissionPool`], active upstream concurrency is governed by physical
-/// server connection pools and wire windows rather than a static per-operation
-/// active cap. [`OperationQueueBudget`] bounds pending wait-room occupancy
+/// Physical server connection pools and wire windows govern active concurrency.
+/// [`OperationQueueBudget`] bounds pending wait-room occupancy
 /// (`queued <= queued_limit`) before upstream dispatch while tracking physical
 /// `active` executions and lifetime `queue_full_rejections` / `wait_expiries`.
 #[derive(Clone)]
@@ -409,9 +106,9 @@ impl OperationQueueBudget {
     /// A queued head retains its place after a limit reduction. A retry that
     /// already dispatched can seek a new place under the current limit.
     pub fn allows_waiting(&self) -> bool {
-        match with_slot(|slot| slot.phase.load(Ordering::Acquire)) {
-            Ok(PHASE_QUEUED) => true,
-            Ok(PHASE_WIRE_ACTIVE) | Err(()) => {
+        match with_slot(|slot| slot.phase()) {
+            Ok(Phase::Queued) => true,
+            Ok(Phase::WireActive) | Err(()) => {
                 self.0
                     .state
                     .lock()
@@ -438,14 +135,14 @@ impl OperationQueueBudget {
                     {
                         return false;
                     }
-                    match slot.phase.load(Ordering::Acquire) {
-                        PHASE_WIRE_ACTIVE => {
+                    match slot.phase() {
+                        Phase::WireActive => {
                             state.wire_wait_refusals = state.wire_wait_refusals.wrapping_add(1);
                         }
-                        PHASE_SELECTING_ALTERNATE => {}
+                        Phase::SelectingAlternate => {}
                         _ => return false,
                     }
-                    slot.phase.store(PHASE_SPILL, Ordering::Release);
+                    slot.transition_locked(&mut state, Phase::Spill);
                     true
                 })
                 .unwrap_or(false);
@@ -560,27 +257,27 @@ impl OperationQueueBudget {
             && state.queued == 0
             && state.lanes.normal_len() == 0
         {
-            PHASE_DISPATCHING
+            Phase::Dispatching
         } else {
             if state.queued >= state.queued_limit {
                 state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
                 return Err(AdmissionError::Full);
             }
-            state.queued += 1;
-            PHASE_QUEUED
+            Phase::Queued
         };
         let slot = Arc::new_cyclic(|owner| RequestAdmissionSlot {
             budget: Arc::clone(&self.0),
-            initial: (phase == PHASE_QUEUED)
+            initial: (phase == Phase::Queued)
                 .then(|| dispatch::Head::new(deadline, false, owner.clone())),
             deadline,
-            active_wait_deadline: Mutex::new((phase == PHASE_QUEUED).then_some(deadline)),
-            phase: AtomicU8::new(phase),
+            active_wait_deadline: Mutex::new((phase == Phase::Queued).then_some(deadline)),
+            phase: AtomicU8::new(Phase::Dispatching as u8),
             expired_recorded: std::sync::atomic::AtomicBool::new(false),
             spill_recorded: std::sync::atomic::AtomicBool::new(false),
             charged: false.into(),
         });
         if let Some(head) = &slot.initial {
+            slot.transition_locked(&mut state, Phase::Queued);
             state.lanes.push(head);
         }
         Ok(QueueTicket {
@@ -609,20 +306,24 @@ impl tacacsrs_logging::FaultClassified for QueueFullError {
     }
 }
 
-const PHASE_DISPATCHING: u8 = 0;
-const PHASE_QUEUED: u8 = 1;
-const PHASE_WIRE_ACTIVE: u8 = 2;
-const PHASE_RELEASED: u8 = 3;
-// An admitted request may still select another endpoint, but cannot join
-// another wait queue after its first wire-capacity rejection.
-const PHASE_SPILL: u8 = 5;
-const PHASE_SELECTING_ALTERNATE: u8 = 6;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum Phase {
+    Dispatching,
+    Queued,
+    WireActive,
+    // Both spill phases retain the active charge and prohibit another wait.
+    // Only an unresolved refusal counts as a rejection on release.
+    Spill,
+    SelectingAlternate,
+    Released,
+}
 
 struct RequestAdmissionSlot {
     budget: Arc<QueueBudgetInner>,
     initial: Option<Arc<dispatch::Head>>,
     deadline: RequestDeadline,
-    /// Stage-specific wait deadline (e.g. shorter per-server timeout) active only while `PHASE_QUEUED`,
+    /// Stage-specific wait deadline (e.g. shorter per-server timeout) active only while `Phase::Queued`,
     /// without shortening `self.deadline` across backup failover attempts.
     active_wait_deadline: Mutex<Option<RequestDeadline>>,
     /// Mutated exclusively while holding `budget.state` so `active` and `queued`
@@ -634,6 +335,49 @@ struct RequestAdmissionSlot {
 }
 
 impl RequestAdmissionSlot {
+    fn phase(&self) -> Phase {
+        use Phase::*;
+        match self.phase.load(Ordering::Acquire) {
+            n if n == Dispatching as u8 => Dispatching,
+            n if n == Queued as u8 => Queued,
+            n if n == WireActive as u8 => WireActive,
+            n if n == Spill as u8 => Spill,
+            n if n == SelectingAlternate as u8 => SelectingAlternate,
+            n if n == Released as u8 => Released,
+            _ => unreachable!("only admission phases are stored"),
+        }
+    }
+
+    fn transition_locked(&self, state: &mut QueueBudgetState, next: Phase) {
+        use Phase::*;
+        let current = self.phase();
+        match (current, next) {
+            (Dispatching, Queued) => state.queued += 1,
+            (Dispatching, WireActive | Spill) => state.active += 1,
+            (WireActive, Queued) => {
+                state.active -= 1;
+                state.queued += 1;
+            }
+            (Queued, WireActive) => {
+                state.queued -= 1;
+                state.active += 1;
+            }
+            (Queued, Released) => state.queued -= 1,
+            (WireActive | SelectingAlternate | Spill, Released) => {
+                state.active -= 1;
+                if current == Spill {
+                    state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
+                }
+            }
+            (WireActive | SelectingAlternate, Spill)
+            | (Spill, SelectingAlternate | WireActive)
+            | (Dispatching, Released) => {}
+            _ if current == next => return,
+            _ => unreachable!("invalid admission transition from {current:?} to {next:?}"),
+        }
+        self.phase.store(next as u8, Ordering::Release);
+    }
+
     fn record_expiry(&self) -> AdmissionError {
         if !self.expired_recorded.swap(true, Ordering::Relaxed) {
             self.budget.wait_expiries.fetch_add(1, Ordering::Relaxed);
@@ -662,8 +406,8 @@ impl RequestAdmissionSlot {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match self.phase.load(Ordering::Acquire) {
-            PHASE_QUEUED => {
+        match self.phase() {
+            Phase::Queued => {
                 if state.closed {
                     return Err(AdmissionError::Closed);
                 }
@@ -674,20 +418,16 @@ impl RequestAdmissionSlot {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effective);
                 Ok(())
             }
-            PHASE_DISPATCHING | PHASE_WIRE_ACTIVE => {
+            Phase::Dispatching | Phase::WireActive => {
                 if state.closed {
                     drop(state);
                     self.release();
                     return Err(AdmissionError::Closed);
                 }
-                let dispatched = self.phase.load(Ordering::Relaxed) == PHASE_WIRE_ACTIVE;
                 if state.queued >= state.queued_limit {
                     if wire_barrier {
-                        if !dispatched {
-                            state.active += 1;
-                        }
                         state.wire_wait_refusals = state.wire_wait_refusals.wrapping_add(1);
-                        self.phase.store(PHASE_SPILL, Ordering::Release);
+                        self.transition_locked(&mut state, Phase::Spill);
                         return Err(AdmissionError::Full);
                     }
                     state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
@@ -695,11 +435,7 @@ impl RequestAdmissionSlot {
                     self.release();
                     return Err(AdmissionError::Full);
                 }
-                if dispatched {
-                    state.active -= 1;
-                }
-                state.queued += 1;
-                self.phase.store(PHASE_QUEUED, Ordering::Release);
+                self.transition_locked(&mut state, Phase::Queued);
                 drop(state);
                 *self
                     .active_wait_deadline
@@ -707,17 +443,17 @@ impl RequestAdmissionSlot {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(effective);
                 Ok(())
             }
-            PHASE_SELECTING_ALTERNATE => {
-                self.phase.store(PHASE_SPILL, Ordering::Release);
+            Phase::SelectingAlternate => {
+                self.transition_locked(&mut state, Phase::Spill);
                 Err(AdmissionError::Full)
             }
-            PHASE_SPILL => Err(AdmissionError::Full),
-            _ => Err(AdmissionError::Closed),
+            Phase::Spill => Err(AdmissionError::Full),
+            Phase::Released => Err(AdmissionError::Closed),
         }
     }
 
     /// Handles expiry of a per-server wire wait: records `wait_expiries` once and exits
-    /// `PHASE_QUEUED` back to `PHASE_WIRE_ACTIVE` while the caller's overall deadline still
+    /// `Phase::Queued` back to `Phase::WireActive` while the caller's overall deadline still
     /// has budget, so subsequent backup failover attempts never see a prematurely released slot.
     fn leave_wait_on_stage_expiry(&self) -> AdmissionError {
         let err = self.record_expiry();
@@ -732,8 +468,8 @@ impl RequestAdmissionSlot {
         self.end_wait().err().unwrap_or(err)
     }
 
-    /// Unwinds a `PHASE_QUEUED` wait on timeout, error, or cancellation: records `wait_expiries`
-    /// if the active wait deadline elapsed, and restores `PHASE_WIRE_ACTIVE` while caller budget remains.
+    /// Unwinds a `Phase::Queued` wait on timeout, error, or cancellation: records `wait_expiries`
+    /// if the active wait deadline elapsed, and restores `Phase::WireActive` while caller budget remains.
     fn unwind_aborted_or_expired_wait(&self) {
         let wait_dl = self
             .active_wait_deadline
@@ -761,10 +497,8 @@ impl RequestAdmissionSlot {
             self.release();
             return Err(AdmissionError::Closed);
         }
-        if self.phase.load(Ordering::Acquire) == PHASE_QUEUED {
-            state.queued -= 1;
-            state.active += 1;
-            self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
+        if self.phase() == Phase::Queued {
+            self.transition_locked(&mut state, Phase::WireActive);
             let next = state.remove(self);
             drop(state);
             if let Some(next) = next {
@@ -775,9 +509,9 @@ impl RequestAdmissionSlot {
     }
 
     fn mark_wire_active(&self) {
-        let cur = self.phase.load(Ordering::Acquire);
-        if cur == PHASE_RELEASED
-            || (cur == PHASE_WIRE_ACTIVE && self.initial.as_ref().is_none_or(|head| head.retired()))
+        let cur = self.phase();
+        if cur == Phase::Released
+            || (cur == Phase::WireActive && self.initial.as_ref().is_none_or(|head| head.retired()))
         {
             return;
         }
@@ -790,26 +524,19 @@ impl RequestAdmissionSlot {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match self.phase.load(Ordering::Acquire) {
-            PHASE_SPILL | PHASE_SELECTING_ALTERNATE => {
+        match self.phase() {
+            Phase::Spill | Phase::SelectingAlternate => {
                 // Capacity acquisition and no-wait eligibility have different
                 // lifetimes. An ordered retry still belongs to this request.
                 if !self.spill_recorded.swap(true, Ordering::Relaxed) {
                     state.capacity_spillovers = state.capacity_spillovers.wrapping_add(1);
                 }
-                self.phase
-                    .store(PHASE_SELECTING_ALTERNATE, Ordering::Release);
+                self.transition_locked(&mut state, Phase::SelectingAlternate);
             }
-            PHASE_QUEUED => {
-                state.queued -= 1;
-                state.active += 1;
-                self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
+            Phase::Queued | Phase::Dispatching => {
+                self.transition_locked(&mut state, Phase::WireActive);
             }
-            PHASE_DISPATCHING => {
-                state.active += 1;
-                self.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
-            }
-            _ => {}
+            Phase::WireActive | Phase::Released => {}
         }
         let next = state.remove(self);
         drop(state);
@@ -819,7 +546,7 @@ impl RequestAdmissionSlot {
     }
 
     fn release(&self) {
-        if self.phase.load(Ordering::Acquire) == PHASE_RELEASED {
+        if self.phase() == Phase::Released {
             return;
         }
         let wait_deadline = self
@@ -842,26 +569,10 @@ impl RequestAdmissionSlot {
     }
 
     fn release_locked(&self, state: &mut QueueBudgetState, expired_now: bool) {
-        match self.phase.load(Ordering::Acquire) {
-            PHASE_SPILL => {
-                state.queue_full_rejections = state.queue_full_rejections.wrapping_add(1);
-                state.active -= 1;
-                self.phase.store(PHASE_RELEASED, Ordering::Release);
-            }
-            PHASE_DISPATCHING => self.phase.store(PHASE_RELEASED, Ordering::Release),
-            PHASE_WIRE_ACTIVE | PHASE_SELECTING_ALTERNATE => {
-                state.active -= 1;
-                self.phase.store(PHASE_RELEASED, Ordering::Release);
-            }
-            PHASE_QUEUED => {
-                if expired_now && !self.expired_recorded.swap(true, Ordering::Relaxed) {
-                    self.budget.wait_expiries.fetch_add(1, Ordering::Relaxed);
-                }
-                state.queued -= 1;
-                self.phase.store(PHASE_RELEASED, Ordering::Release);
-            }
-            _ => {}
+        if expired_now && self.phase() == Phase::Queued {
+            self.record_expiry();
         }
+        self.transition_locked(state, Phase::Released);
     }
 }
 
@@ -887,7 +598,7 @@ pub(crate) fn pool_factory<F: Future>(future: F) -> impl Future<Output = F::Outp
 }
 
 pub(crate) fn wire_wait_refused() -> bool {
-    with_slot(|slot| slot.phase.load(Ordering::Acquire) == PHASE_SPILL).unwrap_or(false)
+    with_slot(|slot| slot.phase() == Phase::Spill).unwrap_or(false)
 }
 
 pub(crate) fn record_capacity_spill() {
@@ -907,13 +618,13 @@ pub(crate) fn record_capacity_spill() {
 /// operation. Preserve the refusal metric but not a terminal rejection.
 pub(crate) fn preserve_validated_reply() {
     let _ = with_slot(|slot| {
-        let _state = slot
+        let mut state = slot
             .budget
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.phase.load(Ordering::Acquire) == PHASE_SPILL {
-            slot.phase.store(PHASE_WIRE_ACTIVE, Ordering::Release);
+        if slot.phase() == Phase::Spill {
+            slot.transition_locked(&mut state, Phase::WireActive);
         }
     });
 }
@@ -922,15 +633,14 @@ pub(crate) fn preserve_validated_reply() {
 /// still owns one active charge and may not wait again.
 pub(crate) fn begin_alternate_selection() {
     let _ = with_slot(|slot| {
-        if slot.phase.load(Ordering::Acquire) == PHASE_SPILL {
-            let _state = slot
+        if slot.phase() == Phase::Spill {
+            let mut state = slot
                 .budget
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.phase.load(Ordering::Acquire) == PHASE_SPILL {
-                slot.phase
-                    .store(PHASE_SELECTING_ALTERNATE, Ordering::Release);
+            if slot.phase() == Phase::Spill {
+                slot.transition_locked(&mut state, Phase::SelectingAlternate);
             }
         }
     });
@@ -994,7 +704,7 @@ pub(crate) fn enter_wire_wait_queue(
 ///
 /// Unless disarmed via [`Self::finish_pre_session_wait`] or promoted by
 /// [`notify_wire_slot_acquired`], dropping this guard records `wait_expiries` if the
-/// stage/caller deadline elapsed and restores `PHASE_WIRE_ACTIVE` while caller budget
+/// stage/caller deadline elapsed and restores `Phase::WireActive` while caller budget
 /// remains for backup failover.
 pub(crate) struct WireWaitGuard {
     slot: Option<Arc<RequestAdmissionSlot>>,
@@ -1032,7 +742,7 @@ impl Drop for WireWaitGuard {
             return;
         }
         if let Some(ref slot) = self.slot {
-            if slot.phase.load(Ordering::Acquire) == PHASE_QUEUED {
+            if slot.phase() == Phase::Queued {
                 slot.unwind_aborted_or_expired_wait();
             }
         }
@@ -1045,7 +755,7 @@ pub(crate) fn current_slot_deadline() -> Option<RequestDeadline> {
 }
 
 /// Enters the current task's operation wait queue and returns an RAII [`WireWaitGuard`]
-/// that unwinds `PHASE_QUEUED` and records stage-deadline expiries on any early exit.
+/// that unwinds `Phase::Queued` and records stage-deadline expiries on any early exit.
 pub(crate) fn enter_wire_wait_guard(
     deadline: Option<crate::ExchangeDeadline>,
 ) -> anyhow::Result<WireWaitGuard> {

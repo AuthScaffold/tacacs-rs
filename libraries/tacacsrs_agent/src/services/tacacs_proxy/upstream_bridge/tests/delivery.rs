@@ -84,7 +84,7 @@ async fn final_reply_holds_admission_until_physical_delivery() {
             accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusSuccess),
         )],
     )]);
-    provider.admission = tacacsrs_networking::admission::AdmissionPool::new(1, 1);
+    provider.admission = FakeAdmission::new(1, 1);
     let routing = provider.capture_request(OperationKind::Accounting);
     let reservation = provider.reserve(&routing, 1).unwrap();
     let (_turn, turn_receiver) = client_turn();
@@ -416,7 +416,7 @@ async fn continuation_error_delivery_expiry_triggers_fallback_error_and_records_
         let _prompt = read_packet(&mut peer_prompt).await;
 
         if admission_failure {
-            provider.admission.update(0, 0);
+            provider.admission.close();
         }
         let bad_or_valid_seq = if admission_failure {
             3

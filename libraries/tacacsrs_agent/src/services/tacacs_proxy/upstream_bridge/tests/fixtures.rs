@@ -5,6 +5,11 @@
 //! `proxy_connection_with_conversation` drives one dedicated downstream connection against one
 //! fake conversation.
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use tacacsrs_networking::admission::{OperationQueueBudget, QueueTicket};
+use tacacsrs_networking::RequestDeadline;
+
 use super::*;
 
 pub(super) async fn proxy_connection_with_conversation<Stream, Conversation>(
@@ -249,6 +254,93 @@ impl ProxyConversation for FakeProxySession {
     }
 }
 
+pub(super) struct FakeAdmission {
+    active: Arc<Semaphore>,
+    queue: OperationQueueBudget,
+}
+
+pub(super) struct FakeReservation {
+    deadline: RequestDeadline,
+    slot: FakeSlot,
+}
+
+enum FakeSlot {
+    Active(OwnedSemaphorePermit),
+    Queued(QueueTicket),
+}
+
+impl FakeAdmission {
+    pub(super) fn new(active: usize, queued: usize) -> Self {
+        Self {
+            active: Arc::new(Semaphore::new(active)),
+            queue: OperationQueueBudget::new(queued),
+        }
+    }
+
+    pub(super) fn close(&self) {
+        self.active.close();
+        self.queue.close();
+    }
+
+    pub(super) fn reserve(
+        &self,
+        deadline: RequestDeadline,
+    ) -> Result<FakeReservation, AdmissionError> {
+        deadline.check().map_err(|_| AdmissionError::Full)?;
+        // A free permit belongs to an earlier reservation even if its task has not run yet.
+        let permit = self
+            .active
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .filter(|_| self.queue.snapshot().queued == 0);
+        let slot = match permit {
+            Some(permit) => FakeSlot::Active(permit),
+            None => FakeSlot::Queued(
+                self.queue
+                    .reserve_queued(deadline)
+                    .map_err(|_| AdmissionError::Full)?,
+            ),
+        };
+        Ok(FakeReservation { deadline, slot })
+    }
+
+    async fn wait_until(
+        &self,
+        reservation: FakeReservation,
+        deadline: RequestDeadline,
+    ) -> Result<OwnedSemaphorePermit, AdmissionError> {
+        let timeout = || AdmissionError::CapacityTimeout {
+            wait_timeout: Duration::from_secs(30),
+        };
+        let deadline =
+            RequestDeadline::at(deadline.expires_at().min(reservation.deadline.expires_at()));
+        deadline.check().map_err(|_| timeout())?;
+        match reservation.slot {
+            FakeSlot::Active(permit) => Ok(permit),
+            FakeSlot::Queued(ticket) => {
+                ticket
+                    .wait_for_front(deadline)
+                    .await
+                    .map_err(|_| timeout())?;
+                let permit = deadline
+                    .run(self.active.clone().acquire_owned())
+                    .await
+                    .map_err(|_| timeout())?;
+                deadline.check().map_err(|_| timeout())?;
+                permit.map_err(|_| timeout())
+            }
+        }
+    }
+
+    pub(super) async fn acquire(
+        &self,
+        deadline: RequestDeadline,
+    ) -> Result<OwnedSemaphorePermit, AdmissionError> {
+        self.wait_until(self.reserve(deadline)?, deadline).await
+    }
+}
+
 pub(super) struct FakeConversationProvider {
     pub(super) captured_generation: u64,
     pub(super) current_generation: u64,
@@ -258,7 +350,7 @@ pub(super) struct FakeConversationProvider {
     strategy: FailoverStrategy,
     eligible_server_count: usize,
     opened: AtomicUsize,
-    pub(super) admission: tacacsrs_networking::admission::AdmissionPool,
+    pub(super) admission: FakeAdmission,
     pub(super) forced_admission_timeout: Option<Duration>,
     pub(super) max_packet_body_length: AtomicUsize,
     pub(super) max_sessions_per_connection: AtomicUsize,
@@ -276,7 +368,7 @@ impl FakeConversationProvider {
             strategy: FailoverStrategy::DeferredFailover,
             eligible_server_count: 1,
             opened: AtomicUsize::new(0),
-            admission: tacacsrs_networking::admission::AdmissionPool::new(64, 64),
+            admission: FakeAdmission::new(64, 64),
             forced_admission_timeout: None,
             max_packet_body_length: AtomicUsize::new(
                 defaults.max_packet_body_length().get() as usize
@@ -305,8 +397,8 @@ impl ProxyConversationProvider for FakeConversationProvider {
     type Conversation = FakeProxySession;
     type Request =
         (FailoverPlan, tacacsrs_networking::ExecutionBudget, tacacsrs_networking::ActiveTurn);
-    type Reservation = tacacsrs_networking::admission::AdmissionReservation;
-    type Permit = tacacsrs_networking::admission::AdmissionPermit;
+    type Reservation = FakeReservation;
+    type Permit = OwnedSemaphorePermit;
 
     fn generation(&self, _: &Self::Request) -> u64 {
         self.captured_generation
@@ -338,9 +430,7 @@ impl ProxyConversationProvider for FakeConversationProvider {
         request: &Self::Request,
         _body_length: usize,
     ) -> Result<Self::Reservation, AdmissionError> {
-        self.admission
-            .reserve(request.2.deadline())
-            .map_err(|_| AdmissionError::Full)
+        self.admission.reserve(request.2.deadline())
     }
 
     fn capture_request(&self, _operation: OperationKind) -> Self::Request {
@@ -394,13 +484,10 @@ impl ProxyConversationProvider for FakeConversationProvider {
         if let Some(wait_timeout) = self.forced_admission_timeout {
             return Err(AdmissionError::CapacityTimeout { wait_timeout });
         }
-        reservation
-            .wait_until(deadline)
+        self.admission
+            .wait_until(reservation, deadline)
             .await
             .map(Some)
-            .map_err(|_| AdmissionError::CapacityTimeout {
-                wait_timeout: Duration::from_secs(30),
-            })
     }
 
     async fn admit_continuation(
@@ -409,10 +496,7 @@ impl ProxyConversationProvider for FakeConversationProvider {
         _body_length: usize,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<Option<Self::Permit>, AdmissionError> {
-        let reservation = self
-            .admission
-            .reserve(deadline)
-            .map_err(|_| AdmissionError::Full)?;
+        let reservation = self.admission.reserve(deadline)?;
         self.admit(request, reservation, deadline).await
     }
 

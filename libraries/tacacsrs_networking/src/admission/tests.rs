@@ -7,337 +7,128 @@ fn deadline() -> RequestDeadline {
     RequestDeadline::after(Duration::from_secs(10)).unwrap()
 }
 
-#[tokio::test(start_paused = true)]
-async fn snapshots_preserve_live_gauges_and_lifetime_rejections() {
-    let pool = AdmissionPool::new(2, 1);
-    let clone = pool.clone();
-    let first = pool.reserve(deadline()).unwrap();
-    let second = pool.reserve(deadline()).unwrap();
-    let queued = pool.reserve(deadline()).unwrap();
-    assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
-    let full = AdmissionSnapshot {
-        wire_wait_refusals: 0,
-        capacity_spillovers: 0,
-        active: 2,
-        queued: 1,
-        queue_full_rejections: 1,
-        wait_expiries: 0,
-    };
-    assert_eq!(clone.snapshot(), full);
-    pool.update(1, 0);
-    assert_eq!(pool.snapshot(), full);
-    assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
-    pool.update(0, 0);
-    drop((queued, first, second));
-    let cleaned = AdmissionSnapshot {
-        wire_wait_refusals: 0,
-        capacity_spillovers: 0,
-        active: 0,
-        queued: 0,
-        queue_full_rejections: 2,
-        wait_expiries: 0,
-    };
-    assert_eq!(pool.snapshot(), cleaned);
-    clone.update(3, 2);
-    assert_eq!(pool.snapshot(), cleaned);
-    assert!(pool.reserve(deadline()).is_ok());
+proptest::proptest! {
+    #[test]
+    fn one_charge_survives_capacity_changes_and_alternate_selection(
+        actions in proptest::collection::vec(0u8..6, 1..64)
+    ) {
+        let budget = OperationQueueBudget::new(1);
+        let dl = deadline();
+        let permit = budget.reserve(dl).unwrap().into_dispatch_permit(dl).unwrap();
+        permit.mark_wire_active();
+        let mut can_wait = true;
+        let mut queued = false;
+        let mut refused = false;
+        let mut alternate = false;
+        ADMISSION.sync_scope(Some(Arc::clone(&permit.slot)), || {
+            for action in actions {
+                match action {
+                    0 => {
+                        can_wait = !can_wait;
+                        budget.update(usize::from(can_wait));
+                    }
+                    1 => {
+                        queued = queued || (can_wait && !refused && !alternate);
+                        refused = !queued;
+                        assert_eq!(permit.enter_wire_wait(dl).is_ok(), queued);
+                    }
+                    2 => {
+                        permit.mark_wire_active();
+                        queued = false;
+                        alternate |= refused;
+                        refused = false;
+                    }
+                    3 if refused => {
+                        begin_alternate_selection();
+                        alternate = true;
+                        refused = false;
+                    }
+                    4 if refused => {
+                        preserve_validated_reply();
+                        alternate = false;
+                        refused = false;
+                    }
+                    5 if queued => {
+                        permit.slot.unwind_aborted_or_expired_wait();
+                        queued = false;
+                    }
+                    _ => {}
+                }
+                let snapshot = budget.snapshot();
+                assert_eq!((snapshot.active, snapshot.queued), (u64::from(!queued), u64::from(queued)));
+                assert_eq!(wire_wait_refused(), refused);
+            }
+        });
+        drop(permit);
+        let snapshot = budget.snapshot();
+        assert_eq!((snapshot.active, snapshot.queued), (0, 0));
+        assert_eq!(snapshot.queue_full_rejections, u64::from(refused));
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn expiry_counts_attempts_and_queued_waits_without_snapshot_side_effects() {
-    let pool = AdmissionPool::new(1, 2);
-    let expired = RequestDeadline::after(Duration::ZERO).unwrap();
-    assert!(matches!(pool.reserve(expired), Err(AdmissionError::Expired)));
-
-    let short = RequestDeadline::after(Duration::from_millis(1)).unwrap();
-    let active = pool.reserve(short).unwrap();
-    let unpolled = pool.reserve(short).unwrap();
-    let before = pool.snapshot();
-    tokio::time::advance(Duration::from_millis(2)).await;
-    assert_eq!(pool.snapshot(), before, "snapshots must not expire reservations");
-    assert!(matches!(unpolled.wait().await, Err(AdmissionError::Expired)));
-    assert!(matches!(active.wait().await, Err(AdmissionError::Expired)));
-    assert_eq!(pool.snapshot().wait_expiries, 3);
-
-    let active = pool.acquire(deadline()).await.unwrap();
-    let queued = pool.reserve(deadline()).unwrap();
-    let earlier = RequestDeadline::after(Duration::from_millis(3)).unwrap();
-    assert!(matches!(queued.wait_until(earlier).await, Err(AdmissionError::Expired)));
-
-    // An outer deadline cancelling a queued waiter at expiry also counts once.
-    let short = RequestDeadline::after(Duration::from_millis(2)).unwrap();
-    let queued = pool.reserve(short).unwrap();
-    let result = short
-        .run(async move {
-            let waiting = queued.wait();
-            tokio::pin!(waiting);
-            assert!(futures::poll!(&mut waiting).is_pending());
-            std::future::pending::<()>().await;
-        })
-        .await;
-    assert!(result.is_err());
-
-    // Early cancellation before expiry does not count as an expiry.
-    let cancelled = pool.reserve(deadline()).unwrap();
-    drop((cancelled, active));
+async fn shrinking_the_queue_preserves_live_charges_and_lifetime_totals() {
+    let budget = OperationQueueBudget::new(2);
+    let observer = budget.clone();
+    let dl = deadline();
+    let permit = budget
+        .reserve(dl)
+        .unwrap()
+        .into_dispatch_permit(dl)
+        .unwrap();
+    permit.mark_wire_active();
+    let first = budget.reserve(dl).unwrap();
+    let second = budget.reserve(dl).unwrap();
+    assert!(matches!(budget.reserve(dl), Err(AdmissionError::Full)));
+    budget.update(0);
     assert_eq!(
-        pool.snapshot(),
+        observer.snapshot(),
         AdmissionSnapshot {
-            active: 0,
-            wire_wait_refusals: 0,
-            queued: 0,
-            capacity_spillovers: 0,
-            queue_full_rejections: 0,
-            wait_expiries: 5,
+            active: 1,
+            queued: 2,
+            queue_full_rejections: 1,
+            ..Default::default()
         }
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn independent_active_and_queued_limits_bound_reservations() {
-    for (active_limit, queued_limit) in [(1, 3), (3, 1), (2, 0)] {
-        let pool = AdmissionPool::new(active_limit, queued_limit);
-        let mut active = Vec::new();
-        for _ in 0..active_limit {
-            active.push(pool.acquire(deadline()).await.unwrap());
-        }
-        let mut queued = VecDeque::new();
-        for _ in 0..queued_limit {
-            queued.push_back(pool.reserve(deadline()).unwrap());
-        }
-        assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
-        drop(active.pop());
-        while let Some(waiting) = queued.pop_front() {
-            drop(waiting.wait().await.unwrap());
-        }
-        let replacement = pool.acquire(deadline()).await.unwrap();
-        drop((active, replacement));
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn queue_only_updates_preserve_fifo_and_zero_queue_drains_existing_waiters() {
-    let pool = AdmissionPool::new(1, 1);
-    let active = pool.acquire(deadline()).await.unwrap();
-    let first = pool.reserve(deadline()).unwrap();
-    assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
-
-    pool.update(1, 3);
-    let cancelled = pool.reserve(deadline()).unwrap();
-    let third = pool.reserve(deadline()).unwrap();
-    assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
-    pool.update(1, 0);
-    drop(cancelled);
-    drop(active);
-    assert!(
-        matches!(pool.reserve(deadline()), Err(AdmissionError::Full)),
-        "a new caller cannot bypass retained FIFO waiters even with free active capacity"
-    );
-    let third = third.wait();
-    tokio::pin!(third);
-    assert!(futures::poll!(&mut third).is_pending());
-    let first = first.wait().await.unwrap();
-    assert!(futures::poll!(&mut third).is_pending());
     drop(first);
-    drop(third.await.unwrap());
-    pool.acquire(deadline()).await.unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn close_releases_waiters_and_rejects_unpolled_reservations() {
-    let pool = AdmissionPool::new(1, 1);
-    let active = pool.reserve(deadline()).unwrap();
-    let queued = pool.acquire(deadline());
-    tokio::pin!(queued);
-    assert!(futures::poll!(&mut queued).is_pending());
-    pool.close();
-    pool.update(100, 100);
-    assert!(matches!(queued.await, Err(AdmissionError::Closed)));
-    assert!(matches!(active.wait().await, Err(AdmissionError::Closed)));
-    assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Closed)));
-}
-
-#[tokio::test(start_paused = true)]
-async fn reservations_bound_unpolled_tasks_and_release_on_drop() {
-    let pool = AdmissionPool::new(1, 1);
-    let active = pool.reserve(deadline()).unwrap();
-    let waiting = pool.reserve(deadline()).unwrap();
-    assert!(matches!(pool.reserve(deadline()), Err(AdmissionError::Full)));
-    drop(waiting);
-    let waiting = pool.reserve(deadline()).unwrap();
-    drop(active);
-    waiting.wait().await.unwrap();
-    assert_eq!(pool.0.state.lock().unwrap().active, 0);
-    assert!(pool.0.state.lock().unwrap().pending.is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn fifo_waiters_and_new_callers_share_one_pool() {
-    let pool = AdmissionPool::new(1, 1);
-    let clone = pool.clone();
-    let active = pool.acquire(deadline()).await.unwrap();
-    let first = clone.acquire(deadline());
-    tokio::pin!(first);
-    assert!(futures::poll!(&mut first).is_pending());
-    assert!(matches!(pool.acquire(deadline()).await, Err(AdmissionError::Full)));
-    pool.update(2, 2);
-    let second = pool.acquire(deadline());
-    tokio::pin!(second);
-    assert!(futures::poll!(&mut second).is_pending(), "new arrivals cannot pass a queued request");
-    let first = first.await.unwrap();
-    assert!(futures::poll!(&mut second).is_pending());
-    drop(active);
-    let second = second.await.unwrap();
-    drop((first, second));
-    assert_eq!(pool.0.state.lock().unwrap().active, 0);
-    assert!(pool.0.state.lock().unwrap().pending.is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn cancelled_and_expired_waiters_release_queue_capacity() {
-    let pool = AdmissionPool::new(1, 2);
-    let active = pool.acquire(deadline()).await.unwrap();
-    {
-        let cancelled = pool.acquire(deadline());
-        tokio::pin!(cancelled);
-        assert!(futures::poll!(&mut cancelled).is_pending());
-    }
-    let expires = RequestDeadline::after(Duration::from_secs(2)).unwrap();
-    assert!(matches!(pool.acquire(expires).await, Err(AdmissionError::Expired)));
-    assert!(pool.0.state.lock().unwrap().pending.is_empty());
-    let waiting = pool.acquire(deadline());
-    tokio::pin!(waiting);
-    assert!(futures::poll!(&mut waiting).is_pending());
-    drop(active);
-    waiting.await.unwrap();
-    assert_eq!(pool.0.state.lock().unwrap().active, 0);
-}
-
-#[tokio::test(start_paused = true)]
-async fn reduced_limit_retains_waiters_without_admitting_excess_work() {
-    let pool = AdmissionPool::new(2, 3);
-    let first = pool.acquire(deadline()).await.unwrap();
-    let second = pool.acquire(deadline()).await.unwrap();
-    let waiting = pool.acquire(deadline());
-    tokio::pin!(waiting);
-    assert!(futures::poll!(&mut waiting).is_pending());
-    let next_waiter = pool.acquire(deadline());
-    tokio::pin!(next_waiter);
-    assert!(futures::poll!(&mut next_waiter).is_pending());
-    pool.update(1, 1);
-    drop(first);
-    assert!(futures::poll!(&mut waiting).is_pending());
-    assert!(matches!(pool.acquire(deadline()).await, Err(AdmissionError::Full)));
-    pool.update(0, 0);
-    drop(second);
-    assert!(futures::poll!(&mut waiting).is_pending());
-    pool.update(1, 0);
-    waiting.await.unwrap();
-    next_waiter.await.unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_expired_request_cannot_take_free_capacity() {
-    let pool = AdmissionPool::new(1, 0);
-    let expires = RequestDeadline::after(Duration::ZERO).unwrap();
-    assert!(matches!(pool.acquire(expires).await, Err(AdmissionError::Expired)));
-    assert_eq!(pool.0.state.lock().unwrap().active, 0);
-    assert!(pool.0.state.lock().unwrap().pending.is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn rate_limiter_allows_burst_then_paces_in_fifo_order() {
-    let limiter = RateLimiter::new(NonZeroU32::new(4).unwrap());
-    let start = Instant::now();
-    for _ in 0..4 {
-        limiter.acquire(deadline()).await.unwrap();
-    }
-    assert_eq!(start.elapsed(), Duration::ZERO);
-
-    let fifth = {
-        let limiter = limiter.clone();
-        tokio::spawn(async move {
-            limiter.acquire(deadline()).await.unwrap();
-            Instant::now()
-        })
-    };
-    tokio::task::yield_now().await;
-    let sixth = {
-        let limiter = limiter.clone();
-        tokio::spawn(async move {
-            limiter.acquire(deadline()).await.unwrap();
-            Instant::now()
-        })
-    };
-
-    let fifth_at = fifth.await.unwrap();
-    let sixth_at = sixth.await.unwrap();
-    assert_eq!(fifth_at.duration_since(start), Duration::from_millis(250));
-    assert_eq!(sixth_at.duration_since(start), Duration::from_millis(500));
-}
-
-#[tokio::test(start_paused = true)]
-async fn rate_limiter_rejects_immediately_when_token_exceeds_deadline_and_cancels_cleanly() {
-    let limiter = RateLimiter::new(NonZeroU32::new(2).unwrap());
-    limiter.acquire(deadline()).await.unwrap();
-    limiter.acquire(deadline()).await.unwrap();
-
-    let start = Instant::now();
-    let short = RequestDeadline::after(Duration::from_millis(200)).unwrap();
-    assert_eq!(limiter.acquire(short).await, Err(AdmissionError::Expired));
+    assert!(matches!(budget.reserve(dl), Err(AdmissionError::Full)));
+    second.wait_for_front(dl).await.unwrap();
+    let second = second.into_dispatch_permit(dl).unwrap();
+    second.mark_wire_active();
+    second.mark_wire_active();
+    assert_eq!(observer.snapshot().active, 2);
+    drop((permit, second));
+    budget.update(2);
     assert_eq!(
-        start.elapsed(),
-        Duration::ZERO,
-        "requests whose deadline precedes the next token must fail without blocking the queue"
+        observer.snapshot(),
+        AdmissionSnapshot {
+            queue_full_rejections: 2,
+            ..Default::default()
+        }
     );
-
-    {
-        let cancelled = limiter.acquire(deadline());
-        tokio::pin!(cancelled);
-        assert!(futures::poll!(&mut cancelled).is_pending());
-        tokio::time::advance(Duration::from_millis(250)).await;
-    }
-
-    // The cancelled waiter must not consume the half-refilled token.
-    let waited_start = Instant::now();
-    limiter.acquire(deadline()).await.unwrap();
-    assert_eq!(waited_start.elapsed(), Duration::from_millis(250));
 }
 
 #[tokio::test(start_paused = true)]
-async fn rate_limiter_live_update_and_close_wake_sleeping_waiters() {
-    let limiter = RateLimiter::new(NonZeroU32::new(1).unwrap());
-    limiter.acquire(deadline()).await.unwrap();
-
-    let start = Instant::now();
-    let waiter = {
-        let limiter = limiter.clone();
-        tokio::spawn(async move { limiter.acquire(deadline()).await })
-    };
-    tokio::task::yield_now().await;
-
-    // Raising the rate from 1/s to 10/s wakes the sleeper and grants an available burst slot.
-    limiter.update(NonZeroU32::new(10).unwrap());
-    waiter.await.unwrap().unwrap();
-    assert_eq!(start.elapsed(), Duration::ZERO);
-
-    // Exhaust the new 10-token window (2 already used above + 8 more), then lower to 2/s.
-    for _ in 0..8 {
-        limiter.acquire(deadline()).await.unwrap();
-    }
-    limiter.update(NonZeroU32::new(2).unwrap());
-    let paced_start = Instant::now();
-    limiter.acquire(deadline()).await.unwrap();
-    assert_eq!(paced_start.elapsed(), Duration::from_millis(500));
-
-    // Closing wakes a sleeping waiter immediately.
-    let closed_waiter = {
-        let limiter = limiter.clone();
-        tokio::spawn(async move { limiter.acquire(deadline()).await })
-    };
-    tokio::task::yield_now().await;
-    limiter.close();
-    assert_eq!(closed_waiter.await.unwrap(), Err(AdmissionError::Closed));
+async fn expiry_and_cancellation_release_each_queued_charge_once() {
+    let budget = OperationQueueBudget::new(3);
+    let expired = RequestDeadline::after(Duration::ZERO).unwrap();
+    assert!(matches!(budget.reserve(expired), Err(AdmissionError::Expired)));
+    let short = RequestDeadline::after(Duration::from_millis(1)).unwrap();
+    let first = budget.reserve(short).unwrap();
+    let second = budget.reserve(short).unwrap();
+    let cancelled = budget.reserve(deadline()).unwrap();
+    let before = budget.snapshot();
+    tokio::time::advance(Duration::from_millis(2)).await;
+    assert_eq!(budget.snapshot(), before);
+    assert!(matches!(first.into_dispatch_permit(deadline()), Err(AdmissionError::Expired)));
+    drop((second, cancelled));
+    assert_eq!(
+        budget.snapshot(),
+        AdmissionSnapshot {
+            wait_expiries: 3,
+            ..Default::default()
+        }
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -423,29 +214,6 @@ async fn fifo_places_are_bounded_before_tasks_start_and_cancellation_wakes_the_h
     drop(first);
     waiting.await.unwrap();
     assert_eq!(budget.snapshot().queued, 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn charged_waiter_is_not_counted_as_pending() {
-    let one = NonZeroU32::new(1).unwrap();
-    let three = NonZeroU32::new(3).unwrap();
-    let limiter = RateLimiter::new(one);
-    let dl = deadline();
-    limiter.acquire(dl).await.unwrap();
-    let mut waiting = Box::pin(limiter.acquire(dl));
-    assert!(futures::poll!(&mut waiting).is_pending());
-    limiter.update(three);
-    let probe = limiter.clone();
-    BEFORE_WAITER_DROP.with(|hook| {
-        hook.replace(Some(Box::new(move || {
-            assert_eq!(
-                probe.try_acquire(dl),
-                Ok(true),
-                "the charged waiter hid free burst capacity"
-            );
-        })))
-    });
-    waiting.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -569,23 +337,60 @@ async fn spill_keeps_one_active_charge_and_cannot_queue_again() {
 
 #[tokio::test(start_paused = true)]
 async fn rate_wait_cannot_overtake_an_older_wire_reservation() {
-    let budget = OperationQueueBudget::new(1);
-    let limiter = RateLimiter::new(NonZeroU32::new(1).unwrap());
+    use crate::routed::OperationKind;
+
+    let one = NonZeroU32::new(1).unwrap();
+    let scheduler = DispatchScheduler::new([one; 3], one);
+    let op = OperationKind::Accounting;
+    let budget = scheduler.queue(op);
+    budget.update(1);
     let deadline = deadline();
-    let first = budget.reserve(deadline).unwrap();
-    assert!(limiter.try_acquire(deadline).unwrap());
-    let first = first.into_dispatch_permit(deadline).unwrap();
-    assert!(!limiter.try_acquire(deadline).unwrap());
-    assert!(
-        matches!(budget.reserve(deadline), Err(AdmissionError::Full)),
-        "a later rate waiter took the older request's wire waiting place"
-    );
+    let first = budget
+        .reserve(deadline)
+        .unwrap()
+        .into_dispatch_permit(deadline)
+        .unwrap();
     first
         .scope_wire_activation(async {
+            scheduler.acquire(op, deadline).await.unwrap();
+            assert!(
+                matches!(budget.reserve(deadline), Err(AdmissionError::Full)),
+                "a later rate waiter took the older request's wire waiting place"
+            );
             let _wire_wait = enter_wire_wait_guard(Some(deadline.into())).unwrap();
             assert_eq!(budget.snapshot().queued, 1);
+            notify_wire_slot_acquired();
         })
         .await;
+    let second = budget
+        .reserve(deadline)
+        .unwrap()
+        .into_dispatch_permit(deadline)
+        .unwrap();
+    let mut paced = Box::pin(second.scope_wire_activation(scheduler.acquire(op, deadline)));
+    assert!(futures::poll!(&mut paced).is_pending());
+    assert_eq!(
+        budget.snapshot(),
+        AdmissionSnapshot {
+            active: 1,
+            queued: 1,
+            queue_full_rejections: 1,
+            ..Default::default()
+        }
+    );
+    drop(first);
+    let start = Instant::now();
+    paced.await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+    second.mark_wire_active();
+    drop(second);
+    assert_eq!(
+        budget.snapshot(),
+        AdmissionSnapshot {
+            queue_full_rejections: 1,
+            ..Default::default()
+        }
+    );
 }
 
 #[tokio::test]
