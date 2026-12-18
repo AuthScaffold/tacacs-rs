@@ -83,9 +83,109 @@ To build the daemon with Tokio Console support, run:
 RUSTFLAGS="--cfg tokio_unstable" cargo build --release -p tacacsrs-agentd --features console
 ```
 
+## Install the SONiC Debian package
+
+Build this package on a Debian system matching the switch image's architecture and library versions. The package includes `/usr/sbin/tacacsrs-agentd`, `/usr/bin/tacacsrs-agent-health` and the [SONiC systemd unit](sonic/tacacsrs-agentd.service). It does not provision credentials, modify CONFIG_DB or redirect consumers. On SONiC, `hostcfgd` normally manages startup and consumer redirection separately.
+
+### Build and inspect the package
+
+Use the Rust toolchain described above and a checkout that includes `debian/`. From the repository root, run:
+
+```bash
+sudo apt-get install build-essential debhelper libssl-dev pkg-config
+dpkg-buildpackage -b -us -uc
+deb="../tacacsrs-agentd_$(dpkg-parsechangelog -S Version)_$(dpkg --print-architecture).deb"
+dpkg-deb --field "$deb" Package Version Architecture Depends
+dpkg-deb --contents "$deb"
+```
+
+The build uses `cargo build --locked --release`. Debhelper derives runtime library dependencies from the binaries, including the OpenSSL runtime. The package also depends on `systemd` for `systemd-notify`. The package version comes from `debian/changelog`, independently of Cargo's version. Assign a newer Debian version there before distributing an upgrade.
+
+To check the package without installing it, extract it into a **new** directory. Supply the build host's systemd targets so the offline verifier can resolve dependencies:
+
+```bash
+stage="$PWD/target/package-check"
+mkdir "$stage" &&
+    dpkg-deb --extract "$deb" "$stage" &&
+    mkdir -p "$stage/usr/lib/systemd/system" &&
+    cp /usr/lib/systemd/system/*.target "$stage/usr/lib/systemd/system/" &&
+    systemd-analyze --root="$stage" verify tacacsrs-agentd.service
+```
+
+### Select the packaged unit
+
+Use an isolated SONiC test image with console access. Keep `use_agent=false` throughout staging and leave automatic startup off. Before upgrading, arrange a maintenance window: debhelper can restart an already running service. Preserve any existing local unit and drop-ins before making changes.
+
+1. Copy the `.deb` to the image. Set `deb` to its absolute path on the image and run:
+
+   ```bash
+   sudo apt install "$deb"
+   sudo systemctl daemon-reload
+   systemctl cat tacacsrs-agentd.service
+   systemctl show -p FragmentPath tacacsrs-agentd.service
+   dpkg -L tacacsrs-agentd | grep '/tacacsrs-agentd.service$'
+   ```
+
+2. Check that `FragmentPath` resolves to the package's unit under `/lib/systemd/system` or `/usr/lib/systemd/system`. A file at `/etc/systemd/system/tacacsrs-agentd.service` takes precedence. If present, move that file to a backup location outside the unit search path, preserve any required settings in a drop-in, and run `sudo systemctl daemon-reload`. Repeat both systemctl checks. Stop if a local unit or drop-in still overrides the intended command.
+
+3. On a fresh image, check that these commands print `disabled` and `inactive`, respectively. Both states return nonzero exit codes.
+
+   ```bash
+   systemctl is-enabled tacacsrs-agentd.service
+   systemctl is-active tacacsrs-agentd.service
+   ```
+
+### Configure host permissions and timeouts
+
+Before starting the service, follow the [SONiC configuration instructions](sonic.md) to configure `TACPLUS_AGENT|global`, including `transport_mode`, server rows and credentials. Confirm that `getent group ssl-certs` succeeds. Systemd requires this supplementary group even if the upstream uses TCP. Provision credential directories as `root:ssl-certs` with mode `0750` and files with mode `0640`. Do not grant clients access to the credentials.
+
+The default Client API socket is `/run/tacacs/tacacs.sock` with `unix_socket_mode` set to `0660`. The packaged service runs as root with primary group root, so the socket normally belongs to `root:root`. For non-root clients, create a dedicated client group, add only approved clients and set `Group=` to that group in a service drop-in. The supplementary `ssl-certs` group does not grant socket access. The daemon rejects socket modes that grant permissions to others.
+
+Use `sudo systemctl edit tacacsrs-agentd.service` for host-specific changes. Include only the settings you need. For example, the following drop-in selects an existing client group, allows a 60-second drain with 15 seconds for cleanup and adds a vendor directory for explicit credential files:
+
+```ini
+[Service]
+Group=tacacs-clients
+TimeoutStopSec=75s
+ExecStart=
+ExecStart=/usr/sbin/tacacsrs-agentd --sonic --host-integration systemd -vv --sonic-credential-root /etc/vendor/tacacs
+```
+
+The packaged `TimeoutStopSec=45s` allows for the default 30-second drain. Increase the systemd timeout before increasing the daemon's shutdown budget. Repeat `--sonic-credential-root` for each additional approved absolute directory. Keep server-specific file choices in CONFIG_DB. The empty `ExecStart=` clears the packaged command before replacing it. Review command overrides after upgrades.
+
+### Verify activation and shutdown
+
+On the isolated image, run the following checks with the default socket and an approved client account. Replace `client-user` with that account and adjust the endpoint if necessary.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl start tacacsrs-agentd.service
+systemctl show -p ActiveState -p StatusText tacacsrs-agentd.service
+stat -c '%U:%G %a' /run/tacacs/tacacs.sock
+sudo -u client-user /usr/bin/tacacsrs-agent-health --endpoint /run/tacacs/tacacs.sock --check readiness
+```
+
+An active service means systemd received `READY=1` after the listeners bound. Redis can still be unavailable. Check the socket owner, group and mode, and require the readiness probe to exit with zero. If it fails, inspect `sudo journalctl -u tacacsrs-agentd.service` and `/usr/bin/tacacsrs-agent-health details` before proceeding. Readiness alone does not prove that an upstream accepts credentials. Complete an approved end-to-end request and check that existing consumers still use their original configuration.
+
+On a fresh image, test manual enablement and disablement without rebooting. Restart the daemon, repeat the health check and then stop it:
+
+```bash
+sudo systemctl enable tacacsrs-agentd.service
+systemctl is-enabled tacacsrs-agentd.service
+sudo systemctl disable tacacsrs-agentd.service
+systemctl is-enabled tacacsrs-agentd.service
+sudo systemctl restart tacacsrs-agentd.service
+sudo -u client-user /usr/bin/tacacsrs-agent-health --check readiness
+sudo systemctl stop tacacsrs-agentd.service
+systemctl show -p ActiveState -p Result tacacsrs-agentd.service
+test ! -e /run/tacacs/tacacs.sock
+```
+
+Expect `enabled` followed by `disabled`, then `ActiveState=inactive`, `Result=success` and no socket after the stop. Leave the service disabled for host-managed startup. If validation fails, keep consumer redirection off and restore any previous configuration before returning the host to service.
+
 ## Installing binaries
 
-The project does not ship an installer, and the install location is a decision for your platform. The deployment examples in this book use `/usr/local/bin/tacacsrs-agentd`, and the example SONiC unit uses `/usr/sbin/tacacsrs-agentd`. Copy the binaries to the location that your service manager references:
+For a manual installation without the SONiC package, copy the binaries to the location that your service manager references. The general Linux examples use `/usr/local/bin/tacacsrs-agentd`:
 
 ```bash
 sudo install -m 0755 target/release/tacacsrs-agentd /usr/local/bin/

@@ -87,7 +87,7 @@ done
 "$container_runtime" exec "$redis_name" redis-cli -n 4 \
     HSET 'TACPLUS|global' timeout 5 auth_type pap >/dev/null
 "$container_runtime" exec "$redis_name" redis-cli -n 4 \
-    HSET 'TACPLUS_FORWARDER|global' local_listen_address 127.0.0.1 local_listen_port "${proxy_port}" >/dev/null
+    HSET 'TACPLUS_AGENT|global' transport_mode tcp local_listen_address 127.0.0.1 local_listen_port "${proxy_port}" >/dev/null
 "$container_runtime" exec "$redis_name" redis-cli -n 4 \
     HSET 'TACPLUS_SERVER|127.0.0.1' priority 64 tcp_port "${proxy_port}" passkey placeholder >/dev/null
 "$container_runtime" exec "$redis_name" redis-cli -n 4 \

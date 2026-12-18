@@ -1,0 +1,2 @@
+target/release/tacacsrs-agentd usr/sbin
+target/release/tacacsrs-agent-health usr/bin

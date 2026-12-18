@@ -2,54 +2,57 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use tacacsrs_credential_resolution::SymmetricKeyFormat;
 use tacacsrs_credential_resolution::{
-    CredentialKind, CredentialRequest, CredentialResolver, ProviderErrorKind, ResolutionError,
-    ResolvedCredential,
+    CredentialKind, CredentialReference, CredentialRequest, CredentialResolver, ProviderErrorKind,
+    ResolutionError, ResolvedCredential,
 };
 use tacacsrs_credential_resolution::{SecretBytes, SymmetricKeyMaterial};
+
+mod pem;
 
 /// Production credential roots for the SONiC central agent.
 #[derive(Clone)]
 pub struct SonicCredentialRoots {
-    epsk: PathBuf,
-    acms: PathBuf,
+    profiles: PathBuf,
+    additional: Vec<PathBuf>,
 }
 
 impl SonicCredentialRoots {
-    /// Production EPSK provider root.
-    pub const DEFAULT_EPSK_ROOT: &'static str = "/etc/sonic/tacacs/credentials/epsk";
-    /// Production ACMS certificate root reserved for a later schema revision.
-    pub const DEFAULT_ACMS_ROOT: &'static str = "/etc/sonic/credentials";
+    /// Host-managed SSL profiles for both mTLS and EPSK.
+    pub const DEFAULT_PROFILE_ROOT: &'static str = "/etc/sonic/ssl-certs";
 
     /// Creates provider roots that tests can replace.
     #[must_use]
-    pub fn new(epsk: impl Into<PathBuf>, acms: impl Into<PathBuf>) -> Self {
+    pub fn new(profiles: impl Into<PathBuf>) -> Self {
         Self {
-            epsk: epsk.into(),
-            acms: acms.into(),
+            profiles: profiles.into(),
+            additional: Vec::new(),
         }
     }
 
-    /// Returns the EPSK root used during provider initialization.
-    #[must_use]
-    pub fn epsk(&self) -> &Path {
-        &self.epsk
+    /// Allows explicit mTLS files under a host-selected directory.
+    ///
+    /// # Errors
+    /// Rejects relative paths, traversal and the filesystem root.
+    pub fn allow_directory(&mut self, path: PathBuf) -> anyhow::Result<()> {
+        anyhow::ensure!(crate::tls::valid_path(&path), "invalid SONiC credential root");
+        if path != self.profiles && !self.additional.contains(&path) {
+            self.additional.push(path);
+        }
+        Ok(())
     }
 
-    /// Returns the reserved ACMS root.
-    #[must_use]
-    pub fn acms(&self) -> &Path {
-        &self.acms
+    pub(crate) fn additional(&self) -> &[PathBuf] {
+        &self.additional
     }
 }
 
 impl Default for SonicCredentialRoots {
     fn default() -> Self {
-        Self::new(Self::DEFAULT_EPSK_ROOT, Self::DEFAULT_ACMS_ROOT)
+        Self::new(Self::DEFAULT_PROFILE_ROOT)
     }
 }
 
@@ -57,15 +60,15 @@ impl fmt::Debug for SonicCredentialRoots {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SonicCredentialRoots")
-            .field("epsk", &"<redacted>")
-            .field("acms", &"<redacted>")
+            .field("directories", &"<redacted>")
             .finish()
     }
 }
 
-/// Ownership, mode, and size policy for EPSK objects.
+/// Ownership, mode, and size policy for SONiC credentials.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SonicCredentialPolicy {
+    lookup_ssl_group: bool,
     expected_uid: u32,
     expected_gid: Option<u32>,
     root_mode: u32,
@@ -74,10 +77,18 @@ pub struct SonicCredentialPolicy {
 }
 
 impl SonicCredentialPolicy {
-    /// Creates the production policy for a target-specific `aaaagent` group.
+    pub(crate) const fn ssl_profiles() -> Self {
+        Self {
+            lookup_ssl_group: true,
+            ..Self::production_from_root_group()
+        }
+    }
+
+    /// Creates the production policy for the `ssl-certs` group.
     #[must_use]
     pub const fn production(group_gid: u32) -> Self {
         Self {
+            lookup_ssl_group: false,
             expected_uid: 0,
             expected_gid: Some(group_gid),
             root_mode: 0o750,
@@ -90,6 +101,7 @@ impl SonicCredentialPolicy {
     #[must_use]
     pub const fn new(owner_uid: u32, group_gid: u32) -> Self {
         Self {
+            lookup_ssl_group: false,
             expected_uid: owner_uid,
             expected_gid: Some(group_gid),
             root_mode: 0o750,
@@ -102,6 +114,7 @@ impl SonicCredentialPolicy {
     #[must_use]
     pub const fn production_from_root_group() -> Self {
         Self {
+            lookup_ssl_group: false,
             expected_uid: 0,
             expected_gid: None,
             root_mode: 0o750,
@@ -114,18 +127,18 @@ impl SonicCredentialPolicy {
 /// Sanitized provider initialization failure.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum SonicCredentialInitializationError {
-    /// The provider cannot open the EPSK root.
+    /// The provider cannot open a credential root.
     RootUnavailable,
-    /// The EPSK root metadata violates the configured policy.
+    /// The credential root metadata violates the configured policy.
     InvalidRootMetadata,
 }
 
 impl fmt::Display for SonicCredentialInitializationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::RootUnavailable => formatter.write_str("SONiC EPSK provider root is unavailable"),
+            Self::RootUnavailable => formatter.write_str("SONiC credential root is unavailable"),
             Self::InvalidRootMetadata => {
-                formatter.write_str("SONiC EPSK provider root metadata is invalid")
+                formatter.write_str("SONiC credential root metadata is invalid")
             }
         }
     }
@@ -137,41 +150,31 @@ impl std::error::Error for SonicCredentialInitializationError {}
 pub struct SonicCredentialResolver {
     roots: SonicCredentialRoots,
     policy: SonicCredentialPolicy,
-    epsk_root: Option<Arc<rustix::fd::OwnedFd>>,
 }
 
 impl SonicCredentialResolver {
-    /// Opens the configured provider roots and makes sure that they are valid.
+    /// Verifies the profile root before constructing a reloadable resolver.
     ///
     /// # Errors
     ///
-    /// Returns a sanitized error if the platform is unsupported. It also
-    /// returns an error if the EPSK root does not satisfy the metadata policy.
+    /// Returns a sanitized error if the profile root is unavailable or unsafe.
     pub fn open(
         roots: SonicCredentialRoots,
         policy: SonicCredentialPolicy,
     ) -> Result<Self, SonicCredentialInitializationError> {
-        let (root, root_gid) = linux::open_root(roots.epsk(), policy)?;
+        let (_, root_gid) = linux::open_root(&roots.profiles, policy)?;
         let policy = SonicCredentialPolicy {
             expected_gid: Some(root_gid),
             ..policy
         };
-        Ok(Self {
-            roots,
-            policy,
-            epsk_root: Some(Arc::new(root)),
-        })
+        Ok(Self { roots, policy })
     }
 
     /// Creates a provider that opens roots and makes sure that they are valid
     /// during each reload.
     #[must_use]
     pub fn reloadable(roots: SonicCredentialRoots, policy: SonicCredentialPolicy) -> Self {
-        Self {
-            roots,
-            policy,
-            epsk_root: None,
-        }
+        Self { roots, policy }
     }
 
     /// Returns the provider roots without exposing them through `Debug`.
@@ -196,37 +199,24 @@ impl CredentialResolver for SonicCredentialResolver {
     async fn resolve(
         &self,
         request: &CredentialRequest,
-        _scope: &tacacsrs_credential_resolution::WorkScope,
+        scope: &tacacsrs_credential_resolution::WorkScope,
     ) -> Result<ResolvedCredential, ResolutionError> {
-        if request.kind() != CredentialKind::SymmetricKey {
-            return Err(ResolutionError::provider(
-                ProviderErrorKind::InvalidMaterial,
-                request.context(),
-            ));
-        }
-        let reference = request.reference().symmetric_key().ok_or_else(|| {
-            ResolutionError::provider(ProviderErrorKind::InvalidMaterial, request.context())
-        })?;
-
-        let root = self.epsk_root.as_ref().map(Arc::clone);
+        let reference = request.reference().clone();
+        let kind = request.kind();
         let roots = self.roots.clone();
-        let configured_policy = self.policy;
-        let reference = reference.to_owned();
-        let work = spawn_registered_blocking(_scope, move || {
-            let (root, policy) = if let Some(root) = root {
-                (root, configured_policy)
-            } else {
-                let (root, root_gid) = linux::open_root(roots.epsk(), configured_policy)
-                    .map_err(map_initialization_error)?;
-                (
-                    Arc::new(root),
-                    SonicCredentialPolicy {
-                        expected_gid: Some(root_gid),
-                        ..configured_policy
-                    },
-                )
-            };
-            linux::read_epsk(&root, &reference, policy)
+        let policy = self.policy;
+        let work = spawn_registered_blocking(scope, move || {
+            let mut policy = policy;
+            if policy.lookup_ssl_group {
+                policy.expected_gid = Some(
+                    nix::unistd::Group::from_name("ssl-certs")
+                        .map_err(|_| ProviderErrorKind::Unavailable)?
+                        .ok_or(ProviderErrorKind::Unavailable)?
+                        .gid
+                        .as_raw(),
+                );
+            }
+            roots.resolve(kind, &reference, policy)
         })
         .ok_or_else(|| {
             ResolutionError::provider(ProviderErrorKind::Unavailable, request.context())
@@ -234,12 +224,107 @@ impl CredentialResolver for SonicCredentialResolver {
         let (bytes, _result_lease) = work.await.map_err(|_| {
             ResolutionError::provider(ProviderErrorKind::Unavailable, request.context())
         })?;
-        let bytes = bytes.map_err(|kind| ResolutionError::provider(kind, request.context()))?;
-        Ok(ResolvedCredential::SymmetricKey(SymmetricKeyMaterial {
-            validity: tacacsrs_credential_resolution::CredentialValidity::unbounded(),
-            key_format: Some(SymmetricKeyFormat::OctetStringKeyFormat),
-            key: SecretBytes::from_zeroizing(bytes),
-        }))
+        bytes.map_err(|kind| ResolutionError::provider(kind, request.context()))
+    }
+}
+
+impl SonicCredentialRoots {
+    fn resolve(
+        &self,
+        kind: CredentialKind,
+        reference: &CredentialReference,
+        policy: SonicCredentialPolicy,
+    ) -> Result<ResolvedCredential, ProviderErrorKind> {
+        use ProviderErrorKind::InvalidMaterial;
+        match (kind, reference) {
+            (CredentialKind::SymmetricKey, CredentialReference::SymmetricKey(id))
+                if crate::tls::valid_epsk(id) =>
+            {
+                let (root, gid) =
+                    linux::open_root(&self.profiles, policy).map_err(map_initialization_error)?;
+                let policy = SonicCredentialPolicy {
+                    expected_gid: Some(gid),
+                    ..policy
+                };
+                let directory = linux::open_directory(&root, Path::new(id), policy)?;
+                let bytes = linux::read_file(
+                    &directory,
+                    Path::new("psk.bin"),
+                    policy,
+                    policy.max_epsk_bytes,
+                    || {},
+                )?;
+                Ok(ResolvedCredential::SymmetricKey(SymmetricKeyMaterial {
+                    validity: tacacsrs_credential_resolution::CredentialValidity::unbounded(),
+                    key_format: Some(SymmetricKeyFormat::OctetStringKeyFormat),
+                    key: SecretBytes::from_zeroizing(bytes),
+                }))
+            }
+            (CredentialKind::CaCertificateBag, CredentialReference::CertificateBag(id)) => {
+                let bytes = self.read_pem(id, "ca-bundle.pem", policy)?;
+                pem::authorities(&bytes)
+            }
+            (
+                CredentialKind::CertificateWithKey,
+                CredentialReference::CertificateWithKey {
+                    certificate: Some(cert),
+                    asymmetric_key: Some(key),
+                },
+            ) => {
+                let combined = cert == key && Path::new(cert).is_absolute();
+                if cert != key && !(Path::new(cert).is_absolute() && Path::new(key).is_absolute()) {
+                    return Err(InvalidMaterial);
+                }
+                let chain = self.read_pem(cert, "cert.pem", policy)?;
+                let separate = (!combined)
+                    .then(|| self.read_pem(key, "key.pem", policy))
+                    .transpose()?;
+                pem::identity(&chain, separate.as_deref().map(Vec::as_slice))
+            }
+            _ => Err(InvalidMaterial),
+        }
+    }
+
+    fn read_pem(
+        &self,
+        reference: &str,
+        filename: &str,
+        policy: SonicCredentialPolicy,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, ProviderErrorKind> {
+        const MAX_PEM_BYTES: usize = 4 * 1024 * 1024;
+        let path = Path::new(reference);
+        let (root, relative) = if crate::tls::valid_profile(reference) {
+            (&self.profiles, path.join(filename))
+        } else {
+            let root = std::iter::once(&self.profiles)
+                .chain(&self.additional)
+                .filter(|root| crate::tls::valid_path(path) && path.starts_with(root))
+                .max_by_key(|root| root.components().count())
+                .ok_or(ProviderErrorKind::InvalidMaterial)?;
+            (
+                root,
+                path.strip_prefix(root)
+                    .map_err(|_| ProviderErrorKind::InvalidMaterial)?
+                    .to_owned(),
+            )
+        };
+        let (mut directory, gid) =
+            linux::open_root(root, policy).map_err(map_initialization_error)?;
+        let policy = SonicCredentialPolicy {
+            expected_gid: Some(gid),
+            ..policy
+        };
+        for part in relative
+            .parent()
+            .ok_or(ProviderErrorKind::InvalidMaterial)?
+            .iter()
+        {
+            directory = linux::open_directory(&directory, Path::new(part), policy)?;
+        }
+        let leaf = relative
+            .file_name()
+            .ok_or(ProviderErrorKind::InvalidMaterial)?;
+        linux::read_file(&directory, Path::new(leaf), policy, MAX_PEM_BYTES, || {})
     }
 }
 
@@ -255,8 +340,8 @@ fn spawn_registered_blocking<Output: Send + 'static>(
 }
 
 #[cfg(test)]
-mod registered_work_tests {
-    use super::spawn_registered_blocking;
+mod tests {
+    use super::*;
     use tacacsrs_credential_resolution::WorkScope;
 
     struct QueuedPayload(tacacsrs_credential_resolution::WorkScopeControl);
@@ -264,6 +349,41 @@ mod registered_work_tests {
     impl Drop for QueuedPayload {
         fn drop(&mut self) {
             assert!(!self.0.is_quiet(), "queued payload must be disposed before its work lease");
+        }
+    }
+
+    mod path_tests {
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        use super::*;
+
+        #[test]
+        fn explicit_paths_are_checked_again_after_directory_replacement() {
+            let temp = tempfile::tempdir().unwrap();
+            let meta = temp.path().metadata().unwrap();
+            let policy = SonicCredentialPolicy::new(meta.uid(), meta.gid());
+            let mut roots = SonicCredentialRoots::new(temp.path().join("profiles"));
+            let vendor = temp.path().join("vendor");
+            let subdir = vendor.join("client");
+            fs::create_dir_all(&subdir).unwrap();
+            for path in [&vendor, &subdir] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o750)).unwrap();
+            }
+            let key = subdir.join("client.pem");
+            fs::write(&key, [1; 32]).unwrap();
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o640)).unwrap();
+            let path = key.to_str().unwrap();
+            assert!(roots.read_pem(path, "key.pem", policy).is_err());
+            for invalid in ["/", "relative", "/allowed/../other"] {
+                assert!(roots.allow_directory(invalid.into()).is_err());
+            }
+            roots.allow_directory(vendor).unwrap();
+            assert!(roots.read_pem(path, "key.pem", policy).is_ok());
+            let moved = temp.path().join("outside");
+            fs::rename(&subdir, &moved).unwrap();
+            symlink(moved, &subdir).unwrap();
+            assert!(roots.read_pem(path, "key.pem", policy).is_err());
         }
     }
 
@@ -393,12 +513,16 @@ mod linux {
         path: &Path,
         policy: SonicCredentialPolicy,
     ) -> Result<(OwnedFd, u32), SonicCredentialInitializationError> {
-        let root = open(
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| SonicCredentialInitializationError::RootUnavailable)?;
+        if !crate::tls::valid_path(path) {
+            return Err(SonicCredentialInitializationError::InvalidRootMetadata);
+        }
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut root = open("/", flags, Mode::empty())
+            .map_err(|_| SonicCredentialInitializationError::RootUnavailable)?;
+        for component in path.iter().skip(1) {
+            root = openat(&root, component, flags, Mode::empty())
+                .map_err(|_| SonicCredentialInitializationError::RootUnavailable)?;
+        }
         let stat = fstat(&root).map_err(|_| SonicCredentialInitializationError::RootUnavailable)?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
             || stat.st_uid != policy.expected_uid
@@ -412,21 +536,35 @@ mod linux {
         Ok((root, stat.st_gid))
     }
 
-    pub(super) fn read_epsk(
+    pub(super) fn open_directory(
         root: &OwnedFd,
-        reference: &str,
+        name: &Path,
         policy: SonicCredentialPolicy,
-    ) -> Result<Zeroizing<Vec<u8>>, ProviderErrorKind> {
-        read_epsk_with_hook(root, reference, policy, || {})
+    ) -> Result<OwnedFd, ProviderErrorKind> {
+        let fd = openat(
+            root,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(map_open_error)?;
+        let stat = fstat(&fd).map_err(|_| ProviderErrorKind::Unavailable)?;
+        if stat.st_uid != policy.expected_uid
+            || Some(stat.st_gid) != policy.expected_gid
+            || stat.st_mode & 0o7777 != policy.root_mode
+        {
+            return Err(ProviderErrorKind::InvalidMaterial);
+        }
+        Ok(fd)
     }
 
-    fn read_epsk_with_hook(
+    pub(super) fn read_file(
         root: &OwnedFd,
-        reference: &str,
+        reference: &Path,
         policy: SonicCredentialPolicy,
+        max_bytes: usize,
         after_initial_metadata: impl FnOnce(),
     ) -> Result<Zeroizing<Vec<u8>>, ProviderErrorKind> {
-        validate_object_id(reference)?;
         let fd = openat(
             root,
             reference,
@@ -435,16 +573,18 @@ mod linux {
         )
         .map_err(map_open_error)?;
         let before = fstat(&fd).map_err(|_| ProviderErrorKind::Unavailable)?;
-        validate_file_metadata(&before, policy)?;
+        validate_file_metadata(&before, policy, max_bytes)?;
         after_initial_metadata();
 
         let mut file = File::from(fd);
-        let mut bytes = Zeroizing::new(Vec::new());
+        let mut bytes = Zeroizing::new(Vec::with_capacity(
+            usize::try_from(before.st_size).map_err(|_| ProviderErrorKind::InvalidMaterial)? + 1,
+        ));
         file.by_ref()
-            .take((policy.max_epsk_bytes + 1) as u64)
+            .take((max_bytes + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| ProviderErrorKind::Unavailable)?;
-        if bytes.len() > policy.max_epsk_bytes || bytes.len() < 16 {
+        if bytes.len() > max_bytes || bytes.len() < 16 {
             return Err(ProviderErrorKind::InvalidMaterial);
         }
 
@@ -474,23 +614,10 @@ mod linux {
         Ok(())
     }
 
-    fn validate_object_id(reference: &str) -> Result<(), ProviderErrorKind> {
-        let mut bytes = reference.bytes();
-        let Some(first) = bytes.next() else {
-            return Err(ProviderErrorKind::InvalidMaterial);
-        };
-        if reference.len() > 64
-            || !first.is_ascii_alphanumeric()
-            || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        {
-            return Err(ProviderErrorKind::InvalidMaterial);
-        }
-        Ok(())
-    }
-
     fn validate_file_metadata(
         stat: &rustix::fs::Stat,
         policy: SonicCredentialPolicy,
+        max_bytes: usize,
     ) -> Result<(), ProviderErrorKind> {
         let size = usize::try_from(stat.st_size).map_err(|_| ProviderErrorKind::InvalidMaterial)?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
@@ -499,7 +626,7 @@ mod linux {
             || stat.st_mode & 0o7777 != policy.file_mode
             || stat.st_nlink != 1
             || stat.st_size < 16
-            || size > policy.max_epsk_bytes
+            || size > max_bytes
         {
             return Err(ProviderErrorKind::InvalidMaterial);
         }
@@ -511,6 +638,7 @@ mod linux {
             rustix::io::Errno::NOENT => ProviderErrorKind::NotFound,
             rustix::io::Errno::ACCESS | rustix::io::Errno::PERM => ProviderErrorKind::AccessDenied,
             rustix::io::Errno::LOOP
+            | rustix::io::Errno::NOTDIR
             | rustix::io::Errno::NXIO
             | rustix::io::Errno::NODEV
             | rustix::io::Errno::ISDIR => ProviderErrorKind::InvalidMaterial,
@@ -565,7 +693,7 @@ mod linux {
             let policy = SonicCredentialPolicy::new(metadata.uid(), metadata.gid());
             let (root, _) = open_root(&root_path, policy).expect("open root");
 
-            let outcome = read_epsk_with_hook(&root, "race-object", policy, || {
+            let outcome = read_file(&root, Path::new("race-object"), policy, 4096, || {
                 fs::write(&object_path, [0x42; 32]).expect("replace same-length contents");
             });
 
@@ -591,7 +719,8 @@ mod linux {
 
             // The explicit type makes sure that this path cannot return a plain Vec<u8>.
             let secret: Zeroizing<Vec<u8>> =
-                read_epsk_with_hook(&root, "good-object", policy, || {}).expect("read object");
+                read_file(&root, Path::new("good-object"), policy, 4096, || {})
+                    .expect("read object");
             assert_eq!(secret.as_slice(), vec![0x41u8; 32]);
         }
     }

@@ -150,8 +150,13 @@ mod tests {
                 )
             })
             .collect();
-        let sonic = map_sonic_tables_to_tacacs_plus(&SonicTacacsTables::new(BTreeMap::new(), rows))
-            .unwrap();
+        let sonic = map_sonic_tables_to_tacacs_plus(&SonicTacacsTables::with_extended_tables(
+            BTreeMap::new(), rows, BTreeMap::new(),
+            BTreeMap::from([("global".into(), BTreeMap::from([
+                ("transport_mode".into(), "tcp".into()),
+                ("tacacs_proxy_enabled".into(), "false".into()),
+            ]))]),
+        )).unwrap();
         let yang = serde_json::json!({
             "ietf-system-tacacs-plus:tacacs-plus": {
                 "server": ordered.iter().map(|(address, _)| serde_json::json!({

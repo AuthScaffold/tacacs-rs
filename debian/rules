@@ -1,0 +1,10 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@ --buildsystem=none
+
+override_dh_auto_build:
+	cargo build --locked --release --target-dir target -p tacacsrs-agentd -p tacacsrs-agent-health
+
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start
