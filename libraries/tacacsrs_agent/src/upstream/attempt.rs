@@ -1,16 +1,40 @@
 //! Classified upstream request failures used by routing and replay policy.
 
+use tacacsrs_logging::{FaultClassified as _, FaultCode};
+use tacacsrs_networking::admission::QueueFullError;
 use tacacsrs_networking::retry::AttemptDisposition;
 use tacacsrs_networking::routed::ExchangeFailure;
-use tacacsrs_networking::{FixedExchangeError, TransmissionState};
+use tacacsrs_networking::{DeadlineElapsed, FixedExchangeError, TransmissionState};
 use tacacsrs_protocol::failure::{DeliveryState, FailureCategory, FailureFacts, FailurePhase};
 use tacacsrs_protocol::failure::ServiceError;
+
+use super::AdmissionError;
+use super::telemetry::classify_admission_fault;
+
+/// Preserves admission failures before inspecting the underlying transport error.
+pub(crate) fn classify_binding_failure(error: &anyhow::Error) -> (FailureCategory, FaultCode) {
+    if let Some(admission) = error.downcast_ref::<AdmissionError>() {
+        return (admission.failure_category(), classify_admission_fault(admission));
+    }
+    if error.chain().any(|cause| cause.is::<QueueFullError>()) {
+        (FailureCategory::Overloaded, FaultCode::AdmissionQueueFull)
+    } else if let Some(elapsed) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<DeadlineElapsed>())
+    {
+        (FailureCategory::Deadline, elapsed.fault_code())
+    } else {
+        (FailureCategory::Unavailable, FaultCode::NoEligibleServer)
+    }
+}
 
 /// Conservative transmission state for one upstream request attempt.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum AttemptFailureKind {
     /// Local request preparation failed before server selection could matter.
     InvalidRequest,
+    /// Local operation admission queue rejected the request before waiting on wire contention.
+    LocalOverload,
     /// The request did not reach a transport.
     NotSent,
     /// The request can have reached the server without a valid reply.
@@ -24,7 +48,7 @@ enum AttemptFailureKind {
 pub(crate) struct UpstreamRequestError {
     kind: AttemptFailureKind,
     category: Option<FailureCategory>,
-    fault: tacacsrs_logging::FaultCode,
+    fault: FaultCode,
     source: anyhow::Error,
 }
 
@@ -33,8 +57,19 @@ impl UpstreamRequestError {
         Self {
             kind: AttemptFailureKind::InvalidRequest,
             category: None,
-            fault: tacacsrs_logging::FaultCode::InvalidClientRequest,
+            fault: FaultCode::InvalidClientRequest,
             source: source.into(),
+        }
+    }
+
+    pub(crate) fn not_sent(source: impl Into<anyhow::Error>) -> Self {
+        let source = source.into();
+        let fault = tacacsrs_networking::classify_exchange_fault(&source);
+        Self {
+            kind: AttemptFailureKind::NotSent,
+            category: None,
+            fault,
+            source,
         }
     }
 
@@ -53,7 +88,7 @@ impl UpstreamRequestError {
         Self {
             kind: AttemptFailureKind::InvalidReply,
             category: Some(FailureCategory::Protocol),
-            fault: tacacsrs_logging::FaultCode::ProtocolReplyInvalid,
+            fault: FaultCode::ProtocolReplyInvalid,
             source: source.into(),
         }
     }
@@ -63,32 +98,46 @@ impl UpstreamRequestError {
         Self {
             kind: AttemptFailureKind::OutcomeUnknown,
             category: Some(FailureCategory::Protocol),
-            fault: tacacsrs_logging::FaultCode::ProtocolFrameInvalid,
+            fault: FaultCode::ProtocolFrameInvalid,
             source: source.into(),
         }
     }
 
     pub(crate) fn from_fixed(error: FixedExchangeError, context: String) -> Self {
-        let kind = match error.transmission_state() {
-            TransmissionState::NotSent => AttemptFailureKind::NotSent,
-            TransmissionState::OutcomeUnknown => AttemptFailureKind::OutcomeUnknown,
-            TransmissionState::InvalidReply => AttemptFailureKind::InvalidReply,
+        let kind = if error.is_queue_full() {
+            AttemptFailureKind::LocalOverload
+        } else {
+            match error.transmission_state() {
+                TransmissionState::NotSent => AttemptFailureKind::NotSent,
+                TransmissionState::OutcomeUnknown => AttemptFailureKind::OutcomeUnknown,
+                TransmissionState::InvalidReply => AttemptFailureKind::InvalidReply,
+            }
         };
         let category = error.known_category();
         let fault = error.fault_code();
+        let source = if kind == AttemptFailureKind::LocalOverload {
+            error.into_error()
+        } else {
+            error.into_error().context(context)
+        };
         Self {
             kind,
             category,
             fault,
-            source: error.into_error().context(context),
+            source,
         }
     }
 
-    /// Returns the retry disposition, or `None` when local validation rejected the request.
+    #[must_use]
+    pub(crate) const fn is_local_overload(&self) -> bool {
+        matches!(self.kind, AttemptFailureKind::LocalOverload)
+    }
+
+    /// Returns the retry disposition, or `None` when local validation/overload rejected the request.
     #[must_use]
     pub(crate) const fn disposition(&self) -> Option<AttemptDisposition> {
         match self.kind {
-            AttemptFailureKind::InvalidRequest => None,
+            AttemptFailureKind::InvalidRequest | AttemptFailureKind::LocalOverload => None,
             AttemptFailureKind::NotSent => Some(AttemptDisposition::NotSent),
             AttemptFailureKind::OutcomeUnknown | AttemptFailureKind::InvalidReply => {
                 Some(AttemptDisposition::OutcomeUnknown)
@@ -100,7 +149,9 @@ impl UpstreamRequestError {
     #[must_use]
     pub(crate) fn exchange_failure(&self) -> ExchangeFailure {
         match self.kind {
-            AttemptFailureKind::InvalidRequest => ExchangeFailure::LocalRejection,
+            AttemptFailureKind::InvalidRequest | AttemptFailureKind::LocalOverload => {
+                ExchangeFailure::LocalRejection
+            }
             AttemptFailureKind::InvalidReply => ExchangeFailure::InvalidReply,
             AttemptFailureKind::NotSent | AttemptFailureKind::OutcomeUnknown => {
                 tacacsrs_networking::routed::classify_anyhow_exchange_error(&self.source)
@@ -114,7 +165,13 @@ impl UpstreamRequestError {
     }
 
     #[must_use]
-    pub(crate) const fn fault_code(&self) -> tacacsrs_logging::FaultCode {
+    pub(crate) fn is_setup_cancelled(&self) -> bool {
+        matches!(self.kind, AttemptFailureKind::NotSent)
+            && tacacsrs_networking::routed::is_anyhow_setup_cancelled(&self.source)
+    }
+
+    #[must_use]
+    pub(crate) const fn fault_code(&self) -> FaultCode {
         self.fault
     }
 
@@ -122,6 +179,9 @@ impl UpstreamRequestError {
         let (category, phase, delivery) = match self.kind {
             AttemptFailureKind::InvalidRequest => {
                 (FailureCategory::InvalidRequest, FailurePhase::Validation, DeliveryState::NotSent)
+            }
+            AttemptFailureKind::LocalOverload => {
+                (FailureCategory::Overloaded, FailurePhase::Admission, DeliveryState::NotSent)
             }
             AttemptFailureKind::NotSent => {
                 (FailureCategory::Transport, FailurePhase::Upstream, DeliveryState::NotSent)
@@ -156,6 +216,78 @@ impl std::error::Error for UpstreamRequestError {
 mod tests {
     use tacacsrs_protocol::failure::RetryAdvice;
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn binding_caller_deadline_follows_error_sources() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+        use std::time::Duration;
+        use tacacsrs_networking::{
+            ConnectOptions, ConnectPreflight, PreparedEndpoint, PreparedTransport, RequestDeadline,
+        };
+        use tacacsrs_networking::routed::{Endpoint, OperationKind, RoutedClient};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = PreparedEndpoint::new(
+            listener.local_addr().unwrap().try_into().unwrap(),
+            PreparedTransport::Tcp,
+            true,
+            None,
+            ConnectOptions::default().with_preflight(ConnectPreflight::AccountingWatchdog),
+        );
+        let client =
+            RoutedClient::new(vec![Endpoint::new("preflight", endpoint, OperationKind::ALL)]);
+        let interval = Duration::from_secs(30);
+        let mut owner = std::pin::pin!(client.bind(OperationKind::Accounting, interval));
+        assert!(poll_fn(|cx| Poll::Ready(owner.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        let (mut peer, _) = listener.accept().await.unwrap();
+        assert!(matches!(
+            tacacsrs_networking::PacketReader::new(None)
+                .read_packet(&mut peer)
+                .await,
+            tacacsrs_networking::PacketReadResult::Success(_)
+        ));
+        let deadline = RequestDeadline::after(Duration::from_secs(1)).unwrap();
+        let budget = tacacsrs_networking::admission::OperationQueueBudget::new(1);
+        let permit = budget
+            .reserve(deadline)
+            .unwrap()
+            .into_dispatch_permit(deadline)
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let error = permit
+            .scope_wire_activation(client.bind(OperationKind::Accounting, interval))
+            .await
+            .err()
+            .unwrap();
+        assert!(error
+            .chain()
+            .any(|cause| cause.is::<tacacsrs_networking::PacketNotSent>()));
+        assert_eq!(
+            classify_binding_failure(&error),
+            (FailureCategory::Deadline, tacacsrs_logging::FaultCode::RequestDeadlineElapsed)
+        );
+    }
+
+    #[test]
+    fn oversized_request_at_binding_is_invalid_not_a_deadline() {
+        let error = anyhow::Error::new(super::AdmissionError::BodyTooLarge {
+            actual: 2,
+            maximum: 1,
+        });
+        assert_eq!(classify_binding_failure(&error).0, FailureCategory::InvalidRequest);
+    }
+
+    #[test]
+    fn binding_preserves_server_timeout_code() {
+        let error = anyhow::Error::new(tacacsrs_networking::DeadlineElapsed::server());
+        assert_eq!(
+            classify_binding_failure(&error),
+            (FailureCategory::Deadline, tacacsrs_logging::FaultCode::ServerTimeout)
+        );
+    }
 
     #[test]
     fn invalid_replies_fail_the_operation_without_replay() {

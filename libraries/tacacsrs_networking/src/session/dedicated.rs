@@ -16,11 +16,42 @@ use crate::exchange_error::{ProtocolFailure, protocol_reply_failure};
 use crate::session::random_nonzero_session_id;
 use crate::transport::{BoxedTransport, Transport};
 
+/// Cancellation-safe teardown guard that completes bounded TLS `close_notify`
+/// and retains the dedicated connection until the socket closes, even if
+/// an enclosing exchange deadline cancels `complete().await` mid-poll.
+struct DedicatedTeardownGuard {
+    conn: Option<BoxedDedicatedConnection>,
+}
+
+impl DedicatedTeardownGuard {
+    async fn finish(mut self) {
+        if let Some(conn) = self.conn.as_mut() {
+            conn.shutdown().await;
+        }
+        drop(self.conn.take());
+    }
+}
+
+impl Drop for DedicatedTeardownGuard {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    conn.shutdown().await;
+                    drop(conn);
+                });
+            }
+        }
+    }
+}
+
 pub(crate) struct DedicatedSession {
+    pub(super) observation: Option<crate::TransportObservation>,
     connection: Mutex<Option<BoxedDedicatedConnection>>,
     session_id: u32,
     expected_response_sequence: Mutex<Option<u8>>,
     complete: AtomicBool,
+    malformed_discarded: AtomicBool,
     counters: Option<crate::ServerCounters>,
 }
 
@@ -37,6 +68,7 @@ impl DedicatedSession {
         endpoint_identity: Option<std::sync::Arc<tacacsrs_logging::EndpointLogIdentity>>,
     ) -> Self {
         Self {
+            observation: None,
             counters: transport.counters(),
             connection: Mutex::new(Some(DedicatedConnection::new_with_limit(
                 transport,
@@ -47,6 +79,7 @@ impl DedicatedSession {
             session_id: random_nonzero_session_id(),
             expected_response_sequence: Mutex::new(None),
             complete: AtomicBool::new(false),
+            malformed_discarded: AtomicBool::new(false),
         }
     }
 
@@ -79,7 +112,12 @@ impl DedicatedSession {
         let write_result = {
             let mut connection = self.connection.lock().await;
             match connection.as_mut() {
-                Some(connection) => connection.write_packet(packet).await,
+                Some(connection) => {
+                    if let Some(observation) = &self.observation {
+                        observation.submitted();
+                    }
+                    connection.write_packet(packet).await
+                }
                 None => Err(anyhow::anyhow!("dedicated TACACS+ session is already complete")),
             }
         };
@@ -87,6 +125,9 @@ impl DedicatedSession {
         if let Err(error) = write_result {
             *self.expected_response_sequence.lock().await = None;
             return Err(error);
+        }
+        if let Some(ref counters) = self.counters {
+            counters.update_connection_wire_state(1, 0, None);
         }
 
         Ok(())
@@ -136,20 +177,23 @@ impl DedicatedSession {
             connection.take();
             return Err(error);
         }
-        if packet.header().seq_no == 2 {
-            if let Some(counters) = &self.counters {
-                counters.single_connect(false);
-            }
+        if let Some(ref counters) = self.counters {
+            counters.update_connection_wire_state(0, 0, None);
         }
         Ok(packet)
     }
 
     pub(crate) async fn reject_malformed_response(&self) {
+        self.malformed_discarded.store(true, Ordering::Release);
         self.record_malformed_response();
+        if let Some(ref counters) = self.counters {
+            counters.update_connection_wire_state(0, 0, None);
+        }
         self.connection.lock().await.take();
     }
 
     fn record_malformed_response(&self) {
+        self.malformed_discarded.store(true, Ordering::Release);
         if let Some(counters) = &self.counters {
             counters.disconnect_reason(crate::DisconnectReason::MalformedPacket);
         }
@@ -181,15 +225,32 @@ impl DedicatedSession {
         if self.complete.swap(true, Ordering::AcqRel) {
             return;
         }
-
-        if let Some(mut connection) = self.connection.lock().await.take() {
-            connection.shutdown().await;
+        if let Some(ref counters) = self.counters {
+            counters.update_connection_wire_state(0, 0, None);
         }
+
+        let conn = self.connection.lock().await.take();
+        DedicatedTeardownGuard { conn }.finish().await;
     }
 
     pub(crate) fn record_timeout(&self) {
         if let Some(counters) = &self.counters {
             counters.disconnect_reason(crate::DisconnectReason::NoResponse);
+        }
+    }
+}
+
+impl Drop for DedicatedSession {
+    fn drop(&mut self) {
+        if self.malformed_discarded.load(Ordering::Acquire) {
+            return;
+        }
+        let conn = self.connection.get_mut().take();
+        if conn.is_some() {
+            if let Some(ref counters) = self.counters {
+                counters.update_connection_wire_state(0, 0, None);
+            }
+            drop(DedicatedTeardownGuard { conn });
         }
     }
 }
@@ -254,6 +315,36 @@ mod tests {
             self.dropped
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    #[tokio::test]
+    async fn expired_dedicated_turn_does_not_wait_for_shutdown() {
+        let counters = crate::ServerCounters::default();
+        let session = DedicatedSession::new(
+            BoxedTransport::new(PendingShutdown {
+                entered: Arc::default(),
+                dropped: Arc::default(),
+            }),
+            None,
+        );
+        let request = test_packet(
+            session.session_id(),
+            1,
+            TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
+            b"request",
+        );
+        let mut conversation = crate::ClientConversation::new(
+            crate::session::ClientSession::dedicated(session).with_counters(counters.clone()),
+        );
+        let deadline = crate::RequestDeadline::after(std::time::Duration::ZERO).unwrap();
+        let mut send = Box::pin(conversation.round_trip_until(request, deadline));
+        assert!(
+            matches!(futures::poll!(&mut send), std::task::Poll::Ready(Err(error)) if error.is::<crate::PacketNotSent>()),
+            "pending teardown masked a proven unsent request"
+        );
+        drop(send);
+        assert_eq!(counters.snapshot().diagnostics.accounting.requests, 0);
+        assert!(conversation.session_id().is_none());
     }
 
     #[tokio::test]
@@ -465,5 +556,99 @@ mod tests {
         assert!(error
             .to_string()
             .contains("already has a request awaiting response"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_complete_finishes_async_shutdown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        struct DelayedCleanShutdown {
+            polls: Arc<std::sync::atomic::AtomicUsize>,
+            second_poll_entered: Arc<Notify>,
+            completed: Arc<AtomicBool>,
+            clean_finished: Arc<AtomicBool>,
+            waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+        }
+
+        impl crate::transport::Transport for DelayedCleanShutdown {
+            type ReadHalf = tokio::io::Empty;
+            type WriteHalf = Self;
+
+            fn split(self) -> (Self::ReadHalf, Self::WriteHalf) {
+                (tokio::io::empty(), self)
+            }
+        }
+
+        impl tokio::io::AsyncWrite for DelayedCleanShutdown {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                bytes: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Ok(bytes.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.completed.load(Ordering::Acquire) {
+                    self.clean_finished.store(true, Ordering::Release);
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                let n = self.polls.fetch_add(1, Ordering::AcqRel) + 1;
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                if n >= 2 {
+                    self.second_poll_entered.notify_one();
+                }
+                std::task::Poll::Pending
+            }
+        }
+
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second_poll_entered = Arc::new(Notify::new());
+        let completed = Arc::new(AtomicBool::new(false));
+        let clean_finished = Arc::new(AtomicBool::new(false));
+        let waker = Arc::new(std::sync::Mutex::new(None));
+        let transport = DelayedCleanShutdown {
+            polls: Arc::clone(&polls),
+            second_poll_entered: Arc::clone(&second_poll_entered),
+            completed: Arc::clone(&completed),
+            clean_finished: Arc::clone(&clean_finished),
+            waker: Arc::clone(&waker),
+        };
+        let session = DedicatedSession::new(BoxedTransport::new(transport), None);
+
+        {
+            let mut complete_fut = Box::pin(session.complete());
+            // Poll once to enter `conn.shutdown().await` (`Poll::Pending`), then drop mid-flight!
+            assert!(futures::poll!(&mut complete_fut).is_pending());
+        }
+        drop(session);
+
+        second_poll_entered.notified().await;
+        assert!(!clean_finished.load(Ordering::Acquire));
+
+        completed.store(true, Ordering::Release);
+        if let Some(w) = waker.lock().unwrap().take() {
+            w.wake();
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !clean_finished.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background teardown must finish the clean shutdown");
+        assert!(clean_finished.load(Ordering::Acquire));
     }
 }

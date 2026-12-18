@@ -1,6 +1,6 @@
 //! Schema-free operational counters owned by one prepared endpoint identity.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -9,11 +9,10 @@ pub use diagnostics::{
     ConnectionDetails, DiagnosticsSnapshot, DisconnectReason, OperationStatistics, TlsDetails,
 };
 pub(crate) use diagnostics::{
-    CertificateVerificationCode, ReplyWait, RevocationEvent, classify_tls_fault,
-    classify_verify_result,
+    CertificateVerificationCode, RevocationEvent, classify_tls_fault, classify_verify_result,
 };
 
-/// A coherent snapshot of counters for one prepared endpoint.
+/// Counters for one prepared endpoint, with independently sampled dispatch counts and gauges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatisticsSnapshot {
     /// Process-local identity of this counter lifetime, independent of routing generations.
@@ -37,11 +36,21 @@ pub struct StatisticsSnapshot {
     pub diagnostics: DiagnosticsSnapshot,
 }
 
+#[derive(Debug, Default)]
+struct DispatchCounts {
+    authentication: AtomicU64,
+    authorization: AtomicU64,
+    accounting: AtomicU64,
+}
+
 /// Shared counters for one immutable prepared endpoint and its connections.
 #[derive(Debug, Clone)]
 pub struct ServerCounters(
     Arc<Mutex<StatisticsSnapshot>>,
     Option<Arc<diagnostics::ConnectionScope>>,
+    Option<Weak<crate::PhysicalSocketBudget>>,
+    Arc<Mutex<Vec<Arc<diagnostics::ConnectionScope>>>>,
+    Arc<DispatchCounts>,
 );
 
 impl Default for ServerCounters {
@@ -65,18 +74,44 @@ impl Default for ServerCounters {
                 diagnostics: DiagnosticsSnapshot::default(),
             })),
             None,
+            None,
+            Arc::default(),
+            Arc::default(),
         )
     }
 }
 
 impl ServerCounters {
-    /// Reads all counters and their discontinuity identity under one short lock.
+    /// Reads counters and samples per-connection gauges and the authoritative socket budget.
+    ///
+    /// Gauge pairs are coherent for each connection; different connections can
+    /// advance between samples. Aggregation does not block packet updates on
+    /// the server-wide counter mutex.
     #[must_use]
     pub fn snapshot(&self) -> StatisticsSnapshot {
-        self.0
+        let state = self
+            .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut snapshot = state.clone();
+        snapshot.diagnostics.authentication.requests =
+            self.4.authentication.load(Ordering::Relaxed);
+        snapshot.diagnostics.authorization.requests = self.4.authorization.load(Ordering::Relaxed);
+        snapshot.diagnostics.accounting.requests = self.4.accounting.load(Ordering::Relaxed);
+        self.sample_wire_state(&mut snapshot.diagnostics);
+        drop(state);
+        if let Some(budget) = self.2.as_ref().and_then(Weak::upgrade) {
+            let budget = budget.snapshot();
+            snapshot.diagnostics.shared_max_connections = u16::try_from(budget.shared_max).ok();
+            snapshot.diagnostics.scale_out_max_connections =
+                u16::try_from(budget.scale_out_max).ok();
+            snapshot.diagnostics.pooled_connections_in_use = u64::try_from(budget.in_use).ok();
+        }
+        snapshot
+    }
+
+    pub(crate) fn bind_socket_budget(&mut self, budget: &Arc<crate::PhysicalSocketBudget>) {
+        self.2 = Some(Arc::downgrade(budget));
     }
 
     pub(crate) fn record(&self, event: CounterEvent) {
@@ -295,6 +330,25 @@ impl Drop for ConnectionRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_updates_do_not_wait_for_the_server_statistics_lock() {
+        let counters = ServerCounters::default();
+        let connection = counters.for_connection(None, None);
+        let root_lock = counters.0.lock().unwrap();
+        let (started, entered) = std::sync::mpsc::channel();
+        let (done, completed) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            connection.update_connection_wire_state(1, 0, Some(48));
+            done.send(()).unwrap();
+        });
+        entered.recv().unwrap();
+        let progressed = completed.recv_timeout(std::time::Duration::from_secs(1));
+        drop(root_lock);
+        worker.join().unwrap();
+        assert!(progressed.is_ok(), "wire telemetry waited for the unrelated server snapshot lock");
+    }
 
     #[test]
     fn connection_attempt_results_are_terminal() {

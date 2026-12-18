@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 740 434" role="img" aria-labelledby="title desc">
+  <title id="title">Mean outstanding packets needed for 1,000 exchanges per second</title>
+  <desc id="desc">The required occupancy rises linearly from zero to 100 as mean exchange time rises from zero to 100 milliseconds. The horizontal limit of 48 is crossed at 48 milliseconds. Values are calculated, not measured.</desc>
+  <style>
+    text{font:16px Arial,sans-serif;fill:#18344a}
+    .bold{font-weight:bold}
+    .tick{font-size:14px;fill:#405969;text-anchor:middle}
+    .y{text-anchor:end}
+    .grid{stroke:#ccdae4;stroke-width:1}
+    .point{fill:#fff;stroke:#0a7469;stroke-width:3}
+  </style>
+  <rect width="740" height="434" rx="12" fill="#f6f9fc"/>
+  <text class="bold" x="37" y="33" style="font-size:19px">Required occupancy at 1,000 exchanges per second</text>
+  <rect x="84" y="65" width="580" height="290" fill="#fff"/>
+  <path d="M362.4 215.8L664 65V215.8Z" fill="#ffedcc"/>
+  <path class="grid" d="M84 65H664 M84 123H664 M84 181H664 M84 239H664 M84 297H664 M200 65V355 M316 65V355 M432 65V355 M548 65V355 M664 65V355"/>
+  <path d="M84 65V355H664" fill="none" stroke="#456376" stroke-width="2"/>
+  <text class="tick y" x="73" y="70">100</text>
+  <text class="tick y" x="73" y="128">80</text>
+  <text class="tick y" x="73" y="186">60</text>
+  <text class="tick y" x="73" y="244">40</text>
+  <text class="tick y" x="73" y="302">20</text>
+  <text class="tick y" x="73" y="360">0</text>
+  <text class="tick" x="84" y="377">0</text>
+  <text class="tick" x="200" y="377">20</text>
+  <text class="tick" x="316" y="377">40</text>
+  <text class="tick" x="432" y="377">60</text>
+  <text class="tick" x="548" y="377">80</text>
+  <text class="tick" x="664" y="377">100</text>
+  <text x="374" y="409" text-anchor="middle">Mean exchange time (ms)</text>
+  <text transform="translate(27 210) rotate(-90)" text-anchor="middle">Mean outstanding packets</text>
+  <path d="M84 215.8H664" stroke="#94540e" stroke-dasharray="9 6" stroke-width="2.5"/>
+  <text x="96" y="204" class="bold" style="fill:#814700">One socket: 48 credits</text>
+  <path d="M362.4 215.8V355" stroke="#456376" stroke-dasharray="3 5" stroke-width="1.5"/>
+  <path d="M84 355L664 65" stroke="#0a7469" stroke-width="4"/>
+  <circle class="point" cx="142" cy="326" r="5"/>
+  <circle class="point" cx="362.4" cy="215.8" r="6"/>
+  <circle class="point" cx="664" cy="65" r="5"/>
+  <text class="bold" x="158" y="342">10 ms: 10</text>
+  <text class="bold" x="375" y="237">48 ms: 48</text>
+  <text class="bold" x="605" y="85" text-anchor="end">100 ms: 100</text>
+  <text x="583" y="172" text-anchor="middle" style="fill:#70440e">Beyond one</text>
+  <text x="583" y="191" text-anchor="middle" style="fill:#70440e">socket's ceiling</text>
+</svg>

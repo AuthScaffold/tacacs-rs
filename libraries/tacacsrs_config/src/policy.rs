@@ -105,25 +105,25 @@ pub fn validate_runtime_policy(policy: &RuntimePolicy) -> anyhow::Result<()> {
     );
     let authorization = policy.authorization.clone().unwrap_or_default();
     let accounting = policy.accounting.clone().unwrap_or_default();
-    for (operation, body, in_flight, rate, timeout) in [
+    for (operation, body, weight, rate, timeout) in [
         (
             "authentication",
             authentication.max_body_length,
-            authentication.max_in_flight_requests,
+            authentication.weight,
             authentication.max_packets_per_second,
             authentication.request_timeout_seconds,
         ),
         (
             "authorization",
             authorization.max_body_length,
-            authorization.max_in_flight_requests,
+            authorization.weight,
             authorization.max_packets_per_second,
             authorization.request_timeout_seconds,
         ),
         (
             "accounting",
             accounting.max_body_length,
-            accounting.max_in_flight_requests,
+            accounting.weight,
             accounting.max_packets_per_second,
             accounting.request_timeout_seconds,
         ),
@@ -135,8 +135,8 @@ pub fn validate_runtime_policy(policy: &RuntimePolicy) -> anyhow::Result<()> {
             policy.max_packet_body_length
         );
         ensure!(
-            in_flight > 0,
-            "runtime-policy/{operation}/max-in-flight-requests must be greater than zero"
+            (1..=1024).contains(&weight),
+            "runtime-policy/{operation}/weight must be in 1..=1024 (got {weight})"
         );
         ensure!(
             rate > 0,
@@ -153,19 +153,28 @@ pub fn validate_runtime_policy(policy: &RuntimePolicy) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn queue_limits_have_independent_defaults_and_accept_zero_through_uint32_max() {
-        for operation in ["authentication", "authorization", "accounting"] {
-            let input = serde_json::json!({"tacacsrs:runtime-policy":{operation:{"max-in-flight-requests":7}}});
+    fn queue_limits_and_weights_have_independent_defaults_and_ranges() {
+        for (operation, default_weight) in [
+            ("authentication", 4_u64),
+            ("authorization", 2_u64),
+            ("accounting", 1_u64),
+        ] {
+            let input = serde_json::json!({"tacacsrs:runtime-policy":{operation:{"weight":7}}});
             let parsed = super::parse_runtime_policy(&serde_json::to_vec(&input).unwrap()).unwrap();
             let serialized = serde_json::to_value(parsed).unwrap();
-            assert_eq!(serialized[operation]["max-queued-requests"], 64);
+            assert_eq!(serialized[operation]["max-queued-requests"], 256);
+            assert_eq!(serialized[operation]["weight"], 7);
             for value in [0_u64, 1, 3, u64::from(u32::MAX)] {
                 let input = serde_json::json!({"tacacsrs:runtime-policy":{operation:{"max-queued-requests":value}}});
                 let parsed =
                     super::parse_runtime_policy(&serde_json::to_vec(&input).unwrap()).unwrap();
                 let serialized = serde_json::to_value(parsed).unwrap();
                 assert_eq!(serialized[operation]["max-queued-requests"], value);
-                assert_eq!(serialized[operation]["max-in-flight-requests"], 64);
+                assert_eq!(serialized[operation]["weight"], default_weight);
+            }
+            for invalid_weight in [serde_json::json!(0), serde_json::json!(1025)] {
+                let input = serde_json::json!({"tacacsrs:runtime-policy":{operation:{"weight":invalid_weight}}});
+                assert!(super::parse_runtime_policy(&serde_json::to_vec(&input).unwrap()).is_err());
             }
             for value in [
                 serde_json::json!(-1),
@@ -285,7 +294,7 @@ mod tests {
             br#"{"tacacsrs:runtime-policy":{
             "max-packet-body-length":131072,
             "max-proxy-sessions-per-connection":96,
-            "authentication":{"max-in-flight-requests":8}, "accounting":{"max-body-length":131072}
+            "authentication":{"weight":8}, "accounting":{"max-body-length":131072}
         }}"#,
         )
         .unwrap();
@@ -302,6 +311,7 @@ mod tests {
             r#"{"authentication":{"max-body-length":4096}}"#,
             r#"{"tacacsrs:runtime-policy":{"unknown":1}}"#,
             r#"{"tacacsrs:runtime-policy":{"authentication":{"unknown":1}}}"#,
+            r#"{"tacacsrs:runtime-policy":{"authentication":{"max-in-flight-requests":8}}}"#,
             r#"{"tacacsrs:runtime-policy":{}} {}"#,
             r#"{"tacacsrs:runtime-policy":{"failover-recovery-interval-seconds":0}}"#,
             r#"{"tacacsrs:runtime-policy":{"shutdown-timeout-seconds":0}}"#,
@@ -313,7 +323,8 @@ mod tests {
             r#"{"tacacsrs:runtime-policy":{"proxy-frame-read-timeout-seconds":0}}"#,
             r#"{"tacacsrs:runtime-policy":{"accounting":{"max-body-length":0}}}"#,
             r#"{"tacacsrs:runtime-policy":{"accounting":{"max-body-length":65537}}}"#,
-            r#"{"tacacsrs:runtime-policy":{"authorization":{"max-in-flight-requests":0}}}"#,
+            r#"{"tacacsrs:runtime-policy":{"authorization":{"weight":0}}}"#,
+            r#"{"tacacsrs:runtime-policy":{"authorization":{"weight":1025}}}"#,
             r#"{"tacacsrs:runtime-policy":{"authentication":{"max-packets-per-second":0}}}"#,
             r#"{"tacacsrs:runtime-policy":{"max-upstream-packets-per-second":0}}"#,
             r#"{"tacacsrs:runtime-policy":{"authentication":{"request-timeout-seconds":0}}}"#,

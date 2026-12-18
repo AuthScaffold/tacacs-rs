@@ -12,6 +12,8 @@
 //! one concern:
 //!
 //! - [`selection`]: session selection and the single-connection state machine.
+//! - [`scale_out`]: sibling dials, publication, and early reset detection.
+//! - [`maintenance`]: setup ownership, task registration, and idle pruning.
 //! - [`exchange`]: fixed request/reply execution and reply-header validation.
 //! - [`preflight`]: the configured connection preflight and discovery probe.
 //! - [`lifecycle`]: terminal state, setup ownership, and transport lifetimes.
@@ -33,31 +35,44 @@
 //! requests immediate cleanup; retained conversations do not extend its transport
 //! lifetime.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::connection::failure::combine_results;
 use crate::endpoint::PreparedEndpoint;
+use crate::scheduler::{SharedOperationWeights, TurnScheduler};
 use crate::single_connect::{NegotiationState, SharedConnectionCache, SingleConnectionState};
+use crate::transport_observation::PendingConnect;
 
 mod exchange;
+pub(crate) use exchange::execute_session_until;
 mod lifecycle;
+mod maintenance;
+#[cfg(test)]
+mod test_hooks;
 mod preflight;
+mod scale_out;
 mod selection;
+pub(crate) use selection::{DispatchCapacity, DispatchGrant};
 
 #[cfg(test)]
 mod tests;
 
-use lifecycle::ClientLifecycle;
-use crate::transport_observation::PendingConnect;
+#[cfg(test)]
+mod pool_tests;
 
-/// A configured TACACS+ client that selects a dedicated or shared connection.
+use lifecycle::ClientLifecycle;
+use maintenance::PoolTasks;
+
+/// A configured TACACS+ client that manages a bounded single-connection pool and fair scheduler.
 ///
 /// When the server configuration enables single-connection mode, the first
 /// operation opens a negotiating multiplexed connection and waits for the first
-/// reply to confirm single-connection support. If the server echoes the
-/// single-connect flag, waiting and future sessions multiplex onto that
-/// connection. If single-connection mode is disabled in configuration or
-/// unsupported by the server, operations use dedicated connections.
+/// reply to confirm single-connection support. Once confirmed, the pool maintains
+/// up to `max_connections` multiplexed sockets (often fronting a multi-node VIP),
+/// ranking connections by per-socket EWMA RTT so traffic prefers the least-loaded
+/// backend node and slower idle sockets scale back in cleanly. If single-connection
+/// mode is disabled or unsupported, dedicated connections dispatch fire-when-ready
+/// under caller/policy rate limits.
 ///
 /// [`Self::close`] permanently rejects new work. [`Self::close_and_join`]
 /// drains existing sessions until its deadline, then forces transport closure
@@ -68,8 +83,10 @@ pub struct TacacsClient {
     lifecycle: Arc<ClientLifecycle>,
     shared_connection: Arc<SharedConnectionCache>,
     single_connection_state: Arc<NegotiationState>,
-    /// Coalesces concurrent transport establishment attempts before negotiation begins.
+    /// Coalesces concurrent initial transport establishment attempts before negotiation begins.
     pending_connect: Arc<PendingConnect>,
+    turn_scheduler: Arc<TurnScheduler>,
+    pool_tasks: Arc<Mutex<PoolTasks>>,
     report_transport_failure: bool,
 }
 
@@ -84,10 +101,14 @@ impl TacacsClient {
     /// Creates a client without opening a network connection.
     fn from_prepared(endpoint: PreparedEndpoint) -> Self {
         let single_connection_enabled = endpoint.single_connection();
+        let weights = endpoint.operation_weights().cloned().unwrap_or_default();
+        let turn_scheduler = TurnScheduler::with_budget(endpoint.socket_budget(), weights);
         Self {
+            shared_connection: Arc::new(SharedConnectionCache::new(
+                endpoint.pool_options().policy().selection,
+            )),
             endpoint,
             lifecycle: Arc::default(),
-            shared_connection: Arc::default(),
             single_connection_state: Arc::new(NegotiationState::new(
                 if single_connection_enabled {
                     SingleConnectionState::Initial
@@ -96,8 +117,20 @@ impl TacacsClient {
                 },
             )),
             pending_connect: Arc::default(),
+            turn_scheduler,
+            pool_tasks: Arc::default(),
             report_transport_failure: false,
         }
+    }
+
+    /// Attaches live-updatable operation weights for Smooth WRR scheduling under contention.
+    ///
+    /// Preserves the existing turn scheduler instance so any live physical connection
+    /// permits and queued waiters remain intact across weight-source updates.
+    #[must_use]
+    pub fn with_operation_weights(self, weights: Arc<SharedOperationWeights>) -> Self {
+        self.turn_scheduler.set_weights(weights);
+        self
     }
 
     /// Creates a client and optionally performs the configured preflight.
@@ -154,8 +187,10 @@ impl TacacsClient {
     /// Closing is idempotent. A closed client cannot be reopened.
     pub fn close(&self) {
         self.lifecycle.close();
+        self.turn_scheduler.close();
         self.shared_connection.mark_closed();
         self.single_connection_state.wake_waiters();
+        PoolTasks::close(&self.pool_tasks);
         if let Some(attempt) = self
             .pending_connect
             .lock()
@@ -178,6 +213,7 @@ impl TacacsClient {
     pub async fn close_and_join(&self, deadline: crate::RequestDeadline) -> anyhow::Result<()> {
         self.close();
         self.stop_accepting_new_sessions().await;
+        PoolTasks::join(&self.pool_tasks, deadline).await;
         let setup_result = self.lifecycle.join_setups(deadline).await;
         let _drained = deadline.run(self.lifecycle.wait_for_transports()).await;
         let driver_result = self.retire_shared_until(deadline).await;

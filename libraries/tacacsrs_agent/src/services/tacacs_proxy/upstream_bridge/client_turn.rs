@@ -50,7 +50,7 @@ enum TurnState {
     /// The session is not waiting for the client.
     Closed,
     /// The session is waiting for exactly one client packet.
-    Open(oneshot::Sender<SessionPacket>),
+    Open(oneshot::Sender<SessionPacket>, Option<u8>),
     /// The session stopped waiting and is cleaning up.
     SessionEnded,
     /// The read loop stopped, so no further packet can arrive.
@@ -82,15 +82,19 @@ pub(super) struct ClientTurnSender {
 
 impl ClientTurnSender {
     /// Claims an open prompt turn so the read loop can answer an oversized continuation.
-    pub(super) fn claim_open_for_error(&self) -> Result<Option<IngressRequest>, TurnError> {
+    pub(super) fn claim_open_for_error(
+        &self,
+        sequence: u8,
+    ) -> Result<(Option<IngressRequest>, bool), TurnError> {
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         match &shared.state {
-            TurnState::Open(turn) if !turn.is_closed() => {
+            TurnState::Open(turn, expected) if !turn.is_closed() => {
+                let matches = *expected == Some(sequence);
                 shared.state = TurnState::SessionEnded;
-                Ok(shared.ingress.take())
+                Ok((shared.ingress.take(), matches))
             }
             TurnState::Closed => Err(TurnError::OutOfTurn),
-            TurnState::Open(_) | TurnState::SessionEnded | TurnState::ReadLoopStopped => {
+            TurnState::Open(..) | TurnState::SessionEnded | TurnState::ReadLoopStopped => {
                 Err(TurnError::SessionEnded)
             }
         }
@@ -104,9 +108,9 @@ impl ClientTurnSender {
             .unwrap_or_else(PoisonError::into_inner)
             .state
         {
-            TurnState::Open(turn) if !turn.is_closed() => Ok(()),
+            TurnState::Open(turn, _) if !turn.is_closed() => Ok(()),
             TurnState::Closed => Err(TurnError::OutOfTurn),
-            TurnState::Open(_) | TurnState::SessionEnded | TurnState::ReadLoopStopped => {
+            TurnState::Open(..) | TurnState::SessionEnded | TurnState::ReadLoopStopped => {
                 Err(TurnError::SessionEnded)
             }
         }
@@ -122,7 +126,7 @@ impl ClientTurnSender {
     pub(super) fn deliver(&self, packet: SessionPacket) -> Result<(), TurnError> {
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         match std::mem::replace(&mut shared.state, TurnState::Closed) {
-            TurnState::Open(turn) => {
+            TurnState::Open(turn, _) => {
                 if turn.send(packet).is_err() {
                     shared.state = TurnState::SessionEnded;
                     return Err(TurnError::SessionEnded);
@@ -181,12 +185,13 @@ impl ClientTurnReceiver {
     /// Prepares the next client turn without accepting any packets yet.
     ///
     /// The writer opens this turn after delivering the prompt.
-    pub(super) fn prepare(&mut self) -> ClientTurnOpener {
+    pub(super) fn prepare(&mut self, prompt_sequence: u8) -> ClientTurnOpener {
         let (sender, receiver) = oneshot::channel();
         self.opened = Some(receiver);
         ClientTurnOpener {
             shared: Arc::clone(&self.shared),
             sender,
+            expected: prompt_sequence.checked_add(1).filter(|seq| *seq < u8::MAX),
         }
     }
 
@@ -324,13 +329,24 @@ impl Drop for ClientTurnReceiver {
 pub(super) struct ClientTurnOpener {
     shared: Arc<Mutex<SharedTurn>>,
     sender: oneshot::Sender<SessionPacket>,
+    expected: Option<u8>,
 }
 
 impl ClientTurnOpener {
+    pub(super) fn read_loop_stopped(&self) -> bool {
+        matches!(
+            self.shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .state,
+            TurnState::ReadLoopStopped
+        )
+    }
+
     pub(super) fn open(self) {
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(shared.state, TurnState::Closed) {
-            shared.state = TurnState::Open(self.sender);
+            shared.state = TurnState::Open(self.sender, self.expected);
         }
     }
 }
@@ -367,7 +383,7 @@ mod tests {
         let (sender, mut receiver) = client_turn();
         assert_eq!(sender.check_open(), Err(TurnError::OutOfTurn));
         assert_eq!(sender.deliver(packet()), Err(TurnError::OutOfTurn));
-        let prompt = receiver.prepare();
+        let prompt = receiver.prepare(2);
         assert_eq!(sender.deliver(packet()), Err(TurnError::OutOfTurn));
         prompt.open();
         assert_eq!(sender.check_open(), Ok(()));
@@ -381,7 +397,7 @@ mod tests {
     #[tokio::test]
     async fn abandoned_turn_reports_ended_session() {
         let (sender, mut receiver) = client_turn();
-        let prompt = receiver.prepare();
+        let prompt = receiver.prepare(2);
         drop(receiver);
         prompt.open();
         assert_eq!(sender.check_open(), Err(TurnError::SessionEnded));
@@ -391,10 +407,10 @@ mod tests {
     #[tokio::test]
     async fn stopped_read_loop_wakes_waiting_session() {
         let (sender, mut receiver) = client_turn();
-        receiver.prepare().open();
+        receiver.prepare(2).open();
         drop(sender);
         assert!(receiver.next().await.is_none());
-        receiver.prepare().open();
+        receiver.prepare(2).open();
         assert!(receiver.next().await.is_none());
     }
 }

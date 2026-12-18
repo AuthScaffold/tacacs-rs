@@ -16,7 +16,7 @@ mod linux;
 mod tests_linux;
 
 /// Response to an unavailable local source, device, capability, or route.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BindingPolicy {
     /// Warn and retry without unavailable constraints on a fresh socket.
     #[default]
@@ -26,7 +26,7 @@ pub enum BindingPolicy {
 }
 
 /// A local address choice, independent of the egress device.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SourceBinding {
     /// Bind this explicit local IP address.
     Ip(IpAddr),
@@ -40,7 +40,7 @@ pub enum SourceBinding {
 ///
 /// Names refer to Linux network devices, not network namespaces.
 /// Construction does not query the host. Each connection reads current resources.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LocalBinding {
     source: Option<SourceBinding>,
     egress_interface: Option<String>,

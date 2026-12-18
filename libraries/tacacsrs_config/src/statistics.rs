@@ -189,6 +189,70 @@ fn timestamp<S: serde::Serializer>(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn review_round4_diagnostics_expose_shared_usage_across_counter_epochs() {
+        use tacacsrs_networking::{ConnectOptions, PreparedEndpoint, PreparedTransport, TacacsClient};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let options = ConnectOptions::default().with_pool_options(
+            tacacsrs_networking::PoolOptions::new(
+                2,
+                56,
+                tacacsrs_networking::CongestionControl::Fixed,
+            )
+            .unwrap(),
+        );
+        let before = PreparedEndpoint::new(
+            address.try_into().unwrap(),
+            PreparedTransport::Tcp,
+            true,
+            None,
+            options.clone(),
+        );
+        let first = TacacsClient::connect_prepared(before.clone())
+            .await
+            .unwrap();
+        let second = TacacsClient::connect_prepared(before.clone())
+            .await
+            .unwrap();
+        let first_session = first.open_conversation().await.unwrap();
+        let second_session = second.open_conversation().await.unwrap();
+        let after = PreparedEndpoint::new(
+            address.try_into().unwrap(),
+            PreparedTransport::Tcp,
+            true,
+            None,
+            options,
+        )
+        .with_shared_socket_budget(before.socket_budget());
+        let mut model = crate::TacacsPlusServerBuilder::new(
+            "after",
+            crate::TacacsPlusServerType::ACCOUNTING,
+            address.ip().to_string(),
+            address.port(),
+        )
+        .build();
+        model.max_connections = 2;
+        let value = serde_json::to_value(ServerDiagnostics::new(
+            &model,
+            after.counters().snapshot().diagnostics,
+            vec![],
+        ))
+        .unwrap();
+        assert_eq!(value["connected"], "0");
+        assert_eq!(
+            value["pooled-connections-in-use"], "2",
+            "new counter epoch hid the sockets still consuming the shared budget"
+        );
+        assert_eq!(value["shared-max-connections"], 2);
+        assert_eq!(value["scale-out-max-connections"], 2);
+        drop((first_session, second_session));
+        let deadline =
+            tacacsrs_networking::RequestDeadline::after(std::time::Duration::from_secs(1)).unwrap();
+        first.close_and_join(deadline).await.unwrap();
+        second.close_and_join(deadline).await.unwrap();
+    }
+
     #[test]
     fn local_ingress_uses_root_augmentation_and_decimal_strings() {
         let mut snapshot = OperationalStatistics {

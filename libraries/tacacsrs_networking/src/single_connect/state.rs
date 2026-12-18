@@ -29,7 +29,7 @@ pub(crate) enum SingleConnectionState {
 
 pub(crate) struct NegotiationState {
     inner: std::sync::Mutex<Capability>,
-    settled: tokio::sync::Notify,
+    settled: std::sync::Arc<tokio::sync::Notify>,
 }
 
 struct Capability {
@@ -46,7 +46,7 @@ impl NegotiationState {
                 id: 0,
                 origin: None,
             }),
-            settled: tokio::sync::Notify::new(),
+            settled: std::sync::Arc::default(),
         }
     }
 
@@ -55,6 +55,10 @@ impl NegotiationState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .state
+    }
+
+    pub(crate) fn changed(&self) -> tokio::sync::futures::OwnedNotified {
+        self.settled.clone().notified_owned()
     }
 
     pub(crate) fn active_negotiation(&self) -> Option<(u64, TransportOrigin)> {

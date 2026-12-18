@@ -89,7 +89,7 @@ async fn native_delayed_session_outcomes_cannot_mutate_a_reconnected_transport()
     let address = peer.address();
     peer.set_plan(Arc::new(|request| match request.user.as_str() {
         "old-error" => Fault::Error,
-        "old-timeout" => Fault::Hang,
+        "old-timeout" => Fault::Delay(Duration::from_secs(1)),
         _ => Fault::None,
     }));
     let client = native_routed_client(address);
@@ -152,6 +152,17 @@ async fn native_delayed_session_outcomes_cannot_mutate_a_reconnected_transport()
             .shared_epoch(),
         Some(old_epoch)
     );
+    wait_until("late orphan reply before idle EOF", || {
+        old_error
+            .endpoint()
+            .prepared()
+            .counters()
+            .snapshot()
+            .diagnostics
+            .expected_replies
+            == 0
+    })
+    .await;
     drop(peer);
     wait_until("native idle EOF", || {
         old_error
@@ -523,12 +534,14 @@ async fn tls_traffic_case(upstream: &Upstream, mut server: TacacsPlusServer, mod
     assert_eq!(upstream.received_total(), traffic.total());
     assert_eq!(upstream.handshake_failures(), 0);
     match mode {
-        SingleConnect::Accept => assert_eq!(
-            upstream.connections_accepted(),
-            1,
-            "TLS single-connect was not reused across {} requests",
-            traffic.total()
-        ),
+        SingleConnect::Accept => {
+            let accepted = upstream.connections_accepted();
+            assert!(
+                (1..=4).contains(&accepted),
+                "TLS single-connect pool must reuse 1..=4 connections across {} requests (got {accepted})",
+                traffic.total()
+            );
+        }
         SingleConnect::Decline => {
             assert!(upstream.connections_accepted() >= traffic.total());
             wait_until("TLS connections to close", || upstream.open_connections() == 0).await;
@@ -615,26 +628,26 @@ async fn failed_tls_handshake_on_the_only_server_gets_a_local_error() {
 /// Checks that a failed TLS handshake is safe to replay on the next server.
 ///
 /// The preferred server presents a certificate that the client does not trust.
-/// No request reaches it, so ordered safe retry replays every request on the
-/// backup server.
+/// No request reaches it, so either strategy can schedule work on the backup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn untrusted_tls_server_fails_over_without_losing_requests() {
-    let untrusted = Upstream::start_tls(SingleConnect::Accept, untrusted_context()).await;
-    let backup = Upstream::start_tls(SingleConnect::Accept, mtls_context()).await;
-    let servers = [
-        mtls_server_with_timeout(untrusted.address(), 10),
-        mtls_server_with_timeout(backup.address(), 30),
-    ];
-    let daemon =
-        Daemon::start(untrusted.address(), deadline_options(30, "ordered-safe-retry", &servers))
-            .await;
-    let traffic = heavy(true);
-    let tally = run_traffic(daemon.port, traffic, "untrusted").await;
-    tally.assert_all_succeeded(traffic.total());
-    assert!(untrusted.handshake_failures() > 0);
-    assert_eq!(untrusted.received_total(), 0);
-    assert_eq!(backup.received_total(), traffic.total());
-    daemon.stop().await;
+    for strategy in ["deferred-failover", "ordered-safe-retry"] {
+        let untrusted = Upstream::start_tls(SingleConnect::Accept, untrusted_context()).await;
+        let backup = Upstream::start_tls(SingleConnect::Accept, mtls_context()).await;
+        let servers = [
+            mtls_server_with_timeout(untrusted.address(), 10),
+            mtls_server_with_timeout(backup.address(), 30),
+        ];
+        let daemon =
+            Daemon::start(untrusted.address(), deadline_options(30, strategy, &servers)).await;
+        let traffic = heavy(true);
+        let tally = run_traffic(daemon.port, traffic, "untrusted").await;
+        tally.assert_all_succeeded(traffic.total());
+        assert!(untrusted.handshake_failures() > 0);
+        assert_eq!(untrusted.received_total(), 0);
+        assert_eq!(backup.received_total(), traffic.total());
+        daemon.stop().await;
+    }
 }
 
 /// Checks that a stalled TLS handshake is bounded by the server timeout.
@@ -917,8 +930,9 @@ fn ipc_options(strategy: &str, deadline_seconds: u64, backup_servers: Vec<Socket
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipc_and_proxy_traffic_share_upstream_connections() {
     let upstream = Upstream::start(SingleConnect::Accept).await;
-    let daemon =
-        Daemon::start(upstream.address(), ipc_options("deferred-failover", 5, Vec::new())).await;
+    let mut options = ipc_options("deferred-failover", 5, Vec::new());
+    options.connect_timeout_seconds = 5;
+    let daemon = Daemon::start(upstream.address(), options).await;
     let socket = daemon.socket();
     const IPC_CLIENTS: usize = 8;
     const IPC_OPERATIONS: usize = 30;
@@ -953,10 +967,10 @@ async fn ipc_and_proxy_traffic_share_upstream_connections() {
     assert!(failures.is_empty(), "IPC requests failed: {failures:#?}");
     let total = traffic.total() + (IPC_CLIENTS * IPC_OPERATIONS) as u64;
     assert_eq!(upstream.received_total(), total);
-    assert_eq!(
-        upstream.connections_accepted(),
-        1,
-        "IPC and proxy traffic did not share one connection across {total} requests",
+    let accepted = upstream.connections_accepted();
+    assert!(
+        (1..=4).contains(&accepted),
+        "IPC and proxy traffic did not share the 1..=4 connection pool across {total} requests (got {accepted})",
     );
     daemon.stop().await;
 }
@@ -973,6 +987,7 @@ async fn runtime_policy_accounting_watchdog_preflight_promotes_even_on_error_rep
     }));
 
     let mut options = ipc_options("deferred-failover", 5, Vec::new());
+    options.connect_timeout_seconds = 5;
     options.policy["connect-preflight"] = serde_json::json!("accounting-watchdog");
     let daemon = Daemon::start(upstream.address(), options).await;
 
@@ -981,10 +996,10 @@ async fn runtime_policy_accounting_watchdog_preflight_promotes_even_on_error_rep
     tally.assert_all_succeeded(traffic.total());
     assert_eq!(upstream.injected(Fault::Error), 1);
     assert_eq!(upstream.received_total(), 1 + traffic.total());
-    assert_eq!(
-        upstream.connections_accepted(),
-        1,
-        "preflight and user traffic must share the single promoted connection",
+    let accepted = upstream.connections_accepted();
+    assert!(
+        (1..=4).contains(&accepted),
+        "preflight and user traffic must share the 1..=4 connection pool (got {accepted})",
     );
     daemon.stop().await;
 }

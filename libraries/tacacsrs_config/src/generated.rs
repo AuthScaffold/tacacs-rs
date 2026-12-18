@@ -447,6 +447,9 @@ pub mod tacacs_plus {
 
     fn default_tacacs_plus_server_timeout() -> u16 { 5 }
     fn default_tacacs_plus_server_binding_policy() -> tacacsrs::BindingPolicy { tacacsrs::BindingPolicy::BestEffort }
+    fn default_tacacs_plus_server_max_connections() -> u16 { 4 }
+    fn default_tacacs_plus_server_max_in_flight_per_connection() -> u16 { 56 }
+    fn default_tacacs_plus_server_congestion_control() -> tacacsrs::CongestionControlMode { tacacsrs::CongestionControlMode::Adaptive }
 
     /// List of TACACS+ servers used by the device.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,6 +558,30 @@ pub mod tacacs_plus {
         #[serde(rename = "tacacsrs:binding-policy")]
         #[serde(default = "default_tacacs_plus_server_binding_policy")]
         pub binding_policy: tacacsrs::BindingPolicy,
+        /// Maximum concurrent active, establishing, and draining connections
+        /// in the single-connect pool for this server. Dedicated conversations
+        /// are outside this pool cap.
+        /// Entries with the same configured destination and local binding
+        /// constraints share the lowest configured limit. Each connection
+        /// retains its own in-flight window.
+        /// Under normal load, multiplexed single-connect sessions pack onto one
+        /// warm connection and open extra connections only during load spikes.
+        #[serde(rename = "tacacsrs:max-connections")]
+        #[serde(default = "default_tacacs_plus_server_max_connections")]
+        pub max_connections: u16,
+        /// Hard upper limit on concurrent unanswered TACACS+ packets on any
+        /// single connection to this server, including orphaned requests whose
+        /// local caller timed out after wire transmission. When this limit
+        /// exceeds one, a bounded share (up to 8 slots) is reserved as express
+        /// headroom for pinned authentication CONTINUE packets. ABORT packets
+        /// expect no reply and consume no reply credit.
+        #[serde(rename = "tacacsrs:max-in-flight-per-connection")]
+        #[serde(default = "default_tacacs_plus_server_max_in_flight_per_connection")]
+        pub max_in_flight_per_connection: u16,
+        /// Selects the window and connection selection policy for this pool.
+        #[serde(rename = "tacacsrs:congestion-control")]
+        #[serde(default = "default_tacacs_plus_server_congestion_control")]
+        pub congestion_control: tacacsrs::CongestionControlMode,
     }
 
     /// Choice constraints for [`TacacsPlusServer`].
@@ -1182,6 +1209,86 @@ pub mod tacacsrs {
         }
     }
 
+    /// Per-connection upstream in-flight window control mode.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CongestionControlMode {
+        /// Dynamically clamp the per-connection new-session window inside
+        /// the configured ceiling when queueing delay increases with
+        /// in-flight load without increasing throughput, while preserving
+        /// capacity across network propagation latency shifts.
+        Adaptive,
+        /// Use the full configured per-connection new-session window without
+        /// dynamic queueing-delay clamping.
+        Fixed,
+        /// Select the connection with the fewest outstanding requests and
+        /// rotate ties. Adjust each window using observed traffic without
+        /// periodic low-load probes.
+        LeastOutstanding,
+    }
+
+    impl CongestionControlMode {
+        /// All valid values for this YANG enumeration.
+        pub const ALL: &[Self] = &[
+            Self::Adaptive,
+            Self::Fixed,
+            Self::LeastOutstanding,
+        ];
+
+        /// RFC 7951 JSON string values accepted for this YANG enumeration.
+        pub const ALLOWED_VALUES: &[&str] = &[
+            "adaptive",
+            "fixed",
+            "least-outstanding",
+        ];
+
+        /// Returns the RFC 7951 JSON string.
+        #[must_use]
+        pub fn as_rfc7951_str(&self) -> &'static str {
+            match self {
+                Self::Adaptive => "adaptive",
+                Self::Fixed => "fixed",
+                Self::LeastOutstanding => "least-outstanding",
+            }
+        }
+
+        /// Parses an RFC 7951 string into this YANG enumeration.
+        #[must_use]
+        pub fn from_rfc7951_str(s: &str) -> Option<Self> {
+            match s {
+                "adaptive" => Some(Self::Adaptive),
+                "fixed" => Some(Self::Fixed),
+                "least-outstanding" => Some(Self::LeastOutstanding),
+                _ => None,
+            }
+        }
+
+        /// Checks whether the given string is a valid RFC 7951 value.
+        #[must_use]
+        pub fn is_valid(s: &str) -> bool {
+            Self::from_rfc7951_str(s).is_some()
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for CongestionControlMode {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            let s = <String as serde::Deserialize>::deserialize(deserializer)?;
+            Self::from_rfc7951_str(&s)
+                .ok_or_else(|| serde::de::Error::unknown_variant(&s, Self::ALLOWED_VALUES))
+        }
+    }
+
+    impl serde::Serialize for CongestionControlMode {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            serializer.serialize_str(self.as_rfc7951_str())
+        }
+    }
+
     /// Revocation enforcement policy.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Enforcement {
@@ -1266,11 +1373,12 @@ pub mod tacacsrs {
         }
     }
 
-    /// Failover behavior for a local TACACS+ service.
+    /// Policy for a validated ERROR reply. Both strategies permit rescheduling
+    /// a proven-unsent initial request and stop when delivery is uncertain.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FailoverStrategy {
-        /// Allow one operation attempt. Return a valid ERROR without retrying
-        /// or changing preference solely because of that reply.
+        /// Return a valid ERROR without retrying or changing preference solely
+        /// because of that reply. Proven-unsent initial requests can be rescheduled.
         DeferredFailover,
         /// Try the next eligible server during the current request when replay is safe.
         OrderedSafeRetry,
@@ -1744,12 +1852,12 @@ pub mod tacacsrs {
 
     fn default_authentication_request_timeout_seconds() -> u32 { 30 }
     fn default_authentication_max_body_length() -> u32 { 4096 }
-    fn default_authentication_max_in_flight_requests() -> u32 { 64 }
-    fn default_authentication_max_queued_requests() -> u32 { 64 }
+    fn default_authentication_weight() -> u16 { 4 }
+    fn default_authentication_max_queued_requests() -> u32 { 256 }
     fn default_authentication_max_packets_per_second() -> u32 { 128 }
     fn default_authentication_prompt_idle_timeout_seconds() -> u32 { 120 }
 
-    /// Shared authentication admission limits.
+    /// Shared authentication admission and scheduling limits.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct Authentication {
@@ -1766,19 +1874,22 @@ pub mod tacacsrs {
         #[serde(rename = "max-body-length")]
         #[serde(default = "default_authentication_max_body_length")]
         pub max_body_length: u32,
-        /// Maximum concurrent in-flight upstream requests awaiting a server
-        /// reply for one operation. Multi-packet proxy sessions hold a slot
-        /// only during each upstream round trip and release that slot while
-        /// waiting for downstream client input.
-        #[serde(rename = "max-in-flight-requests")]
-        #[serde(default = "default_authentication_max_in_flight_requests")]
-        pub max_in_flight_requests: u32,
-        /// Maximum pending admission reservations for one operation, shared
-        /// by client API and proxy callers and independent of max-in-flight-requests.
-        /// Zero rejects new requests that cannot acquire active capacity immediately.
-        /// A full queue rejects the request locally without upstream failover.
-        /// Reducing either admission limit retains active work and existing waiters.
-        /// New waiters are rejected until the pending count is below this limit.
+        /// Work-conserving weighted fair scheduling share when multiple
+        /// operations contend for new-session wire slots on an upstream server.
+        /// When other operations are idle, an active operation can use all
+        /// available new-session wire slots.
+        #[serde(default = "default_authentication_weight")]
+        pub weight: u16,
+        /// Maximum pending requests waiting for upstream wire dispatch for
+        /// one operation, shared by client API and proxy callers.
+        /// Zero permits no waiting. Ingress and rate admission overload are local.
+        /// If an admitted request cannot wait for upstream capacity, it can
+        /// try an untried eligible server before transmission. The request
+        /// cannot enter another waiting queue on later attempts.
+        /// Authentication CONTINUE packets share the normal authentication
+        /// queue and retain their original session. Valid ABORT packets bypass admission.
+        /// Reducing this limit retains existing waiters and rejects new waiters
+        /// until the pending count drops below the new limit.
         #[serde(rename = "max-queued-requests")]
         #[serde(default = "default_authentication_max_queued_requests")]
         pub max_queued_requests: u32,
@@ -1801,7 +1912,7 @@ pub mod tacacsrs {
             Self {
                 request_timeout_seconds: default_authentication_request_timeout_seconds(),
                 max_body_length: default_authentication_max_body_length(),
-                max_in_flight_requests: default_authentication_max_in_flight_requests(),
+                weight: default_authentication_weight(),
                 max_queued_requests: default_authentication_max_queued_requests(),
                 max_packets_per_second: default_authentication_max_packets_per_second(),
                 prompt_idle_timeout_seconds: default_authentication_prompt_idle_timeout_seconds(),
@@ -1811,11 +1922,11 @@ pub mod tacacsrs {
 
     fn default_authorization_request_timeout_seconds() -> u32 { 30 }
     fn default_authorization_max_body_length() -> u32 { 16384 }
-    fn default_authorization_max_in_flight_requests() -> u32 { 64 }
-    fn default_authorization_max_queued_requests() -> u32 { 64 }
+    fn default_authorization_weight() -> u16 { 2 }
+    fn default_authorization_max_queued_requests() -> u32 { 256 }
     fn default_authorization_max_packets_per_second() -> u32 { 256 }
 
-    /// Shared authorization admission limits.
+    /// Shared authorization admission and scheduling limits.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct Authorization {
@@ -1832,19 +1943,22 @@ pub mod tacacsrs {
         #[serde(rename = "max-body-length")]
         #[serde(default = "default_authorization_max_body_length")]
         pub max_body_length: u32,
-        /// Maximum concurrent in-flight upstream requests awaiting a server
-        /// reply for one operation. Multi-packet proxy sessions hold a slot
-        /// only during each upstream round trip and release that slot while
-        /// waiting for downstream client input.
-        #[serde(rename = "max-in-flight-requests")]
-        #[serde(default = "default_authorization_max_in_flight_requests")]
-        pub max_in_flight_requests: u32,
-        /// Maximum pending admission reservations for one operation, shared
-        /// by client API and proxy callers and independent of max-in-flight-requests.
-        /// Zero rejects new requests that cannot acquire active capacity immediately.
-        /// A full queue rejects the request locally without upstream failover.
-        /// Reducing either admission limit retains active work and existing waiters.
-        /// New waiters are rejected until the pending count is below this limit.
+        /// Work-conserving weighted fair scheduling share when multiple
+        /// operations contend for new-session wire slots on an upstream server.
+        /// When other operations are idle, an active operation can use all
+        /// available new-session wire slots.
+        #[serde(default = "default_authorization_weight")]
+        pub weight: u16,
+        /// Maximum pending requests waiting for upstream wire dispatch for
+        /// one operation, shared by client API and proxy callers.
+        /// Zero permits no waiting. Ingress and rate admission overload are local.
+        /// If an admitted request cannot wait for upstream capacity, it can
+        /// try an untried eligible server before transmission. The request
+        /// cannot enter another waiting queue on later attempts.
+        /// Authentication CONTINUE packets share the normal authentication
+        /// queue and retain their original session. Valid ABORT packets bypass admission.
+        /// Reducing this limit retains existing waiters and rejects new waiters
+        /// until the pending count drops below the new limit.
         #[serde(rename = "max-queued-requests")]
         #[serde(default = "default_authorization_max_queued_requests")]
         pub max_queued_requests: u32,
@@ -1860,7 +1974,7 @@ pub mod tacacsrs {
             Self {
                 request_timeout_seconds: default_authorization_request_timeout_seconds(),
                 max_body_length: default_authorization_max_body_length(),
-                max_in_flight_requests: default_authorization_max_in_flight_requests(),
+                weight: default_authorization_weight(),
                 max_queued_requests: default_authorization_max_queued_requests(),
                 max_packets_per_second: default_authorization_max_packets_per_second(),
             }
@@ -1869,11 +1983,11 @@ pub mod tacacsrs {
 
     fn default_accounting_request_timeout_seconds() -> u32 { 30 }
     fn default_accounting_max_body_length() -> u32 { 16384 }
-    fn default_accounting_max_in_flight_requests() -> u32 { 64 }
-    fn default_accounting_max_queued_requests() -> u32 { 64 }
+    fn default_accounting_weight() -> u16 { 1 }
+    fn default_accounting_max_queued_requests() -> u32 { 256 }
     fn default_accounting_max_packets_per_second() -> u32 { 512 }
 
-    /// Shared accounting admission limits.
+    /// Shared accounting admission and scheduling limits.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct Accounting {
@@ -1890,19 +2004,22 @@ pub mod tacacsrs {
         #[serde(rename = "max-body-length")]
         #[serde(default = "default_accounting_max_body_length")]
         pub max_body_length: u32,
-        /// Maximum concurrent in-flight upstream requests awaiting a server
-        /// reply for one operation. Multi-packet proxy sessions hold a slot
-        /// only during each upstream round trip and release that slot while
-        /// waiting for downstream client input.
-        #[serde(rename = "max-in-flight-requests")]
-        #[serde(default = "default_accounting_max_in_flight_requests")]
-        pub max_in_flight_requests: u32,
-        /// Maximum pending admission reservations for one operation, shared
-        /// by client API and proxy callers and independent of max-in-flight-requests.
-        /// Zero rejects new requests that cannot acquire active capacity immediately.
-        /// A full queue rejects the request locally without upstream failover.
-        /// Reducing either admission limit retains active work and existing waiters.
-        /// New waiters are rejected until the pending count is below this limit.
+        /// Work-conserving weighted fair scheduling share when multiple
+        /// operations contend for new-session wire slots on an upstream server.
+        /// When other operations are idle, an active operation can use all
+        /// available new-session wire slots.
+        #[serde(default = "default_accounting_weight")]
+        pub weight: u16,
+        /// Maximum pending requests waiting for upstream wire dispatch for
+        /// one operation, shared by client API and proxy callers.
+        /// Zero permits no waiting. Ingress and rate admission overload are local.
+        /// If an admitted request cannot wait for upstream capacity, it can
+        /// try an untried eligible server before transmission. The request
+        /// cannot enter another waiting queue on later attempts.
+        /// Authentication CONTINUE packets share the normal authentication
+        /// queue and retain their original session. Valid ABORT packets bypass admission.
+        /// Reducing this limit retains existing waiters and rejects new waiters
+        /// until the pending count drops below the new limit.
         #[serde(rename = "max-queued-requests")]
         #[serde(default = "default_accounting_max_queued_requests")]
         pub max_queued_requests: u32,
@@ -1918,7 +2035,7 @@ pub mod tacacsrs {
             Self {
                 request_timeout_seconds: default_accounting_request_timeout_seconds(),
                 max_body_length: default_accounting_max_body_length(),
-                max_in_flight_requests: default_accounting_max_in_flight_requests(),
+                weight: default_accounting_weight(),
                 max_queued_requests: default_accounting_max_queued_requests(),
                 max_packets_per_second: default_accounting_max_packets_per_second(),
             }
@@ -2024,15 +2141,15 @@ pub mod tacacsrs {
         #[serde(rename = "connect-preflight")]
         #[serde(default = "default_runtime_policy_connect_preflight")]
         pub connect_preflight: ConnectPreflight,
-        /// Shared authentication admission limits.
+        /// Shared authentication admission and scheduling limits.
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
         pub authentication: Option<Authentication>,
-        /// Shared authorization admission limits.
+        /// Shared authorization admission and scheduling limits.
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
         pub authorization: Option<Authorization>,
-        /// Shared accounting admission limits.
+        /// Shared accounting admission and scheduling limits.
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
         pub accounting: Option<Accounting>,

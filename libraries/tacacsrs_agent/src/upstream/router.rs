@@ -72,13 +72,13 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
     pub(crate) fn reserve(
         &self,
         body_length: usize,
-    ) -> Result<tacacsrs_networking::admission::AdmissionReservation, AdmissionError> {
+    ) -> Result<tacacsrs_networking::admission::QueueTicket, AdmissionError> {
         self.lease.reserve(body_length)
     }
 
     pub(crate) async fn admit_reserved_at(
         &self,
-        reservation: tacacsrs_networking::admission::AdmissionReservation,
+        reservation: tacacsrs_networking::admission::QueueTicket,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AdmissionPermit, AdmissionError> {
         self.lease.admit_reserved_at(reservation, deadline).await
@@ -98,14 +98,6 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
 
     pub(crate) fn prompt_idle_timeout(&self) -> std::time::Duration {
         self.lease.prompt_idle_timeout()
-    }
-
-    pub(crate) fn attempt_server_deadline(
-        &self,
-        attempt_index: usize,
-        bound: &BoundServer<Connector>,
-    ) -> tacacsrs_networking::RequestDeadline {
-        self.lease.attempt_server_deadline(attempt_index, bound)
     }
 
     pub(crate) fn failover_plan(&self) -> FailoverPlan {
@@ -131,16 +123,26 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
         self.lease.admit(body_length).await
     }
 
-    pub(crate) async fn admit_at(
+    pub(crate) async fn admit_continuation_at(
         &self,
         body_length: usize,
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AdmissionPermit, AdmissionError> {
-        self.lease.admit_at(body_length, deadline).await
+        self.lease
+            .admit_continuation_at(body_length, deadline)
+            .await
+    }
+
+    pub(crate) fn validate_body_length(&self, body_length: usize) -> Result<(), AdmissionError> {
+        self.lease.validate_body_length(body_length)
     }
 }
 
 impl<Connector: EndpointConnector> OperationRouter<Connector> {
+    pub(crate) fn current_generation(&self) -> u64 {
+        self.manager.current_generation()
+    }
+
     /// Binds a service identity to the shared upstream manager.
     pub(crate) const fn new(
         manager: Arc<UpstreamManager<Connector>>,

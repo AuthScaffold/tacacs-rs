@@ -174,6 +174,8 @@ cargo test -p tacacsrs-protocol
 python3 -m pytest -v tests/e2e
 ```
 
+For manual scheduler and failover experiments, the [TACACS+ labs](lde/labs/README.md) provide regional endpoints, TLS servers, and repeatable network and backend fault profiles.
+
 ### Session Wrapper Smoke Tests
 
 The Linux `session-wrapper` has more smoke tests and integration tests. These tests cover seccomp notifications, child processes, and descendant processes.

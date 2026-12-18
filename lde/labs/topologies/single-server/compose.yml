@@ -1,0 +1,27 @@
+services:
+  pki:
+    extends:
+      file: ../multi-region/compose.yml
+      service: pki
+  crl:
+    extends:
+      file: ../multi-region/compose.yml
+      service: crl
+  upstream:
+    extends:
+      file: ../multi-region/emulator.yml
+      service: tacplus-1-1
+    depends_on:
+      pki:
+        condition: service_healthy
+    volumes:
+      - certificates-1:/usr/local/etc/certificates:ro
+    ports:
+      - "127.0.0.1:${LAB_SERVER_PORT:-4449}:4449"
+
+volumes:
+  pki-state:
+  certificates-1:
+  certificates-2:
+  certificates-3:
+  crl-public:

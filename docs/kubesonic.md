@@ -90,6 +90,9 @@ These variables control how the datastore reads ConfigDB and how each mapped ser
 | `TACACSD_CONFIG_RETRY_MAX_MILLISECONDS` | Maximum observation recovery delay | `30000` | Positive |
 | `TACACSD_UPSTREAM_CONNECT_TIMEOUT_SECONDS` | Timeout for each mapped server | `5` | `1` to `65535` |
 | `TACACSD_UPSTREAM_SINGLE_CONNECTION` | Persistent single-connection mode for each server | `true` | `true` or `false` |
+| `TACACSD_UPSTREAM_MAX_CONNECTIONS` | Maximum concurrent pooled connections per server | `4` | `1` to `256` |
+| `TACACSD_UPSTREAM_MAX_IN_FLIGHT_PER_CONNECTION` | Hard unanswered wire packet limit per connection | `56` | `1` to `255` |
+| `TACACSD_UPSTREAM_CONGESTION_CONTROL` | Window and connection selection policy | `adaptive` | `adaptive`, `fixed` or `least-outstanding` |
 | `TACACSD_TLS_SERVER_NAME` | Shared DNS name for server certificate verification and Server Name Indication (SNI) | Absent | DNS name without a port or wildcard |
 
 If the upstream certificates identify the service by a DNS name while ConfigDB supplies IP addresses, set `TACACSD_TLS_SERVER_NAME` to that DNS name. The profile copies the name into the canonical `domain-name` leaf and enables SNI for every discovered server. ConfigDB still controls the connection addresses, ports, and priority order. Each server must present a certificate with a DNS subject alternative name that covers the name. A change to the setting needs a process restart. Without the setting, the profile verifies each server against its address and sends no SNI.
@@ -182,7 +185,9 @@ Each canonical runtime policy leaf maps to a `TACACSD_POLICY_` variable. To form
 | `TACACSD_POLICY_CANDIDATE_PREPARATION_MAX_RESOLUTION_REQUESTS` | `256` |
 | `TACACSD_POLICY_CANDIDATE_PREPARATION_MAX_RETAINED_MATERIAL_BYTES` | `67108864` |
 
-Both services default to `ordered-safe-retry`, which permits another eligible upstream for the same request after a validated `ERROR` or a failure before transmission. Completed execution on an alternative establishes that server as preferred for the operation. An all-error request returns an error without changing preference, allowing the downstream client to apply its own local fallback policy. The explicit `deferred-failover` option permits one attempt; an `ERROR` alone does not promote an alternative. Both strategies require mutual TLS for every KubeSONiC upstream.
+Both strategies allow the agent to reschedule an initial request that provably never reached the transport. For example, if certificate verification fails during setup, the agent can try another eligible upstream before sending the request. Both strategies require mutual TLS for every KubeSONiC upstream.
+
+The default `ordered-safe-retry` strategy also permits another eligible upstream after a validated `ERROR`. Completed execution on an alternative after that reply can establish the alternative as preferred for the operation. An all-error request leaves preference unchanged. The explicit `deferred-failover` option returns the first validated `ERROR` without trying another server.
 
 Safe retry does not permit replay after uncertain delivery, such as a connection closing before an accounting reply, or after an authentication challenge. A normal denial ends retries. An unexpected shared transport failure moves affected operations to alternatives, while clean idle closure reconnects on demand. Earlier servers receive real recovery trials after `TACACSD_POLICY_FAILOVER_RECOVERY_INTERVAL_SECONDS`.
 
@@ -197,11 +202,13 @@ Connect preflight accepts `disabled` or `accounting-watchdog`. The `TACACSD_POLI
 | `REQUEST_TIMEOUT_SECONDS` | `30` | `30` | `30` |
 | `PROMPT_IDLE_TIMEOUT_SECONDS` | `120` | — | — |
 | `MAX_BODY_LENGTH` | `4096` | `16384` | `16384` |
-| `MAX_IN_FLIGHT_REQUESTS` | `64` | `64` | `64` |
-| `MAX_QUEUED_REQUESTS` | `64` | `64` | `64` |
+| `WEIGHT` | `4` | `2` | `1` |
+| `MAX_QUEUED_REQUESTS` | `256` | `256` | `256` |
 | `MAX_PACKETS_PER_SECOND` | `128` | `256` | `512` |
 
-`MAX_QUEUED_REQUESTS` sets pending admission capacity independently for each operation and accepts unsigned 32-bit values including zero. Zero permits only immediate admission to an active slot; packet rate protections still apply. A full queue returns a local overload error without upstream I/O or failover and does not change listener connection limits. If this variable is omitted, queue capacity is 64 even with a custom `MAX_IN_FLIGHT_REQUESTS`. Previously, the in-flight value also set queue capacity. Set each queue variable explicitly to its previous in-flight value to preserve that capacity.
+`WEIGHT` (`1..=1024`) sets each operation's relative share of the shared scheduler. `MAX_QUEUED_REQUESTS` accepts unsigned 32-bit values and bounds the operation's normal and retry queues together. Zero permits immediate dispatch only. Listener limits are independent.
+
+Redis priority determines server order. A busy preferred pool can spill work to another eligible server without changing that order. If all eligible pools are busy, the request can wait in the global queue. The [dispatch study](scheduling/dispatch.md) explains how retry priority, rate allowance, and server availability interact.
 
 ### Loopback registration variables
 

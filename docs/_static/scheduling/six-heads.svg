@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 438" role="img" aria-labelledby="title desc">
+  <title id="title">Six FIFO heads, three candidates, one weighted turn</title>
+  <desc id="desc">Each operation offers its oldest ready retry, or its normal head if the retry cannot run. In this example the authorization retry is blocked. The scheduler compares the three candidates using weights four, two, and one.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#16566a"/>
+    </marker>
+    <pattern id="blocked" width="9" height="9" patternUnits="userSpaceOnUse">
+      <rect width="9" height="9" fill="#fff5dd"/>
+      <path d="M-1 1 1-1 M0 9 9 0 M8 10 10 8" stroke="#efdcba" stroke-width="2"/>
+    </pattern>
+    <style>
+      text{font:16px Arial,sans-serif;fill:#18344a;text-anchor:middle}
+      .label{font-weight:bold;font-size:17px}
+      .column{font-size:14px;letter-spacing:1px;font-weight:bold;fill:#456376}
+      .grant{font-weight:bold;fill:#075c54}
+      .wire{stroke:#16566a;stroke-width:2.5;fill:none;marker-end:url(#arrow)}
+      .selected{fill:#def5ed;stroke:#147064;stroke-width:2}
+      .waiting{fill:#fff;stroke:#96a8b6;stroke-width:1.5}
+      .option{fill:#e6f0f7;stroke:#4d7699;stroke-width:1.5}
+      .out{fill:white;font-weight:bold;font-size:18px}
+    </style>
+  </defs>
+  <rect width="760" height="438" rx="12" fill="#f6f9fc"/>
+  <text class="column" x="101" y="31">OPERATION</text>
+  <text class="column" x="277" y="31">RETRY HEAD</text>
+  <text class="column" x="454" y="31">NORMAL HEAD</text>
+  <text class="column" x="649" y="31">CANDIDATE</text>
+  <path d="M18 48H742 M18 147H742 M18 246H742 M18 345H742" stroke="#c9d9e4"/>
+  <g class="label">
+    <text class="label" x="101" y="102">Authentication</text>
+    <text class="label" x="101" y="201">Authorization</text>
+    <text class="label" x="101" y="300">Accounting</text>
+  </g>
+  <rect class="selected" x="202" y="73" width="150" height="46" rx="7"/>
+  <rect class="waiting" x="379" y="73" width="150" height="46" rx="7"/>
+  <rect fill="url(#blocked)" stroke="#956310" stroke-width="1.5" x="202" y="172" width="150" height="46" rx="7"/>
+  <rect class="selected" x="379" y="172" width="150" height="46" rx="7"/>
+  <rect class="selected" x="202" y="271" width="150" height="46" rx="7"/>
+  <rect class="waiting" x="379" y="271" width="150" height="46" rx="7"/>
+  <text class="grant" x="277" y="102">Ready</text>
+  <text x="454" y="102">Waiting</text>
+  <text x="277" y="201" style="fill:#784708;font-weight:bold">Blocked</text>
+  <text class="grant" x="454" y="201">Ready</text>
+  <text class="grant" x="277" y="300">Ready</text>
+  <text x="454" y="300">Waiting</text>
+  <path class="wire" d="M277 73V60H548V96H562"/>
+  <path class="wire" d="M529 195H562"/>
+  <path class="wire" d="M277 271V258H548V294H562"/>
+  <rect class="option" x="566" y="73" width="164" height="46" rx="7"/>
+  <rect class="option" x="566" y="172" width="164" height="46" rx="7"/>
+  <rect class="option" x="566" y="271" width="164" height="46" rx="7"/>
+  <text x="648" y="102">Retry · weight 4</text>
+  <text x="648" y="201">Normal · weight 2</text>
+  <text x="648" y="300">Retry · weight 1</text>
+  <path d="M730 96H744V350H648" fill="none" stroke="#16566a" stroke-width="2.5"/>
+  <path d="M730 195H744 M730 294H744" stroke="#16566a" stroke-width="2.5"/>
+  <path class="wire" d="M648 349V366"/>
+  <rect x="29" y="369" width="701" height="50" rx="8" fill="#183e5a"/>
+  <text class="out" x="380" y="401">Weighted selection: one operation can try to reserve capacity</text>
+</svg>

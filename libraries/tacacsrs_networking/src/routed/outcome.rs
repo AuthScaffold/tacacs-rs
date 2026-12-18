@@ -12,7 +12,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::transport_observation::SetupTimeout;
 use crate::{RequestDeadline, TransportOrigin};
 
 use super::{EndpointAttempt, EndpointConnector, OperationKind, RoutedClient};
@@ -23,6 +22,9 @@ use super::endpoint::{
 };
 use super::lifecycle::RoutingRuntime;
 use super::request::{AttemptState, RejectedEndpoint};
+
+mod deadline;
+use deadline::DeadlineDecision;
 
 /// A validated outcome reported by an upstream exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,12 +41,13 @@ pub enum AttemptOutcome {
 
 pub(super) enum ObservedOutcome {
     Reply(AttemptOutcome),
-    TransportFailure,
+    TransportFailure { admitted: bool },
     ServerDeadline(RequestDeadline),
+    UnsentDeadline,
 }
 
 pub(super) struct OutcomeReporter<Connector: EndpointConnector> {
-    pub(super) client: RoutedClient<Connector>,
+    client: RoutedClient<Connector>,
     pub(super) index: usize,
     operation: OperationKind,
     generation: u64,
@@ -118,6 +121,50 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
         }
     }
 
+    fn slot(&self) -> &Arc<EndpointSlot<Connector>> {
+        &self.client.catalog.endpoints[self.index]
+    }
+
+    pub(super) fn endpoint(&self) -> &super::Endpoint {
+        &self.slot().endpoint
+    }
+
+    pub(super) fn release_binding(&self) {
+        let last = self.slot().state().release();
+        if last {
+            self.client.retire_if_unused(self.index);
+        }
+    }
+
+    pub(super) fn allow_rebind_after_setup_cancel(&self) -> bool {
+        if !self.slot().can_rebind(self.generation) {
+            return false;
+        }
+        self.request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attempted
+            .retain(|&index| index != self.index);
+        true
+    }
+
+    pub(super) fn claim_recovery(&mut self) -> bool {
+        let Some(state) = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        else {
+            return false;
+        };
+        let circuit = self.client.catalog.endpoints[self.index].circuit(self.operation);
+        let Some(permit) = circuit.claim_recovery(state.revision) else {
+            return false;
+        };
+        state.revision = permit.revision();
+        state.trial = Some(permit);
+        true
+    }
+
     pub(super) fn setup_failed(&self) -> bool {
         self.attempt
             .observed_transport()
@@ -138,26 +185,57 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
         }
 
         let Some(observed) = self.attempt.observed_transport() else {
+            if matches!(
+                outcome,
+                ObservedOutcome::ServerDeadline(_) | ObservedOutcome::UnsentDeadline
+            ) {
+                if let Some(state) = self.take_terminal() {
+                    let slot = self.slot();
+                    slot.settle_failure(
+                        &self.client.runtime,
+                        self.operation,
+                        FailureReport {
+                            generation: self.generation,
+                            kind: FailureKind::CapacityTimeout,
+                            revision: state.revision,
+                            fence: FailureFence::PreSession,
+                            policy: FailurePolicy::from_request(&self.request),
+                            require_published_retainer: false,
+                        },
+                        Some(OriginatingRequest {
+                            catalog: &self.client.catalog,
+                            state: &self.request,
+                        }),
+                    );
+                }
+                return;
+            }
             tracing::debug!("Ignoring routed outcome without an observed transport origin");
             return;
         };
-        let timeout = match outcome {
-            ObservedOutcome::ServerDeadline(deadline) => observed.origin.setup_timeout_at(deadline),
-            _ => None,
-        };
-        if matches!(timeout, Some(SetupTimeout::Ignored))
-            || (timeout.is_none()
-                && matches!(outcome, ObservedOutcome::ServerDeadline(_))
-                && observed.phase == crate::TransportPhase::Abandoned)
-        {
+        if let ObservedOutcome::ServerDeadline(deadline) = outcome {
+            let Some(timeout) = deadline::Timeout::from_setup(
+                observed.phase,
+                observed.origin.setup_timeout_at(deadline),
+            ) else {
+                return;
+            };
+            let Some(mut state) = self.take_terminal() else {
+                return;
+            };
+            let origin = &observed.origin;
+            match timeout
+                .classify(origin.shared_epoch().is_some(), observed.was_connecting_at(deadline))
+            {
+                DeadlineDecision::Defer => {
+                    state.release_trial();
+                    self.defer_server_timeout(origin, deadline, state.revision);
+                }
+                DeadlineDecision::Fail(kind) => self.fail(state.revision, origin, kind),
+            }
             return;
         }
-        let Some(mut state) = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        else {
+        let Some(state) = self.take_terminal() else {
             return;
         };
 
@@ -198,32 +276,39 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
             ObservedOutcome::Reply(AttemptOutcome::OperationFailure) => {
                 self.fail(state.revision, origin, FailureKind::Operation);
             }
-            ObservedOutcome::TransportFailure => {
+            ObservedOutcome::TransportFailure { admitted } => {
+                // A discovery packet can lose its socket before the first
+                // reply confirms single-connect on that pool member.
+                if observed.phase == crate::TransportPhase::Unsent
+                    && origin.raw_epoch().is_some()
+                    && self.endpoint().prepared().single_connection()
+                    && admitted
+                {
+                    // The next bind competes in the paid retry FIFO. Normal
+                    // route preference and reconnect backoff still apply.
+                    let mut request = self
+                        .request
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !request.rescheduled.contains(&self.index) {
+                        request.rescheduled.push(self.index);
+                        request.attempted.retain(|&index| index != self.index);
+                    }
+                }
                 self.fail(state.revision, origin, FailureKind::Transport);
             }
-            ObservedOutcome::ServerDeadline(deadline) => {
-                let kind = match (observed.phase, timeout) {
-                    (_, Some(SetupTimeout::Pending)) => {
-                        state.release_trial();
-                        self.defer_server_timeout(origin, deadline, state.revision);
-                        return;
-                    }
-                    (_, Some(SetupTimeout::Ignored)) => return,
-                    (_, Some(SetupTimeout::Transport)) => FailureKind::Transport,
-                    (crate::TransportPhase::Session, Some(SetupTimeout::Operation) | None) => {
-                        if observed.was_connecting_at(deadline) {
-                            FailureKind::Transport
-                        } else {
-                            FailureKind::Server
-                        }
-                    }
-                    (_, Some(SetupTimeout::Operation)) => FailureKind::SetupTimeout,
-                    (_, None) if observed.was_connecting_at(deadline) => FailureKind::Transport,
-                    (_, None) => FailureKind::SetupTimeout,
-                };
-                self.fail(state.revision, origin, kind);
+            ObservedOutcome::UnsentDeadline => {
+                self.fail(state.revision, origin, FailureKind::CapacityTimeout);
             }
+            ObservedOutcome::ServerDeadline(_) => unreachable!(),
         }
+    }
+
+    fn take_terminal(&self) -> Option<ReportState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     fn fail(&self, revision: u64, origin: &TransportOrigin, kind: FailureKind) {
@@ -237,7 +322,7 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
         kind: FailureKind,
         policy: FailurePolicy,
     ) {
-        let slot = &self.client.catalog.endpoints[self.index];
+        let slot = self.slot();
         slot.settle_failure(
             &self.client.runtime,
             self.operation,
@@ -257,7 +342,7 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
     }
 
     fn complete(&self, state: ReportState, origin: &TransportOrigin) {
-        let slot = &self.client.catalog.endpoints[self.index];
+        let slot = self.slot();
         let (operation_health, has_rejections) = {
             let request = self
                 .request
@@ -289,7 +374,7 @@ impl<Connector: EndpointConnector> OutcomeReporter<Connector> {
         let policy = FailurePolicy::from_request(&self.request);
         let request = Arc::downgrade(&self.request);
         let captured_catalog = Arc::downgrade(&self.client.catalog);
-        let slot = Arc::downgrade(&self.client.catalog.endpoints[self.index]);
+        let slot = Arc::downgrade(self.slot());
         let (operation, generation) = (self.operation, self.generation);
         origin.defer_setup_timeout(deadline, move |origin| {
             let Some(slot) = slot.upgrade() else {
@@ -327,8 +412,10 @@ struct FailureReport {
     require_published_retainer: bool,
 }
 
+type CircuitEvents = Vec<(Arc<tacacsrs_logging::EndpointLogIdentity>, OperationKind)>;
+
 struct OpenedCircuits {
-    mask: [bool; 3],
+    events: CircuitEvents,
     generation: u64,
     reason: &'static str,
     cooldown: Duration,
@@ -351,12 +438,13 @@ struct FailureEffect<Connection: ?Sized> {
 
 enum FailureFence {
     Establishment,
+    PreSession,
     Cached(crate::TransportOrigin),
     Session(TransportOrigin),
 }
 
 /// How an upstream failure affects routing.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FailureKind {
     /// A session exchange reached its genuine server deadline.
     Server,
@@ -366,14 +454,43 @@ enum FailureKind {
     ProvisionalError,
     /// Another execution failure affects only the operation's route.
     Operation,
-    /// Transport setup finished in time, but the attempt expired before entering a session.
+    /// The endpoint's budget expired before a transport was assigned.
+    CapacityTimeout,
+    /// A transport was assigned but session setup did not complete in time.
     SetupTimeout,
     /// Transport setup or an established connection failed during I/O.
     Transport,
 }
 
+impl FailureKind {
+    fn evidence(self, operation_health: bool) -> Option<super::OperationFailureKind> {
+        if !operation_health {
+            return None;
+        }
+        match self {
+            Self::Server => Some(super::OperationFailureKind::ServerTimeout),
+            Self::TrialError | Self::ProvisionalError => {
+                Some(super::OperationFailureKind::ServerError)
+            }
+            Self::Operation | Self::CapacityTimeout | Self::SetupTimeout | Self::Transport => None,
+        }
+    }
+
+    fn operation_circuit_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Server => Some("server_timeout"),
+            Self::TrialError => Some("trial_server_error"),
+            Self::Operation => Some("operation_failure"),
+            Self::CapacityTimeout => Some("capacity_timeout"),
+            Self::SetupTimeout => Some("setup_timeout"),
+            Self::ProvisionalError | Self::Transport => None,
+        }
+    }
+}
+
 struct OutcomeRoutes<'a, Connector: EndpointConnector> {
     published: Vec<(Arc<Catalog<Connector>>, usize)>,
+    pool_catalogs: Vec<Arc<Catalog<Connector>>>,
     unpublished_origin: Option<(&'a Arc<Catalog<Connector>>, usize)>,
     originating: Option<OriginatingRequest<'a, Connector>>,
 }
@@ -385,14 +502,98 @@ impl<'a, Connector: EndpointConnector> OutcomeRoutes<'a, Connector> {
         originating: Option<OriginatingRequest<'a, Connector>>,
     ) -> Self {
         let published = catalogs.retaining(slot).collect();
+        let pool_catalogs = catalogs
+            .live()
+            .filter(|catalog| {
+                catalog
+                    .endpoints
+                    .iter()
+                    .any(|member| member.shares_pool(slot))
+            })
+            .collect();
         let unpublished_origin = originating
             .filter(|orig| !catalogs.is_published(orig.catalog))
             .and_then(|orig| Some((orig.catalog, orig.catalog.endpoint_index(slot)?)));
         Self {
             published,
+            pool_catalogs,
             unpublished_origin,
             originating,
         }
+    }
+
+    fn pool_supports(&self, slot: &EndpointSlot<Connector>, operation: OperationKind) -> bool {
+        self.pool_catalogs
+            .last()
+            .or_else(|| self.unpublished_origin.map(|(catalog, _)| catalog))
+            .map_or_else(
+                || slot.endpoint.supports(operation),
+                |catalog| {
+                    catalog.endpoints.iter().any(|member| {
+                        member.shares_pool(slot) && member.endpoint.supports(operation)
+                    })
+                },
+            )
+    }
+
+    fn fail_pool(
+        &self,
+        slot: &EndpointSlot<Connector>,
+        originating_op: OperationKind,
+    ) -> CircuitEvents {
+        let mut opened = Vec::new();
+        let mut visited = Vec::new();
+        for catalog in self
+            .pool_catalogs
+            .iter()
+            .chain(self.unpublished_origin.map(|(catalog, _)| catalog))
+        {
+            for member in catalog
+                .endpoints
+                .iter()
+                .filter(|member| member.shares_pool(slot))
+            {
+                if visited.iter().any(|prior| Arc::ptr_eq(prior, member)) {
+                    continue;
+                }
+                visited.push(Arc::clone(member));
+                for op in OperationKind::ALL {
+                    if member.endpoint.supports(op) && member.circuit(op).open() {
+                        opened.push((member.endpoint.prepared().log_identity().clone(), op));
+                    }
+                }
+            }
+            for op in OperationKind::ALL {
+                let Some((before, after)) = catalog
+                    .route(op)
+                    .advance_past_pool(&catalog.endpoints, slot)
+                else {
+                    continue;
+                };
+                if op == originating_op {
+                    if let Some(request) = self
+                        .originating
+                        .filter(|req| Arc::ptr_eq(req.catalog, catalog))
+                    {
+                        let mut state = request
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if state.route_revision == before {
+                            state.route_revision = after;
+                        }
+                    }
+                }
+            }
+        }
+        if visited.is_empty() {
+            for op in OperationKind::ALL {
+                if slot.endpoint.supports(op) && slot.circuit(op).open() {
+                    opened.push((slot.endpoint.prepared().log_identity().clone(), op));
+                }
+            }
+        }
+        opened
     }
 
     fn advance(&self, affected: OperationKind, originating_op: OperationKind) -> bool {
@@ -436,6 +637,31 @@ impl<'a, Connector: EndpointConnector> OutcomeRoutes<'a, Connector> {
 }
 
 impl<Connector: EndpointConnector> EndpointSlot<Connector> {
+    pub(super) fn note_factory_failure(
+        self: &Arc<Self>,
+        runtime: &RoutingRuntime<Connector>,
+        operation: OperationKind,
+        generation: u64,
+        recovery_interval: Duration,
+    ) {
+        self.settle_failure(
+            runtime,
+            operation,
+            FailureReport {
+                generation,
+                kind: FailureKind::Transport,
+                revision: self.circuit(operation).revision(),
+                fence: FailureFence::Establishment,
+                policy: FailurePolicy {
+                    recovery_interval,
+                    operation_health: false,
+                },
+                require_published_retainer: true,
+            },
+            None,
+        );
+    }
+
     fn settle_failure(
         self: &Arc<Self>,
         runtime: &RoutingRuntime<Connector>,
@@ -463,21 +689,19 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             return;
         };
         if let Some(opened) = effect.opened_circuits {
-            for op in OperationKind::ALL {
-                if opened.mask[op.index()] {
-                    crate::telemetry::log_circuit_opened(
-                        self.endpoint.prepared().log_identity(),
-                        op,
-                        opened.generation,
-                        opened.reason,
-                        opened.cooldown,
-                    );
-                }
+            for (identity, op) in opened.events {
+                crate::telemetry::log_circuit_opened(
+                    &identity,
+                    op,
+                    opened.generation,
+                    opened.reason,
+                    opened.cooldown,
+                );
             }
         }
         if let Some(retired) = effect.retired_generation {
             crate::telemetry::log_connection_retired(
-                self.endpoint.prepared().log_identity(),
+                &self.pool_log_identity(),
                 retired.generation,
                 retired.reason,
                 Some(retired.cooldown),
@@ -507,176 +731,38 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         operation: OperationKind,
         failure: FailureReport,
     ) -> Option<FailureEffect<Connector::Connection>> {
-        let FailureReport {
-            generation: failed_generation,
-            kind,
-            revision,
-            fence,
-            policy,
-            require_published_retainer: _,
-        } = failure;
+        let failed_generation = failure.generation;
         let connector = self.lifecycle.connector();
         let mut state = self.state();
         if !self.is_current(failed_generation) {
             return None;
         }
         let apply = |state: &mut EndpointState<Connector::Connection>,
-                     origin: Option<&crate::TransportOrigin>|
-         -> Option<FailureEffect<Connector::Connection>> {
-            match kind {
-                FailureKind::Server
-                | FailureKind::TrialError
-                | FailureKind::ProvisionalError
-                | FailureKind::Operation
-                | FailureKind::SetupTimeout => {
-                    if kind == FailureKind::SetupTimeout
-                        && (self.lifecycle.ensure_open().is_err()
-                            || state.connection.as_ref().is_none_or(|cached| {
-                                cached.generation != failed_generation
-                                    || connector
-                                        .transport_failure_origin(&cached.connection)
-                                        .is_some_and(|failed| {
-                                            origin.is_some_and(|origin| failed.same_source(origin))
-                                        })
-                            }))
-                    {
-                        return None;
-                    }
-                    let evidence_kind = match kind {
-                        FailureKind::Server => Some(super::OperationFailureKind::ServerTimeout),
-                        FailureKind::TrialError | FailureKind::ProvisionalError => {
-                            Some(super::OperationFailureKind::ServerError)
-                        }
-                        FailureKind::Operation
-                        | FailureKind::SetupTimeout
-                        | FailureKind::Transport => None,
-                    };
-                    let aggregate_evidence = evidence_kind.and_then(|evidence_kind| {
-                        if !policy.operation_health
-                            || state
-                                .connection
-                                .as_ref()
-                                .is_none_or(|cached| cached.generation != failed_generation)
-                        {
-                            return None;
-                        }
-                        let origin = origin?;
-                        state.health.operation_failure(
-                            failed_generation,
-                            origin.shared_epoch(),
-                            operation,
-                            evidence_kind,
-                            OperationKind::ALL.map(|kind| self.endpoint.supports(kind)),
-                            policy.recovery_interval,
-                        )
-                    });
-                    if let Some(evidence) = aggregate_evidence {
-                        let transport_epoch = origin
-                            .and_then(crate::TransportOrigin::shared_epoch)
-                            .or_else(|| state.health.transport_epoch());
-                        let (detached, newly_opened) = self.detach_failed_generation(
-                            routes,
-                            operation,
-                            failed_generation,
-                            state,
-                            super::ConnectionRetirementReason::AggregateFailure,
-                        );
-                        Some(FailureEffect {
-                            detached,
-                            check_unused: false,
-                            opened_circuits: newly_opened
-                                .into_iter()
-                                .any(std::convert::identity)
-                                .then_some(OpenedCircuits {
-                                    mask: newly_opened,
-                                    generation: failed_generation,
-                                    reason: "aggregate_failure",
-                                    cooldown: policy.recovery_interval,
-                                }),
-                            retired_generation: Some(RetiredGeneration {
-                                generation: failed_generation,
-                                reason: super::ConnectionRetirementReason::AggregateFailure,
-                                cooldown: policy.recovery_interval,
-                                transport_epoch,
-                                aggregate_evidence: Some(evidence),
-                            }),
-                        })
-                    } else if kind == FailureKind::ProvisionalError {
-                        None
-                    } else {
-                        let circuit = &self.operation(operation).circuit;
-                        let mut check_unused = false;
-                        let transition = circuit.open_if_unchanged(revision);
-                        if transition.changed() {
-                            check_unused = routes.advance(operation, operation);
-                        }
-                        let reason = match kind {
-                            FailureKind::Server => "server_timeout",
-                            FailureKind::TrialError => "trial_server_error",
-                            FailureKind::Operation => "operation_failure",
-                            FailureKind::SetupTimeout => "setup_timeout",
-                            FailureKind::ProvisionalError | FailureKind::Transport => "transport",
-                        };
-                        let mut mask = [false; 3];
-                        mask[operation.index()] = true;
-                        Some(FailureEffect {
-                            detached: None,
-                            check_unused,
-                            opened_circuits: transition.should_log_open().then_some(
-                                OpenedCircuits {
-                                    mask,
-                                    generation: failed_generation,
-                                    reason,
-                                    cooldown: policy.recovery_interval,
-                                },
-                            ),
-                            retired_generation: None,
-                        })
-                    }
-                }
-                FailureKind::Transport => {
-                    let transport_epoch = origin
-                        .and_then(crate::TransportOrigin::shared_epoch)
-                        .or_else(|| state.health.transport_epoch());
-                    state
-                        .health
-                        .transport_failure(failed_generation, policy.recovery_interval);
-                    let (detached, newly_opened) = self.detach_failed_generation(
-                        routes,
-                        operation,
-                        failed_generation,
-                        state,
-                        super::ConnectionRetirementReason::TransportFailure,
-                    );
-                    let retired_generation = detached.is_some().then_some(RetiredGeneration {
-                        generation: failed_generation,
-                        reason: super::ConnectionRetirementReason::TransportFailure,
-                        cooldown: policy.recovery_interval,
-                        transport_epoch,
-                        aggregate_evidence: None,
-                    });
-                    Some(FailureEffect {
-                        detached,
-                        check_unused: false,
-                        opened_circuits: newly_opened
-                            .into_iter()
-                            .any(std::convert::identity)
-                            .then_some(OpenedCircuits {
-                                mask: newly_opened,
-                                generation: failed_generation,
-                                reason: "transport_failure",
-                                cooldown: policy.recovery_interval,
-                            }),
-                        retired_generation,
-                    })
-                }
+                     origin: Option<&TransportOrigin>| {
+            let kind = failure.kind;
+            if matches!(kind, FailureKind::Transport | FailureKind::Server)
+                && origin.is_some_and(crate::TransportOrigin::is_isolated_member_failure)
+                && state.connection.as_ref().is_some_and(|cached| {
+                    cached.generation == failed_generation
+                        && connector
+                            .transport_failure_origin(&cached.connection)
+                            .is_none()
+                })
+            {
+                return None;
+            }
+            if kind == FailureKind::Transport {
+                self.apply_transport_failure(routes, operation, &failure, state, origin)
+            } else {
+                self.apply_operation_failure(routes, operation, &failure, state, origin)
             }
         };
-        match &fence {
+        match &failure.fence {
             FailureFence::Session(origin) => origin
                 .with_current(|| apply(&mut state, Some(origin)))
                 .flatten(),
             FailureFence::Establishment if state.connection.is_none() => apply(&mut state, None),
+            FailureFence::PreSession => apply(&mut state, None),
             FailureFence::Cached(origin) => origin
                 .with_current(|| {
                     if state.connection.as_ref().is_some_and(|cached| {
@@ -695,6 +781,156 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         }
     }
 
+    fn apply_operation_failure(
+        &self,
+        routes: &OutcomeRoutes<'_, Connector>,
+        operation: OperationKind,
+        failure: &FailureReport,
+        state: &mut EndpointState<Connector::Connection>,
+        origin: Option<&TransportOrigin>,
+    ) -> Option<FailureEffect<Connector::Connection>> {
+        let failed_generation = failure.generation;
+        let policy = failure.policy;
+        let connector = self.lifecycle.connector();
+        let kind = failure.kind;
+        let revision = failure.revision;
+        if matches!(kind, FailureKind::SetupTimeout | FailureKind::CapacityTimeout)
+            && (self.lifecycle.ensure_open().is_err()
+                || state.connection.as_ref().is_none_or(|cached| {
+                    cached.generation != failed_generation
+                        || connector
+                            .transport_failure_origin(&cached.connection)
+                            .is_some_and(|failed| {
+                                origin.is_some_and(|origin| failed.same_source(origin))
+                            })
+                }))
+        {
+            return None;
+        }
+        let aggregate_evidence = kind
+            .evidence(policy.operation_health)
+            .and_then(|evidence_kind| {
+                if state
+                    .connection
+                    .as_ref()
+                    .is_none_or(|cached| cached.generation != failed_generation)
+                {
+                    return None;
+                }
+                let origin = origin?;
+                state.health.operation_failure(
+                    failed_generation,
+                    origin.shared_epoch(),
+                    operation,
+                    evidence_kind,
+                    OperationKind::ALL.map(|kind| routes.pool_supports(self, kind)),
+                    policy.recovery_interval,
+                )
+            });
+        if let Some(evidence) = aggregate_evidence {
+            let transport_epoch = origin
+                .and_then(crate::TransportOrigin::shared_epoch)
+                .or_else(|| state.health.transport_epoch());
+            let (detached, newly_opened) = self.detach_failed_generation(
+                routes,
+                operation,
+                failed_generation,
+                state,
+                super::ConnectionRetirementReason::AggregateFailure,
+            );
+            Some(FailureEffect {
+                detached,
+                check_unused: false,
+                opened_circuits: (!newly_opened.is_empty()).then_some(OpenedCircuits {
+                    events: newly_opened,
+                    generation: failed_generation,
+                    reason: "aggregate_failure",
+                    cooldown: policy.recovery_interval,
+                }),
+                retired_generation: Some(RetiredGeneration {
+                    generation: failed_generation,
+                    reason: super::ConnectionRetirementReason::AggregateFailure,
+                    cooldown: policy.recovery_interval,
+                    transport_epoch,
+                    aggregate_evidence: Some(evidence),
+                }),
+            })
+        } else {
+            let reason = kind.operation_circuit_reason()?;
+            let circuit = self.circuit(operation);
+            let mut check_unused = false;
+            let transition = circuit.open_if_unchanged(revision);
+            if transition.changed() {
+                check_unused = routes.advance(operation, operation);
+            }
+            Some(FailureEffect {
+                detached: None,
+                check_unused,
+                opened_circuits: transition.should_log_open().then(|| OpenedCircuits {
+                    events: vec![(self.endpoint.prepared().log_identity().clone(), operation)],
+                    generation: failed_generation,
+                    reason,
+                    cooldown: policy.recovery_interval,
+                }),
+                retired_generation: None,
+            })
+        }
+    }
+
+    fn apply_transport_failure(
+        &self,
+        routes: &OutcomeRoutes<'_, Connector>,
+        operation: OperationKind,
+        failure: &FailureReport,
+        state: &mut EndpointState<Connector::Connection>,
+        origin: Option<&TransportOrigin>,
+    ) -> Option<FailureEffect<Connector::Connection>> {
+        let failed_generation = failure.generation;
+        let policy = failure.policy;
+        let connector = self.lifecycle.connector();
+        if origin.is_some_and(crate::TransportOrigin::is_isolated_member_failure)
+            && state.connection.as_ref().is_some_and(|cached| {
+                cached.generation == failed_generation
+                    && connector
+                        .transport_failure_origin(&cached.connection)
+                        .is_none()
+            })
+        {
+            return None;
+        }
+        let transport_epoch = origin
+            .and_then(crate::TransportOrigin::shared_epoch)
+            .or_else(|| state.health.transport_epoch());
+        let reconnect_cooldown = state
+            .health
+            .transport_failure(failed_generation, policy.recovery_interval);
+        let (detached, newly_opened) = self.detach_failed_generation(
+            routes,
+            operation,
+            failed_generation,
+            state,
+            super::ConnectionRetirementReason::TransportFailure,
+        );
+        let retired_generation = detached.is_some().then_some(RetiredGeneration {
+            generation: failed_generation,
+            reason: super::ConnectionRetirementReason::TransportFailure,
+            cooldown: reconnect_cooldown,
+            transport_epoch,
+            aggregate_evidence: None,
+        });
+        Some(FailureEffect {
+            detached,
+            check_unused: false,
+            opened_circuits: (!newly_opened.is_empty()).then_some(OpenedCircuits {
+                events: newly_opened,
+                generation: failed_generation,
+                reason: "transport_failure",
+                cooldown: policy.recovery_interval,
+            }),
+            retired_generation,
+        })
+    }
+
     fn detach_failed_generation(
         &self,
         routes: &OutcomeRoutes<'_, Connector>,
@@ -702,19 +938,12 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         generation: u64,
         state: &mut EndpointState<Connector::Connection>,
         reason: super::ConnectionRetirementReason,
-    ) -> (Option<Arc<Connector::Connection>>, [bool; 3]) {
-        if let Some(cached) = state.connection.as_ref() {
-            self.lifecycle.connector().close(&cached.connection);
-        }
+    ) -> (Option<Arc<Connector::Connection>>, CircuitEvents) {
+        // Defer `connector.close` to `finish_failure -> retire_detached` outside
+        // `TransportOrigin::with_current` and `EndpointSlot::state` so custom connectors
+        // that advance `TransportEpoch` on close can never re-enter the epoch mutex.
         let detached = self.detach_failed(state, generation, reason);
-        let mut newly_opened = [false; 3];
-        for affected in OperationKind::ALL {
-            if self.endpoint.supports(affected) {
-                let circuit = &self.operation(affected).circuit;
-                newly_opened[affected.index()] = circuit.open();
-                routes.advance(affected, operation);
-            }
-        }
+        let newly_opened = routes.fail_pool(self, operation);
         (detached.map(|cached| cached.connection), newly_opened)
     }
 }
@@ -771,7 +1000,7 @@ fn commit_established_preference<Connector: EndpointConnector>(
     with_attempt_origins(origin, rejected, |rejected_current| {
         let mut active = route.state();
         if !slot.is_current(generation)
-            || slot.operation(operation).circuit.closed_revision() != Some(revision)
+            || slot.circuit(operation).closed_revision() != Some(revision)
         {
             return None;
         }
@@ -790,8 +1019,7 @@ fn commit_established_preference<Connector: EndpointConnector>(
             let rejected_slot = &catalog.endpoints[entry.index];
             if is_current_origin && rejected_slot.is_current(entry.generation) {
                 let transition = rejected_slot
-                    .operation(operation)
-                    .circuit
+                    .circuit(operation)
                     .open_if_unchanged(entry.revision);
                 if transition.changed() {
                     current_rejection = true;
@@ -803,8 +1031,7 @@ fn commit_established_preference<Connector: EndpointConnector>(
         }
         let current_active_index = route.indices[active.position];
         let current_open = catalog.endpoints[current_active_index]
-            .operation(operation)
-            .circuit
+            .circuit(operation)
             .is_open();
         let mut displaced = Vec::new();
         if active.position != position
@@ -855,7 +1082,7 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
             };
             let mut active = route.state();
             if !slot.is_current(generation)
-                || slot.operation(operation).circuit.closed_revision() != Some(closed_revision)
+                || slot.circuit(operation).closed_revision() != Some(closed_revision)
             {
                 break;
             }
@@ -876,8 +1103,7 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
                         let rejected_slot = &catalog.endpoints[entry.index];
                         if is_current_origin && rejected_slot.is_current(entry.generation) {
                             let transition = rejected_slot
-                                .operation(operation)
-                                .circuit
+                                .circuit(operation)
                                 .open_if_unchanged(entry.revision);
                             if transition.changed() {
                                 current_rejection = true;
@@ -892,8 +1118,7 @@ fn commit_recovered_preference<Connector: EndpointConnector>(
             }
             let current_active_index = route.indices[active.position];
             let current_open = catalog.endpoints[current_active_index]
-                .operation(operation)
-                .circuit
+                .circuit(operation)
                 .is_open();
             if active.position != position
                 && (position < active.position || current_open || current_rejection)
@@ -938,6 +1163,8 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 fence: match failure.kind {
                     AcquireFailureKind::Establishment => FailureFence::Establishment,
                     AcquireFailureKind::Cached(origin) => FailureFence::Cached(origin),
+                    AcquireFailureKind::AdmissionRejected
+                    | AcquireFailureKind::ConnectLockTimeout => return,
                 },
                 policy: FailurePolicy::from_request(request),
                 require_published_retainer: false,

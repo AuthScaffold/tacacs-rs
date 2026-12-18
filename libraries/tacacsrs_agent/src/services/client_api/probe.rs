@@ -337,9 +337,26 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn admission_pressure_is_inconclusive_without_upstream_io() {
         let fixture = Fixture::new(&["primary"], FailoverStrategy::default());
+        let limits = RequestLimits::new(1024, 1)
+            .unwrap()
+            .with_max_packets_per_second(1)
+            .unwrap()
+            .with_max_queued_requests(0);
+        fixture.manager.reload_runtime_policy(
+            RuntimePolicy::new(
+                FailoverStrategy::default(),
+                FailoverStrategy::default(),
+                OperationPolicies::new(limits, limits, limits),
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
         let routing = OperationRouter::new(fixture.manager.clone(), PolicyService::ClientApi)
             .capture_request(OperationKind::Accounting);
-        let _occupied = routing.admit(1).await.unwrap();
+        let _occupied = routing
+            .admit_continuation_at(1, routing.deadline())
+            .await
+            .unwrap();
         assert_eq!(fixture.probe().await, UpstreamProbeOutcome::Inconclusive);
         assert_eq!(fixture.connector.connect_attempts_for("primary:49").await, 0);
         assert!(fixture

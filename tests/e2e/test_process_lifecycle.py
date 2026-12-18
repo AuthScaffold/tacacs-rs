@@ -12,6 +12,7 @@ import stat
 import struct
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -167,12 +168,31 @@ def test_statistics_explain_reconnect_backoff_without_changing_probes(
         ).returncode
 
     wait_until(lambda: endpoint.exists() and check("readiness") == 0, "configured agent readiness")
-    failed = subprocess.run([
-        str(binaries / "tacon"), "--service-endpoint", str(endpoint),
-        "accounting", "start", "-u", "diagnostic-user", "-p", "tty0", "-r", "192.0.2.10",
-    ], capture_output=True, text=True, check=False, timeout=10)
-    assert failed.returncode != 0
+
+    # Step exponential dead-peer backoff (250ms -> 500ms -> 1000ms -> 2000ms -> 4000ms)
+    # until the remaining cooldown is >= 1500ms so 5 passive CLI invocations remain
+    # comfortably inside the window even under emulated ARMhf execution.
+    opens_before = "1"
     previous_remaining = 5000
+    for _ in range(5):
+        failed = subprocess.run([
+            str(binaries / "tacon"), "--service-endpoint", str(endpoint),
+            "accounting", "start", "-u", "diagnostic-user", "-p", "tty0", "-r", "192.0.2.10",
+        ], capture_output=True, text=True, check=False, timeout=10)
+        assert failed.returncode != 0
+        probe = subprocess.run(
+            [health, "statistics", "--endpoint", str(endpoint), "--format", "json"],
+            capture_output=True, text=True, check=True,
+        )
+        snap = json.loads(probe.stdout)["ietf-system-tacacs-plus:tacacs-plus"]["server"][0]
+        pol = snap["tacacsrs:diagnostics"]["connection-policy"]
+        rem = int(pol["reconnect-eligible-in-milliseconds"])
+        opens_before = snap["statistics"]["connection-opens"]
+        if rem >= 1500:
+            previous_remaining = rem
+            break
+        time.sleep(max(rem, 50) / 1000.0 + 0.05)
+
     for _ in range(5):
         response = subprocess.run(
             [health, "statistics", "--endpoint", str(endpoint), "--format", "json"],
@@ -186,8 +206,7 @@ def test_statistics_explain_reconnect_backoff_without_changing_probes(
         previous_remaining = remaining
         assert policy["cold-reconnect-allowed"] is False
         assert policy["cold-reconnect-blocked-by"] == "connection-backoff"
-        assert policy["generation"] == "1"
-        assert snapshot["statistics"]["connection-opens"] == "1"
+        assert snapshot["statistics"]["connection-opens"] == opens_before
         assert all(not route["recovery-trial-in-progress"]
                    for route in snapshot["tacacsrs:diagnostics"]["routing"])
     text = subprocess.run(

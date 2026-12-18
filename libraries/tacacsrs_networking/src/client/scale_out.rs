@@ -1,0 +1,165 @@
+//! Sibling connection setup, publication, and detection of early server resets.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::ExchangeDeadline;
+use crate::connection::MultiplexedConnection;
+use crate::scheduler::TurnScheduler;
+use crate::single_connect::{SharedConnectionCache, SingleConnectionState};
+use crate::transport::Transport;
+use crate::transport_observation::SetupProgress;
+
+use super::maintenance::{PoolSetupGuard, PoolTaskKind, PoolTasks, ensure_pruner};
+use super::TacacsClient;
+
+/// A server at its connection limit can reset a new socket before its first reply.
+const EARLY_RESET_WINDOW: Duration = Duration::from_secs(2);
+
+impl TacacsClient {
+    pub(super) fn maybe_spawn_scale_out(&self) {
+        if self.lifecycle.ensure_open().is_err() || self.shared_connection.live_pooled_count() == 0
+        {
+            return;
+        }
+        if !self.endpoint.socket_budget().has_scale_out_headroom() {
+            return;
+        }
+
+        let Some(dial_guard) =
+            PoolSetupGuard::try_acquire(&self.pool_tasks, &self.turn_scheduler, false)
+        else {
+            return;
+        };
+
+        if self.lifecycle.ensure_open().is_err() || self.shared_connection.live_pooled_count() == 0
+        {
+            return;
+        }
+        let expected_generation = self.shared_connection.generation();
+        let Some(slot_permit) = self.turn_scheduler.try_acquire_scale_out_slot() else {
+            return;
+        };
+        let Some(origin) = self.shared_connection.begin_sibling_transport() else {
+            return;
+        };
+        let sibling_dial_guard = self.shared_connection.begin_sibling_dial(&origin);
+        let socket_budget = self.endpoint.socket_budget();
+
+        let endpoint = self.endpoint.for_dial();
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let shared_connection = Arc::clone(&self.shared_connection);
+        let single_state = Arc::clone(&self.single_connection_state);
+        let turn_scheduler = Arc::clone(&self.turn_scheduler);
+        let tasks = Arc::clone(&self.pool_tasks);
+        let wedge_timeout = self.orphan_wedge_timeout();
+
+        PoolTasks::spawn(&self.pool_tasks, PoolTaskKind::ScaleOut, async move {
+            // On cancellation, finalize sibling failure evidence before releasing setup.
+            let task_dial_guard = dial_guard;
+            let mut sibling_dial_guard = sibling_dial_guard;
+            let setup_deadline = endpoint
+                .connection_timeout()
+                .and_then(|t| crate::RequestDeadline::after(t).ok())
+                .map(ExchangeDeadline::for_server);
+            let setup = Arc::new(SetupProgress::sibling(origin.clone(), setup_deadline));
+            let result = lifecycle
+                .establish(endpoint.clone(), setup, Some(slot_permit))
+                .await;
+
+            #[cfg(test)]
+            super::test_hooks::PoolHooks::pause(
+                &tasks,
+                |hooks| hooks.scale_out_result_pause.take(),
+                (),
+            )
+            .await;
+
+            match result {
+                Ok(transport) => {
+                    let counters = transport.counters();
+                    let conn = Arc::new(MultiplexedConnection::new_scale_out(
+                        Some(Arc::clone(endpoint.log_identity())),
+                        endpoint.obfuscation_key.clone(),
+                        endpoint.packet_body_limit(),
+                        counters,
+                        Arc::downgrade(&shared_connection),
+                        Arc::downgrade(&single_state),
+                        origin,
+                        endpoint.pool_options(),
+                        wedge_timeout,
+                        Some(Arc::clone(&turn_scheduler)),
+                    ));
+                    if shared_connection.start_driver(&conn, transport).is_err() {
+                        // Closure won the registration fence. Dropping the transport
+                        // returns the permit and wakes the next destination claimant.
+                        return Ok(());
+                    }
+                    let published = shared_connection
+                        .publish_scale_out_if_current(
+                            expected_generation,
+                            Arc::clone(&conn),
+                            &socket_budget,
+                            &mut sibling_dial_guard,
+                            || single_state.update(SingleConnectionState::Supported),
+                        )
+                        .await;
+                    drop(sibling_dial_guard);
+                    drop(task_dial_guard);
+                    turn_scheduler.wake_selected_waiter();
+
+                    if published {
+                        turn_scheduler.register_member(&conn);
+                        ensure_pruner(&tasks, &shared_connection, &single_state, &turn_scheduler);
+                        watch_early_reset(conn, &shared_connection, &turn_scheduler).await;
+                    } else {
+                        let _ = conn.retire_for_scale_in();
+                    }
+                }
+                Err(error) => {
+                    drop(sibling_dial_guard);
+                    let surviving = shared_connection.live_pooled_count();
+                    let clamped =
+                        (surviving > 0).then(|| turn_scheduler.clamp_after_capacity_failure());
+                    drop(task_dial_guard);
+                    if let Some(clamped) = clamped {
+                        tracing::debug!(
+                            server.name = endpoint.server_name(),
+                            server.addr = %endpoint.address(),
+                            clamped_max_connections = clamped,
+                            error = %format_args!("{error:#}"),
+                            "Isolated scale-out connection failure; keeping active pooled connections"
+                        );
+                    }
+                    turn_scheduler.wake_selected_waiter();
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+async fn watch_early_reset(
+    conn: Arc<MultiplexedConnection>,
+    cache: &Arc<SharedConnectionCache>,
+    scheduler: &TurnScheduler,
+) {
+    let weak_conn = Arc::downgrade(&conn);
+    let weak_cache = Arc::downgrade(cache);
+    drop(conn);
+    let Some(conn) = weak_conn.upgrade() else {
+        return;
+    };
+    tokio::select! {
+        () = tokio::time::sleep(EARLY_RESET_WINDOW) => {}
+        () = conn.wait_driver_exited() => {}
+    }
+    if conn.driver_finished() && conn.abrupt_close() && conn.last_reply_at().is_none() {
+        if let Some(cache) = weak_cache.upgrade() {
+            let _ = cache.evict_if_same(&conn, || {}).await;
+            if cache.live_pooled_count() > 0 {
+                scheduler.clamp_after_capacity_failure();
+            }
+        }
+    }
+}

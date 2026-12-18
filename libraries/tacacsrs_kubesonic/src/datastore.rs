@@ -74,6 +74,9 @@ pub fn map_rows(rows: Vec<ServerRow>, settings: &SourceSettings) -> anyhow::Resu
         )
         .with_timeout(settings.upstream_timeout_seconds)
         .with_single_connection(settings.single_connection)
+        .with_max_connections(settings.max_connections)
+        .with_max_in_flight_per_connection(settings.max_in_flight_per_connection)
+        .with_congestion_control(settings.congestion_control)
         .with_tls_server_authentication()
         .build();
         if let Some(name) = &settings.tls_server_name {

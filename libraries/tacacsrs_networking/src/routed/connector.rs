@@ -25,6 +25,11 @@ pub trait EndpointConnector: Send + Sync + 'static {
     ///
     /// `operation` names the operation whose binding started this attempt.
     /// Use it for diagnostics only. The connection serves every operation.
+    /// Native clients account for transport activation themselves. A custom
+    /// transport factory should call [`crate::admission::notify_wire_slot_acquired`]
+    /// when it acquires actual setup capacity; creating a lazy owner is not
+    /// transport activation. The owned setup task retains the initiating caller's
+    /// admission context, and its setup guard cancels it when that caller stops waiting.
     ///
     /// # Errors
     /// Returns an error if connection establishment fails.
@@ -83,6 +88,7 @@ pub trait EndpointConnector: Send + Sync + 'static {
 #[derive(Clone, Default)]
 pub struct NativeConnector {
     revocation_verifier: Option<Arc<dyn crate::RevocationVerifier>>,
+    operation_weights: Option<Arc<crate::SharedOperationWeights>>,
 }
 
 impl NativeConnector {
@@ -99,6 +105,13 @@ impl NativeConnector {
         verifier: Arc<dyn crate::RevocationVerifier>,
     ) -> Self {
         self.revocation_verifier = Some(verifier);
+        self
+    }
+
+    /// Shares live-updatable Smooth WRR operation weights across all clients opened by this connector.
+    #[must_use]
+    pub fn with_operation_weights(mut self, weights: Arc<crate::SharedOperationWeights>) -> Self {
+        self.operation_weights = Some(weights);
         self
     }
 }
@@ -126,9 +139,13 @@ impl EndpointConnector for NativeConnector {
             Some(verifier) => endpoint.with_revocation_verifier(Arc::clone(verifier)),
             None => endpoint,
         };
-        TacacsClient::connect_prepared(endpoint)
-            .await
-            .map(|client| Arc::new(client.with_routed_failover()))
+        let mut client = TacacsClient::connect_prepared(endpoint)
+            .await?
+            .with_routed_failover();
+        if let Some(ref weights) = self.operation_weights {
+            client = client.with_operation_weights(Arc::clone(weights));
+        }
+        Ok(Arc::new(client))
     }
 
     async fn retire(&self, connection: &Self::Connection) {

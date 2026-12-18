@@ -1,0 +1,14 @@
+[
+  {"name": "lde-region-1", "listen": "0.0.0.0:5449", "upstream": "lb-region-1:4449", "enabled": true},
+  {"name": "lde-region-2", "listen": "0.0.0.0:6449", "upstream": "lb-region-2:4449", "enabled": true},
+  {"name": "lde-region-3", "listen": "0.0.0.0:7449", "upstream": "lb-region-3:4449", "enabled": true},
+  {"name": "r1-node-1", "listen": "0.0.0.0:14101", "upstream": "tacplus-1-1:4449", "enabled": true},
+  {"name": "r1-node-2", "listen": "0.0.0.0:14102", "upstream": "tacplus-1-2:4449", "enabled": true},
+  {"name": "r1-node-3", "listen": "0.0.0.0:14103", "upstream": "tacplus-1-3:4449", "enabled": true},
+  {"name": "r2-node-1", "listen": "0.0.0.0:14201", "upstream": "tacplus-2-1:4449", "enabled": true},
+  {"name": "r2-node-2", "listen": "0.0.0.0:14202", "upstream": "tacplus-2-2:4449", "enabled": true},
+  {"name": "r2-node-3", "listen": "0.0.0.0:14203", "upstream": "tacplus-2-3:4449", "enabled": true},
+  {"name": "r3-node-1", "listen": "0.0.0.0:14301", "upstream": "tacplus-3-1:4449", "enabled": true},
+  {"name": "r3-node-2", "listen": "0.0.0.0:14302", "upstream": "tacplus-3-2:4449", "enabled": true},
+  {"name": "r3-node-3", "listen": "0.0.0.0:14303", "upstream": "tacplus-3-3:4449", "enabled": true}
+]

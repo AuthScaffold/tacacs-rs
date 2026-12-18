@@ -1,0 +1,24 @@
+services:
+  meter:
+    image: python:3.13-slim-trixie
+    read_only: true
+    cap_drop: [ALL]
+    user: "65534:65534"
+    tmpfs: [/tmp]
+    working_dir: /tmp
+    volumes:
+      - ./chaos:/lab:ro
+      - ../../runner:/runner:ro
+      - ../../../../target/release:/binlab:ro
+    environment:
+      PYTHONPATH: /lab
+    entrypoint: [python, -B, -u, /runner/jitter.py]
+    depends_on:
+      lb-region-1:
+        condition: service_started
+      lb-region-2:
+        condition: service_started
+      lb-region-3:
+        condition: service_started
+      crl:
+        condition: service_started

@@ -2,6 +2,7 @@
 
 use anyhow::Context;
 use tacacsrs_logging::{FaultClassified, FaultCode};
+use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
 use tacacsrs_protocol::conversation::ConversationState;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
@@ -76,7 +77,7 @@ impl ClientConversation {
         self.state
             .validate_request(request.header())
             .map_err(InvalidConversationRequest)?;
-        let result = self.round_trip_inner(request).await;
+        let result = self.round_trip_inner(request, None).await;
         if result.is_err() {
             self.complete().await;
         }
@@ -97,6 +98,12 @@ impl ClientConversation {
     /// shared connection returns [`crate::PacketNotSent`]. If the transport
     /// cannot confirm an accepted write, this call returns a separate error.
     pub async fn send_abort(&mut self, request: Packet) -> anyhow::Result<()> {
+        if !AuthenticationContinue::is_abort(request.header(), request.body()) {
+            return Err(InvalidConversationRequest(anyhow::anyhow!(
+                "Only an authentication CONTINUE with the ABORT flag can use the no-reply lane"
+            ))
+            .into());
+        }
         self.state
             .validate_request(request.header())
             .map_err(InvalidConversationRequest)?;
@@ -105,9 +112,9 @@ impl ClientConversation {
             .take()
             .context("TACACS+ conversation is complete")?;
         self.state.complete();
-        let result = session.send_abort(request).await;
-        session.complete().await;
-        result
+        // The confirmed write completes this no-reply turn. Dedicated
+        // transport shutdown belongs to the session's bounded drop guard.
+        session.send_abort(request).await
     }
 
     /// Rejects a reply that the caller could not accept and completes the conversation.
@@ -132,13 +139,63 @@ impl ClientConversation {
         }
     }
 
-    async fn round_trip_inner(&mut self, request: Packet) -> anyhow::Result<Packet> {
+    /// Sends one request and receives its matching reply within an [`crate::ExchangeDeadline`].
+    ///
+    /// If `deadline` expires before the packet is pulled by the connection writer,
+    /// returns [`crate::PacketNotSent`] so the caller can safely fail over.
+    ///
+    /// # Errors
+    /// Returns [`InvalidConversationRequest`], [`crate::PacketNotSent`], [`crate::DeadlineElapsed`],
+    /// or packet I/O and validation errors.
+    pub async fn round_trip_until(
+        &mut self,
+        request: Packet,
+        deadline: impl Into<crate::ExchangeDeadline>,
+    ) -> anyhow::Result<Packet> {
+        self.state
+            .validate_request(request.header())
+            .map_err(InvalidConversationRequest)?;
+        let deadline = deadline.into();
+        if let Err(elapsed) = deadline.check() {
+            self.state.complete();
+            drop(self.session.take());
+            return Err(crate::PacketNotSent::from_source(elapsed.fault_code(), elapsed).into());
+        }
+        let result = self.round_trip_inner(request, Some(deadline)).await;
+        if result.is_err() {
+            if let Some(elapsed) = result
+                .as_ref()
+                .err()
+                .filter(|err| !err.is::<crate::PacketNotSent>())
+                .and_then(|err| {
+                    err.chain()
+                        .find_map(|c| c.downcast_ref::<crate::DeadlineElapsed>())
+                })
+            {
+                if elapsed.is_server_authoritative() {
+                    if let Some(session) = self.session.as_ref() {
+                        session.record_timeout();
+                    }
+                }
+            }
+            // Dedicated teardown runs under its own drop guard. Awaiting it here
+            // could replace a classified exchange failure with an outer timeout.
+            self.state.complete();
+            drop(self.session.take());
+        }
+        result
+    }
+
+    async fn round_trip_inner(
+        &mut self,
+        request: Packet,
+        deadline: Option<crate::ExchangeDeadline>,
+    ) -> anyhow::Result<Packet> {
         let session = self
             .session
             .as_ref()
             .context("TACACS+ conversation is complete")?;
-        let _reply_wait = session.awaiting_reply(&request);
-        let response = session.round_trip(request).await?;
+        let response = session.round_trip_until(request, deadline).await?;
         if let Err(error) = self.state.validate_response(response.header()) {
             session.reject_reply_header().await;
             return Err(protocol_reply_failure(error));

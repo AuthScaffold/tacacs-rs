@@ -34,7 +34,7 @@ impl ReconnectBlockReason {
 pub enum ConnectionCacheState {
     /// No client is cached and no captured binding remains.
     Absent,
-    /// At least one operation prefers this endpoint.
+    /// At least one operation prefers a route using this pool.
     Preferred,
     /// Captured bindings prevent unused eviction.
     Bound,
@@ -134,6 +134,7 @@ pub struct ReconnectSnapshot {
     pub blocked_by: Option<ReconnectBlockReason>,
     /// Zero means eligible now; absent means the endpoint is terminally retired.
     pub eligible_in: Option<Duration>,
+    pub consecutive_connect_failures: u64,
     pub refresh_required: bool,
     pub replacement_eligible_in: Option<Duration>,
 }
@@ -252,10 +253,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     operations: OperationKind::ALL.map(|operation| {
                         let eligible = slot.endpoint.supports(operation);
                         let preferred = self.catalog.route(operation).active_index() == Some(index);
-                        let circuit = slot
-                            .operation(operation)
-                            .circuit
-                            .snapshot(now, recovery_interval);
+                        let circuit = slot.circuit(operation).snapshot(now, recovery_interval);
                         OperationRoutingSnapshot {
                             operation,
                             eligible,
@@ -266,7 +264,9 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                             recovery_eligible_in: eligible
                                 .then_some(circuit.recovery_eligible_in)
                                 .flatten(),
-                            recent_failure: health.failures[operation.index()],
+                            recent_failure: eligible
+                                .then_some(health.failures[operation.index()])
+                                .flatten(),
                         }
                     }),
                 }

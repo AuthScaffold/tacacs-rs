@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="344" viewBox="0 0 820 344" role="img" aria-labelledby="title desc">
+  <title id="title">Variation in p99 request latency between runs</title>
+  <desc id="desc">Each point is one 22-second run. Fixed ranges from 189.0 to 191.6 milliseconds. Adaptive ranges from 111.6 to 117.6. Least-outstanding ranges from 100.5 to 125.4. The ranges of the last two overlap.</desc>
+  <style>
+    text{font:15px "DejaVu Sans",sans-serif;fill:#18344a}
+    .bold{font-weight:bold}.axis{text-anchor:middle;font-size:14px}
+    .range{fill:none;stroke-width:3}
+  </style>
+  <rect width="820" height="344" rx="12" fill="#f4f8fb"/>
+  <text x="26" y="35" class="bold" style="font-size:19px">Tail latency across repeated trials</text>
+  <text x="26" y="62">One point per run · solid point marks the median · lower is faster</text>
+  <rect x="201" y="86" width="500" height="174" fill="#fff"/>
+  <path stroke="#cddde7" d="M201 86v174M301 86v174M401 86v174M501 86v174M601 86v174M701 86v174"/>
+  <text x="26" y="120" class="bold">Fixed</text>
+  <text x="26" y="178" class="bold">Adaptive</text>
+  <text x="26" y="236" class="bold">Least-outstanding</text>
+  <g transform="translate(11 0)" stroke="#9d4b19" stroke-width="2" fill="white">
+    <path d="M646.04 102L650.62 115L656.49 128" class="range"/>
+    <circle cx="646.04" cy="102" r="5"/><circle cx="650.62" cy="115" r="6" fill="#9d4b19"/><circle cx="656.49" cy="128" r="5"/>
+  </g>
+  <g transform="translate(11 0)" stroke="#30529d" stroke-width="2" fill="white">
+    <path d="M336.25 160L346.36 173L360.21 186" class="range"/>
+    <circle cx="336.25" cy="160" r="5"/><circle cx="346.36" cy="173" r="6" fill="#30529d"/><circle cx="360.21" cy="186" r="5"/>
+  </g>
+  <g transform="translate(11 0)" stroke="#096b61" stroke-width="2" fill="white">
+    <path d="M291.97 218L324.01 231L391.75 244" class="range"/>
+    <circle cx="291.97" cy="218" r="5"/><circle cx="324.01" cy="231" r="6" fill="#096b61"/><circle cx="391.75" cy="244" r="5"/>
+  </g>
+  <g class="bold" text-anchor="end">
+    <text x="791" y="120">190.2</text><text x="791" y="178">114.1</text><text x="791" y="236">108.5</text>
+  </g>
+  <g class="axis">
+    <text x="201" y="283">75</text><text x="301" y="283">100</text><text x="401" y="283">125</text>
+    <text x="501" y="283">150</text><text x="601" y="283">175</text><text x="701" y="283">200</text>
+    <text x="451" y="317">99th percentile of scheduled arrival to reply (ms)</text>
+  </g>
+</svg>

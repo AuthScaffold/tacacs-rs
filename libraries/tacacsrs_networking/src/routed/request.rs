@@ -1,7 +1,7 @@
 //! Request-scoped endpoint exclusions and provisional routing outcomes.
 
 use std::future::{Future, poll_fn};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -18,14 +18,17 @@ pub(super) struct RejectedEndpoint {
 pub(super) struct AttemptState {
     pub(super) route_revision: u64,
     pub(super) attempted: Vec<usize>,
+    pub(super) rescheduled: Vec<usize>,
     pub(super) rejected: Vec<RejectedEndpoint>,
     pub(super) recovery_interval: Duration,
     pub(super) operation_health: bool,
+    pub(super) setup_wait_error: Option<anyhow::Error>,
 }
 
 /// One operation request, including all its safe retry attempts.
 ///
-/// Each endpoint can be selected once. A valid `ERROR` remains local to this
+/// A failed pool member can release its endpoint for one more scheduled
+/// attempt after proven non-delivery. A valid `ERROR` remains local to this
 /// request until an alternative completes execution and commits a preference.
 pub struct RoutedRequest<Connector: EndpointConnector> {
     pub(super) client: RoutedClient<Connector>,
@@ -43,9 +46,11 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
             state: Arc::new(Mutex::new(AttemptState {
                 route_revision,
                 attempted: Vec::new(),
+                rescheduled: Vec::new(),
                 rejected: Vec::new(),
                 recovery_interval: Duration::ZERO,
                 operation_health: true,
+                setup_wait_error: None,
             })),
             binding: tokio::sync::Mutex::new(()),
         }
@@ -55,19 +60,19 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
     ///
     /// # Errors
     /// Returns an error when no eligible, untried endpoint can be used.
+    /// If setup-lock waits expired, preserves their last deadline error after
+    /// trying alternatives rather than reporting endpoint unavailability.
     pub async fn bind(
         &self,
         recovery_interval: Duration,
     ) -> anyhow::Result<BoundEndpoint<Connector>> {
         let _binding = self.binding.lock().await;
         crate::RequestDeadline::after(recovery_interval)?;
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .recovery_interval = recovery_interval;
+        self.lock_state().recovery_interval = recovery_interval;
+        let admission = crate::admission::AdmissionContext::current();
         if let Some(binding) = self
             .client
-            .bind_attempt(self.operation, recovery_interval, Arc::clone(&self.state))
+            .bind_attempt(self, recovery_interval, &admission)
             .await?
         {
             return Ok(binding);
@@ -85,7 +90,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
                     let slot = self.client.untried_endpoint(index, &attempted)?;
                     // `notify_waiters` reaches this notification from creation,
                     // even if the trial ends before the scan returns.
-                    let changed = slot.operation(self.operation).circuit.trial_changed();
+                    let changed = slot.circuit(self.operation).trial_changed();
                     let wait = Box::pin(async move {
                         tokio::select! {
                             () = changed => {},
@@ -100,23 +105,20 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
             }
             if let Some(binding) = self
                 .client
-                .bind_attempt(self.operation, recovery_interval, Arc::clone(&self.state))
+                .bind_attempt(self, recovery_interval, &admission)
                 .await?
             {
                 return Ok(binding);
             }
             {
-                let state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let state = self.lock_state();
                 waiters.retain(|(index, _)| !state.attempted.contains(index));
             }
-            let retry = poll_fn(|cx| {
+            let mut wait_fut = std::pin::pin!(poll_fn(|cx| {
                 let mut trial_active = false;
                 for (index, waiter) in &mut waiters {
                     let slot = &self.client.catalog.endpoints[*index];
-                    trial_active |= slot.operation(self.operation).circuit.trial_active();
+                    trial_active |= slot.circuit(self.operation).trial_active();
                     if waiter.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(true);
                     }
@@ -126,13 +128,34 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
                 } else {
                     Poll::Ready(false)
                 }
-            })
-            .await;
+            }));
+            // A trial may have ended during the rescan. Charge only a pending wait.
+            match poll_fn(|cx| Poll::Ready(wait_fut.as_mut().poll(cx))).await {
+                Poll::Ready(true) => continue,
+                Poll::Ready(false) => break,
+                Poll::Pending => {}
+            }
+            let caller_dl = admission.caller().map(crate::ExchangeDeadline::from);
+            let wait_guard = admission.wait(caller_dl)?;
+            let retry = match caller_dl {
+                Some(dl) => dl.run(wait_fut).await.map_err(anyhow::Error::from)?,
+                None => wait_fut.await,
+            };
+            wait_guard.finish_pre_session_wait();
             if !retry {
                 break;
             }
         }
-        Err(self.unavailable_error(recovery_interval))
+        let setup_wait_error = self.lock_state().setup_wait_error.take();
+        if admission.wire_wait_refused() {
+            return Err(crate::PacketNotSent::with_reason_and_source(
+                tacacsrs_logging::FaultCode::AdmissionQueueFull,
+                "The TACACS+ request admission queue is full",
+                crate::admission::QueueFullError,
+            )
+            .into());
+        }
+        Err(setup_wait_error.unwrap_or_else(|| self.unavailable_error(recovery_interval)))
     }
 
     fn unavailable_error(&self, recovery_interval: Duration) -> anyhow::Error {
@@ -147,7 +170,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
         let mut on_hold = 0usize;
         for &index in indices {
             let slot = &self.client.catalog.endpoints[index];
-            if slot.operation(self.operation).circuit.is_open() {
+            if slot.circuit(self.operation).is_open() {
                 on_hold += 1;
             }
             let block = slot
@@ -183,19 +206,24 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
         self.client.has_untried(self.operation, &self.attempted())
     }
 
-    fn attempted(&self) -> Vec<usize> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .attempted
-            .clone()
+    fn lock_state(&self) -> MutexGuard<'_, AttemptState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn exclude(&self, indices: &[usize]) {
+        self.lock_state().attempted.extend_from_slice(indices);
+    }
+
+    pub(super) fn remember_setup_timeout(&self, error: anyhow::Error) {
+        self.lock_state().setup_wait_error = Some(error);
+    }
+
+    pub(super) fn attempted(&self) -> Vec<usize> {
+        self.lock_state().attempted.clone()
     }
 
     /// Excludes this request's outcomes from aggregate operation health evidence.
     pub fn exclude_operation_health(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .operation_health = false;
+        self.lock_state().operation_health = false;
     }
 }

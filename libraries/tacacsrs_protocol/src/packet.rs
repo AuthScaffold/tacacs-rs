@@ -18,6 +18,32 @@ pub struct Packet {
 }
 
 impl Packet {
+    /// Deobfuscates a body prefix without allocating the rest of the packet.
+    ///
+    /// RFC 8907's pad depends on the session ID, version, sequence number, and
+    /// key, so a prefix uses the same pad as the full body. Cleartext prefixes
+    /// remain unchanged, and the supplied header is not modified.
+    ///
+    /// # Errors
+    /// Returns an error if the prefix is longer than the declared body.
+    pub fn deobfuscate_prefix(
+        header: &Header,
+        prefix: &mut [u8],
+        obfuscation_key: &[u8],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            u64::try_from(prefix.len()).unwrap_or(u64::MAX) <= u64::from(header.length),
+            "body prefix exceeds the declared packet length"
+        );
+        if !header
+            .flags
+            .contains(crate::enumerations::TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG)
+        {
+            convert_inplace(header, prefix, obfuscation_key);
+        }
+        Ok(())
+    }
+
     /// # Errors
     /// Returns an error if the body length differs from the declared length.
     pub fn new(header: Header, body: Vec<u8>) -> anyhow::Result<Self> {
@@ -178,6 +204,29 @@ mod tests {
             flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
             session_id: 1,
             length,
+        }
+    }
+
+    #[test]
+    fn prefix_deobfuscation_matches_complete_packets_and_rejects_overrun() {
+        let body: Vec<_> = (0_u8..64).collect();
+        for obfuscated in [false, true] {
+            let packet = Packet::new(test_header(64), body.clone()).unwrap();
+            let wire = if obfuscated {
+                packet.to_obfuscated(b"fixture-key")
+            } else {
+                packet
+            };
+            for length in [0, 5, 16, 17, 31, 64] {
+                let mut prefix = wire.body()[..length].to_vec();
+                Packet::deobfuscate_prefix(wire.header(), &mut prefix, b"fixture-key").unwrap();
+                assert_eq!(prefix, body[..length]);
+            }
+            let mut too_long = vec![7; 65];
+            assert!(
+                Packet::deobfuscate_prefix(wire.header(), &mut too_long, b"fixture-key").is_err()
+            );
+            assert_eq!(too_long, vec![7; 65]);
         }
     }
 

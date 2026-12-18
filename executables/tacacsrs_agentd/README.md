@@ -73,7 +73,9 @@ Runtime health reports this state. The gRPC health service, the `tacacsrs-agent-
 
 The upstream watchdog is optional and is disabled by default. Use `--upstream-watchdog-interval-seconds SECONDS` to enable it. In KubeSONiC mode, use `TACACSD_PROCESS_UPSTREAM_WATCHDOG_INTERVAL_SECONDS` instead of that flag.
 
-The watchdog sends one RFC 8907 accounting record with the `WATCHDOG` flag after each new server set and then once in each interval. Readiness waits for the first successful probe of each new server set. A policy reload does not start a new server set. The probe tries every eligible accounting server once, independent of the configured failover strategy. The probe does not use client admission slots. A reply with any accounting status counts as a success. An error status still proves the connection, the transport security, and the shared secret. If no server replies, the daemon adds the `UpstreamWatchdogFailed` degradation reason and withdraws readiness. A later successful probe restores readiness. Thus the host can see an upstream failure before the first client request.
+The watchdog submits an RFC 8907 accounting `WATCHDOG` operation after each new server set and once per interval. It shares accounting admission, the caller deadline, and the Client API retry policy. The first valid reply, including `ERROR`, proves reachability without changing preference or recovery. A result from an obsolete server set cannot change current health.
+
+Readiness waits for a successful probe of each new server set. A policy-only reload does not start a new server set. Local admission pressure or cancellation can leave the result inconclusive. A failed probe adds `UpstreamWatchdogFailed` and withdraws readiness until a later probe succeeds. See [upstream scheduling](../../docs/scheduler.md) for the difference between this readiness check and connection preflight.
 
 Watchdog records count in the accounting statistics of each server. A strict server can reject a `WATCHDOG` record that has no earlier `START` record. This rejection does not withdraw readiness. If the active server set has no accounting server, the watchdog sends nothing.
 

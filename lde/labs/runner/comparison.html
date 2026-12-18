@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scheduling comparison · TACACS+ lab</title>
+<style>
+  body { margin: 3vw; font: 16px/1.55 system-ui, sans-serif; color: #18344a; background: #f6f9fc }
+  p { max-width: 76ch }
+  a { color: #075f70 }
+  .settings { display: block; font-size: .85em; font-weight: normal }
+  .scroll { overflow-x: auto }
+  table { background: white; border-collapse: collapse; font-variant-numeric: tabular-nums }
+  td, th { padding: .75em; text-align: right; border: 1px solid #ccdae4 }
+  thead { background: #18344a; color: white }
+  th[scope=row] { text-align: left; white-space: nowrap }
+  th[colspan] { text-align: center }
+  .latency { background: linear-gradient(to right, #bce5df var(--width), white var(--width)) }
+</style>
+<h1>Scheduling comparison</h1>
+<p>$devices simulated devices · $seconds seconds per trial · $rates packet rates</p>
+<p>Each agent starts cold. Latency includes the delay from scheduled arrival to submission, shown separately as driver p99. The bars share a scale from zero to $ceiling ms. Only successful requests contribute to the reply percentiles. Check the other outcomes before comparing trials.</p>
+<div class="scroll">
+  <table>
+    <thead>
+      <tr><th colspan="2">Policy</th><th colspan="2">Requests</th><th colspan="4">Latency (ms)</th><th colspan="3">Sessions by region</th><th colspan="3">Backend processing</th></tr>
+      <tr><th>Mode</th><th>Hard cap</th><th>Success</th><th>Other</th><th>Driver p99</th><th>p50</th><th>p99</th><th>p99.9</th><th>1</th><th>2</th><th>3</th><th>Peak</th><th>Read pauses</th><th>Counts match</th></tr>
+    </thead>
+    <tbody>$rows</tbody>
+  </table>
+</div>
+<p>Peak processing is the largest number of active requests on any one backend connection. The pause count sums all connections. If backend replies do not match regional session counts, inspect the trial summary and server logs before drawing conclusions.</p>
+<p><a href="comparison.json">Download comparison data (JSON)</a></p>
+</html>

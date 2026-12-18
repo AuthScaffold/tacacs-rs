@@ -34,6 +34,7 @@ struct ScriptedConnection {
     address: String,
     fail_authentication: AtomicBool,
     fail_accounting: AtomicBool,
+    unsent_accounting: bool,
     fail_accounting_protocol: AtomicBool,
     fail_accounting_protocol_transport: AtomicBool,
     fail_authorization: AtomicBool,
@@ -85,6 +86,7 @@ impl ScriptedConnection {
             address: address.to_owned(),
             fail_authentication: AtomicBool::new(false),
             fail_accounting: AtomicBool::new(false),
+            unsent_accounting: false,
             fail_accounting_protocol: AtomicBool::new(false),
             fail_accounting_protocol_transport: AtomicBool::new(false),
             fail_authorization: AtomicBool::new(false),
@@ -154,6 +156,9 @@ impl crate::upstream::UpstreamAttempt for ScriptedConnection {
         exchange: &AccountingExchange,
         deadline: tacacsrs_networking::ExchangeDeadline,
     ) -> Result<AccountingReply, UpstreamRequestError> {
+        if self.unsent_accounting {
+            return Err(UpstreamRequestError::not_sent(anyhow::anyhow!("writer closed")));
+        }
         self.bodies
             .lock()
             .await
@@ -341,6 +346,9 @@ fn server(address: &str) -> Arc<TacacsPlusServer> {
         shared_secret: None,
         timeout: 5,
         single_connection: false,
+        max_connections: 4,
+        max_in_flight_per_connection: 56,
+        congestion_control: tacacsrs_config::tacacsrs::CongestionControlMode::Adaptive,
         domain_name: None,
         sni_enabled: None,
         client_identity: None,
@@ -731,7 +739,9 @@ async fn overload_is_retriable_without_upstream_io_and_cancellation_releases_cap
         )])));
         let limits = RequestLimits::new(1024, 1)
             .unwrap()
-            .with_max_queued_requests(1);
+            .with_max_queued_requests(1)
+            .with_max_packets_per_second(1)
+            .unwrap();
         let manager = Arc::new(
             UpstreamManager::new_shared_with_proxy_downstream_obfuscation(
                 vec![server("primary")],
@@ -759,7 +769,10 @@ async fn overload_is_retriable_without_upstream_io_and_cancellation_releases_cap
                 () = primary.accounting_started.notified() => {},
                 result = &mut active => panic!("request completed before its barrier: {result:?}"),
             }
-            let pending = proxy.admit(1);
+            let pending = async {
+                let permit = proxy.admit(1).await.unwrap();
+                permit.scope_wire_activation(proxy.bind()).await
+            };
             tokio::pin!(pending);
             std::future::poll_fn(|context| {
                 assert!(std::future::Future::poll(pending.as_mut(), context).is_pending());
@@ -993,7 +1006,7 @@ async fn expired_upstream_attempt_routes_the_next_request_to_backup() {
     )));
     let limits = RequestLimits::new(1024, 1)
         .unwrap()
-        .with_request_timeout(Duration::from_secs(1))
+        .with_request_timeout(Duration::from_secs(6))
         .unwrap();
     let policy = RuntimePolicy::new(
         FailoverStrategy::default(),
@@ -1358,6 +1371,36 @@ async fn ordered_retry_preserves_explicit_authentication_error_failover() {
 }
 
 #[tokio::test]
+async fn deferred_failover_reschedules_unsent_work_but_returns_a_server_error() {
+    for unsent in [true, false] {
+        let primary = Arc::new(ScriptedConnection {
+            unsent_accounting: unsent,
+            accounting_status: TacacsAccountingStatus::TacPlusAcctStatusError,
+            ..ScriptedConnection::successful("primary:49")
+        });
+        let backup = Arc::new(ScriptedConnection::successful("backup:49"));
+        let connector = Arc::new(OperationConnector::new(HashMap::from([
+            (("primary:49".to_owned(), OperationKind::Accounting), primary),
+            (("backup:49".to_owned(), OperationKind::Accounting), backup.clone()),
+        ])));
+        let bridge = bridge(connector, FailoverStrategy::DeferredFailover);
+        let response = bridge
+            .execute_accounting_request(accounting())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.server,
+            if unsent {
+                "backup:49"
+            } else {
+                "primary:49"
+            }
+        );
+        assert_eq!(backup.bodies.lock().await.len(), usize::from(unsent));
+    }
+}
+
+#[tokio::test]
 async fn unsent_accounting_bind_failure_remains_retriable() {
     let connector = Arc::new(OperationConnector::new(HashMap::new()));
     let bridge = bridge(connector, FailoverStrategy::OrderedSafeRetry);
@@ -1554,14 +1597,78 @@ async fn ordered_retry_request_deadline_expiry_does_not_open_healthy_backup_circ
 }
 
 #[tokio::test(start_paused = true)]
-async fn stalled_first_attempt_after_admission_delay_opens_circuit_while_retry_inner_timeout_spares_backup(
-) {
+async fn expired_caller_has_separate_endpoint_telemetry() {
+    let capture = tacacsrs_logging::MemoryJsonCapture::new();
+    let subscriber = tacacsrs_logging::build_subscriber(
+        "tacacsrs-agentd",
+        None,
+        "info",
+        tacacsrs_logging::DeviceMetadataSlot::default(),
+        capture.clone(),
+    )
+    .unwrap();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let primary = Arc::new(ScriptedConnection {
+        accounting_delay: Duration::from_secs(60),
+        ..ScriptedConnection::successful("primary:49")
+    });
+    let connector = Arc::new(OperationConnector::new(operation_map(
+        primary,
+        Arc::new(ScriptedConnection::successful("backup:49")),
+        OperationKind::Accounting,
+    )));
+    let manager = Arc::new(UpstreamManager::new(
+        vec![(*server("primary")).clone(), (*server("backup")).clone()],
+        connector,
+        Duration::from_secs(1),
+        RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+    ));
+    let limits = crate::config::RequestLimits::new(1024, 1)
+        .unwrap()
+        .with_request_timeout(Duration::from_secs(1))
+        .unwrap();
+    manager.reload_runtime_policy(
+        RuntimePolicy::new(
+            FailoverStrategy::OrderedSafeRetry,
+            FailoverStrategy::OrderedSafeRetry,
+            OperationPolicies::new(limits, limits, limits),
+            Duration::from_secs(30),
+        )
+        .unwrap(),
+    );
+    let bridge = UpstreamBridge::new(manager.clone());
+    for _ in 0..2 {
+        let error = bridge
+            .execute_accounting_request(accounting())
+            .await
+            .unwrap_err();
+        assert_eq!(error.facts.category(), tacacsrs_protocol::failure::FailureCategory::Deadline);
+    }
+    manager.flush_failure_rollups(10);
+    let records = capture.records();
+    let events: Vec<_> = records
+        .iter()
+        .filter(|r| r["code"] == "REQUEST_DEADLINE_ELAPSED")
+        .collect();
+    assert_eq!(events.len(), 2, "{records:?}");
+    assert_eq!(events[0]["event"], "ingress.deadline.elapsed");
+    assert_eq!(events[1]["event"], "ingress.deadline.summary");
+    assert_eq!(events[1]["count"], 2);
+    assert!(events
+        .iter()
+        .all(|r| r["server"].is_object() && r["failover_rescued"].is_null()));
+    assert!(records.iter().all(
+        |r| r["event"] != "upstream.request.failed" && r["event"] != "upstream.failure.summary"
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_pacing_and_retry_expiry_spare_healthy_routes() {
     use crate::config::{PolicyService, RequestLimits};
     use crate::upstream::OperationRouter;
 
     // Case 1: request_timeout (3s) <= server.timeout (5s) and admission delays attempt 0 by 1s.
-    // Attempt 0's server_deadline must remain anchored at capture (t + 3s == caller_deadline)
-    // so a stalled primary opens its circuit instead of hiding behind a fresh 3s server budget.
+    // Only two seconds remain on the caller's clock when the server starts work.
     let primary = Arc::new(ScriptedConnection {
         enforce_deadline_internally: true,
         accounting_delay: Duration::from_secs(60),
@@ -1576,6 +1683,8 @@ async fn stalled_first_attempt_after_admission_delay_opens_circuit_while_retry_i
     let limits = RequestLimits::new(1024, 1)
         .unwrap()
         .with_request_timeout(Duration::from_secs(3))
+        .unwrap()
+        .with_max_packets_per_second(1)
         .unwrap();
     let policy = RuntimePolicy::new(
         FailoverStrategy::OrderedSafeRetry,
@@ -1615,12 +1724,13 @@ async fn stalled_first_attempt_after_admission_delay_opens_circuit_while_retry_i
     let err = stalled.await.unwrap().unwrap_err();
     assert_eq!(err.facts.category(), tacacsrs_protocol::failure::FailureCategory::Deadline);
 
-    // Primary's circuit must be open, routing the next request to backup:49.
     let next = bridge
-        .execute_accounting_request(accounting())
+        .router
+        .capture_request(OperationKind::Accounting)
+        .bind()
         .await
         .unwrap();
-    assert_eq!(next.server, "backup:49");
+    assert_eq!(next.attempt().server_address(), "primary:49");
 
     // Case 2: On retry (attempt 1), when backup enforces attempt_deadline internally and returns
     // FixedExchangeError wrapping DeadlineElapsed while caller_deadline < server_deadline,
@@ -1795,4 +1905,302 @@ async fn readiness_watchdog_probe_leaves_open_circuit_recovery_and_preference_un
             assert!(!after_primary.preferred);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_burst_with_zero_max_queued_requests_rejects_wire_contention_without_toctou_bypass(
+) {
+    use crate::config::RequestLimits;
+    use crate::runtime::ProxyLoopGuard;
+    use crate::upstream::NetworkUpstreamConnector;
+    use tacacsrs_networking::{PacketReadResult, PacketReader, PacketWriteResult, PacketWriter};
+    use tacacsrs_protocol::accounting::reply::AccountingReply;
+    use tacacsrs_protocol::body::TacacsBodyTrait;
+    use tacacsrs_protocol::enumerations::TacacsFlags;
+    use tacacsrs_protocol::packet::{Packet, PacketTrait};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (release_tx, release_rx) = tokio::sync::watch::channel(true);
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let rx_gate = release_rx.clone();
+            tokio::spawn(async move {
+                let (mut r, mut w) = stream.into_split();
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Packet>();
+                let key = Some(tacacsrs_secrets::SecretBytes::new(b"test-secret".to_vec()));
+                tokio::spawn(async move {
+                    let writer = PacketWriter::new(key);
+                    while let Some(reply) = rx.recv().await {
+                        if !matches!(
+                            writer.write_packet(&mut w, reply).await,
+                            PacketWriteResult::Success
+                        ) {
+                            break;
+                        }
+                    }
+                });
+                let reader = PacketReader::new(Some(tacacsrs_secrets::SecretBytes::new(
+                    b"test-secret".to_vec(),
+                )));
+                let mut first = true;
+                while let PacketReadResult::Success(req) = reader.read_packet(&mut r).await {
+                    let sc = first;
+                    first = false;
+                    let tx = tx.clone();
+                    let mut rx_gate = rx_gate.clone();
+                    tokio::spawn(async move {
+                        let _ = rx_gate.wait_for(|&released| released).await;
+                        let body = AccountingReply {
+                            status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
+                            server_msg: String::new(),
+                            data: String::new(),
+                        }
+                        .to_bytes()
+                        .unwrap();
+                        let mut header = req.header().clone();
+                        header.seq_no = header.seq_no.wrapping_add(1);
+                        header.flags = TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
+                            | if sc {
+                                TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG
+                            } else {
+                                TacacsFlags::empty()
+                            };
+                        header.length = u32::try_from(body.len()).unwrap();
+                        let _ = tx.send(Packet::new(header, body).unwrap());
+                    });
+                }
+            });
+        }
+    });
+
+    let srv = tacacsrs_config::TacacsPlusServerBuilder::new(
+        "primary",
+        crate::runtime::REQUIRED_SERVER_TYPES,
+        addr.ip().to_string(),
+        addr.port(),
+    )
+    .with_single_connection(true)
+    .with_max_connections(1)
+    .with_max_in_flight_per_connection(4)
+    .with_congestion_control(tacacsrs_config::tacacsrs::CongestionControlMode::Fixed)
+    .with_shared_secret("test-secret")
+    .build();
+
+    let limits = RequestLimits::new(1024, 1)
+        .unwrap()
+        .with_max_queued_requests(0)
+        .with_max_packets_per_second(5000)
+        .unwrap();
+    let runtime_policy = RuntimePolicy::new(
+        FailoverStrategy::OrderedSafeRetry,
+        FailoverStrategy::default(),
+        OperationPolicies::new(limits, limits, limits),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let manager = Arc::new(
+        UpstreamManager::new_shared_with_proxy_downstream_obfuscation(
+            vec![Arc::new(srv)],
+            PreparedProxyPolicy::unobfuscated(),
+            runtime_policy,
+            NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
+            RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+            tacacsrs_config::prepare::PrepareOptions::default(),
+        )
+        .unwrap(),
+    );
+    let bridge = Arc::new(UpstreamBridge::new(Arc::clone(&manager)));
+
+    // Warm single-connect so `Supported` pool has 1 connection with 3 general wire slots (4 - 1 express).
+    bridge
+        .execute_accounting_request(accounting())
+        .await
+        .unwrap();
+    release_tx.send(false).unwrap();
+
+    // Launch 24 simultaneous requests with `max_queued_requests = 0`!
+    let barrier = Arc::new(tokio::sync::Barrier::new(24));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..24 {
+        let bridge = Arc::clone(&bridge);
+        let barrier = Arc::clone(&barrier);
+        tasks.spawn(async move {
+            barrier.wait().await;
+            bridge.execute_accounting_request(accounting()).await
+        });
+    }
+
+    let mut ok_count = 0_usize;
+    let mut overloaded_count = 0_usize;
+    while overloaded_count < 21 {
+        let res = tasks
+            .join_next()
+            .await
+            .expect("expected 21 immediate rejections");
+        match res.unwrap() {
+            Ok(_) => panic!("held upstream request cannot complete before release"),
+            Err(error) => {
+                assert_eq!(
+                    error.facts.category(),
+                    tacacsrs_protocol::failure::FailureCategory::Overloaded,
+                    "unexpected error: {error:?}"
+                );
+                assert_eq!(
+                    error.facts.phase(),
+                    tacacsrs_protocol::failure::FailurePhase::Admission
+                );
+                assert_eq!(
+                    error.facts.delivery(),
+                    tacacsrs_protocol::failure::DeliveryState::NotSent
+                );
+                assert_eq!(error.server, None);
+                overloaded_count += 1;
+            }
+        }
+    }
+    assert_eq!(manager.statistics().local_ingress.unwrap().admission[2].queued, 0);
+    assert_eq!(manager.statistics().local_ingress.unwrap().admission[2].active, 3);
+
+    release_tx.send(true).unwrap();
+    while let Some(res) = tasks.join_next().await {
+        res.unwrap()
+            .expect("the 3 wire-active requests must complete cleanly");
+        ok_count += 1;
+    }
+
+    assert_eq!(ok_count, 3);
+    assert_eq!(overloaded_count, 21);
+    let stats = manager.statistics();
+    let ingress = stats.local_ingress.unwrap();
+    assert_eq!(ingress.admission[2].queued, 0);
+    assert_eq!(ingress.admission[2].active, 0);
+    assert_eq!(ingress.admission[2].queue_full_rejections, 21);
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_setup_owner_allows_configured_single_waiter_when_max_queued_requests_is_one() {
+    use crate::config::RequestLimits;
+    use crate::runtime::ProxyLoopGuard;
+    use crate::upstream::NetworkUpstreamConnector;
+    use tacacsrs_networking::{PacketReadResult, PacketReader, PacketWriteResult, PacketWriter};
+    use tacacsrs_protocol::accounting::reply::AccountingReply;
+    use tacacsrs_protocol::body::TacacsBodyTrait;
+    use tacacsrs_protocol::enumerations::TacacsFlags;
+    use tacacsrs_protocol::packet::{Packet, PacketTrait};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let reader = PacketReader::new(Some(tacacsrs_secrets::SecretBytes::new(
+                    b"test-secret".to_vec(),
+                )));
+                let writer = PacketWriter::new(Some(tacacsrs_secrets::SecretBytes::new(
+                    b"test-secret".to_vec(),
+                )));
+                let mut first = true;
+                while let PacketReadResult::Success(req) = reader.read_packet(&mut stream).await {
+                    let sc = first;
+                    first = false;
+                    if sc {
+                        // Delay cold single-connect negotiation so Request 2 waits behind Request 1!
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    let body = AccountingReply {
+                        status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
+                        server_msg: String::new(),
+                        data: String::new(),
+                    }
+                    .to_bytes()
+                    .unwrap();
+                    let mut header = req.header().clone();
+                    header.seq_no = header.seq_no.wrapping_add(1);
+                    header.flags = TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
+                        | if sc {
+                            TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG
+                        } else {
+                            TacacsFlags::empty()
+                        };
+                    header.length = u32::try_from(body.len()).unwrap();
+                    if !matches!(
+                        writer
+                            .write_packet(&mut stream, Packet::new(header, body).unwrap())
+                            .await,
+                        PacketWriteResult::Success
+                    ) {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let srv = tacacsrs_config::TacacsPlusServerBuilder::new(
+        "primary",
+        crate::runtime::REQUIRED_SERVER_TYPES,
+        addr.ip().to_string(),
+        addr.port(),
+    )
+    .with_single_connection(true)
+    .with_max_connections(1)
+    .with_max_in_flight_per_connection(8)
+    .with_shared_secret("test-secret")
+    .build();
+
+    let limits = RequestLimits::new(1024, 1)
+        .unwrap()
+        .with_max_queued_requests(1)
+        .with_max_packets_per_second(5000)
+        .unwrap();
+    let runtime_policy = RuntimePolicy::new(
+        FailoverStrategy::OrderedSafeRetry,
+        FailoverStrategy::default(),
+        OperationPolicies::new(limits, limits, limits),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let manager = Arc::new(
+        UpstreamManager::new_shared_with_proxy_downstream_obfuscation(
+            vec![Arc::new(srv)],
+            PreparedProxyPolicy::unobfuscated(),
+            runtime_policy,
+            NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
+            RuntimeHealthPublisher::new(EnabledServices::CLIENT_API),
+            tacacsrs_config::prepare::PrepareOptions::default(),
+        )
+        .unwrap(),
+    );
+    let bridge = Arc::new(UpstreamBridge::new(Arc::clone(&manager)));
+
+    // Cold client: Request 1 becomes setup/negotiation owner (`active`), Request 2 waits in the
+    // 1-slot queue (`max_queued_requests = 1`) and MUST succeed, while Request 3 is rejected!
+    let r1 = {
+        let b = Arc::clone(&bridge);
+        tokio::spawn(async move { b.execute_accounting_request(accounting()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let r2 = {
+        let b = Arc::clone(&bridge);
+        tokio::spawn(async move { b.execute_accounting_request(accounting()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let r3 = bridge.execute_accounting_request(accounting()).await;
+
+    let err3 = r3.expect_err("3rd request must be rejected when 1 is negotiating and 1 is queued");
+    assert_eq!(err3.facts.category(), tacacsrs_protocol::failure::FailureCategory::Overloaded);
+    r1.await
+        .unwrap()
+        .expect("cold-setup owner Request 1 must succeed");
+    r2.await.unwrap().expect(
+        "single waiter Request 2 behind cold-setup owner must succeed with max_queued_requests=1",
+    );
+
+    let ingress = manager.statistics().local_ingress.unwrap();
+    assert_eq!(ingress.admission[2].queued, 0);
+    assert_eq!(ingress.admission[2].active, 0);
+    assert_eq!(ingress.admission[2].queue_full_rejections, 1);
+    server_task.abort();
 }

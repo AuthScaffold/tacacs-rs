@@ -27,7 +27,7 @@ use tacacsrs_networking::routed::EndpointConnector;
 
 use self::publication::PublicationController;
 use self::server_set::{RuntimeRoutingSnapshot, ServerSet};
-use self::prepared_server::PreparedServer;
+use self::prepared_server::{PreparedServer, SocketBudgetKey, SocketBudgets};
 use crate::config::{PreparedProxyPolicy, RuntimePolicy};
 #[cfg(test)]
 use crate::config::{FailoverStrategy, OperationPolicies};
@@ -72,6 +72,13 @@ pub(crate) struct UpstreamManager<
     /// old `RoutingLease` or `BoundServer` references so periodic and shutdown
     /// flushes continue draining their suppressed failure buckets.
     retiring_rollups: std::sync::Mutex<Vec<(u64, std::sync::Weak<PreparedServer>)>>,
+    /// Retains destination budgets across aliases, renames, and draining generations.
+    socket_budgets: std::sync::Mutex<
+        std::collections::HashMap<
+            SocketBudgetKey,
+            std::sync::Weak<tacacsrs_networking::PhysicalSocketBudget>,
+        >,
+    >,
 }
 
 #[cfg(test)]
@@ -158,10 +165,24 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         health: RuntimeHealthPublisher,
         connect_options: PrepareOptions,
     ) -> anyhow::Result<Self> {
-        let servers = servers
+        let admission = Arc::new(AdmissionRegistry::new(&runtime_policy));
+        let connect_options = connect_options.with_operation_weights(admission.operation_weights());
+        let mut budgets = SocketBudgets::new();
+        let mut prepared = Vec::with_capacity(servers.len());
+        for server in servers {
+            let entry = PreparedServer::new(
+                server,
+                connect_options.clone(),
+                &mut budgets,
+                prepared.iter(),
+            )?;
+            prepared.push(Arc::new(entry));
+        }
+        let servers = prepared;
+        let initial_budgets = PreparedServer::apply_committed_socket_caps(&servers)
             .into_iter()
-            .map(|server| PreparedServer::new(server, connect_options.clone()).map(Arc::new))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+            .map(|(key, budget)| (key, Arc::downgrade(&budget)))
+            .collect();
         let credential_lifetime = crate::runtime::CredentialLifetime::unbounded();
         let server_set = Arc::new(ServerSet::new(servers, connector));
         server_set
@@ -176,7 +197,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 availability_generation: 0,
                 server_set,
                 proxy_downstream_obfuscation,
-                admission: Arc::new(AdmissionRegistry::new(&runtime_policy)),
+                admission,
                 runtime_policy: Arc::new(runtime_policy),
                 credential_lifetime,
             })),
@@ -185,6 +206,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             ingress: crate::upstream::ingress::IngressStatistics::new(),
             ingress_rejections: tacacsrs_logging::FailureRollupTable::new(),
             retiring_rollups: std::sync::Mutex::new(Vec::new()),
+            socket_budgets: std::sync::Mutex::new(initial_budgets),
         })
     }
 
@@ -254,6 +276,13 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    pub(crate) fn current_generation(&self) -> u64 {
+        self.active_snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
     }
 
     pub(crate) fn candidate_limits(&self) -> crate::config::RuntimeCandidateLimits {

@@ -20,6 +20,8 @@ use crate::single_connect::{
     FirstReplyPublication, NegotiationState, SharedConnectionCache, SingleConnectionState,
 };
 
+mod fanout;
+
 async fn wait_for_driver(connection: &MultiplexedConnection) {
     tokio::time::timeout(Duration::from_secs(1), async {
         while !connection.driver_finished() {
@@ -28,6 +30,91 @@ async fn wait_for_driver(connection: &MultiplexedConnection) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn simultaneous_orphan_rotations_keep_one_prompt_socket_usable() {
+    let cache = Arc::new(SharedConnectionCache::default());
+    let state = Arc::new(NegotiationState::new(SingleConnectionState::Supported));
+    let mut connections = Vec::new();
+    let mut peers = Vec::new();
+    let mut prompts = Vec::new();
+    for _ in 0..2 {
+        let mut connection = MultiplexedConnection::new_single_connect_confirmed(None, None);
+        connection.cache_eviction = Some((Arc::downgrade(&cache), Arc::downgrade(&state)));
+        let connection = Arc::new(connection);
+        prompts.push(connection.create_session().unwrap());
+        for _ in 0..36 {
+            let session = connection.create_session().unwrap();
+            let id = session.session_id();
+            let (_, _reply) = connection
+                .session_manager
+                .enqueue_round_trip(id, request(id))
+                .unwrap();
+            let crate::session::OutboundPoll::Ready(_, write) =
+                connection.session_manager.poll_next_outbound()
+            else {
+                panic!("orphan request must reach the wire");
+            };
+            drop(write);
+            drop(session);
+        }
+        let (client, peer) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(client);
+        connection.run_with_halves(reader, writer);
+        cache
+            .publish_if_current(cache.generation(), &connection, || Some(true))
+            .await;
+        if connections.is_empty() {
+            let scheduler = crate::scheduler::TurnScheduler::new(2, Arc::default());
+            let crate::single_connect::PooledAcquire::Acquired {
+                session,
+                should_scale_out,
+            } = cache
+                .acquire_pooled_session(&scheduler.pool_claim(None), |_| {})
+                .await
+            else {
+                panic!("last socket still has wire headroom");
+            };
+            assert!(should_scale_out, "orphan pressure requests a sibling even below soft-pack");
+            session.complete();
+        }
+        peers.push(peer);
+        connections.push(connection);
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::join!(
+        connections[0].rotate_orphan_saturated_from_cache(),
+        connections[1].rotate_orphan_saturated_from_cache(),
+    );
+    assert_eq!(cache.live_pooled_count(), 1);
+    assert_eq!(
+        connections
+            .iter()
+            .filter(|conn| conn.can_create_sessions())
+            .count(),
+        1
+    );
+    assert!(connections.iter().all(|conn| conn.has_live_sessions()));
+    drop(prompts);
+    drop(peers);
+}
+
+#[tokio::test]
+async fn orphan_rotation_without_pool_membership_disables_admission() {
+    let cache = Arc::new(SharedConnectionCache::default());
+    let state = Arc::new(NegotiationState::new(SingleConnectionState::Supported));
+    for membership in [
+        None,
+        Some((std::sync::Weak::new(), std::sync::Weak::new())),
+        Some((Arc::downgrade(&cache), Arc::downgrade(&state))),
+    ] {
+        let mut connection = MultiplexedConnection::new_single_connect_confirmed(None, None);
+        connection.cache_eviction = membership;
+        let connection = Arc::new(connection);
+        connection.rotate_orphan_saturated_from_cache().await;
+        assert!(!connection.can_create_sessions());
+    }
 }
 
 #[tokio::test]
@@ -68,8 +155,43 @@ fn negotiating_connection(
         Arc::downgrade(&cache),
         Arc::downgrade(&state),
         origin,
+        crate::PoolOptions::default(),
+        Duration::from_secs(15),
+        None,
     ));
     (cache, state, connection)
+}
+
+#[tokio::test]
+async fn cancelled_negotiation_finishes_the_original_frame_and_closes_without_a_reply() {
+    let (cache, state, connection) = negotiating_connection();
+    let session = connection.create_session().unwrap();
+    let packet = request(session.session_id());
+    let expected = request(session.session_id())
+        .with_flags(packet.header().flags | TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG)
+        .to_bytes();
+    let (client, mut peer) = tokio::io::duplex(1);
+    let (reader, writer) = tokio::io::split(client);
+    connection.run_with_halves(reader, writer);
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut received = vec![0; expected.len()];
+        let mut exchange = Box::pin(session.round_trip(packet));
+        assert!(futures::poll!(&mut exchange).is_pending());
+        peer.read_exact(&mut received[..1]).await.unwrap();
+        drop(exchange);
+        drop(session);
+        assert_eq!(state.snapshot(), SingleConnectionState::Negotiating);
+
+        peer.read_exact(&mut received[1..]).await.unwrap();
+        assert_eq!(received, expected);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .expect("a cancelled first write must drain without waiting for a server timeout");
+    wait_for_driver(&connection).await;
+    assert_eq!(state.snapshot(), SingleConnectionState::Initial);
+    assert!(cache.transport_failure_origin().is_none());
 }
 
 #[tokio::test]
@@ -240,6 +362,23 @@ fn request(session_id: u32) -> Packet {
     conversation_packet(session_id, 1)
 }
 
+#[tokio::test]
+async fn closed_writer_does_not_count_an_unaccepted_request() {
+    let counters = crate::ServerCounters::default();
+    let conn =
+        Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, Some(counters.clone())));
+    let session = crate::session::ClientSession::shared(conn.create_session().unwrap())
+        .with_counters(counters.clone());
+    let mut conversation = ClientConversation::new(session);
+    conn.session_manager.begin_driver_close();
+    let error = conversation
+        .round_trip(request(conversation.session_id().unwrap()))
+        .await
+        .unwrap_err();
+    assert!(error.is::<PacketNotSent>());
+    assert_eq!(counters.snapshot().diagnostics.authorization.requests, 0);
+}
+
 fn reply(session_id: u32) -> Packet {
     Packet::new(
         Header {
@@ -342,6 +481,20 @@ async fn abort_is_written_before_last_session_closes(single_connect: bool) {
     result.await.unwrap();
     assert_eq!(received, expected);
     assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_reply_lane_requires_an_abort() {
+    let (_owner, mut conversation, _peer) = draining_authentication_conversation(true).await;
+    let id = conversation.session_id().unwrap();
+    let ordinary = authentication_packet(id, 3, TacacsFlags::empty(), &[0, 0, 0, 0, 0]);
+    let result =
+        tokio::time::timeout(Duration::from_secs(1), conversation.send_abort(ordinary)).await;
+    assert!(
+        matches!(result, Ok(Err(ref error)) if error.is::<crate::InvalidConversationRequest>()),
+        "ordinary CONTINUE entered the no-reply lane: {result:?}"
+    );
+    assert_eq!(conversation.session_id(), Some(id));
 }
 
 #[tokio::test(start_paused = true)]
@@ -499,27 +652,50 @@ async fn retirement_waits_for_active_session_then_closes_transport() {
 }
 
 #[tokio::test]
-async fn cancelled_exchange_releases_route_and_allows_retirement() {
+async fn cancelled_exchange_releases_unsent_route_and_retains_wire_orphan_until_reply() {
     let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
-    let session = connection.create_session().unwrap();
-    let session_id = session.session_id();
-    let mut outbound = connection.session_manager.take_receiver().unwrap();
+    // Case A: Cancelled BEFORE the writer pulls the packet -> removed immediately, zero wire load.
+    let unsent = connection.create_session().unwrap();
+    let unsent_id = unsent.session_id();
     {
-        let exchange = async move { session.round_trip(request(session_id)).await };
+        let exchange = async move { unsent.round_trip(request(unsent_id)).await };
         tokio::pin!(exchange);
         assert!(futures::poll!(&mut exchange).is_pending());
-        assert_eq!(outbound.try_recv().unwrap().packet.header().session_id, session_id);
     }
     assert!(matches!(
         connection
             .session_manager
-            .send_message_to_session(reply(session_id)),
+            .send_message_to_session(reply(unsent_id)),
         Err(PacketDispatchError::UnknownSession(_)),
     ));
+
+    // Case B: Cancelled AFTER the writer pulled the packet -> retained as Orphaned until late reply.
+    let sent = connection.create_session().unwrap();
+    let sent_id = sent.session_id();
+    {
+        let exchange = async move { sent.round_trip(request(sent_id)).await };
+        tokio::pin!(exchange);
+        assert!(futures::poll!(&mut exchange).is_pending());
+        let crate::session::OutboundPoll::Ready(pulled, guard) =
+            connection.session_manager.poll_next_outbound()
+        else {
+            panic!("writer must pull the queued packet");
+        };
+        assert_eq!(pulled.packet.header().session_id, sent_id);
+        drop(guard);
+    }
     connection.disable_new_sessions();
+    assert_eq!(connection.session_manager.wire_in_flight(), 1);
+    assert!(matches!(
+        connection
+            .session_manager
+            .send_message_to_session(reply(sent_id)),
+        Err(PacketDispatchError::SessionClosed(id)) if id == sent_id,
+    ));
+    assert_eq!(connection.session_manager.wire_in_flight(), 0);
     tokio::time::timeout(Duration::from_secs(1), connection.session_manager.wait_for_close())
         .await
-        .expect("a canceled exchange must not prevent retirement");
+        .expect("late reply on orphaned exchange must complete retirement");
 }
 
 #[tokio::test]
@@ -650,6 +826,65 @@ async fn rejects_invalid_reply_metadata() {
     assert!(receiver.await.unwrap().is_err());
 
     session.complete();
+}
+
+#[tokio::test]
+async fn stalled_peer_writer_times_out_and_tears_down_connection() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct PendingWriter(#[allow(dead_code)] std::sync::Arc<crate::statistics::ConnectionRecord>);
+    impl tokio::io::AsyncWrite for PendingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let counters = crate::ServerCounters::default();
+    let conn_counters = counters.for_connection(None, None);
+    let record =
+        std::sync::Arc::new(crate::statistics::ConnectionRecord::new(conn_counters.clone()));
+    let options = crate::PoolOptions::default();
+    let connection = Arc::new(MultiplexedConnection::new_scale_out(
+        None,
+        None,
+        crate::PacketBodyLimit::default(),
+        Some(conn_counters),
+        std::sync::Weak::new(),
+        std::sync::Weak::new(),
+        crate::TransportOrigin::fixed(None),
+        options,
+        Duration::from_millis(50),
+        None,
+    ));
+    let (_peer_tx, reader) = tokio::io::duplex(64);
+    connection.run_with_halves(reader, PendingWriter(record));
+
+    let session = connection.create_session().unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        session.round_trip(request(session.session_id())),
+    )
+    .await
+    .expect("stalled writer must time out via orphan_wedge_timeout instead of hanging forever");
+    assert!(result.is_err());
+    tokio::time::timeout(Duration::from_secs(1), connection.wait_driver_exited())
+        .await
+        .expect("driver must exit after write stall timeout");
+    let diagnostics = counters.snapshot().diagnostics;
+    assert_eq!(diagnostics.last_disconnect_reason, Some(crate::DisconnectReason::WriteError));
+    assert_eq!(diagnostics.send_timeouts, 1);
+    assert_eq!(diagnostics.no_response_disconnects, 0);
 }
 
 async fn fixed_channel_error(response: impl FnOnce(&Packet) -> Vec<u8>) -> anyhow::Error {
@@ -947,11 +1182,25 @@ async fn conversation_enforces_multi_round_sequence_progression() {
     });
 
     tokio::task::yield_now().await;
+    let crate::session::OutboundPoll::Ready(pulled1, guard1) =
+        connection.session_manager.poll_next_outbound()
+    else {
+        panic!("round 1 packet must be queued");
+    };
+    assert_eq!(pulled1.packet.header().seq_no, 1);
+    drop(guard1);
     connection
         .session_manager
         .send_message_to_session(conversation_packet(session_id, 2))
         .unwrap();
     tokio::task::yield_now().await;
+    let crate::session::OutboundPoll::Ready(pulled2, guard2) =
+        connection.session_manager.poll_next_outbound()
+    else {
+        panic!("round 2 packet must be queued");
+    };
+    assert_eq!(pulled2.packet.header().seq_no, 3);
+    drop(guard2);
     connection
         .session_manager
         .send_message_to_session(conversation_packet(session_id, 4))
@@ -981,6 +1230,12 @@ async fn invalid_conversation_reply_completes_session() {
             .await
     });
     tokio::task::yield_now().await;
+    let crate::session::OutboundPoll::Ready(_, guard) =
+        connection.session_manager.poll_next_outbound()
+    else {
+        panic!("round 1 packet must be queued");
+    };
+    drop(guard);
     assert!(matches!(
         connection
             .session_manager
@@ -1005,17 +1260,30 @@ async fn shared_session_routing_burst_baseline() {
     const EXCHANGE_COUNT: usize = 512;
 
     let connection = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
-    let mut outbound = connection.session_manager.take_receiver().unwrap();
     let manager = Arc::clone(&connection.session_manager);
     let responder = tokio::spawn(async move {
-        let mut requests = Vec::with_capacity(EXCHANGE_COUNT);
-        while requests.len() < EXCHANGE_COUNT {
-            requests.push(outbound.recv().await.unwrap().packet);
-        }
-        for request in requests.iter().rev() {
-            manager
-                .send_message_to_session(reply(request.header().session_id))
-                .unwrap();
+        let mut handled = 0;
+        while handled < EXCHANGE_COUNT {
+            let notified = manager.write_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let mut batch = Vec::new();
+            while let crate::session::OutboundPoll::Ready(pulled, guard) =
+                manager.poll_next_outbound()
+            {
+                batch.push(pulled.packet);
+                drop(guard);
+            }
+            if batch.is_empty() {
+                notified.await;
+                continue;
+            }
+            handled += batch.len();
+            for req in batch.into_iter().rev() {
+                manager
+                    .send_message_to_session(reply(req.header().session_id))
+                    .unwrap();
+            }
         }
     });
     let started = Instant::now();
@@ -1088,6 +1356,9 @@ async fn single_connect_and_idle_close_logs_carry_server_and_connection_identity
         Arc::downgrade(&cache),
         Arc::downgrade(&state),
         origin,
+        crate::PoolOptions::default(),
+        Duration::from_secs(15),
+        None,
     ));
 
     let session = connection.create_session().unwrap();
@@ -1175,6 +1446,9 @@ async fn mid_flight_close_negotiation_abort_and_force_abort_log_pending_replies_
         Arc::downgrade(&cache),
         Arc::downgrade(&state),
         origin,
+        crate::PoolOptions::default(),
+        Duration::from_secs(15),
+        None,
     ));
 
     let s0 = connection.create_session().unwrap();
@@ -1236,6 +1510,9 @@ async fn mid_flight_close_negotiation_abort_and_force_abort_log_pending_replies_
         Arc::downgrade(&neg_cache),
         Arc::downgrade(&neg_state),
         neg_origin,
+        crate::PoolOptions::default(),
+        Duration::from_secs(15),
+        None,
     ));
     let neg_session = neg_conn.create_session().unwrap();
     let (neg_client, _neg_peer) = tokio::io::duplex(512);
@@ -1263,6 +1540,9 @@ async fn mid_flight_close_negotiation_abort_and_force_abort_log_pending_replies_
         Arc::downgrade(&abort_cache),
         Arc::downgrade(&abort_state),
         abort_origin,
+        crate::PoolOptions::default(),
+        Duration::from_secs(15),
+        None,
     ));
     let abort_session = abort_conn.create_session().unwrap();
     let abort_sid = abort_session.session_id();

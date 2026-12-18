@@ -1,5 +1,6 @@
 //! Session-origin observations that remain fenced across an owner's reconnects.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
@@ -13,6 +14,7 @@ use crate::single_connect::SharedConnectionCache;
 #[derive(Debug, Default)]
 struct EpochProgress {
     shared: AtomicBool,
+    isolated_member_failure: AtomicBool,
     setup: OnceLock<SetupStamp>,
 }
 
@@ -90,6 +92,7 @@ enum SetupCompletion {
 #[derive(Debug, Default)]
 struct EpochState {
     epoch: u64,
+    generation_open: bool,
     progress: Arc<EpochProgress>,
 }
 
@@ -100,6 +103,38 @@ pub struct TransportEpoch {
 }
 
 impl TransportEpoch {
+    /// Captures a sibling socket identity within the active pool generation, if open.
+    ///
+    /// Unlike [`Self::advance`], this preserves `current.epoch` so surviving and
+    /// draining pool members remain valid in [`TransportOrigin::with_current`], while
+    /// allocating an independent [`EpochProgress`] setup stamp for the new socket.
+    #[must_use]
+    pub(crate) fn sibling_origin(&self) -> Option<TransportOrigin> {
+        let current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !current.generation_open {
+            return None;
+        }
+        Some(TransportOrigin {
+            epoch: Some(current.epoch),
+            progress: Some(Arc::default()),
+            current: Some(Arc::clone(&self.current)),
+        })
+    }
+
+    /// Invalidates the current pool generation without starting a new socket setup.
+    pub(crate) fn invalidate(&self) {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.epoch = current.epoch.wrapping_add(1);
+        current.generation_open = false;
+        current.progress = Arc::default();
+    }
+
     /// Captures the current transport identity without advancing it.
     #[must_use]
     pub fn current_origin(&self) -> TransportOrigin {
@@ -122,11 +157,79 @@ impl TransportEpoch {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         current.epoch = current.epoch.wrapping_add(1);
+        current.generation_open = true;
         current.progress = Arc::default();
         TransportOrigin {
             epoch: Some(current.epoch),
             progress: Some(Arc::clone(&current.progress)),
             current: Some(Arc::clone(&self.current)),
+        }
+    }
+
+    /// Joins the active un-failed pool generation when draining conversations are still live
+    /// on a rotated socket, or advances to a new epoch otherwise.
+    pub(crate) fn join_or_advance(
+        &self,
+        pool_state: impl FnOnce() -> (bool, bool),
+    ) -> TransportOrigin {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (preserve_draining_epoch, has_recorded_failure) = pool_state();
+        if !preserve_draining_epoch || !current.generation_open || has_recorded_failure {
+            current.epoch = current.epoch.wrapping_add(1);
+            current.generation_open = true;
+            current.progress = Arc::default();
+            TransportOrigin {
+                epoch: Some(current.epoch),
+                progress: Some(Arc::clone(&current.progress)),
+                current: Some(Arc::clone(&self.current)),
+            }
+        } else {
+            TransportOrigin {
+                epoch: Some(current.epoch),
+                progress: Some(Arc::default()),
+                current: Some(Arc::clone(&self.current)),
+            }
+        }
+    }
+
+    /// Joins the active pool generation while draining conversations remain live, or opens a
+    /// fresh epoch unless `recorded` names a failure of the current pool generation.
+    pub(crate) fn join_or_advance_unless_failed(
+        &self,
+        preserve_draining_epoch: impl FnOnce() -> bool,
+        recorded: impl FnOnce() -> Option<TransportOrigin>,
+    ) -> Result<TransportOrigin, TransportOrigin> {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(failed) = recorded().filter(|failed| {
+            failed.epoch == Some(current.epoch)
+                && failed
+                    .current
+                    .as_ref()
+                    .is_some_and(|tracker| Arc::ptr_eq(tracker, &self.current))
+        }) {
+            return Err(failed);
+        }
+        if !preserve_draining_epoch() || !current.generation_open {
+            current.epoch = current.epoch.wrapping_add(1);
+            current.generation_open = true;
+            current.progress = Arc::default();
+            Ok(TransportOrigin {
+                epoch: Some(current.epoch),
+                progress: Some(Arc::clone(&current.progress)),
+                current: Some(Arc::clone(&self.current)),
+            })
+        } else {
+            Ok(TransportOrigin {
+                epoch: Some(current.epoch),
+                progress: Some(Arc::default()),
+                current: Some(Arc::clone(&self.current)),
+            })
         }
     }
 
@@ -136,6 +239,7 @@ impl TransportEpoch {
     /// through [`TransportOrigin::with_current`] cannot be overtaken by a
     /// replacement that a concurrent caller starts. `recorded` runs under the
     /// epoch lock and must not lock this tracker again.
+    #[cfg(test)]
     pub(crate) fn advance_unless_failed(
         &self,
         recorded: impl FnOnce() -> Option<TransportOrigin>,
@@ -154,6 +258,7 @@ impl TransportEpoch {
             return Err(failed);
         }
         current.epoch = current.epoch.wrapping_add(1);
+        current.generation_open = true;
         current.progress = Arc::default();
         Ok(TransportOrigin {
             epoch: Some(current.epoch),
@@ -184,6 +289,12 @@ impl TransportOrigin {
         }
     }
 
+    /// Returns the raw pool generation epoch of this origin, regardless of single-connect confirmation.
+    #[must_use]
+    pub(crate) const fn raw_epoch(&self) -> Option<u64> {
+        self.epoch
+    }
+
     /// Returns the originating shared epoch, excluding unshared sessions.
     #[must_use]
     pub fn shared_epoch(&self) -> Option<u64> {
@@ -199,6 +310,23 @@ impl TransportOrigin {
         if let Some(progress) = &self.progress {
             progress.shared.store(true, Ordering::Release);
         }
+    }
+
+    /// Marks that this pooled socket failed while at least one healthy sibling remained in the pool.
+    pub(crate) fn mark_isolated_member_failure(&self) {
+        if let Some(progress) = &self.progress {
+            progress
+                .isolated_member_failure
+                .store(true, Ordering::Release);
+        }
+    }
+
+    /// Reports whether this origin belongs to a pooled member whose failure was isolated by siblings.
+    #[must_use]
+    pub(crate) fn is_isolated_member_failure(&self) -> bool {
+        self.progress
+            .as_ref()
+            .is_some_and(|progress| progress.isolated_member_failure.load(Ordering::Acquire))
     }
 
     fn completion(&self) -> Option<&SetupCompletion> {
@@ -242,7 +370,7 @@ impl TransportOrigin {
         }
     }
 
-    fn connected_at(&self) -> Option<Instant> {
+    pub(crate) fn connected_at(&self) -> Option<Instant> {
         match self.completion()? {
             SetupCompletion::Connected(at) => Some(*at),
             _ => None,
@@ -338,12 +466,58 @@ impl TransportOrigin {
                 (None, None) => true,
                 _ => false,
             }
+            && match (&self.progress, &other.progress) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+/// Store the earliest group inline. A single follower or a burst sharing
+/// one deadline needs no tree allocation.
+#[derive(Debug, Default)]
+struct FollowerDeadlines {
+    earliest: Option<(Instant, usize)>,
+    later: BTreeMap<Instant, usize>,
+}
+
+impl FollowerDeadlines {
+    fn insert(&mut self, deadline: Instant) {
+        match &mut self.earliest {
+            None => self.earliest = Some((deadline, 1)),
+            Some((at, count)) if *at == deadline => *count += 1,
+            Some(first) if deadline < first.0 => {
+                let (at, count) = std::mem::replace(first, (deadline, 1));
+                self.later.insert(at, count);
+            }
+            Some(_) => *self.later.entry(deadline).or_default() += 1,
+        }
+    }
+
+    fn remove(&mut self, deadline: Instant) {
+        if let Some((at, count)) = &mut self.earliest {
+            if *at == deadline {
+                *count -= 1;
+                if *count == 0 {
+                    self.earliest = self.later.pop_first();
+                }
+                return;
+            }
+        }
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = self.later.entry(deadline)
+        {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
     }
 }
 
 #[derive(Debug, Default)]
 struct SetupState {
-    server_deadlines: Vec<Instant>,
+    server_deadlines: FollowerDeadlines,
     polling: bool,
     abandoned_at: Option<Instant>,
     pending_expiry: Option<Instant>,
@@ -395,6 +569,18 @@ impl SetupProgress {
         }
     }
 
+    pub(crate) fn sibling(
+        origin: TransportOrigin,
+        owner_deadline: Option<ExchangeDeadline>,
+    ) -> Self {
+        origin.begin_setup();
+        Self {
+            origin: OnceLock::from(origin),
+            owner_deadline,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn start(&self, origin: TransportOrigin) -> anyhow::Result<()> {
         origin.begin_setup();
         self.origin
@@ -436,14 +622,14 @@ impl SetupProgress {
             .map(RequestDeadline::expires_at)
             .into_iter()
             .chain(state.pending_expiry)
-            .chain(state.server_deadlines.iter().copied())
+            .chain(state.server_deadlines.earliest.map(|(at, _)| at))
+            .min()
             .filter(|deadline| {
                 *deadline <= now
                     && state
                         .abandoned_at
                         .is_none_or(|abandoned| *deadline <= abandoned)
             })
-            .min()
     }
 
     fn observe_expiry(&self, state: &mut SetupState, now: Instant, open: bool) {
@@ -479,11 +665,13 @@ impl SetupProgress {
             if Instant::now() >= server_deadline {
                 return Err(DeadlineElapsed::server().into());
             }
-            if state
-                .abandoned_at
-                .is_none_or(|abandoned| server_deadline <= abandoned)
+            if !state.released
+                && self.completion().is_none()
+                && state
+                    .abandoned_at
+                    .is_none_or(|abandoned| server_deadline <= abandoned)
             {
-                state.server_deadlines.push(server_deadline);
+                state.server_deadlines.insert(server_deadline);
             } else {
                 return Ok(SetupDeadline {
                     setup: self,
@@ -503,6 +691,21 @@ impl SetupProgress {
 
     pub(crate) fn wake_waiters(&self) {
         self.changed.notify_waiters();
+    }
+
+    pub(crate) async fn wait_released(&self) {
+        loop {
+            let changed = self.changed.notified();
+            if self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .released
+            {
+                return;
+            }
+            changed.await;
+        }
     }
 
     pub(crate) fn cancel(&self, open: bool) {
@@ -558,6 +761,7 @@ impl SetupProgress {
             }
         }
         state.released = true;
+        state.server_deadlines = FollowerDeadlines::default();
         self.wake_waiters();
     }
 
@@ -776,6 +980,11 @@ struct SetupDeadline<'setup, Open: Fn() -> bool> {
 impl<Open: Fn() -> bool> Drop for SetupDeadline<'_, Open> {
     fn drop(&mut self) {
         if let Some(deadline) = self.deadline {
+            // A terminal setup cannot acquire a new timeout. The owner clears
+            // the whole index on release, even if followers outlive the dial.
+            if self.setup.completion().is_some() {
+                return;
+            }
             let open = (self.is_open)();
             let mut state = self
                 .setup
@@ -783,13 +992,7 @@ impl<Open: Fn() -> bool> Drop for SetupDeadline<'_, Open> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.setup.observe_expiry(&mut state, Instant::now(), open);
-            if let Some(index) = state
-                .server_deadlines
-                .iter()
-                .position(|entry| *entry == deadline)
-            {
-                state.server_deadlines.swap_remove(index);
-            }
+            state.server_deadlines.remove(deadline);
         }
     }
 }
@@ -811,7 +1014,9 @@ enum Observation {
     Unbound,
     Pending(Arc<SetupProgress>),
     Transport(TransportOrigin),
+    Reserved(TransportOrigin),
     Session(TransportOrigin),
+    Unsent(TransportOrigin),
 }
 
 /// Progress of one routed exchange toward an upstream session.
@@ -821,10 +1026,12 @@ pub enum TransportPhase {
     Connecting,
     /// The dial was cancelled; a live poll may still settle the setup result.
     Abandoned,
-    /// Transport setup completed, or a shared stream is negotiating, before session creation.
+    /// The transport is available or negotiating. A reserved session may still await submission.
     Connected,
-    /// The exchange holds an open session and has entered the operation phase.
+    /// Packet submission has begun and delivery cannot yet be ruled out.
     Session,
+    /// The writer rejected the packet or it was withdrawn before the writer claimed it.
+    Unsent,
 }
 
 /// Transport identity and progress captured for one routed exchange.
@@ -857,6 +1064,22 @@ pub(crate) struct TransportObservation {
 }
 
 impl TransportObservation {
+    /// Unseals an attempt only when its result proves no request was transmitted.
+    pub(crate) fn retry_not_sent(&self, failure: &crate::FixedExchangeError) {
+        if failure.transmission_state() == crate::TransmissionState::NotSent {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Observation::Reserved(origin)
+            | Observation::Session(origin)
+            | Observation::Unsent(origin) = &*state
+            {
+                *state = Observation::Transport(origin.clone());
+            }
+        }
+    }
+
     /// Returns the captured transport origin and phase, when observed.
     #[must_use]
     pub(crate) fn observed(&self) -> Option<ObservedTransport> {
@@ -872,14 +1095,51 @@ impl TransportObservation {
                     origin,
                 })
             }
-            Observation::Transport(origin) => Some(ObservedTransport {
-                origin: origin.clone(),
-                phase: TransportPhase::Connected,
-            }),
+            Observation::Transport(origin) | Observation::Reserved(origin) => {
+                Some(ObservedTransport {
+                    origin: origin.clone(),
+                    phase: TransportPhase::Connected,
+                })
+            }
             Observation::Session(origin) => Some(ObservedTransport {
                 origin: origin.clone(),
                 phase: TransportPhase::Session,
             }),
+            Observation::Unsent(origin) => Some(ObservedTransport {
+                origin: origin.clone(),
+                phase: TransportPhase::Unsent,
+            }),
+        }
+    }
+
+    pub(crate) fn awaiting_submission(&self) -> bool {
+        matches!(
+            *self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Observation::Reserved(_)
+        )
+    }
+
+    /// A reservation seals the transport identity before packet submission begins.
+    pub(crate) fn submitted(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Observation::Reserved(origin) = &*state {
+            *state = Observation::Session(origin.clone());
+        }
+    }
+
+    pub(crate) fn withdrawn(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Observation::Session(origin) = &*state {
+            *state = Observation::Unsent(origin.clone());
         }
     }
 
@@ -897,19 +1157,25 @@ impl TransportObservation {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         anyhow::ensure!(
-            !matches!(*state, Observation::Session(_)),
+            !matches!(
+                *state,
+                Observation::Reserved(_) | Observation::Session(_) | Observation::Unsent(_)
+            ),
             "Transport observation is already bound to a session"
         );
         *state = setup;
         Ok(())
     }
 
-    pub(crate) fn session(&self, mut origin: TransportOrigin) -> anyhow::Result<()> {
+    pub(crate) fn reserve_session(&self, mut origin: TransportOrigin) -> anyhow::Result<()> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Observation::Session(previous) = &*state {
+        if let Observation::Reserved(previous)
+        | Observation::Session(previous)
+        | Observation::Unsent(previous) = &*state
+        {
             anyhow::ensure!(
                 previous.same_source(&origin),
                 "Transport observation cannot be rebound to a different session transport"
@@ -920,7 +1186,7 @@ impl TransportObservation {
                     origin.progress = setup.origin().and_then(|started| started.progress.clone());
                 }
             }
-            *state = Observation::Session(origin);
+            *state = Observation::Reserved(origin);
         }
         Ok(())
     }
@@ -962,6 +1228,233 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_one_of_two_equal_deadlines_keeps_the_other_registered() {
+        let setup = SetupProgress::default();
+        let now = Instant::now();
+        let early = now + Duration::from_secs(1);
+        let later = now + Duration::from_secs(2);
+        let register = |at| {
+            setup
+                .observe_deadline(
+                    Some(ExchangeDeadline::for_server(RequestDeadline::at(at))),
+                    || true,
+                )
+                .unwrap()
+        };
+        let late = register(later);
+        let first = register(early);
+        let second = register(early);
+        drop(first);
+        assert_eq!(setup.due_expiry(&setup.state.lock().unwrap(), later), Some(early));
+        drop(second);
+        assert_eq!(setup.due_expiry(&setup.state.lock().unwrap(), later), Some(later));
+        drop(late);
+        assert_eq!(setup.due_expiry(&setup.state.lock().unwrap(), later), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_follower_survives_removal_while_poll_settles() {
+        for depth in crate::complexity::DEPTHS {
+            let setup = SetupProgress::default();
+            let now = Instant::now();
+            let early = now + Duration::from_secs(1);
+            let later = now + Duration::from_secs(2);
+            let poll = setup.hold_ready_poll();
+            let mut followers: Vec<_> = (0..depth)
+                .map(|index| {
+                    let at = if index == 0 {
+                        early
+                    } else {
+                        later
+                    };
+                    let deadline = ExchangeDeadline::for_server(RequestDeadline::at(at));
+                    setup.observe_deadline(Some(deadline), || true).unwrap()
+                })
+                .collect();
+            tokio::time::advance(Duration::from_secs(1)).await;
+            drop(followers.swap_remove(0));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            drop(followers);
+            let mut state = setup.state.lock().unwrap();
+            assert_eq!(setup.due_expiry(&state, later), Some(early));
+            state.abandoned_at = Some(now);
+            assert_eq!(setup.due_expiry(&state, later), None);
+            state.abandoned_at = Some(early);
+            assert_eq!(setup.due_expiry(&state, later), Some(early));
+            drop(state);
+            drop(poll);
+        }
+    }
+
+    #[test]
+    fn completed_setup_drops_followers_without_rechecking_client_lifecycle() {
+        for depth in crate::complexity::DEPTHS {
+            for outcome in [
+                SetupCompletion::Connected(Instant::now()),
+                SetupCompletion::Failed,
+                SetupCompletion::Expired,
+                SetupCompletion::Cancelled,
+            ] {
+                let setup = SetupProgress::default();
+                setup.start(TransportEpoch::default().advance()).unwrap();
+                let deadline = ExchangeDeadline::for_server(
+                    RequestDeadline::after(Duration::from_secs(30)).unwrap(),
+                );
+                let open = || panic!("a settled dial must not reacquire the client lifecycle lock");
+                let followers: Vec<_> = (0..depth)
+                    .map(|_| setup.observe_deadline(Some(deadline), open).unwrap())
+                    .collect();
+                setup.complete(outcome);
+                drop(followers);
+                setup.release(true);
+                assert!(setup
+                    .state
+                    .lock()
+                    .unwrap()
+                    .server_deadlines
+                    .earliest
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_deadlines_share_inline_storage_and_promote_as_a_group() {
+        for depth in crate::complexity::DEPTHS {
+            let mut deadlines = FollowerDeadlines::default();
+            let now = Instant::now();
+            let later = now + Duration::from_secs(1);
+            let allocations = allocation_counter::measure(|| {
+                for _ in 0..depth {
+                    deadlines.insert(later);
+                }
+            });
+            assert_eq!(allocations.count_total, 0);
+            deadlines.insert(now);
+            deadlines.remove(now);
+            for count in (1..=depth).rev() {
+                assert_eq!(deadlines.earliest, Some((later, count)));
+                deadlines.remove(later);
+            }
+            assert_eq!(deadlines.earliest, None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn withdrawing_the_minimum_promotes_deadlines_in_time_order() {
+        for depth in crate::complexity::DEPTHS {
+            let now = Instant::now();
+            for descending in [false, true] {
+                let setup = SetupProgress::default();
+                let at = |i: usize| now + Duration::from_millis(i as u64 + 1);
+                let mut followers: Vec<_> = (0..depth)
+                    .map(|i| {
+                        let index = if descending {
+                            depth - 1 - i
+                        } else {
+                            i
+                        };
+                        let dl = ExchangeDeadline::for_server(RequestDeadline::at(at(index)));
+                        setup.observe_deadline(Some(dl), || true).unwrap()
+                    })
+                    .collect();
+                if !descending {
+                    followers.reverse();
+                }
+                for i in 0..depth {
+                    assert_eq!(
+                        setup.due_expiry(&setup.state.lock().unwrap(), at(depth)),
+                        Some(at(i))
+                    );
+                    drop(followers.pop().unwrap());
+                }
+                assert_eq!(setup.due_expiry(&setup.state.lock().unwrap(), at(depth)), None);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual scheduler complexity measurement"]
+    fn backlog_cost_setup_deadlines() {
+        use crate::complexity::{DEPTHS, measure};
+
+        for depth in DEPTHS {
+            let setup = SetupProgress::default();
+            let now = Instant::now();
+            let open = || true;
+            let mut followers = Vec::with_capacity(depth);
+            measure("setup-register", depth, depth, || {
+                for i in 0..depth {
+                    let at = now + Duration::from_secs(60) + Duration::from_nanos(i as u64);
+                    let deadline = ExchangeDeadline::for_server(RequestDeadline::at(at));
+                    followers.push(setup.observe_deadline(Some(deadline), open).unwrap());
+                }
+            });
+            {
+                let state = setup.state.lock().unwrap();
+                measure("setup-check", depth, 1024, || {
+                    for _ in 0..1024 {
+                        std::hint::black_box(setup.due_expiry(std::hint::black_box(&state), now));
+                    }
+                });
+            }
+            measure("setup-cancel", depth, depth, || {
+                while let Some(follower) = followers.pop() {
+                    drop(follower);
+                }
+            });
+            setup.start(TransportEpoch::default().advance()).unwrap();
+            let deadline =
+                ExchangeDeadline::for_server(RequestDeadline::at(now + Duration::from_secs(60)));
+            for _ in 0..depth {
+                followers.push(setup.observe_deadline(Some(deadline), open).unwrap());
+            }
+            setup.complete(SetupCompletion::Connected(Instant::now()));
+            measure("setup-terminal", depth, depth, || followers.clear());
+        }
+    }
+
+    #[test]
+    fn only_proven_unsent_attempts_can_rebind_to_a_sibling() {
+        let epoch = TransportEpoch::default();
+        let first = epoch.advance();
+        let sibling = epoch.sibling_origin().unwrap();
+        for failure in [
+            crate::FixedExchangeError::outcome_unknown(anyhow::anyhow!("write started")),
+            crate::FixedExchangeError::invalid_reply(anyhow::anyhow!("invalid reply")),
+        ] {
+            let observation = TransportObservation::default();
+            observation.reserve_session(first.clone()).unwrap();
+            observation.submitted();
+            observation.retry_not_sent(&failure);
+            assert!(observation.reserve_session(sibling.clone()).is_err());
+            assert!(observation.observed().unwrap().origin.same_source(&first));
+        }
+
+        let observation = TransportObservation::default();
+        observation.reserve_session(first.clone()).unwrap();
+        observation.submitted();
+        let failure = crate::FixedExchangeError::from_round_trip(
+            crate::PacketNotSent::new(
+                tacacsrs_logging::FaultCode::ConnClosedMidFlight,
+                "writer closed before transmission",
+            )
+            .into(),
+        );
+        observation.retry_not_sent(&failure);
+        let unsent = observation.observed().unwrap();
+        assert_eq!(unsent.phase, TransportPhase::Connected);
+        assert!(unsent.origin.same_source(&first));
+        observation.transport(sibling.clone()).unwrap();
+        observation.reserve_session(sibling.clone()).unwrap();
+        observation.submitted();
+        let observed = observation.observed().unwrap();
+        assert_eq!(observed.phase, TransportPhase::Session);
+        assert!(observed.origin.same_source(&sibling));
+        assert!(!observed.origin.same_source(&first));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn active_setup_expiry_uses_completion_time_not_publication_time() {

@@ -63,13 +63,17 @@ impl ClientLifecycle {
         }
     }
 
-    fn register(&self, transport: BoxedTransport) -> anyhow::Result<BoxedTransport> {
+    fn register(
+        &self,
+        transport: BoxedTransport,
+        permit: Option<crate::scheduler::ConnectionSlotPermit>,
+    ) -> anyhow::Result<BoxedTransport> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure!(!state.closed, SetupCancelled);
-        let (transport, control) = TransportControl::wrap(transport, self.activity.clone());
+        let (transport, control) = TransportControl::wrap(transport, self.activity.clone(), permit);
         state
             .transports
             .retain(|transport| transport.strong_count() > 0);
@@ -81,6 +85,7 @@ impl ClientLifecycle {
         self: &Arc<Self>,
         endpoint: PreparedEndpoint,
         setup: Arc<SetupProgress>,
+        permit: Option<crate::scheduler::ConnectionSlotPermit>,
     ) -> anyhow::Result<BoxedTransport> {
         let (sender, receiver) = oneshot::channel();
         let task = {
@@ -138,7 +143,7 @@ impl ClientLifecycle {
                         lifecycle
                             .upgrade()
                             .context(SetupCancelled)
-                            .and_then(|lifecycle| lifecycle.register(transport))
+                            .and_then(|lifecycle| lifecycle.register(transport, permit))
                     }
                     Err(error) => {
                         let peer = stats.peer_addr();

@@ -7,7 +7,7 @@ use tacacsrs_protocol::authentication::{
     continue_packet::AuthenticationContinue, reply::AuthenticationReply, start::AuthenticationStart,
 };
 use tacacsrs_protocol::authorization::{reply::AuthorizationReply, request::AuthorizationRequest};
-use tacacsrs_protocol::packet::Packet;
+use tacacsrs_protocol::packet::{Packet, PacketTrait};
 use tacacsrs_protocol::enumerations::{TacacsFlags, TacacsMajorVersion, TacacsMinorVersion, TacacsType};
 use tacacsrs_protocol::header::Header;
 use tacacsrs_protocol::proxy_session::{ProxySessionState, classify_reply_packet};
@@ -41,6 +41,11 @@ fuzz_target!(|data: &[u8]| {
         };
         if let Ok(request) = Packet::new(header.clone(), data.to_vec()) {
             let _ = ProxySessionState::start(&request);
+            let wire = request.to_obfuscated(b"fixture-key");
+            let length = data.len().min(17);
+            let mut prefix = wire.body()[..length].to_vec();
+            Packet::deobfuscate_prefix(wire.header(), &mut prefix, b"fixture-key").unwrap();
+            assert_eq!(prefix, data[..length]);
         }
         if kind == TacacsType::TacPlusAuthentication
             && minor_version == TacacsMinorVersion::TacacsPlusMinorVerDefault

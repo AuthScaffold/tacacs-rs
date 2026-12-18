@@ -209,13 +209,31 @@ where
     Writer: AsyncWrite + Unpin + Send,
 {
     let packet_writer = obfuscation_key.map(|key| PacketWriter::new(Some(key)));
-    while let Some(reply) = replies.recv().await {
+    while let Some(mut reply) = replies.recv().await {
         if reply
             .acknowledgement
             .as_ref()
             .is_some_and(|ack| ack.claimed.swap(true, Ordering::Relaxed))
         {
             continue;
+        }
+        // An oversized frame can close input while a challenge is queued.
+        // Return a terminal error instead of requesting input we cannot read.
+        if reply
+            .next_turn
+            .as_ref()
+            .is_some_and(ClientTurnOpener::read_loop_stopped)
+        {
+            let mut request = reply.packet.header().clone();
+            request.seq_no = request.seq_no.saturating_sub(1);
+            reply.packet =
+                super::error_reply::local_error_reply(&request, "Downstream connection closing")
+                    .map_err(ProxyConnectionError::Downstream)?
+                    .with_flags(request.flags);
+            reply.next_turn = None;
+            if let Some(ReplyIngress::Tracked { kind, .. }) = &mut reply.ingress {
+                *kind = TrackedReplyKind::FallbackError;
+            }
         }
         let claimed_ingress = reply.ingress.and_then(ReplyIngress::claim);
         if reply

@@ -69,6 +69,18 @@ pub(crate) fn render(json: &str, format: OutputFormat) -> anyhow::Result<String>
         row(&mut output, "Port", &diagnostics["port"])?;
         row(&mut output, "Connection state", &diagnostics["state"])?;
         row(&mut output, "Configured single-connect", &diagnostics["configured-single-connect"])?;
+        for (key, title) in [
+            ("configured-max-connections", "Configured max connections"),
+            ("shared-max-connections", "Shared pooled connection cap"),
+            ("scale-out-max-connections", "Scale-out connection cap"),
+            ("pooled-connections-in-use", "Pooled connections in use across owners"),
+            ("configured-max-in-flight-per-connection", "Configured max in-flight per connection"),
+            ("configured-congestion-control", "Configured congestion control"),
+        ] {
+            if !diagnostics[key].is_null() {
+                row(&mut output, title, &diagnostics[key])?;
+            }
+        }
         row(
             &mut output,
             "Connection timeout (seconds)",
@@ -99,6 +111,7 @@ pub(crate) fn render(json: &str, format: OutputFormat) -> anyhow::Result<String>
             "connecting",
             "connected",
             "expected-replies",
+            "orphaned-in-flight",
             "last-attempt",
             "last-success",
             "last-disconnect",
@@ -248,7 +261,15 @@ fn ingress_text(output: &mut String, ingress: &Value) -> std::fmt::Result {
     if let Some(pools) = ingress["admission"].as_array() {
         for pool in pools {
             writeln!(output, "  Admission {}:", scalar(&pool["operation"]))?;
-            for field in ["active", "queued", "queue-full-rejections", "wait-expiries"] {
+            for field in [
+                "active",
+                "queued",
+                "queue-full-rejections",
+                "capacity-spillovers",
+                "wire-wait-refusals",
+                "rate-limit-rejections",
+                "wait-expiries",
+            ] {
                 row(output, &format!("  {field}"), &pool[field])?;
             }
         }
@@ -270,6 +291,7 @@ fn policy_text(output: &mut String, policy: &Value) -> std::fmt::Result {
         ("cold-reconnect-allowed", "Cold reconnect allowed"),
         ("cold-reconnect-blocked-by", "Cold reconnect blocked by"),
         ("reconnect-eligible-in-milliseconds", "Reconnect eligible in (ms)"),
+        ("consecutive-connect-failures", "Consecutive connect failures"),
         ("refresh-required", "Aggregate refresh required"),
         ("replacement-eligible-in-milliseconds", "Replacement eligible in (ms)"),
         ("idle-evict-in-milliseconds", "Idle eviction in (ms)"),
@@ -294,11 +316,19 @@ fn connection_text(output: &mut String, label: &str, connection: &Value) -> std:
         "address-family",
         "established-at",
         "single-connect",
+        "wire-in-flight",
+        "orphaned-in-flight",
+        "effective-window",
         "tls-enabled",
         "tls-version",
         "tls-cipher",
         "fips-enabled",
     ] {
+        if matches!(key, "wire-in-flight" | "orphaned-in-flight" | "effective-window")
+            && connection[key].is_null()
+        {
+            continue;
+        }
         if key.starts_with("tls-") && key != "tls-enabled" && connection["tls-enabled"] == false {
             row(output, &format!("  {key}"), &Value::String("not-applicable".to_owned()))?;
         } else {
@@ -335,7 +365,8 @@ mod tests {
                 ],
                 "admission":[{
                     "operation":"authentication", "active":"1", "queued":"2",
-                    "queue-full-rejections":"4", "wait-expiries":"5"
+                    "queue-full-rejections":"4", "capacity-spillovers":"6", "wait-expiries":"5",
+                    "wire-wait-refusals":"8", "rate-limit-rejections":"3"
                 }]
             }
         }});
@@ -351,6 +382,9 @@ mod tests {
         assert!(text.contains("downstream-write-failures: 10"));
         assert!(text.contains("Admission authentication:"));
         assert!(text.contains("queue-full-rejections: 4"));
+        assert!(text.contains("capacity-spillovers: 6"));
+        assert!(text.contains("wire-wait-refusals: 8"));
+        assert!(text.contains("rate-limit-rejections: 3"));
         assert!(text.contains("wait-expiries: 5"));
         assert!(text.contains("No configured servers."));
         assert_eq!(

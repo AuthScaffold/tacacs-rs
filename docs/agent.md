@@ -2,6 +2,8 @@
 
 `tacacsrs-agentd` is a long-running daemon. It maintains persistent TACACS+ connections to one or more upstream servers and exposes a local IPC interface for clients like [tacon](tacon.md). It handles connection pooling, session multiplexing, and ordered failover automatically.
 
+For a step-by-step explanation of admission queues, reply credits, adaptive windows, and connection selection, read [upstream scheduling and congestion control](scheduler.md). That guide includes worked examples and scheduler-specific troubleshooting.
+
 ## Architecture
 
 This section describes the parts of the agent and how a request moves through them. It explains where configuration comes from, how the agent publishes it, how clients reach the agent, and how the agent reaches upstream servers. The later sections of this page describe each part in detail.
@@ -46,7 +48,7 @@ flowchart LR
 
 **Publication.** The runtime publishes each accepted candidate in a fixed order: first the upstream server set, then the [runtime policy](#runtime-policy), then the local services. The runtime generation, the upstream catalog, and health change together at one publication boundary. Revision checks reject a stale candidate before publication, so an old result cannot replace newer state. If any part of a candidate is invalid, the runtime rejects the whole candidate and the active configuration stays. Each listener follows the published local services. For a new endpoint, the listener binds the new socket before it stops the old one, and a failed bind keeps the old listener and retries.
 
-**Routed client and failover.** Each operation (authentication, authorization, and accounting) has its own route through the configured servers and its own circuit on each server. Single-connect servers share one connection among sessions, as described in [connection reuse](#connection-reuse). For route selection, recovery trials, and failover strategies, see [failover behavior](#failover-behavior).
+**Routed client and failover.** Authentication, authorization, and accounting each have a route through the configured servers and a circuit on each eligible server. The shared scheduler selects work, and the route supplies eligible destinations. Several sessions can use each confirmed socket in a [connection pool](#connection-reuse). For route selection, recovery trials, and failover strategies, see [failover behavior](#failover-behavior).
 
 **Health.** The source, the listeners, and the upstream watchdog feed one runtime health state. The agent publishes that state to the gRPC health service, to systemd, and to the logs. For the health names and the probe tool, see [health and probes](#health-and-probes) and [host integration](#host-integration).
 
@@ -279,7 +281,9 @@ The `service-operation` list has six fixed rows covering `client-api` and `tacac
 
 Each completed request increments one exclusive outcome counter: `successes` (`PASS`, `PASS ADD`, `PASS REPL`, or `SUCCESS`), `policy-denials` (`FAIL`), `protocol-errors` (upstream `ERROR`), `unsupported-responses` (`FOLLOW` or `RESTART`), `execution-failures` (local or upstream failures, including failed downstream writes), or `cancelled` (abandoned or cancelled requests). Client API outcomes reflect the returned domain response. Proxy outcomes require a completed downstream reply write. On `tacacs-proxy` rows, `local-error-replies` counts locally synthesized `ERROR` packets written downstream, and `downstream-write-failures` counts failed downstream writes (including failed challenge writes); both fields are omitted on `client-api` rows.
 
-The `admission` list reports one shared pool per operation. `active` tracks reserved concurrency slots, including rate-limit waits while excluding authentication prompt idle time. `queued` tracks current FIFO concurrency waiters. `queue-full-rejections` counts requests rejected because the FIFO concurrency queue was full, and `wait-expiries` counts concurrency or rate-limit waits that expired before admission.
+The `admission` list reports one budget per operation. `active` tracks work in progress, including setup. `queued` counts waiting places held by initial requests, authentication continuations, and retries across both services. A client waiting for a password can still appear in `service-operation.in-flight` after the agent releases both the admission permit and the reply credit.
+
+Compare changes in `capacity-spillovers`, `wire-wait-refusals`, and `queue-full-rejections` to distinguish a successful move to an alternate from a terminal local rejection. `rate-limit-rejections` records an allowance that cannot arrive in time, while `wait-expiries` records an actual expiry once per ticket. The [diagnostics guide](scheduling/operations.md#reading-the-diagnostics) explains why these totals need not match.
 
 #### Upstream server counters
 
@@ -311,7 +315,9 @@ Wire counters describe received messages; operation outcome counters describe re
 
 ## Startup Warm-up
 
-The daemon creates server connections on first use by default. When a server enables `single-connection`, concurrent sessions wait for the first reply on the new connection before multiplexing onto that connection or falling back to dedicated connections. Set `connect-preflight` to `accounting-watchdog` in the [runtime policy](#runtime-policy) to send an accounting `WATCHDOG` probe when opening an accounting-capable upstream client; any valid accounting reply proves transport reachability and discovers single-connection support ahead of user traffic.
+The daemon creates server connections on first use by default. Each new socket must negotiate `single-connection` before it can carry concurrent sessions. While negotiation runs, the scheduler can try a different eligible server. Set `connect-preflight` to `accounting-watchdog` in the [runtime policy](#runtime-policy) to perform a reachability check when creating an accounting-capable client. The pool can finish that check even if another server handles the initiating request.
+
+The configured server timeout bounds the pool's preflight, including the reply wait. A client request can stop waiting earlier under its own deadline. If preflight fails, the pool records the failure and applies reconnect backoff. The initiating request does not have to wait for this outcome before checking an eligible backup.
 
 The optional periodic upstream watchdog acts as an in-process client and submits accounting `WATCHDOG` records. It uses normal client API admission, request deadlines, retry policy, and networking recovery. The watchdog does not select endpoints or change circuits itself. It does not test authentication or authorization routes.
 
@@ -338,23 +344,23 @@ An omitted field uses its generated YANG default. This example enables same-requ
         "connect-preflight": "disabled",
         "authentication": {
             "max-body-length": 4096,
-            "max-in-flight-requests": 64,
-            "max-queued-requests": 64,
+            "weight": 4,
+            "max-queued-requests": 256,
             "max-packets-per-second": 128,
             "request-timeout-seconds": 30,
             "prompt-idle-timeout-seconds": 120
         },
         "authorization": {
             "max-body-length": 16384,
-            "max-in-flight-requests": 64,
-            "max-queued-requests": 64,
+            "weight": 2,
+            "max-queued-requests": 256,
             "max-packets-per-second": 256,
             "request-timeout-seconds": 30
         },
         "accounting": {
             "max-body-length": 16384,
-            "max-in-flight-requests": 64,
-            "max-queued-requests": 64,
+            "weight": 1,
+            "max-queued-requests": 256,
             "max-packets-per-second": 512,
             "request-timeout-seconds": 30
         }
@@ -362,9 +368,9 @@ An omitted field uses its generated YANG default. This example enables same-requ
 }
 ```
 
-The default document is `{"tacacsrs:runtime-policy":{}}`. The module-qualified container is required. Unknown fields, trailing JSON, zero recovery or request intervals, zero packet rates, zero body or session limits, and operation body limits that exceed `max-packet-body-length` are rejected. `upstream-connection-idle-timeout-seconds` accepts zero for immediate unused-connection eviction. Recovery seconds, idle retention seconds, packet rates, body lengths, and in-flight request limits are unsigned 32-bit values; `max-proxy-sessions-per-connection` is an unsigned 16-bit value. An omitted operation or field uses the corresponding YANG default, including authentication's smaller body and packet-rate limits. `max-packet-body-length` (default: 65536) bounds raw frame allocations on downstream proxy connections and upstream server replies, and updates apply at runtime.
+The default document is `{"tacacsrs:runtime-policy":{}}`. The module-qualified container is required. Unknown fields, trailing JSON, zero recovery or request intervals, zero packet rates, zero body or session limits, scheduler weights outside `1..=1024`, and operation body limits that exceed `max-packet-body-length` are rejected. `upstream-connection-idle-timeout-seconds` accepts zero for immediate unused-connection eviction. Recovery seconds, idle retention seconds, packet rates, body lengths, and `max-queued-requests` are unsigned 32-bit values; `weight` and `max-proxy-sessions-per-connection` are unsigned 16-bit values. An omitted operation or field uses the corresponding YANG default, including authentication's smaller body and packet-rate limits. `max-packet-body-length` (default: 65536) bounds raw frame allocations on downstream proxy connections and upstream server replies, and updates apply at runtime.
 
-The resource is defined by the [project YANG augmentation](../libraries/tacacsrs_config/yang/modules/tacacsrs@2026-12-10.yang) under `ietf-system:system`. It is a sibling of the upstream `tacacs-plus` resource, not a field inside the server list. The policy file remains an independently watched resource. Policy and server changes use the shared runtime-generation publication boundary.
+The resource is defined by the [project YANG augmentation](../libraries/tacacsrs_config/yang/modules/tacacsrs@2026-12-11.yang) under `ietf-system:system`. It is a sibling of the upstream `tacacs-plus` resource. The policy file remains an independently watched resource, and policy and server changes use the shared runtime-generation publication boundary.
 
 `shutdown-timeout-seconds` bounds graceful teardown and defaults to 30 seconds. Its minimum is one second. The daemon captures the applied value when cleanup begins. Service drain and both peer tasks share that absolute deadline. Sequential cleanup steps do not receive new budgets, and policy changes cannot extend cleanup already in progress.
 
@@ -374,17 +380,21 @@ The resource is defined by the [project YANG augmentation](../libraries/tacacsrs
 
 The daemon validates client-certificate dates during preparation and before each new connection. It validates peer certificates in the native TLS handshake. These TLS checks do not reauthenticate established connections. Provider validity can withdraw the catalog and shorten request deadlines. In KubeSONiC, the mounted credential provider derives that validity from the client certificate chain. Source staleness and administrative revocation remain independent limits. CRL freshness affects only new connections. See [certificate revocation](#certificate-revocation).
 
-IPC and proxy clients share each operation's in-flight request capacity, bounded first-in, first-out (FIFO) admission queue, and token-bucket packet rate limiters. `max-in-flight-requests` caps active admissions for that operation. The independent `max-queued-requests` caps additional pending admission reservations, including reservations made before a task starts. Both settings default to 64 per operation. Queue capacity accepts unsigned 32-bit values from 0 through 4294967295. Zero permits only immediate admission to an active slot; it does not bypass packet rate limits. If immediate admission is unavailable and the queue is full, the service returns an overload error without upstream I/O or failover for that request. Queue capacity does not change listener connection or per-connection session limits.
+IPC and proxy clients share one weighted scheduler. Each operation has a normal FIFO and a retry FIFO that share its `max-queued-requests` budget (default 256). A ready retry takes priority within its operation. The scheduler shares dispatch opportunities by `weight` (`4` for authentication, `2` for authorization, `1` for accounting). Single-connect pool concurrency is bounded per server by `tacacsrs:max-connections` (default 4) and `tacacsrs:max-in-flight-per-connection` (default 56, reserving up to 8 express slots for pinned `CONTINUE` packets above 48 general slots) with optional `adaptive` congestion control. `ABORT` packets do not consume reply credits. Dedicated mode bypasses the pool connection cap and remains subject to the agent's packet rate limits and request deadlines.
 
-Live updates retain the shared pools across routing generations. Reducing either limit does not cancel active work or discard queued requests. Existing waiters keep FIFO order and leave the queue on admission, cancellation, or deadline expiry. New callers cannot bypass existing waiters, and new reservations are rejected while the pending count meets or exceeds the updated queue limit. Active admission resumes only when the active count is below the updated in-flight limit.
+Queue capacity accepts unsigned 32-bit values from 0 through 4294967295. Zero permits no waiting. Overload at ingress or during rate admission ends the request locally. The agent checks other eligible servers when the preferred pool is busy. If all pools are busy, an admitted request waits in the global operation queue when allowed. See [scheduler admission and spillover](scheduler.md).
 
-Previously, the pending queue capacity always equaled `max-in-flight-requests`. An omitted `max-queued-requests` now means 64, even when the configuration sets a different in-flight limit. To retain an existing custom queue capacity, explicitly set `max-queued-requests` to that operation's previous `max-in-flight-requests` value. For example, 8 in-flight requests and 32 queued requests permit up to 8 active admissions plus 32 waiters.
+Live updates retain the shared queue budgets, rate limiters, and atomic operation weights across routing generations. Reducing `max-queued-requests` preserves active work and existing queued requests while rejecting new queued waiters until occupancy drops below the updated ceiling.
 
-After a request acquires an in-flight slot, its admission consumes one token from the operation's `max-packets-per-second` limiter (defaults: 128 for authentication, 256 for authorization, 512 for accounting), then one token from `max-upstream-packets-per-second` (default: 512). Each limiter allows a one-second burst and paces traffic within the admission wait budget. The raw proxy charges admission once for the first packet of a session and again for each admitted `CONTINUE`. A first-packet retry reuses that admission, so these settings do not cap every upstream transmission individually. The session holds the slot through the reply write and releases it while waiting for the next client packet. `local-services/max-connections` and `runtime-policy/max-proxy-sessions-per-connection` separately bound open connections and per-connection sessions.
+When the scheduler first grants capacity, the request consumes one token from the operation's `max-packets-per-second` limiter (defaults: 128 for authentication, 256 for authorization, 512 for accounting) and one token from `max-upstream-packets-per-second` (default: 512). Safe retries retain that charge. Each authentication `CONTINUE` joins the normal authentication FIFO and consumes a fresh turn and rate allowance on its original session. Each proxy turn releases its operation admission permit and per-connection wire in-flight slot as soon as the server round trip finishes, before awaiting downstream client socket delivery or prompt input. `local-services/max-connections` and `runtime-policy/max-proxy-sessions-per-connection` separately bound open listener connections and per-connection sessions.
 
-Each operation also has an active `request-timeout-seconds` budget, with a generated default of 30 seconds and a minimum of one second. The request captures its budget before admission. Admission, connection setup, retries, and active proxy round trips consume that budget. For multi-packet authentication sessions, downstream prompt wait uses `authentication/prompt-idle-timeout-seconds` (default: 120 seconds) per server challenge and pauses the active request budget until the next `CONTINUE` packet arrives. The active server timeout can shorten the admission wait. The selected server timeout can shorten an exchange attempt. Neither a retry nor a policy reload extends an existing session's captured budgets.
+Each request captures its active `request-timeout-seconds` budget before admission. The default is 30 seconds and the minimum is one second. Admission, setup, retries, and active proxy round trips consume the same budget. Waiting for input after a challenge pauses that budget and starts the separate `authentication/prompt-idle-timeout-seconds` timer (120 seconds by default).
 
-Expiry before upstream transmission is classified as not sent. An expired exchange with an unknown outcome does not retry automatically. The proxy reserves active or pending capacity before creating each session task. Overload replies use a bounded connection-level queue and create no session task. The request deadline covers upstream execution, reply queueing, and socket writes. An admitted exchange retains capacity until the writer completes the reply or confirms that no bytes were written. Client API physical delivery is bounded by the connection lifetime; its operation deadline still bounds upstream execution.
+After binding, the selected server's timeout covers setup, writer delays, and the reply. An earlier caller deadline stops the attempt without counting a server timeout. Neither a retry nor a policy reload extends the caller budget. See [attribution of caller and server timeouts](scheduling/recovery.md#attribution-of-caller-and-server-timeouts) for a worked example.
+
+The proxy checks admission before creating each session task. An ingress rejection can use the bounded downstream reply queue without starting a session task. The request deadline covers upstream execution, reply queueing, and socket writes, but the agent releases the upstream turn before it waits for downstream delivery. The Client API connection lifetime bounds physical delivery; its operation deadline still bounds upstream execution.
+
+An expiry with confirmed withdrawal before transmission permits a `NotSent` classification. Once the writer might have sent the request, a timeout alone cannot prove non-delivery. The agent does not replay an unknown outcome.
 
 If the request expires before any bytes of the reply are written, the proxy ends that session and can send one local `ERROR` with a separate write deadline. If sequence space or queue capacity is unavailable, the proxy skips the fallback. Other sessions can continue on the same socket. If a partial write expires, the proxy closes the connection to protect framing. The writer opens a new client turn only after it writes a full authentication prompt. A packet sent out of turn closes the connection; the read loop does not wait for any session to accept a packet.
 
@@ -664,7 +674,7 @@ The agent validates framing, fixed protocol fields, and conversation state in bo
 
 ### Framing and header checks
 
-Every packet must have a complete 12-byte header and a body of the declared length. Before reading or decoding a downstream body, the proxy checks that the request sequence number is odd and that the header meets the [downstream obfuscation policy](#raw-tacacs-proxy). If either check fails or the frame is unreadable, the proxy closes that client connection without sending a reply. If an otherwise acceptable header declares a body above `max-packet-body-length`, the proxy checks the dedicated connection's session identity and any existing client turn before returning a local `ERROR` when sequence space allows. An out-of-turn or foreign-session header closes the connection without an additional reply. The proxy then closes an oversized connection without allocating or reading that body, even in single-connect mode, because unread bytes would prevent further framing. On an upstream connection, a malformed frame or mismatched reply header counts as a `malformed-disconnect` and a transport failure.
+Every packet must have a complete 12-byte header and a body of the declared length. Before reading or decoding a downstream body, the proxy checks that the request sequence number is odd and that the header meets the [downstream obfuscation policy](#raw-tacacs-proxy). If either check fails or the frame is unreadable, the proxy closes that client connection without sending a reply. If an otherwise acceptable header declares a body above `max-packet-body-length`, the proxy checks the dedicated connection's session identity and any existing client turn before returning a local `ERROR` when sequence space allows. An out-of-turn or foreign-session header closes the connection without an additional reply. For an oversized authentication continuation, the proxy inspects only the five-byte fixed prefix, deobfuscating it when needed, and suppresses the reply if it identifies ABORT. This check retains the frame-read deadline and does not enter admission or upstream scheduling. The proxy then closes the connection without allocating or reading the remaining body, even in single-connect mode, because unread bytes would prevent further framing. On an upstream connection, a malformed frame or mismatched reply header counts as a `malformed-disconnect` and a transport failure.
 
 After the frame is complete, the agent checks the header against the conversation. A client request must use major version 1. The first request of a session must use sequence number 1, and a later authentication `CONTINUE` must use the next odd sequence number. A server reply must keep the session ID, packet type, and major and minor versions of the request, and it must use the next even sequence number. The minor version that each message type requires is in the tables that follow.
 
@@ -708,13 +718,15 @@ A reply that fails these checks proves that the server received the request, but
 Statistics and routing depend on where the check fails:
 
 - A reply whose header matches the request but whose body fails validation is an invalid reply. The agent counts it in the `invalid-replies` statistic for the reply's operation, and the reply also counts as a consecutive failure. Only that operation's circuit on the server opens. Later requests for the operation use the next server, and the other operations keep their routes. A shared single-connect connection stays open for other sessions. A dedicated connection carries only the failed session, so the agent closes it and also counts it in `malformed-disconnects`.
-- A reply header that does not match the request, such as a wrong session ID, sequence number, type, or version, is a framing fault and a transport failure. The agent counts it in `malformed-disconnects`, not in `invalid-replies`. It opens the circuits of every operation on the server, and the agent retires the connection and starts reconnect backoff.
+- A reply with the wrong expected sequence number, type, or version for an armed session can invalidate that connection. The agent records a malformed disconnect. An unknown session ID on a shared socket can also be a late reply, which the reader discards. A failed socket does not by itself invalidate a pool with a viable sibling.
 
 Repeated `invalid-replies` on one server usually mean that the server and the agent disagree about the protocol, for example a vendor extension or a server defect. The [upstream routing design](design/upstream-routing.md#outcome-classification) lists the full effect of each outcome.
 
 ## Connection reuse
 
-When an upstream server confirms single-connect support, the daemon maintains one connection to that server and multiplexes TACACS+ sessions over it. Authentication, authorization, and accounting share the connection. A valid request-level `ERROR` ends its session without closing this reusable connection. If the server denies single-connect during negotiation, or dedicated mode is configured, each session uses its own connection and closes it on completion.
+The daemon caches a client that can manage several sockets to a server or virtual IP address (VIP). Authentication, authorization, and accounting can share that pool. The default pooled cap is four sockets. Compatible names can share the pool, and even incompatible pools can share the lowest socket cap for the same destination and routing constraints.
+
+The pool ranks connections by their own measured round-trip times and committed load. With the default ordinary ceiling of 48, the initial packing threshold is 36. The pool can add sockets as the faster connections fill, then retire extra idle sockets after at least 15 seconds. A valid request-level `ERROR` does not by itself close the pool. When sharing is disabled or declined, dedicated sessions use their own sockets outside the pooled cap. See [connection selection and growth](scheduling/connections.md) for the rules and an example.
 
 `upstream-connection-idle-timeout-seconds` controls the warm connection cache. Its default is 60 seconds. A connection becomes unused when no operation prefers its server and no session or binding still holds it. The daemon keeps an unused connection available for that period, then retires it without waiting for another request. Zero evicts an unused connection immediately. A preferred connection remains cached even when it carries no traffic.
 
@@ -722,7 +734,7 @@ Reuse cancels pending eviction. A fresh idle period begins when the connection b
 
 ## Failover behavior
 
-Each operation (authentication, authorization, or accounting) has its own active route and its own circuit on each server. The route contains only servers that support the operation, in configuration order. IPC and proxy requests share that route. Each server has one cached upstream connection, and all three operations use it. With single-connect, sessions of every operation share that connection.
+Each operation has its own preferred position and its own circuit on each supporting server. IPC and proxy requests share the route. When the preferred pool is busy, the agent can use another eligible server immediately. That choice does not mark the primary as failed or commit a new preference.
 
 ### State transitions
 
@@ -730,7 +742,7 @@ A validated `ERROR` means the server did not complete the request. The daemon ex
 
 If every attempted server returns `ERROR`, the request does not commit a fallback preference. The daemon returns the final valid error when no further candidate is available, including when a single selection pass consumed several endpoints. The downstream client can then apply its configured local credential fallback policy. Endpoint-wide retirement or an independent timeout or transport failure can still advance routing. The daemon does not perform local credential validation or turn an error into permission.
 
-A server timeout on an established connection opens the circuit and advances the preference for the affected operation only. A server timeout that expires while the TCP connection or TLS handshake is still in progress counts as a connection failure for the whole endpoint and starts reconnect backoff. An unexpected shared transport failure, such as a reset or a truncated packet, invalidates the connection and opens the endpoint's circuits for every supported operation. Affected operations move away from that endpoint even if its connection completed earlier requests. Concurrent requests share connection establishment on the alternative. An old-generation failure report cannot invalidate a replacement connection.
+A server timeout during an established session normally affects that operation. If TCP or TLS setup itself exceeds the server timeout, the endpoint can fail before the request is sent. A reset or truncated packet invalidates the affected socket. If the pool loses its usable transport, the failure affects every supported operation sharing that pool. A viable sibling can isolate the failure to one socket. Reports from an older generation cannot invalidate a replacement.
 
 A clean peer closure between packets while no session is active is normal idle closure. The daemon reconnects on demand without changing server preferences. Planned cache eviction and downstream disconnects also do not count as upstream failures. Caller cancellation does not open a circuit merely because the request ended.
 
@@ -738,7 +750,7 @@ Selection excludes endpoints already attempted by the current request and uses t
 
 1. **Recovery trial.** In configuration order, the client tries open circuits whose `failover-recovery-interval-seconds` has elapsed (default: 30 seconds). Each circuit allows one recovery trial at a time.
 2. **Healthy servers.** The client tries closed circuits from the preferred position and wraps to the start of the route.
-3. **Last resort.** If neither pass found a connection, the client considers remaining open circuits from the active position. It can reuse a warm connection before the operation's recovery interval expires, but it does not bypass shared reconnect backoff.
+3. **Last resort.** Only when no eligible healthy route remains does the client consider remaining open circuits from the active position. If healthy pools are busy, the request waits for capacity within its budget or fails locally if waiting is prohibited. Last resort can reuse a warm connection before the operation's recovery interval expires, but it does not bypass shared reconnect backoff.
 
 A connection failure in any pass opens that server's circuits and selection continues. After completed execution on a recovery trial or last-resort binding, the operation's circuit closes. A recovered earlier server becomes preferred again. Recovering a lower-priority alternative does not displace a healthy earlier preferred server.
 
@@ -756,7 +768,7 @@ Aggregate failure removes the connection from the reusable cache and opens the e
 
 Last resort selects a server; it does not inherently require a fresh connection. A usable warm connection is reused even when the affected operation is on hold. After aggregate failure retires a generation, a later request can make one immediate fresh-connection trial if no healthy alternative is available. The same request never revisits an endpoint it already attempted.
 
-Error-driven replacement is limited to one trial per endpoint per recovery interval. If the replacement also fails across all operations, it drains without allowing another immediate replacement. An actual connection failure starts shared reconnect backoff for the endpoint, including when the destination has shut down. Neither last resort nor another operation bypasses that backoff, and requests during the interval do not renew it. Concurrent callers share connection setup.
+Error-driven replacement is limited to one trial per endpoint per recovery interval. If the replacement also fails across all operations, it drains without allowing another immediate replacement. When a previously productive transport drops unexpectedly, the endpoint opens its operation circuits so healthy alternatives take precedence, while permitting one immediate replacement reconnect attempt if no healthy alternative is available. If a cold connection attempt fails, or a replacement flaps before completing stable traffic, exponential reconnect backoff (`250ms`, `500ms`, `1s`, doubling up to `failover-recovery-interval-seconds`) blocks further cold dials for the endpoint. Neither last resort nor another operation bypasses active cold backoff, and requests during the interval do not renew it. Concurrent callers share connection setup.
 
 Once backoff expires, a real request can try the endpoint again. Clean idle peer closure, planned unused-connection eviction, and ordinary cold startup do not themselves impose failure backoff.
 
@@ -777,12 +789,18 @@ Under [RFC 8907 section 4.4](https://www.rfc-editor.org/rfc/rfc8907#section-4.4)
 
 The `client-api-failover-strategy` and `tacacs-proxy-failover-strategy` policies control typed requests and the first packet of a raw proxy session, respectively:
 
-- `ordered-safe-retry` (default) tries an untried eligible server after a valid `ERROR` or a failure before transmission. The attempt budget equals the number of eligible servers. An untried server with an active recovery trial can become eligible within the request deadline. If no retry can be sent, the service returns the last valid `ERROR` when the deadline still permits a reply. If a later attempt is sent and its outcome is unknown, the service reports that failure without replay.
-- `deferred-failover` allows one operation attempt. A valid `ERROR` is returned without trying an alternative or changing preference solely because of that reply. Transport failures and server timeouts still update routing state.
+- `ordered-safe-retry` (default) tries an untried eligible server after a valid `ERROR`. If no retry can be sent, the service returns the last valid `ERROR` when the deadline still permits a reply. If a later attempt is sent and its outcome is unknown, the service reports that failure without replay.
+- `deferred-failover` returns a valid `ERROR` without trying an alternative or changing preference solely because of that reply. Transport failures and server timeouts still update routing state.
+
+Under either strategy, proven-unsent initial work can reenter the retry FIFO within the original deadline. If a shared connection closes before transmission, the scheduler can select a surviving socket on the same server or another eligible server. Each pooled endpoint has one additional opportunity for this case. See [delivery evidence at the writer boundary](scheduling/recovery.md#delivery-evidence-at-the-writer-boundary).
 
 The proxy validates each downstream request's framing, minor version, privilege bound, and accounting flag combination before upstream admission or transmission. Variable-length string and byte contents remain opaque. If local request validation fails before transmission, the proxy returns a generic local `ERROR` when sequence space allows and ends the session without opening an upstream conversation, retrying, or reporting an upstream failure. The proxy also validates the complete framing and fixed fields of an upstream `ERROR` before forwarding it or considering a retry. A reply body that fails validation leaves the outcome unknown, just as when the request times out after transmission or the reply is lost. The proxy stops the exchange because replay can duplicate accounting records or affect audit or lockout state.
 
-After an authentication challenge, the session stays on the server that sent the challenge. The first validated challenge releases recovery-trial admission so another request can use the trial while the client supplies a response. The circuit stays open, and the challenge does not commit a fallback preference or clear failure evidence. Later challenges preserve the session's ability to complete recovery. A terminal non-`ERROR` result can complete that recovery only if no newer trial changed the circuit state. While the session waits for a client `CONTINUE` packet, `authentication/prompt-idle-timeout-seconds` (default: 120 seconds) bounds the prompt wait and pauses the active `request-timeout-seconds` budget. If the prompt wait expires without client input, the proxy closes the session without opening the upstream server's circuit. Under either strategy, the proxy forwards a valid later `ERROR` without replay or preference promotion. If the proxy has no usable upstream reply to forward, it sends a local `ERROR`. Other sessions can continue on the same downstream connection.
+After an ASCII authentication challenge, the proxy retains the original upstream connection and session identifier. Each ordinary `CONTINUE` joins the normal authentication FIFO. Once the scheduler grants its turn, the continuation leaves the FIFO before waiting for a credit on the original socket. Other logins can then use available connections. If the original connection fails, the proxy cannot resume the conversation elsewhere. See [credit lifetime during authentication](scheduling/conversations.md#credit-lifetime-during-authentication) for the packet sequence.
+
+The first validated challenge releases recovery-trial admission so another request can use the trial while the client supplies a response. The circuit stays open, and the challenge does not commit a fallback preference or clear failure evidence. Later challenges preserve the session's ability to complete recovery. A terminal non-`ERROR` result can complete that recovery only if no newer trial changed the circuit state.
+
+While the session waits for a client `CONTINUE` packet, `authentication/prompt-idle-timeout-seconds` (default: 120 seconds) bounds the prompt wait and pauses the active `request-timeout-seconds` budget. If the prompt wait expires without client input, the proxy closes the session without opening the upstream server's circuit. Under either strategy, the proxy forwards a valid later `ERROR` without replay or preference promotion. If the proxy has no usable upstream reply to forward, it sends a local `ERROR`. Other sessions can continue on the same downstream connection.
 
 Section 4.4 generally recommends leaving a negotiated single-connect connection open after session completion. For an `ERROR` caused by connection issues, it requires refusing new sessions and closing after active sessions finish. The status alone does not identify that cause. The daemon treats a validated request-level `ERROR` separately from observed transport and protocol faults; it does not infer a cause from server message text. When the connector takes more than one second to initiate retirement, the routed client forces closure. Sessions already draining have no separate one-second cutoff.
 
@@ -796,21 +814,21 @@ While a healthy server remains available, each persistently unhealthy server can
 
 ### Server selection scenarios
 
-The examples describe new proxy sessions. If a slow server answers before both the server timeout and the request deadline, it still counts as healthy. The proxy does not compare response times. In the [runtime policy](#runtime-policy), `request-timeout-seconds` sets the active execution budget for each operation (default: 30 seconds). Admission, connection setup, retries, and active continuation round trips share that budget, while `authentication/prompt-idle-timeout-seconds` (default: 120 seconds) bounds user wait time at each prompt. A shorter server timeout can end an exchange earlier.
+The examples describe new proxy sessions. Routing uses server preference and available capacity. Within a pool, the agent also compares socket response times. A slow reply that arrives in time does not by itself open a circuit, although the [adaptive window](scheduling/congestion.md) can change. The [runtime policy](#runtime-policy) sets the active request and prompt idle budgets.
 
 | Eligible servers | Where requests go | What the client sees |
 | --- | --- | --- |
-| One healthy or slow server | Every request uses that server. | The client waits for its reply. |
+| One healthy or slow server | Admitted work uses that server as capacity becomes available. | The client receives a reply or a bounded local failure. |
 | One unhealthy server | Last resort can reuse a warm connection while the operation is on hold. A cold reconnect waits for endpoint backoff after an actual connection failure. | A validated `ERROR` can reach local fallback immediately. A timed-out exchange is not replayed. Requests during cold reconnect backoff receive an unavailable or local `ERROR` result without another socket attempt. |
-| Two responsive servers (fast or slow) | The first server stays active while it answers in time. A faster backup does not attract traffic. | The active server determines the response time. |
+| Two responsive servers (fast or slow) | The preferred server receives work while it has capacity. The backup can serve overflow even when the preferred server remains healthy. | Either server can answer. A faster backup does not automatically become preferred. |
 | One healthy server and one unhealthy server | If the healthy server is active, it keeps new sessions. If the other server fails first, the healthy server takes over. | A refusal can be invisible to the client. A failure after connection follows the [failover strategy](#failover-strategies). |
 | One slow server and one unhealthy server | The slow server keeps new sessions between recovery trials as long as it answers in time. | The client waits for the slow reply. If that server also times out, both servers now have open circuits. |
-| Three or more servers, some responsive | Selection skips failed servers between recovery trials. The first responsive server on the active route keeps traffic. | The client receives that server’s reply. Only recovery trials revisit failed servers while a healthy route remains available. |
+| Three or more servers, some responsive | Selection favors the preferred server, checks other eligible pools for spare capacity, and can test due recovery candidates. | The first available grant determines where an attempt starts. The retry policy governs what happens after a failure. |
 | Two or more servers, all unhealthy | Each new session considers due recovery trials and remaining last-resort candidates, respecting active trials, endpoint backoff, and request exclusions. | The proxy forwards the final eligible upstream `ERROR`. Without a reply, it sends a local `ERROR`. A session can fail before every server receives a packet. |
 
 For example, the configuration lists A, B, then C. A returns `ERROR`, B accepts the request but times out, and C is healthy. Assume that no recovery trial is due yet. With deferred failover, each session receives A's `ERROR`; that reply alone does not move the preference to B. With ordered safe retry, the first session tries B after A's `ERROR` and stops at B's timeout because delivery is uncertain. A later session can try A again, receive its valid `ERROR`, skip B while its operation circuit is on hold, and complete on C. That completed result makes C preferred for the operation.
 
-In both cases, new sessions stay on C between recovery trials. If A’s recovery interval expires during B’s timeout, A can receive a trial before C serves its first request.
+After ordered safe retry establishes C as preferred, later sessions normally use C while it has capacity. With deferred failover, A can remain preferred because no alternative has completed the rejected request.
 
 ### Diagnosing failover and connection reuse
 

@@ -56,16 +56,20 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         let observation = self
             .publication
             .begin_attempt(runtime.availability_generation);
-        match lease
-            .deadline()
-            .run(
-                lease
-                    .request
-                    .bind(runtime.runtime_policy.failover_recovery_interval()),
-            )
+        // Eligibility may have changed while this request waited for the FIFO head.
+        if !lease.request.has_untried() {
+            return Err(crate::upstream::AdmissionError::Unavailable {
+                operation: lease.operation,
+            }
+            .into());
+        }
+        let probe = lease
+            .request
+            .bind(runtime.runtime_policy.failover_recovery_interval());
+        match runtime
+            .admission
+            .dispatch(lease.operation, lease.deadline(), probe)
             .await
-            .map_err(anyhow::Error::from)
-            .and_then(std::convert::identity)
         {
             Ok(binding) => {
                 anyhow::ensure!(
@@ -81,7 +85,8 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 })
             }
             Err(error) => {
-                if !error.is::<tacacsrs_networking::DeadlineElapsed>() {
+                let (category, _) = crate::upstream::classify_binding_failure(&error);
+                if category == tacacsrs_protocol::failure::FailureCategory::Unavailable {
                     self.publication.unavailable(observation);
                 }
                 Err(error)

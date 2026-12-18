@@ -10,13 +10,13 @@
 //!   -> OperationRoute    (one per operation kind, with its active position)
 //!   -> EndpointSlot    (one per endpoint, keyed by cloned Endpoint identity)
 //!        -> CachedConnection    (shared by all operations until reconnect or retirement)
-//!        -> OperationSlot    (one circuit per operation kind)
+//!        -> OperationCircuit (one per operation kind)
 //! ```
 //!
-//! [`Endpoint`] identity is an opaque `Arc`: cloning reuses a cache slot across
-//! replacement catalogs, while a fresh identity resets the cached connection and
-//! circuit. Each endpoint slot owns its cached owner, binding count, idle
-//! eviction state, and aggregate health. The [`lifecycle`](super::lifecycle)
+//! Cloning an [`Endpoint`] retains its route and circuits across catalogs.
+//! [`Endpoint::pool_alias`] creates a separate route that shares the transport
+//! pool, binding count, idle eviction state, and aggregate health.
+//! The [`lifecycle`](super::lifecycle)
 //! module owns setup and retirement tasks, and the
 //! [`connection`](crate::connection) runtimes own packet I/O.
 //!
@@ -95,6 +95,53 @@ impl Endpoint {
         Arc::clone(&self.inputs.identity)
     }
 
+    /// Creates a distinct logical route to this endpoint's existing transport pool.
+    ///
+    /// Only the name and eligible operations change. Credentials, wire policy,
+    /// connection counters and the physical capacity coordinator stay with the pool.
+    #[must_use]
+    pub fn pool_alias(
+        &self,
+        name: &str,
+        operations: impl IntoIterator<Item = OperationKind>,
+    ) -> Self {
+        self.pool_alias_with_payload(name, operations, crate::PreparationPayload::default())
+    }
+
+    /// Creates an alias with its own candidate-ledger reservation for the route name.
+    #[must_use]
+    pub fn pool_alias_with_payload(
+        &self,
+        name: &str,
+        operations: impl IntoIterator<Item = OperationKind>,
+        payload: crate::PreparationPayload,
+    ) -> Self {
+        let mut eligible = [false; 3];
+        for operation in operations {
+            eligible[operation.index()] = true;
+        }
+        let prepared = self
+            .prepared()
+            .clone()
+            .with_server_name(name)
+            .with_route_payload(payload)
+            .with_supports_accounting(eligible[OperationKind::Accounting.index()]);
+        Self {
+            inputs: Arc::new(EndpointInputs {
+                identity: self.identity(),
+                name: name.to_owned(),
+                prepared,
+                operations: eligible,
+            }),
+        }
+    }
+
+    /// Reports whether the routes share the same prepared transport owner.
+    #[must_use]
+    pub fn shares_pool(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inputs.identity, &other.inputs.identity)
+    }
+
     /// Reports whether both endpoints share one prepared routing identity.
     #[must_use]
     pub fn same_identity(&self, other: &Self) -> bool {
@@ -145,6 +192,20 @@ impl<Connector: EndpointConnector> Catalogs<Connector> {
             next.inherit_preferences(previous, true);
         }
         self.0.retain(|catalog| catalog.strong_count() != 0);
+        // Physical socket events use the first current name for a shared pool.
+        // A speculative catalog must not relabel a live connection owner.
+        for (index, slot) in next.endpoints.iter().enumerate() {
+            if !next.endpoints[..index]
+                .iter()
+                .any(|prior| prior.shares_pool(slot))
+            {
+                *slot
+                    .log_identity
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Arc::clone(slot.endpoint.prepared().log_identity());
+            }
+        }
         self.0.push(Arc::downgrade(next));
     }
 
@@ -162,6 +223,11 @@ impl<Connector: EndpointConnector> Catalogs<Connector> {
 impl<Connector: EndpointConnector> Catalog<Connector> {
     pub(super) fn new(endpoints: Vec<Arc<EndpointSlot<Connector>>>) -> Self {
         let routes = OperationKind::ALL.map(|operation| OperationRoute {
+            scheduled_attempts: endpoints
+                .iter()
+                .filter(|slot| slot.endpoint.supports(operation))
+                .map(|slot| 1 + usize::from(slot.endpoint.prepared().single_connection()))
+                .sum(),
             indices: endpoints
                 .iter()
                 .enumerate()
@@ -194,7 +260,7 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
             let position = route
                 .indices
                 .iter()
-                .position(|&index| !self.endpoints[index].operation(operation).circuit.is_open())
+                .position(|&index| !self.endpoints[index].circuit(operation).is_open())
                 .or_else(|| {
                     let previous = previous?;
                     route
@@ -216,15 +282,17 @@ impl<Connector: EndpointConnector> Catalog<Connector> {
         &self.routes[operation.index()]
     }
 
-    /// Reports whether any operation route currently prefers the endpoint.
+    /// Reports whether any operation route currently prefers this transport pool.
     pub(super) fn is_active_anywhere(&self, index: usize) -> bool {
         self.routes
             .iter()
-            .any(|route| route.active_index() == Some(index))
+            .filter_map(OperationRoute::active_index)
+            .any(|active| self.endpoints[active].shares_pool(&self.endpoints[index]))
     }
 }
 
 pub(super) struct OperationRoute {
+    pub(super) scheduled_attempts: usize,
     pub(super) indices: Vec<usize>,
     state: StateMutex<RouteState>,
 }
@@ -247,6 +315,26 @@ impl OperationRoute {
 
     pub(super) fn active_index(&self) -> Option<usize> {
         self.indices.get(self.state().position).copied()
+    }
+
+    pub(super) fn advance_past_pool<C: EndpointConnector>(
+        &self,
+        entries: &[Arc<EndpointSlot<C>>],
+        failed: &EndpointSlot<C>,
+    ) -> Option<(u64, u64)> {
+        let mut state = self.state();
+        if !entries[*self.indices.get(state.position)?].shares_pool(failed) {
+            return None;
+        }
+        for _ in 0..self.indices.len() {
+            state.position = (state.position + 1) % self.indices.len();
+            if !entries[self.indices[state.position]].shares_pool(failed) {
+                break;
+            }
+        }
+        let previous = state.revision;
+        state.revision = previous.wrapping_add(1);
+        Some((previous, state.revision))
     }
 
     pub(super) fn advance_if_active(&self, failed_index: usize) -> Option<(u64, u64)> {

@@ -27,9 +27,20 @@ impl TacacsClient {
 
     async fn send_accounting_watchdog_preflight(&self) -> anyhow::Result<()> {
         let mut observation = self.endpoint.counters().watchdog_preflight();
-        let reply = self
-            .execute(&AccountingExchange::new(accounting_watchdog_preflight_request())?)
-            .await?;
+        let server = self
+            .endpoint
+            .connection_timeout()
+            .map(crate::RequestDeadline::after)
+            .transpose()?;
+        let deadline = crate::admission::AdmissionContext::current().setup_deadline(server);
+        let exchange = AccountingExchange::new(accounting_watchdog_preflight_request())?;
+        let reply = match deadline {
+            Some(deadline) => self
+                .execute_classified_until_inner(&exchange, deadline, None)
+                .await
+                .map_err(crate::FixedExchangeError::into_error)?,
+            None => self.execute(&exchange).await?,
+        };
 
         match reply.status {
             TacacsAccountingStatus::TacPlusAcctStatusSuccess

@@ -1,24 +1,31 @@
-use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tacacsrs_logging::FaultCode;
 use tacacsrs_protocol::enumerations::{TacacsMajorVersion, TacacsMinorVersion, TacacsType};
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, oneshot};
+use tokio::time::Instant;
 
+use crate::PoolOptions;
+use crate::congestion::CongestionController;
 use crate::exchange_error::{PacketNotSent, copy_protocol_failure, protocol_reply_failure};
 use crate::single_connect::SingleConnectionState;
 
-use super::{ReservedSessionId, SessionIdAllocator, SharedSession};
+use super::{SessionIdAllocator, SharedSession};
 
-/// Outbound packet queue depth for one multiplexed connection.
-///
-/// This matches the local agent's default concurrent request limit, so a full
-/// queue reflects real admission pressure instead of an unrelated bound.
-const CONNECTION_QUEUE_CAPACITY: usize = 64;
+mod route_table;
+use route_table::{MatchedReply, RouteChange, RoutePhase, RouteTable, Withdrawal};
+
+/// Default delay before rotating a connection whose window is saturated by unanswered orphans.
+#[cfg(test)]
+const DEFAULT_ORPHAN_WEDGE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Minimum age before an orphan-saturated connection gracefully rotates out of the pool.
+const ORPHAN_ROTATION_DELAY: Duration = Duration::from_secs(1);
 
 /// The reply side of one outstanding request.
 type ReplySender = oneshot::Sender<anyhow::Result<Packet>>;
@@ -26,37 +33,48 @@ type ReplySender = oneshot::Sender<anyhow::Result<Packet>>;
 /// The receiving side of one armed reply slot.
 pub(crate) type ReplyReceiver = oneshot::Receiver<anyhow::Result<Packet>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboundLane {
+    /// Pinned authentication continuations (`seq_no >= 3`) and aborts.
+    Express,
+    /// Initial session requests (`seq_no == 1`).
+    Initial,
+}
+
+/// One packet pulled by the connection write loop right before socket transmission.
 #[derive(Debug)]
-pub(crate) struct OutboundPacket {
+pub(crate) struct PulledOutbound {
     pub(crate) packet: Packet,
     pub(crate) abort_written: Option<oneshot::Sender<()>>,
 }
 
+/// Result of polling [`SessionManager::poll_next_outbound`].
 #[derive(Debug)]
-struct SessionRoute {
-    /// The slot for the reply to the one outstanding request, if any.
-    pending: Option<PendingReply>,
-    /// Whether the session has received at least one reply.
-    answered: bool,
-    abort_in_progress: bool,
-    _reservation: ReservedSessionId,
+pub(crate) enum OutboundPoll<'mgr> {
+    Ready(PulledOutbound, ActiveWriteGuard<'mgr>),
+    Pending,
+    Close,
 }
 
-impl SessionRoute {
-    const fn is_idle(&self) -> bool {
-        self.pending.is_none() && self.answered && !self.abort_in_progress
+/// RAII guard tracking an in-progress frame write so draining waits for completion.
+#[derive(Debug)]
+pub(crate) struct ActiveWriteGuard<'mgr>(&'mgr SessionManager, u32, bool);
+
+impl Drop for ActiveWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_active_write(self.1, self.2);
     }
 }
 
-#[derive(Debug)]
-struct PendingReply {
-    expected: ExpectedResponseHeader,
-    reply: ReplySender,
+struct WithdrawalResult {
+    change: RouteChange,
+    became_empty: bool,
+    recheck_destination: bool,
 }
 
 /// A validated reply that the read loop hands to its waiting request.
 pub(crate) struct PreparedDispatch {
-    reply: ReplySender,
+    reply: Option<ReplySender>,
     packet: Packet,
 }
 
@@ -64,11 +82,14 @@ impl PreparedDispatch {
     /// Hands the packet to its waiting request without blocking.
     ///
     /// # Errors
-    /// Returns [`PacketDispatchError::SessionClosed`] when the request stopped
-    /// waiting, for example after its caller cancelled it.
+    /// Returns [`PacketDispatchError::SessionClosed`] when the request was already
+    /// orphaned or its caller stopped waiting before delivery.
     pub(crate) fn deliver(self) -> Result<(), PacketDispatchError> {
         let session_id = self.packet.header().session_id;
-        self.reply
+        let Some(reply) = self.reply else {
+            return Err(PacketDispatchError::SessionClosed(session_id));
+        };
+        reply
             .send(Ok(self.packet))
             .map_err(|_| PacketDispatchError::SessionClosed(session_id))
     }
@@ -162,24 +183,85 @@ impl Error for PacketDispatchError {
 }
 
 #[derive(Debug)]
+struct ManagerState {
+    yielding_capacity: bool,
+    retry_yield_after_prompt: bool,
+    window_confirmed: bool,
+    table: RouteTable,
+    active_writes: usize,
+    driver_started: bool,
+    writer_closed: bool,
+    delivered_total: u64,
+    last_reply_at: Option<Instant>,
+    congestion: CongestionController,
+    pool_options: PoolOptions,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PoolSelectionMetrics {
+    pub(crate) load: usize,
+    pub(crate) window: usize,
+    pub(crate) soft_pack: usize,
+    pub(crate) srtt_ns: Option<u64>,
+    pub(crate) clamped: bool,
+    pub(crate) orphan_saturated: bool,
+}
+
+impl ManagerState {
+    fn idle(&self) -> bool {
+        self.table.live_sessions == 0 && self.active_writes == 0
+    }
+
+    fn initial_window(&self) -> usize {
+        if self.yielding_capacity {
+            0
+        } else {
+            self.congestion.effective_window()
+        }
+    }
+
+    fn orphan_saturated(&self) -> bool {
+        self.table.orphaned_in_flight.saturating_mul(4)
+            >= self.congestion.scheduling_window().saturating_mul(3).max(4)
+    }
+
+    fn orphan_rotation_deadline(&self, has_other_pooled_socket: bool) -> Option<Instant> {
+        let max_new = self.congestion.scheduling_window();
+        if !self.orphan_saturated()
+            || (self.table.live_sessions > 0
+                && !has_other_pooled_socket
+                && self.table.orphaned_in_flight < max_new)
+        {
+            return None;
+        }
+        let (earliest, _) = self.table.orphan_order.first()?;
+        earliest.checked_add(ORPHAN_ROTATION_DELAY)
+    }
+
+    fn load_and_window(&self) -> (usize, usize, usize) {
+        let max_new = self
+            .congestion
+            .max_new_session_window()
+            .min(self.pool_options.hard_in_flight_limit());
+        let load = self.table.load();
+        let effective_window = self.initial_window().min(max_new);
+        let soft_pack =
+            PoolOptions::soft_pack_limit(self.congestion.scheduling_window().min(max_new));
+        (load, effective_window, soft_pack)
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct SessionManager {
-    routes: Mutex<HashMap<u32, SessionRoute>>,
-    outbound: mpsc::Sender<OutboundPacket>,
-    receiver: Mutex<Option<mpsc::Receiver<OutboundPacket>>>,
+    state: Mutex<ManagerState>,
     session_id_allocator: Arc<SessionIdAllocator>,
-
     can_accept_new_sessions: AtomicBool,
-
-    /// Tracks whether the server supports single-connection mode.
-    /// This state is `Initial` until the first session starts.
     single_connection_state: Mutex<SingleConnectionState>,
-
-    /// One-shot capability publication settled on the first validated reply.
     publication: Mutex<Option<crate::single_connect::FirstReplyPublication>>,
-
-    /// Notifies waiters when they must close the connection.
-    /// Closure follows retirement or unsupported single-connect mode once all sessions finish.
+    write_notify: Notify,
     close_notify: Notify,
+    turn_scheduler: Option<Arc<crate::scheduler::TurnScheduler>>,
+    orphan_wedge_timeout: Duration,
     sessions_served: AtomicU64,
     late_replies_ignored: AtomicU64,
     negotiation_aborted: AtomicBool,
@@ -195,15 +277,53 @@ impl SessionManager {
 
     #[cfg(test)]
     pub(crate) fn with_state(initial_state: SingleConnectionState) -> Self {
-        Self::build(initial_state, None, None, None)
+        Self::build(
+            initial_state,
+            None,
+            None,
+            None,
+            PoolOptions::default(),
+            DEFAULT_ORPHAN_WEDGE_TIMEOUT,
+            None,
+        )
     }
 
     pub(crate) fn with_publication(
         publication: crate::single_connect::FirstReplyPublication,
         endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
         counters: Option<crate::ServerCounters>,
+        pool_options: PoolOptions,
+        orphan_wedge_timeout: Duration,
+        turn_scheduler: Option<Arc<crate::scheduler::TurnScheduler>>,
     ) -> Self {
-        Self::build(SingleConnectionState::Initial, Some(publication), endpoint_identity, counters)
+        Self::build(
+            SingleConnectionState::Initial,
+            Some(publication),
+            endpoint_identity,
+            counters,
+            pool_options,
+            orphan_wedge_timeout,
+            turn_scheduler,
+        )
+    }
+
+    pub(crate) fn new_pooled(
+        initial_state: SingleConnectionState,
+        endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+        counters: Option<crate::ServerCounters>,
+        pool_options: PoolOptions,
+        orphan_wedge_timeout: Duration,
+        turn_scheduler: Option<Arc<crate::scheduler::TurnScheduler>>,
+    ) -> Self {
+        Self::build(
+            initial_state,
+            None,
+            endpoint_identity,
+            counters,
+            pool_options,
+            orphan_wedge_timeout,
+            turn_scheduler,
+        )
     }
 
     fn build(
@@ -211,18 +331,43 @@ impl SessionManager {
         publication: Option<crate::single_connect::FirstReplyPublication>,
         endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
         counters: Option<crate::ServerCounters>,
+        pool_options: PoolOptions,
+        orphan_wedge_timeout: Duration,
+        turn_scheduler: Option<Arc<crate::scheduler::TurnScheduler>>,
     ) -> Self {
-        let (outbound, receiver) = mpsc::channel(CONNECTION_QUEUE_CAPACITY);
-
+        let congestion = CongestionController::new(pool_options);
+        let window_confirmed = initial_state == SingleConnectionState::Supported;
+        if let Some(ref counters) = counters {
+            counters.update_connection_wire_state(
+                0,
+                0,
+                window_confirmed
+                    .then(|| u64::try_from(congestion.effective_window()).ok())
+                    .flatten(),
+            );
+        }
         Self {
-            routes: HashMap::new().into(),
-            outbound,
-            receiver: Some(receiver).into(),
+            state: Mutex::new(ManagerState {
+                yielding_capacity: false,
+                retry_yield_after_prompt: false,
+                window_confirmed,
+                table: RouteTable::new(),
+                active_writes: 0,
+                driver_started: false,
+                writer_closed: false,
+                delivered_total: 0,
+                last_reply_at: None,
+                congestion,
+                pool_options,
+            }),
             session_id_allocator: SessionIdAllocator::new(),
             can_accept_new_sessions: AtomicBool::new(true),
             single_connection_state: initial_state.into(),
             publication: Mutex::new(publication),
+            write_notify: Notify::new(),
             close_notify: Notify::new(),
+            turn_scheduler,
+            orphan_wedge_timeout,
             sessions_served: AtomicU64::new(0),
             late_replies_ignored: AtomicU64::new(0),
             negotiation_aborted: AtomicBool::new(false),
@@ -231,15 +376,126 @@ impl SessionManager {
         }
     }
 
-    /// Samples `(active_sessions, pending_replies)` under a single route lock.
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ManagerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_probe_for_test(&self) {
+        let now = Instant::now();
+        let mut state = self.lock_state();
+        state
+            .congestion
+            .on_reply(now - Duration::from_secs(11), Duration::from_millis(10), 1, 1);
+        state
+            .congestion
+            .on_reply(now, Duration::from_millis(10), 8, 8);
+        assert_eq!(state.congestion.effective_window(), 2);
+        self.publish_wire_state(&state);
+        drop(state);
+        self.write_notify.notify_one();
+    }
+
+    fn publish_wire_state(&self, state: &ManagerState) {
+        if let Some(ref counters) = self.counters {
+            counters.update_connection_wire_state(
+                u64::try_from(state.table.wire_in_flight).unwrap_or(u64::MAX),
+                u64::try_from(state.table.orphaned_in_flight).unwrap_or(u64::MAX),
+                state
+                    .window_confirmed
+                    .then(|| u64::try_from(state.initial_window()).ok())
+                    .flatten(),
+            );
+        }
+    }
+
+    /// Wakes only the single next selected Smooth WRR waiter (`O(1)`).
+    fn notify_capacity_one(&self) {
+        if let Some(ref scheduler) = self.turn_scheduler {
+            scheduler.wake_selected_waiter();
+        }
+    }
+
+    /// A pool failure or a published capability denial affects every turn.
+    pub(crate) fn notify_pool_unavailable(&self) {
+        if let Some(ref scheduler) = self.turn_scheduler {
+            scheduler.wake_all_waiters();
+        }
+    }
+
+    /// Reports whether a live session or pending ABORT remains on this connection.
+    pub(crate) fn has_live_sessions(&self) -> bool {
+        self.lock_state().table.live_sessions > 0
+    }
+
+    /// Claims exclusive ownership of the outbound driver loop once per connection.
+    pub(crate) fn claim_driver(&self) -> anyhow::Result<()> {
+        let mut state = self.lock_state();
+        anyhow::ensure!(
+            !state.driver_started,
+            "multiplexed TACACS+ connection runtime has already been started"
+        );
+        state.driver_started = true;
+        Ok(())
+    }
+
+    pub(crate) fn is_writer_closed(&self) -> bool {
+        self.lock_state().writer_closed
+    }
+
+    /// Stop both admission and submission before releasing publication.
+    /// The final route drain sends the driver and pool notifications together.
+    pub(crate) fn begin_driver_close(&self) {
+        let mut state = self.lock_state();
+        self.can_accept_new_sessions.store(false, Ordering::Release);
+        state.writer_closed = true;
+    }
+
+    /// Samples `(active_sessions, pending_wire_replies)` under a single lock.
     pub(crate) fn close_session_counts(&self) -> (usize, usize) {
-        let routes = self.routes();
-        let active = routes.len();
-        let pending = routes
-            .values()
-            .filter(|route| route.pending.is_some())
-            .count();
-        (active, pending)
+        let state = self.lock_state();
+        (state.table.routes.len(), state.table.wire_in_flight)
+    }
+
+    /// Current `(load, effective_window, soft_pack_limit)` for pooled bin-packing.
+    #[cfg(test)]
+    pub(crate) fn load_window_and_soft_pack(&self) -> (usize, usize, usize) {
+        self.lock_state().load_and_window()
+    }
+
+    /// Samples load, latency, and orphan pressure under one lock for pool selection.
+    pub(crate) fn pool_selection_metrics(&self) -> PoolSelectionMetrics {
+        let state = self.lock_state();
+        let (load, window, soft_pack) = state.load_and_window();
+        PoolSelectionMetrics {
+            load,
+            window,
+            soft_pack,
+            srtt_ns: state.congestion.smoothed_rtt_ns(),
+            clamped: state.congestion.is_congestion_clamped(),
+            orphan_saturated: state.orphan_saturated(),
+        }
+    }
+
+    /// Per-reply EWMA round-trip time (`ns`), if at least one reply has been observed.
+    pub(crate) fn smoothed_rtt_ns(&self) -> Option<u64> {
+        self.lock_state().congestion.smoothed_rtt_ns()
+    }
+
+    /// Last instant a valid reply arrived on this connection, if any.
+    pub(crate) fn last_reply_at(&self) -> Option<Instant> {
+        self.lock_state().last_reply_at
+    }
+
+    /// Total unanswered packets currently on the wire (`active + orphaned`).
+    pub(crate) fn wire_in_flight(&self) -> usize {
+        self.lock_state().table.wire_in_flight
+    }
+
+    /// Unanswered packets on the wire whose callers already timed out or cancelled.
+    #[cfg(test)]
+    pub(crate) fn orphaned_in_flight(&self) -> usize {
+        self.lock_state().table.orphaned_in_flight
     }
 
     pub(crate) fn sessions_served(&self) -> u64 {
@@ -265,10 +521,6 @@ impl SessionManager {
             .take()
     }
 
-    fn routes(&self) -> std::sync::MutexGuard<'_, HashMap<u32, SessionRoute>> {
-        self.routes.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn connection_state(&self) -> std::sync::MutexGuard<'_, SingleConnectionState> {
         self.single_connection_state
             .lock()
@@ -276,98 +528,294 @@ impl SessionManager {
     }
 
     pub(crate) fn disable_new_sessions(&self) {
-        let routes = self.routes();
+        let state = self.lock_state();
         self.can_accept_new_sessions.store(false, Ordering::Release);
-        if routes.is_empty() {
+        let ready_to_close = state.idle();
+        drop(state);
+        if ready_to_close {
+            self.write_notify.notify_waiters();
             self.close_notify.notify_waiters();
         }
+        self.notify_capacity_one();
     }
 
-    /// Retires an idle connection without racing new session creation.
+    /// Retires a connection upon peer-initiated EOF when no reply or active write is pending.
     pub(crate) fn retire_if_idle(&self) -> bool {
-        let mut routes = self.routes();
-        let all_idle = routes.values().all(SessionRoute::is_idle);
-        if !all_idle {
+        let mut state = self.lock_state();
+        if state.active_writes != 0 || !state.table.retireable() {
             return false;
         }
-        routes.clear();
+        drop(state.table.drain());
         self.can_accept_new_sessions.store(false, Ordering::Release);
+        self.publish_wire_state(&state);
+        drop(state);
+        self.write_notify.notify_waiters();
         self.close_notify.notify_waiters();
+        self.notify_capacity_one();
         true
     }
 
-    fn insert_route(&self, routes: &mut HashMap<u32, SessionRoute>) -> u32 {
-        let reservation = self.session_id_allocator.reserve_generated();
-        let session_id = reservation.get();
-        routes.insert(
-            session_id,
-            SessionRoute {
-                pending: None,
-                answered: false,
-                abort_in_progress: false,
-                _reservation: reservation,
-            },
-        );
-        session_id
+    /// A waiting destination owner can pause new sessions without retiring a live socket.
+    pub(crate) fn yield_capacity(&self, paused: bool) -> bool {
+        let mut state = self.lock_state();
+        // A parked conversation cannot drain until the client responds.
+        // Withholding its unused window would penalize both pools.
+        if paused && state.table.answered_idle != 0 {
+            state.retry_yield_after_prompt = true;
+            return false;
+        }
+        if paused {
+            state.retry_yield_after_prompt = false;
+        }
+        state.yielding_capacity = paused;
+        self.publish_wire_state(&state);
+        drop(state);
+        if !paused {
+            self.notify_capacity_one();
+        }
+        true
     }
 
-    /// Arms the reply slot for the next request of one session.
-    ///
-    /// A session has at most one outstanding request, so a session holds at
-    /// most one slot. A slot whose waiter was cancelled can be replaced.
-    ///
-    /// # Errors
-    /// Returns an error if the session has no route or already waits for a reply.
+    pub(crate) fn yielding_capacity(&self) -> bool {
+        self.lock_state().yielding_capacity
+    }
+
+    /// Retires a spillover connection for scale-in ONLY when zero live session handles
+    /// (including idle `GETPASS` prompts), zero orphans, and zero active writes remain.
+    pub(crate) fn retire_for_scale_in(&self) -> bool {
+        let mut state = self.lock_state();
+        if !state.idle() || state.table.wire_in_flight != 0 {
+            return false;
+        }
+        drop(state.table.drain());
+        self.can_accept_new_sessions.store(false, Ordering::Release);
+        self.publish_wire_state(&state);
+        drop(state);
+        self.write_notify.notify_waiters();
+        self.close_notify.notify_waiters();
+        self.notify_capacity_one();
+        true
+    }
+
+    fn insert_route(&self, state: &mut ManagerState) -> u32 {
+        state
+            .table
+            .insert(self.session_id_allocator.reserve_generated())
+    }
+
+    fn enqueue<T>(
+        &self,
+        lane: OutboundLane,
+        submit: impl FnOnce(&mut RouteTable) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut state = self.lock_state();
+        if state.writer_closed {
+            return Err(PacketNotSent::new(
+                FaultCode::ConnClosedMidFlight,
+                "multiplexed TACACS+ writer is closed",
+            )
+            .into());
+        }
+        let result = submit(&mut state.table)?;
+        let recheck_destination =
+            lane == OutboundLane::Express && std::mem::take(&mut state.retry_yield_after_prompt);
+        drop(state);
+        if recheck_destination {
+            if let Some(scheduler) = &self.turn_scheduler {
+                scheduler.notify_socket_idle();
+            }
+        }
+        self.write_notify.notify_one();
+        Ok(result)
+    }
+
+    /// Enqueues one request packet for pull-based transmission on this connection.
+    pub(crate) fn enqueue_round_trip(
+        &self,
+        session_id: u32,
+        packet: Packet,
+    ) -> anyhow::Result<(u64, ReplyReceiver)> {
+        let expected = ExpectedResponseHeader::for_request(&packet);
+        let lane = if packet.header().seq_no >= 3 {
+            OutboundLane::Express
+        } else {
+            OutboundLane::Initial
+        };
+        let (reply, receiver) = oneshot::channel();
+        let ticket =
+            self.enqueue(lane, |table| table.enqueue(session_id, lane, expected, packet, reply))?;
+        Ok((ticket, receiver))
+    }
+
+    /// Enqueues an authentication `ABORT` packet on the express lane.
+    pub(crate) fn enqueue_abort(
+        &self,
+        session_id: u32,
+        packet: Packet,
+    ) -> anyhow::Result<oneshot::Receiver<()>> {
+        let (abort_written, receiver) = oneshot::channel();
+        self.enqueue(OutboundLane::Express, |table| {
+            table.enqueue_abort(session_id, packet, abort_written)
+        })?;
+        Ok(receiver)
+    }
+
+    /// Cancels an unsent request (`returns true` -> `PacketNotSent`) or transitions an
+    /// already-transmitted request to `Orphaned` (`returns false` -> `OutcomeUnknown`),
+    /// strictly retaining its wire in-flight slot and session ID until the late reply arrives
+    /// or the socket closes.
+    pub(crate) fn cancel_or_orphan_round_trip(&self, session_id: u32, ticket: u64) -> bool {
+        matches!(
+            self.withdraw(session_id, Withdrawal::CancelTicket(ticket)),
+            Some(WithdrawalResult {
+                change: RouteChange::Unsent,
+                ..
+            })
+        )
+    }
+
+    fn withdraw(&self, session_id: u32, reason: Withdrawal) -> Option<WithdrawalResult> {
+        let mut state = self.lock_state();
+        let change = state.table.withdraw(session_id, reason)?;
+        let recheck_destination = matches!(change, RouteChange::IdleRemoved { answered: true })
+            && std::mem::take(&mut state.retry_yield_after_prompt);
+        let became_empty = matches!(reason, Withdrawal::CloseSession) && state.idle();
+        let orphaned = matches!(change, RouteChange::Orphaned);
+        let notify_write = orphaned && !state.table.queues.initial.is_empty();
+        let notify_cap = match change {
+            RouteChange::Orphaned => {
+                self.publish_wire_state(&state);
+                let (load, window, _) = state.load_and_window();
+                load < window
+            }
+            RouteChange::Unsent | RouteChange::IdleRemoved { .. } => true,
+            RouteChange::Retained => false,
+        };
+        drop(state);
+
+        if notify_write {
+            self.write_notify.notify_one();
+        }
+        if notify_cap {
+            self.notify_capacity_one();
+        }
+        if orphaned || became_empty {
+            self.close_notify.notify_waiters();
+        }
+        Some(WithdrawalResult {
+            change,
+            became_empty,
+            recheck_destination,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn arm_reply(
         &self,
         session_id: u32,
         expected: ExpectedResponseHeader,
     ) -> anyhow::Result<ReplyReceiver> {
-        let mut routes = self.routes();
-        let route = Self::route_for_send(&mut routes, session_id)?;
         let (reply, receiver) = oneshot::channel();
-        route.pending = Some(PendingReply { expected, reply });
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
+        state
+            .table
+            .arm_reply(session_id, expected, reply, state.delivered_total)?;
+        self.publish_wire_state(state);
+        drop(guard);
         Ok(receiver)
     }
 
-    pub(crate) fn begin_abort(&self, session_id: u32) -> anyhow::Result<()> {
-        let mut routes = self.routes();
-        let route = Self::route_for_send(&mut routes, session_id)?;
-        route.abort_in_progress = true;
-        Ok(())
+    /// Polls for the next outbound packet permitted by the connection's wire window.
+    ///
+    /// The oldest eligible ticket wins. Continuations may use reserved credits
+    /// when initial packets are blocked. An abort needs no reply credit.
+    pub(crate) fn poll_next_outbound(&self) -> OutboundPoll<'_> {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
+        if state.writer_closed {
+            return OutboundPoll::Close;
+        }
+        let hard_limit = state.pool_options.hard_in_flight_limit();
+        let max_new = state.congestion.max_new_session_window().min(hard_limit);
+        let previous_window = state.congestion.effective_window();
+        let effective_wire_limit = state
+            .congestion
+            .effective_window_at(Instant::now())
+            .min(max_new);
+        let window_recovered = state.congestion.effective_window() > previous_window;
+        if window_recovered {
+            self.publish_wire_state(state);
+        }
+
+        let mut outbound = OutboundPoll::Pending;
+        if let Some((session_id, pulled)) =
+            state
+                .table
+                .pull(effective_wire_limit, hard_limit, state.delivered_total)
+        {
+            state.active_writes += 1;
+            let is_abort = pulled.abort_written.is_some();
+            if !is_abort {
+                self.publish_wire_state(state);
+            }
+            outbound = OutboundPoll::Ready(pulled, ActiveWriteGuard(self, session_id, is_abort));
+        }
+
+        if state.idle()
+            && (!self.can_accept_new_sessions.load(Ordering::Acquire)
+                || *self.connection_state() == SingleConnectionState::NotSupported)
+        {
+            outbound = OutboundPoll::Close;
+        }
+        drop(guard);
+        if window_recovered {
+            self.notify_capacity_one();
+        }
+        outbound
     }
 
-    fn route_for_send(
-        routes: &mut HashMap<u32, SessionRoute>,
-        session_id: u32,
-    ) -> anyhow::Result<&mut SessionRoute> {
-        let route = routes.get_mut(&session_id).ok_or_else(|| {
-            PacketNotSent::new(
-                FaultCode::ConnClosedMidFlight,
-                "multiplexed TACACS+ session route is closed",
-            )
-        })?;
-        if route.abort_in_progress
-            || route
-                .pending
-                .as_ref()
-                .is_some_and(|pending| !pending.reply.is_closed())
-        {
-            return Err(PacketNotSent::new(
-                FaultCode::InvalidClientRequest,
-                "multiplexed TACACS+ session already has an outstanding request",
-            )
-            .into());
+    pub(crate) fn write_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.write_notify.notified()
+    }
+
+    fn finish_active_write(&self, session_id: u32, is_abort: bool) {
+        let should_wake_close = {
+            let mut guard = self.lock_state();
+            let state = &mut *guard;
+            state.active_writes = state.active_writes.saturating_sub(1);
+            state.table.finish_write(session_id, is_abort);
+            state.idle()
+        };
+        if should_wake_close {
+            self.abort_unfinished_negotiation();
+            if let Some(scheduler) = &self.turn_scheduler {
+                scheduler.notify_socket_idle();
+            }
+            self.write_notify.notify_waiters();
+            self.close_notify.notify_waiters();
         }
-        Ok(route)
+    }
+
+    // The last session and the last write can finish in either order. Only
+    // abandon the first-reply decision once both have finished.
+    fn abort_unfinished_negotiation(&self) {
+        let state = self.connection_state();
+        if *state != SingleConnectionState::Negotiating {
+            return;
+        }
+        self.negotiation_aborted.store(true, Ordering::Release);
+        self.can_accept_new_sessions.store(false, Ordering::Release);
+        let publication = self.take_publication();
+        drop(state);
+        drop(publication);
+        self.notify_capacity_one();
     }
 
     pub(crate) fn can_create_sessions(&self) -> bool {
         if !self.can_accept_new_sessions.load(Ordering::Acquire) {
             return false;
         }
-
-        // Check the single-connection state.
         let state = *self.connection_state();
         match state {
             SingleConnectionState::NotSupported | SingleConnectionState::Negotiating => false,
@@ -380,30 +828,6 @@ impl SessionManager {
         *self.connection_state()
     }
 
-    /// Sets the single-connection state from the server response.
-    ///
-    /// Call this function when a packet arrives from the server.
-    ///
-    /// ## State transition rules
-    ///
-    /// - `Negotiating` → `Supported` or `NotSupported` (based on flag)
-    /// - `Supported` → (terminal for this connection)
-    /// - `NotSupported` → (terminal, no transitions allowed)
-    /// - `Initial` → (ignored, must go through `Negotiating` first)
-    ///
-    /// ```text
-    /// [Initial]
-    ///     |
-    ///     | try_begin_session
-    ///     v
-    /// [Negotiating]
-    ///     |
-    ///     +-- server flag set ----> [Supported]
-    ///     |
-    ///     +-- server flag absent -> [NotSupported]
-    ///
-    /// [Supported] and [NotSupported] are terminal for this connection.
-    /// ```
     pub(crate) fn set_single_connection_state(&self, server_supports_single_connection: bool) {
         let mut state = self.connection_state();
 
@@ -417,29 +841,35 @@ impl SessionManager {
             *state = new_state;
             drop(state);
 
+            if let Some(counters) = &self.counters {
+                counters.single_connect(server_supports_single_connection);
+            }
+            {
+                let mut wire = self.lock_state();
+                wire.window_confirmed = server_supports_single_connection;
+                self.publish_wire_state(&wire);
+            }
             crate::telemetry::log_single_connect_negotiated(
                 self.endpoint_identity.as_deref(),
                 self.counters.as_ref(),
                 server_supports_single_connection,
             );
+            self.notify_capacity_one();
+            if server_supports_single_connection {
+                if let Some(scheduler) = &self.turn_scheduler {
+                    scheduler.notify_socket_idle();
+                }
+            }
         }
     }
 
-    /// Checks session creation and starts negotiation in one atomic operation.
-    ///
-    /// This prevents concurrent tasks from passing the session check before the
-    /// state changes to `Negotiating`.
-    ///
-    /// Returns `Ok(())` if a session can be created.
     fn try_begin_session(&self) -> anyhow::Result<()> {
-        // First, check whether the connection accepts new sessions.
         if !self.can_accept_new_sessions.load(Ordering::Acquire) {
             return Err(
                 FaultCode::ConnClosedMidFlight.error("Connection is not accepting new sessions")
             );
         }
 
-        // Check and change the state while holding one lock.
         let mut state = self.connection_state();
         match *state {
             SingleConnectionState::NotSupported | SingleConnectionState::Negotiating => {
@@ -454,23 +884,67 @@ impl SessionManager {
         }
     }
 
-    /// Returns `true` if the server does not support single-connection mode.
-    ///
-    /// Close the connection after the current session completes when this
-    /// function returns `true`.
     #[cfg(test)]
     pub(crate) fn should_close_after_session(&self) -> bool {
         *self.connection_state() == SingleConnectionState::NotSupported
     }
 
+    /// Creates a session if this connection is accepting sessions AND has free window capacity.
+    ///
+    /// Returns `Ok(None)` when the connection is healthy (`Supported`) but its
+    /// committed new-session load has reached `effective_window`.
+    pub(crate) fn try_create_session_within_window(
+        self: &Arc<Self>,
+    ) -> anyhow::Result<Option<SharedSession>> {
+        let mut state = self.lock_state();
+        if state.yielding_capacity {
+            return Ok(None);
+        }
+        if !self.can_accept_new_sessions.load(Ordering::Acquire) || state.writer_closed {
+            return Err(
+                FaultCode::ConnClosedMidFlight.error("Connection is not accepting new sessions")
+            );
+        }
+        {
+            let mut conn_state = self.connection_state();
+            match *conn_state {
+                SingleConnectionState::NotSupported => {
+                    return Err(FaultCode::ConnClosedMidFlight
+                        .error("Connection is not accepting new sessions"));
+                }
+                SingleConnectionState::Negotiating => return Ok(None),
+                SingleConnectionState::Initial => {
+                    if !state.table.routes.is_empty() {
+                        return Ok(None);
+                    }
+                    *conn_state = SingleConnectionState::Negotiating;
+                }
+                SingleConnectionState::Supported => {
+                    let previous_window = state.congestion.effective_window();
+                    let _ = state.congestion.effective_window_at(Instant::now());
+                    if state.congestion.effective_window() != previous_window {
+                        self.publish_wire_state(&state);
+                    }
+                    let (committed, limit, _) = state.load_and_window();
+                    if committed >= limit {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let session_id = self.insert_route(&mut state);
+        drop(state);
+        self.sessions_served.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(SharedSession::new(session_id, Arc::clone(self))))
+    }
+
     /// # Errors
     /// Returns an error if the connection is not accepting new sessions.
     pub(crate) fn create_session(self: &Arc<Self>) -> anyhow::Result<SharedSession> {
-        // Check session creation and start negotiation in one atomic operation.
-        let mut routes = self.routes();
+        let mut state = self.lock_state();
         self.try_begin_session()?;
-        let session_id = self.insert_route(&mut routes);
-        drop(routes);
+        let session_id = self.insert_route(&mut state);
+        drop(state);
         self.sessions_served.fetch_add(1, Ordering::Relaxed);
 
         if tracing::enabled!(tracing::Level::TRACE) {
@@ -478,55 +952,175 @@ impl SessionManager {
             tracing::trace!(session_id = %correlation, "Created multiplexed TACACS+ session");
         }
 
-        Ok(SharedSession::new(session_id, self.outbound.clone(), Arc::clone(self)))
+        Ok(SharedSession::new(session_id, Arc::clone(self)))
     }
 
     pub(crate) fn remove_session(&self, session_id: u32) {
-        let mut routes = self.routes();
-        if routes.remove(&session_id).is_some() {
-            if tracing::enabled!(tracing::Level::TRACE) {
-                let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
-                tracing::trace!(session_id = %correlation, "Removed multiplexed TACACS+ session");
+        let Some(WithdrawalResult {
+            became_empty,
+            recheck_destination,
+            ..
+        }) = self.withdraw(session_id, Withdrawal::CloseSession)
+        else {
+            return;
+        };
+
+        if tracing::enabled!(tracing::Level::TRACE) {
+            let correlation = tacacsrs_protocol::header::wire_correlation(session_id);
+            tracing::trace!(session_id = %correlation, "Removed multiplexed TACACS+ session");
+        }
+
+        if became_empty || recheck_destination {
+            if let Some(scheduler) = &self.turn_scheduler {
+                scheduler.notify_socket_idle();
             }
+        }
+        if became_empty {
+            self.abort_unfinished_negotiation();
+            let should_close = !self.can_accept_new_sessions.load(Ordering::Acquire)
+                || *self.connection_state() == SingleConnectionState::NotSupported;
 
-            // Check whether to signal connection closure. Hold the registry lock
-            // during this check. This prevents creation of a session between the
-            // empty-registry check and the close signal.
-            if routes.is_empty() {
-                let state = *self.connection_state();
-                if state == SingleConnectionState::Negotiating {
-                    self.negotiation_aborted.store(true, Ordering::Release);
-                    self.can_accept_new_sessions.store(false, Ordering::Release);
-                    drop(routes);
-                    drop(self.take_publication());
-                    self.close_notify.notify_waiters();
-                    return;
-                }
-                let should_close = !self.can_accept_new_sessions.load(Ordering::Acquire)
-                    || state == SingleConnectionState::NotSupported;
-                drop(routes);
+            if should_close {
+                tracing::debug!(
+                    "Last session completed on draining TACACS+ connection; signaling closure"
+                );
+                self.write_notify.notify_waiters();
+                self.close_notify.notify_waiters();
+            }
+        }
+    }
 
-                if should_close {
-                    tracing::debug!(
-                        "Last session completed on draining TACACS+ connection; signaling closure"
-                    );
-                    self.close_notify.notify_waiters();
+    /// Bounded timeout for stalled frame writes and completely wedged orphan connections.
+    #[must_use]
+    pub(crate) const fn write_stall_timeout(&self) -> Duration {
+        self.orphan_wedge_timeout
+    }
+
+    /// Deadline at which an active `ProbeRtt` window clamp expires even without incoming replies.
+    #[must_use]
+    pub(crate) fn probe_rtt_deadline(&self) -> Option<Instant> {
+        self.lock_state().congestion.probe_rtt_deadline()
+    }
+
+    /// Computes when this connection should gracefully rotate out of the pool because
+    /// unanswered orphans consume at least 75% of its new-session window.
+    ///
+    /// The last usable socket retains live conversations and remaining wire
+    /// headroom until a sibling is published or those conversations finish.
+    fn orphan_rotation_deadline(&self, has_other_pooled_socket: bool) -> Option<Instant> {
+        if !self.can_accept_new_sessions.load(Ordering::Acquire) {
+            return None;
+        }
+        self.lock_state()
+            .orphan_rotation_deadline(has_other_pooled_socket)
+    }
+
+    pub(crate) fn retire_for_orphan_rotation(&self, has_other_pooled_socket: bool) -> bool {
+        let state = self.lock_state();
+        if !self.can_accept_new_sessions.load(Ordering::Acquire)
+            || !state
+                .orphan_rotation_deadline(has_other_pooled_socket)
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return false;
+        }
+        self.can_accept_new_sessions.store(false, Ordering::Release);
+        drop(state);
+        self.write_notify.notify_waiters();
+        self.close_notify.notify_waiters();
+        self.notify_capacity_one();
+        true
+    }
+
+    pub(crate) fn notify_pool_changed(&self) {
+        self.close_notify.notify_waiters();
+    }
+
+    /// Bounds orphan retention when no live conversations remain or orphans exhaust
+    /// the new-session window. Silence alone must not terminate an idle login prompt.
+    fn orphan_wedge_deadline(&self) -> Option<Instant> {
+        let state = self.lock_state();
+        if state.table.orphaned_in_flight == 0
+            || (state.table.live_sessions > 0
+                && state.table.orphaned_in_flight < state.congestion.scheduling_window())
+        {
+            return None;
+        }
+        let &(earliest_orphan, _) = state.table.orphan_order.first()?;
+        let silence_since = state
+            .last_reply_at
+            .map_or(earliest_orphan, |last| last.max(earliest_orphan));
+        silence_since.checked_add(self.orphan_wedge_timeout)
+    }
+
+    /// Waits until unanswered orphans saturate the connection window past [`ORPHAN_ROTATION_DELAY`].
+    pub(crate) async fn wait_for_orphan_rotation(
+        &self,
+        has_other_pooled_socket: impl Fn() -> bool,
+    ) {
+        loop {
+            let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let saturated = self.lock_state().orphan_saturated();
+            if !saturated {
+                notified.await;
+                continue;
+            }
+            let other = has_other_pooled_socket();
+            match self.orphan_rotation_deadline(other) {
+                Some(deadline) => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep_until(deadline) => {
+                            if self.orphan_rotation_deadline(has_other_pooled_socket()).is_some_and(|d| Instant::now() >= d) {
+                                return;
+                            }
+                        }
+                        () = &mut notified => {}
+                    }
                 }
+                None => notified.await,
+            }
+        }
+    }
+
+    /// Waits until unanswered orphans go completely unanswered with zero socket replies for `orphan_wedge_timeout`.
+    pub(crate) async fn wait_for_orphan_wedge(&self) {
+        loop {
+            let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.orphan_wedge_deadline() {
+                Some(deadline) => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep_until(deadline) => {
+                            if self.orphan_wedge_deadline().is_some_and(|d| Instant::now() >= d) {
+                                return;
+                            }
+                        }
+                        () = &mut notified => {}
+                    }
+                }
+                None => notified.await,
             }
         }
     }
 
     /// Waits until the connection must close.
-    ///
-    /// Returns after all sessions finish on a retired or unsupported connection.
     pub(crate) async fn wait_for_close(&self) {
         loop {
             let notified = self.close_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let routes = self.routes();
-                if routes.is_empty()
+                let state = self.lock_state();
+                if state.idle()
                     && (!self.can_accept_new_sessions.load(Ordering::Acquire)
                         || *self.connection_state() == SingleConnectionState::NotSupported)
                 {
@@ -537,18 +1131,11 @@ impl SessionManager {
         }
     }
 
-    pub(crate) fn take_receiver(&self) -> Option<mpsc::Receiver<OutboundPacket>> {
-        self.receiver
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-    }
-
     /// Closes all sessions after the driver publishes any terminal failure.
     ///
-    /// A routable protocol failure reaches only the affected session. An
-    /// unrouteable protocol failure reaches all sessions. Other failures close
-    /// their reply slots without a protocol error.
+    /// Unsent (`Queued`) requests receive [`PacketNotSent`] so callers can fail
+    /// over safely. Already-transmitted (`InFlight`) requests receive a protocol
+    /// failure (when applicable) or connection-closed error (`OutcomeUnknown`).
     pub(crate) fn close_all_sessions_with_error(&self, error: Option<&anyhow::Error>) {
         let protocol = error.map(|error| match error.downcast_ref::<PacketDispatchError>() {
             Some(PacketDispatchError::ProtocolViolation { session_id, source }) => {
@@ -560,16 +1147,41 @@ impl SessionManager {
     }
 
     fn close_all_sessions(&self, protocol: Option<(Option<u32>, &anyhow::Error)>) {
-        let routes = std::mem::take(&mut *self.routes());
+        let routes = {
+            let mut state = self.lock_state();
+            state.writer_closed = true;
+            let routes = state.table.drain();
+            self.publish_wire_state(&state);
+            routes
+        };
         let session_count = routes.len();
         for (id, route) in routes {
-            let error = protocol
-                .filter(|(target, _)| target.is_none_or(|target| id == target))
-                .and_then(|(_, source)| copy_protocol_failure(source));
-            if let (Some(pending), Some(error)) = (route.pending, error) {
-                let _ = pending.reply.send(Err(error));
+            match route.phase {
+                RoutePhase::Queued { reply, .. } => {
+                    let _ = reply.send(Err(PacketNotSent::new(
+                        FaultCode::ConnClosedMidFlight,
+                        "multiplexed TACACS+ writer closed before packet transmission",
+                    )
+                    .into()));
+                }
+                RoutePhase::InFlight { reply, .. } => {
+                    let error = protocol
+                        .filter(|(target, _)| target.is_none_or(|target| id == target))
+                        .and_then(|(_, source)| copy_protocol_failure(source));
+                    if let Some(error) = error {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+                RoutePhase::Idle
+                | RoutePhase::Orphaned { .. }
+                | RoutePhase::AbortQueued { .. }
+                | RoutePhase::AbortWriting => {}
             }
         }
+        self.write_notify.notify_waiters();
+        self.close_notify.notify_waiters();
+        // Draining one driver's routes does not imply loss of the pool.
+        self.notify_capacity_one();
 
         tracing::debug!(
             closed_sessions = session_count,
@@ -577,41 +1189,91 @@ impl SessionManager {
         );
     }
 
-    /// Matches a reply to its waiting request and validates its header.
-    ///
-    /// The routes lock is released before the caller delivers the reply.
-    ///
-    /// # Errors
-    /// Returns an error when the session is unknown, has no outstanding
-    /// request, or the reply header does not match the request.
+    /// Matches a reply to its waiting or orphaned request, validates its header,
+    /// updates wire in-flight and congestion state, and wakes writers/waiters.
     pub(crate) fn prepare_dispatch(
         &self,
         packet: Packet,
     ) -> Result<PreparedDispatch, PacketDispatchError> {
-        let session_id = packet.header().session_id;
-        let mut routes = self.routes();
-        let route = routes
-            .get_mut(&session_id)
-            .ok_or(PacketDispatchError::UnknownSession(session_id))?;
-        let pending = route
-            .pending
-            .take()
-            .ok_or(PacketDispatchError::Unsolicited(session_id))?;
-        if let Err(source) = pending.expected.validate(&packet) {
-            route.pending = Some(pending);
-            return Err(PacketDispatchError::ProtocolViolation { session_id, source });
+        let now = Instant::now();
+        let should_signal_close;
+        let mut recheck_destination = false;
+        let reply_tx = {
+            let mut guard = self.lock_state();
+            let state = &mut *guard;
+            let matched = state.table.match_reply(&packet)?;
+            state.delivered_total = state.delivered_total.wrapping_add(1);
+            state.last_reply_at = Some(now);
+            let reply = match matched {
+                MatchedReply::Waiting {
+                    sent_at,
+                    in_flight_at_send,
+                    delivered_at_send,
+                    closed_session,
+                    reply,
+                } => {
+                    if state.yielding_capacity
+                        && !closed_session
+                        && matches!(
+                            tacacsrs_protocol::proxy_session::classify_reply_packet(&packet),
+                            Some(tacacsrs_protocol::proxy_session::ReplyClassification::Challenge)
+                        )
+                    {
+                        state.yielding_capacity = false;
+                        state.retry_yield_after_prompt = true;
+                        recheck_destination = true;
+                    }
+                    let completed_in_rtt = state.delivered_total.saturating_sub(delivered_at_send);
+                    let previous_window = state.congestion.scheduling_window();
+                    state.congestion.on_reply(
+                        now,
+                        now.saturating_duration_since(sent_at),
+                        in_flight_at_send,
+                        completed_in_rtt,
+                    );
+                    if state.table.orphaned_in_flight > 0
+                        && state.congestion.scheduling_window() < previous_window
+                    {
+                        self.close_notify.notify_waiters();
+                    }
+                    should_signal_close = closed_session && state.idle();
+                    Some(reply)
+                }
+                MatchedReply::Orphaned { sent_at } => {
+                    state
+                        .congestion
+                        .record_late_orphan_rtt(now.saturating_duration_since(sent_at));
+                    should_signal_close = state.idle();
+                    None
+                }
+            };
+            self.publish_wire_state(state);
+            reply
+        };
+
+        self.write_notify.notify_one();
+        self.notify_capacity_one();
+        if should_signal_close || recheck_destination {
+            if let Some(scheduler) = &self.turn_scheduler {
+                scheduler.notify_socket_idle();
+            }
         }
-        route.answered = true;
+        if should_signal_close {
+            let conn_state = *self.connection_state();
+            if !self.can_accept_new_sessions.load(Ordering::Acquire)
+                || conn_state == SingleConnectionState::NotSupported
+            {
+                self.write_notify.notify_waiters();
+                self.close_notify.notify_waiters();
+            }
+        }
+
         Ok(PreparedDispatch {
-            reply: pending.reply,
+            reply: reply_tx,
             packet,
         })
     }
 
-    /// Dispatches one reply as the read loop does.
-    ///
-    /// # Errors
-    /// Returns the dispatch or delivery error for the reply.
     #[cfg(test)]
     pub(crate) fn send_message_to_session(
         &self,
@@ -630,545 +1292,4 @@ impl SessionManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tacacsrs_protocol::enumerations::{
-        TacacsFlags, TacacsMajorVersion, TacacsMinorVersion, TacacsType,
-    };
-    use tacacsrs_protocol::header::Header;
-
-    #[tokio::test]
-    async fn test_insert_route() {
-        let session_manager = SessionManager::new();
-
-        let session_id = session_manager.insert_route(&mut session_manager.routes());
-
-        assert_ne!(session_id, 0);
-    }
-
-    #[tokio::test]
-    async fn test_insert_route_generates_unique_session_ids() {
-        let session_manager = SessionManager::new();
-
-        let session_id = session_manager.insert_route(&mut session_manager.routes());
-        let session_id2 = session_manager.insert_route(&mut session_manager.routes());
-
-        assert_ne!(session_id, session_id2);
-    }
-
-    #[tokio::test]
-    async fn test_create_session() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        let session = session_manager.create_session().unwrap();
-
-        assert_ne!(session.session_id(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_create_session_when_connection_is_not_accepting_new_sessions() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        session_manager.disable_new_sessions();
-
-        let result = session_manager.create_session();
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_create_session_when_connection_is_not_accepting_new_sessions_and_has_existing_sessions(
-    ) {
-        let session_manager = Arc::new(SessionManager::new());
-
-        // Session creation succeeds while the connection accepts new sessions.
-        _ = session_manager.create_session().unwrap();
-
-        session_manager.disable_new_sessions();
-
-        // Session creation fails after the connection stops accepting new sessions.
-        let result = session_manager.create_session();
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_session_complete_removes_from_registry() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        let session = session_manager.create_session().unwrap();
-        let session_id = session.session_id();
-
-        // Make sure that the registry contains the session.
-        let contains_session = {
-            let channels = session_manager.routes();
-            channels.contains_key(&session_id)
-        };
-        assert!(contains_session);
-
-        // Complete the session to remove it from the registry.
-        session.complete();
-
-        // Make sure that the registry no longer contains the session.
-        let contains_session = {
-            let channels = session_manager.routes();
-            channels.contains_key(&session_id)
-        };
-        assert!(!contains_session);
-    }
-
-    #[tokio::test]
-    async fn test_dropping_session_removes_it_from_registry() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        let session = session_manager.create_session().unwrap();
-        let session_id = session.session_id();
-        session_manager.set_single_connection_state(true);
-
-        drop(session);
-
-        assert!(!session_manager.routes().contains_key(&session_id));
-    }
-
-    fn accounting_packet(session_id: u32, seq_no: u8) -> Packet {
-        Packet::new(
-            Header {
-                major_version: TacacsMajorVersion::TacacsPlusMajor1,
-                minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
-                tacacs_type: TacacsType::TacPlusAccounting,
-                seq_no,
-                flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
-                session_id,
-                length: 0,
-            },
-            Vec::new(),
-        )
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn reply_for_cancelled_request_is_dropped_and_session_stays_usable() {
-        let session_manager = Arc::new(SessionManager::new());
-        let session = session_manager.create_session().unwrap();
-        let session_id = session.session_id();
-        let request = accounting_packet(session_id, 1);
-
-        let cancelled = session_manager
-            .arm_reply(session_id, ExpectedResponseHeader::for_request(&request))
-            .unwrap();
-        drop(cancelled);
-        assert!(matches!(
-            session_manager.send_message_to_session(accounting_packet(session_id, 2)),
-            Err(PacketDispatchError::SessionClosed(id)) if id == session_id
-        ));
-        assert!(session_manager.routes().contains_key(&session_id));
-
-        let reply = session_manager
-            .arm_reply(session_id, ExpectedResponseHeader::for_request(&request))
-            .unwrap();
-        session_manager
-            .send_message_to_session(accounting_packet(session_id, 2))
-            .unwrap();
-        assert_eq!(reply.await.unwrap().unwrap().header().seq_no, 2);
-    }
-
-    #[tokio::test]
-    async fn second_outstanding_request_is_rejected() {
-        let session_manager = Arc::new(SessionManager::new());
-        let session = session_manager.create_session().unwrap();
-        let expected =
-            ExpectedResponseHeader::for_request(&accounting_packet(session.session_id(), 1));
-
-        let _waiting = session_manager
-            .arm_reply(session.session_id(), expected)
-            .unwrap();
-        assert!(session_manager
-            .arm_reply(session.session_id(), expected)
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn test_single_connection_state_starts_initial() {
-        let session_manager = SessionManager::new();
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::Initial);
-    }
-
-    #[tokio::test]
-    async fn test_initial_state_ignores_single_connection_updates() {
-        let session_manager = SessionManager::new();
-        session_manager.set_single_connection_state(true);
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::Initial);
-        session_manager.set_single_connection_state(false);
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::Initial);
-    }
-
-    #[tokio::test]
-    async fn test_single_connection_state_transitions_to_negotiating() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        // The state is Initial before session creation.
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::Initial);
-
-        // Create the first session and change the state to Negotiating.
-        let _session1 = session_manager.create_session().unwrap();
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::Negotiating);
-    }
-
-    #[tokio::test]
-    async fn test_single_connection_state_supported() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        // Create a session to change the state to Negotiating.
-        let _session1 = session_manager.create_session().unwrap();
-
-        // Simulate a server response that confirms support.
-        session_manager.set_single_connection_state(true);
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::Supported);
-    }
-
-    #[tokio::test]
-    async fn test_single_connection_state_not_supported() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        // Create a session to change the state to Negotiating.
-        let _session1 = session_manager.create_session().unwrap();
-
-        // Simulate a server response that denies support.
-        session_manager.set_single_connection_state(false);
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::NotSupported);
-    }
-
-    #[tokio::test]
-    async fn test_single_connection_state_cannot_transition_from_not_supported() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        // Create a session and set the state to NotSupported.
-        let _session1 = session_manager.create_session().unwrap();
-        session_manager.set_single_connection_state(false);
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::NotSupported);
-
-        // Try to change the state to Supported. NotSupported is terminal.
-        session_manager.set_single_connection_state(true);
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::NotSupported);
-    }
-
-    #[tokio::test]
-    async fn test_supported_state_ignores_later_unset_flag() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        let _session1 = session_manager.create_session().unwrap();
-        session_manager.set_single_connection_state(true);
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::Supported);
-
-        session_manager.set_single_connection_state(false);
-
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::Supported);
-        assert!(session_manager.can_create_sessions());
-        assert!(!session_manager.should_close_after_session());
-    }
-
-    /// Makes sure that the state remains Supported while the server sends the flag.
-    ///
-    /// This prevents unnecessary logs and state updates.
-    #[tokio::test]
-    async fn test_supported_state_remains_supported_when_flag_still_set() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        // Create a session and set the state to Supported.
-        let _session1 = session_manager.create_session().unwrap();
-        session_manager.set_single_connection_state(true);
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::Supported);
-
-        // Process multiple packets that contain the flag.
-        session_manager.set_single_connection_state(true);
-        session_manager.set_single_connection_state(true);
-        session_manager.set_single_connection_state(true);
-
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::Supported);
-    }
-
-    /// Tests the complete graceful-shutdown flow.
-    ///
-    /// The server initially supports single-connection mode and then signals
-    /// shutdown. The test makes sure that:
-    /// 1. The connection blocks new sessions after the shutdown signal.
-    /// 2. Active sessions can complete.
-    /// 3. The connection signals closure after the last session completes.
-    #[tokio::test]
-    async fn test_cannot_create_second_session_when_negotiating() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        // The first session succeeds and changes the state to Negotiating.
-        let _session1 = session_manager.create_session().unwrap();
-        assert_eq!(session_manager.single_connection_state(), SingleConnectionState::Negotiating);
-
-        // The second session fails because negotiation is still active.
-        let result = session_manager.create_session();
-        assert!(result.is_err());
-        assert!(result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("not accepting new sessions"));
-    }
-
-    #[tokio::test]
-    async fn test_can_create_multiple_sessions_when_state_supported() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        // Create the first session and simulate a response with the single-connect flag.
-        let _session1 = session_manager.create_session().unwrap();
-        session_manager.set_single_connection_state(true);
-
-        // Multiple sessions succeed when single-connection mode is supported.
-        let _session2 = session_manager.create_session().unwrap();
-        let _session3 = session_manager.create_session().unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_cannot_create_session_when_state_not_supported() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        // Create the first session before support is known.
-        let _session1 = session_manager.create_session().unwrap();
-
-        // Set the state to NotSupported.
-        session_manager.set_single_connection_state(false);
-
-        // New sessions fail when single-connection mode is not supported.
-        let result = session_manager.create_session();
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_should_close_after_session() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        // The connection stays open in the Initial state.
-        assert!(!session_manager.should_close_after_session());
-
-        // Create a session and set the state to Supported.
-        let _session1 = session_manager.create_session().unwrap();
-        session_manager.set_single_connection_state(true);
-
-        // The connection stays open in the Supported state.
-        assert!(!session_manager.should_close_after_session());
-    }
-
-    #[tokio::test]
-    async fn test_should_close_after_session_when_not_supported() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        // Create a session and set the state to NotSupported.
-        let _session1 = session_manager.create_session().unwrap();
-        session_manager.set_single_connection_state(false);
-
-        // The connection closes in the NotSupported state.
-        assert!(session_manager.should_close_after_session());
-    }
-
-    /// Makes sure that concurrent session creation permits only one initial session.
-    ///
-    /// This test covers a race that previously let multiple tasks create sessions
-    /// before the state changed from Initial to Negotiating.
-    #[tokio::test]
-    async fn test_concurrent_session_creation_from_initial_state() {
-        // Run multiple iterations to increase the chance of detecting a race.
-        for _ in 0..100 {
-            let session_manager = Arc::new(SessionManager::new());
-
-            // Start multiple concurrent session-creation tasks.
-            let mut handles = Vec::new();
-            for _ in 0..10 {
-                let sm = Arc::clone(&session_manager);
-                handles.push(tokio::spawn(async move { sm.create_session() }));
-            }
-
-            // Wait for all tasks.
-            let results: Vec<_> = futures::future::join_all(handles)
-                .await
-                .into_iter()
-                .map(|r| r.unwrap())
-                .collect();
-
-            // Exactly one session succeeds and changes the state to Negotiating.
-            // All other sessions fail.
-            let successes: Vec<_> = results.iter().filter(|r| r.is_ok()).collect();
-            let failures: Vec<_> = results.iter().filter(|r| r.is_err()).collect();
-
-            assert_eq!(
-                successes.len(),
-                1,
-                "expected exactly one successful session creation, but got {}. \
-                 Multiple tasks created sessions before the state changed to Negotiating",
-                successes.len()
-            );
-            assert_eq!(
-                failures.len(),
-                9,
-                "expected nine failed session creations, but got {}",
-                failures.len()
-            );
-
-            // Make sure that the first session changed the state to Negotiating.
-            assert_eq!(
-                session_manager.single_connection_state(),
-                SingleConnectionState::Negotiating,
-                "state must be Negotiating after the first session is created"
-            );
-        }
-    }
-
-    /// Makes sure that concurrent session creation works in the Supported state.
-    ///
-    /// All concurrent session-creation tasks must succeed when the server
-    /// supports single-connection mode.
-    #[tokio::test]
-    async fn test_concurrent_session_creation_when_supported() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        // Create the first session and enable single-connection mode.
-        let _session1 = session_manager.create_session().unwrap();
-        session_manager.set_single_connection_state(true);
-
-        // Start multiple concurrent session-creation tasks.
-        let mut handles = Vec::new();
-        for _ in 0..10 {
-            let sm = Arc::clone(&session_manager);
-            handles.push(tokio::spawn(async move { sm.create_session() }));
-        }
-
-        // Wait for all tasks.
-        let results: Vec<_> = futures::future::join_all(handles)
-            .await
-            .into_iter()
-            .map(|r| r.unwrap())
-            .collect();
-
-        // Make sure that all sessions succeed.
-        let successes: Vec<_> = results.iter().filter(|r| r.is_ok()).collect();
-        assert_eq!(
-            successes.len(),
-            10,
-            "all session creations must succeed in the Supported state, but got {} successes",
-            successes.len()
-        );
-    }
-
-    /// Makes sure that session creation and removal do not race with close notification.
-    ///
-    /// This test covers a race that previously let a new session start after
-    /// removal of the last session but before the close check.
-    #[tokio::test]
-    async fn test_remove_session_and_create_session_no_race_on_close() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::time::{timeout, Duration};
-
-        // Run multiple iterations to increase the chance of detecting a race.
-        for iteration in 0..50 {
-            let session_manager = Arc::new(SessionManager::new());
-            let close_notifications = Arc::new(AtomicUsize::new(0));
-
-            // Create the first session. Closure of the last session causes a
-            // close notification after the state changes to NotSupported.
-            let session1 = session_manager.create_session().unwrap();
-            session_manager.set_single_connection_state(true);
-
-            // Start a close-notification waiter.
-            let sm_for_waiter = Arc::clone(&session_manager);
-            let close_count = Arc::clone(&close_notifications);
-            let waiter_handle = tokio::spawn(async move {
-                // Use a timeout to prevent the test from waiting indefinitely.
-                if timeout(Duration::from_millis(100), sm_for_waiter.wait_for_close())
-                    .await
-                    .is_ok()
-                {
-                    close_count.fetch_add(1, Ordering::SeqCst);
-                }
-            });
-
-            // Change the state to NotSupported.
-            {
-                let mut state = session_manager.connection_state();
-                *state = SingleConnectionState::NotSupported;
-            }
-
-            // Start a task that completes the session.
-            let sm_for_complete = Arc::clone(&session_manager);
-            let session_id = session1.session_id();
-            let complete_handle = tokio::spawn(async move {
-                drop(session1); // Drop schedules removal from the session registry.
-                sm_for_complete.remove_session(session_id);
-            });
-
-            // Wait for completion.
-            complete_handle.await.unwrap();
-
-            // Let the waiter process the notification.
-            tokio::time::sleep(Duration::from_millis(50)).await;
-
-            // Cancel the waiter if it still waits.
-            waiter_handle.abort();
-            let _ = waiter_handle.await;
-
-            // Read the close-notification count.
-            let notifications = close_notifications.load(Ordering::SeqCst);
-
-            // Read the current session count.
-            let session_count = session_manager.routes().len();
-
-            // If no sessions remain, make sure that one close notification occurred.
-            if session_count == 0 {
-                assert_eq!(
-                    notifications, 1,
-                    "iteration {iteration}: expected one close notification after the last session \
-                     completed in the NotSupported state, but got {notifications}"
-                );
-            }
-        }
-    }
-
-    /// Makes sure that close notification occurs only after the last session completes.
-    ///
-    /// The notification must not occur while another session remains active.
-    #[tokio::test]
-    async fn test_close_not_signaled_while_sessions_exist() {
-        let session_manager = Arc::new(SessionManager::new());
-
-        // Create the first session and set the state to Supported.
-        let session1 = session_manager.create_session().unwrap();
-        session_manager.set_single_connection_state(true);
-
-        // Create a second session.
-        let _session2 = session_manager.create_session().unwrap();
-
-        // Change the state to NotSupported.
-        {
-            let mut state = session_manager.connection_state();
-            *state = SingleConnectionState::NotSupported;
-        }
-
-        // Start a waiter that must not receive a notification.
-        let sm_for_waiter = Arc::clone(&session_manager);
-        let waiter_handle = tokio::spawn(async move {
-            tokio::time::timeout(
-                tokio::time::Duration::from_millis(100),
-                sm_for_waiter.wait_for_close(),
-            )
-            .await
-        });
-
-        // Complete session1. Session2 remains active.
-        session1.complete();
-
-        // Wait for the timeout.
-        let result = waiter_handle.await.unwrap();
-
-        // Make sure that the wait times out while session2 is active.
-        assert!(result.is_err(), "the connection must not close while a session is active");
-
-        // Make sure that the registry still contains session2.
-        let session_count = session_manager.routes().len();
-        assert_eq!(session_count, 1, "session2 must remain in the registry");
-    }
-}
+mod tests;

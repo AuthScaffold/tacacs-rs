@@ -46,6 +46,8 @@ const _: () = assert!(
 
 mod client;
 pub mod admission;
+mod congestion;
+mod pool;
 mod deadline;
 mod codec;
 mod endpoint;
@@ -57,6 +59,8 @@ mod binding;
 pub mod retry;
 pub mod revocation;
 pub mod routed;
+mod scheduler;
+mod indexed_fifo;
 mod connection;
 mod session;
 mod single_connect;
@@ -65,7 +69,18 @@ mod transport;
 mod statistics;
 mod transport_observation;
 
+#[cfg(test)]
+mod complexity;
+
 pub use client::TacacsClient;
+pub use pool::{
+    CongestionControl, DEFAULT_MAX_CONNECTIONS_PER_SERVER, DEFAULT_MAX_IN_FLIGHT_PER_CONNECTION,
+    MAX_CONNECTIONS_PER_SERVER_LIMIT, PoolOptions,
+};
+pub use scheduler::{
+    DEFAULT_OPERATION_WEIGHTS, OperationWeights, PhysicalSocketBudget, SharedOperationWeights,
+    SmoothWrr,
+};
 pub use telemetry::classify_exchange_fault;
 pub use statistics::{
     ConnectionDetails, DiagnosticsSnapshot, DisconnectReason, OperationStatistics, ServerCounters,

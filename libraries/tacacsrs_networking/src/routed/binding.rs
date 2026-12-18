@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use crate::ExchangeDeadline;
 use crate::transport_observation::SetupCancelled;
 
-use super::{Endpoint, EndpointConnector, NativeConnector, OperationKind, RoutedClient};
+use super::{
+    Endpoint, EndpointAttempt, EndpointConnector, NativeConnector, OperationKind, RoutedClient,
+};
 use super::endpoint::CachedConnection;
 use super::circuit::RecoveryPermit;
 use super::outcome::{AttemptOutcome, ObservedOutcome, OutcomeReporter};
@@ -20,6 +22,8 @@ pub enum ExchangeFailure {
     InvalidReply,
     /// The exchange enforced its execution deadline or timer and timed out.
     TimedOut,
+    /// The deadline elapsed with positive evidence that the packet was never sent.
+    UnsentTimeout,
     /// Upstream transport or protocol I/O failed.
     Upstream,
 }
@@ -36,11 +40,23 @@ pub fn is_anyhow_timeout(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Returns `true` when `error`'s causal chain contains a cancelled setup sentinel (`SetupCancelled`).
+#[must_use]
+pub fn is_anyhow_setup_cancelled(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<SetupCancelled>())
+}
+
 /// Classifies an [`anyhow::Error`] from a conversation or transport operation.
 #[must_use]
 pub fn classify_anyhow_exchange_error(error: &anyhow::Error) -> ExchangeFailure {
-    if error.is::<crate::InvalidConversationRequest>() || error.is::<SetupCancelled>() {
+    if error.chain().any(|cause| {
+        cause.is::<crate::InvalidConversationRequest>()
+            || cause.is::<SetupCancelled>()
+            || cause.is::<crate::admission::QueueFullError>()
+    }) {
         ExchangeFailure::LocalRejection
+    } else if error.is::<crate::PacketNotSent>() && is_anyhow_timeout(error) {
+        ExchangeFailure::UnsentTimeout
     } else if is_anyhow_timeout(error) {
         ExchangeFailure::TimedOut
     } else {
@@ -71,10 +87,17 @@ pub struct FailureObservation<'binding, Connector: EndpointConnector = NativeCon
     report: &'binding OutcomeReporter<Connector>,
     deadline: crate::RequestDeadline,
     server_authoritative: bool,
+    admitted: bool,
     armed: bool,
 }
 
 impl<Connector: EndpointConnector> FailureObservation<'_, Connector> {
+    fn transport_failure(&self) {
+        self.report.report(ObservedOutcome::TransportFailure {
+            admitted: self.admitted,
+        });
+    }
+
     /// Marks a valid response or local validation failure as non-interrupted.
     pub fn disarm(&mut self) {
         self.armed = false;
@@ -93,7 +116,7 @@ impl<Connector: EndpointConnector> FailureObservation<'_, Connector> {
             self.report
                 .report(ObservedOutcome::ServerDeadline(self.deadline));
         } else {
-            self.report.report(ObservedOutcome::TransportFailure);
+            self.transport_failure();
         }
     }
 
@@ -109,7 +132,7 @@ impl<Connector: EndpointConnector> Drop for FailureObservation<'_, Connector> {
             return;
         }
         if self.report.setup_failed() {
-            self.report.report(ObservedOutcome::TransportFailure);
+            self.transport_failure();
         } else if self.server_authoritative && self.deadline.check().is_err() {
             self.report
                 .report(ObservedOutcome::ServerDeadline(self.deadline));
@@ -143,6 +166,10 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         }
     }
 
+    pub(super) fn claim_recovery(&mut self) -> bool {
+        self.report.claim_recovery()
+    }
+
     /// Arms failure reporting with the deadline that bounds upstream I/O.
     ///
     /// Do not keep the observation armed during downstream waits.
@@ -155,6 +182,9 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             report: &self.report,
             deadline,
             server_authoritative: true,
+            admitted: crate::admission::AdmissionContext::current()
+                .caller()
+                .is_some(),
             armed: true,
         }
     }
@@ -170,6 +200,14 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     /// Reports a validated upstream outcome. Only the first terminal report takes effect.
     pub fn report_outcome(&self, outcome: AttemptOutcome) {
         self.report.report(ObservedOutcome::Reply(outcome));
+    }
+
+    /// Unmarks this endpoint in `AttemptState` when its pre-reload cached connection
+    /// was detached before transmission (`SetupCancelled`) while the endpoint's
+    /// retirement grace deadline is still open.
+    #[must_use]
+    pub fn allow_rebind_after_setup_cancel(&self) -> bool {
+        self.report.allow_rebind_after_setup_cancel()
     }
 
     /// Runs one upstream exchange bounded by `caller_deadline` and `server_deadline`.
@@ -199,7 +237,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
         Fut: std::future::Future<Output = Result<Output, Error>>,
     {
         let exec_deadline = ExchangeDeadline::earliest(caller_deadline, server_deadline);
-        exec_deadline.check()?;
+        // Arm before run() checks expiry: setup and submission share one server deadline.
         let mut observation = self.observe_failure(server_deadline);
         observation.server_authoritative = exec_deadline.server_deadline().is_some();
         // Drop the bounded exchange before consuming or dropping its observer.
@@ -211,7 +249,8 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
             match result {
                 Ok(_) => observation.disarm(),
                 Err(_) if self.report.setup_failed() => {
-                    observation.report(ObservedOutcome::TransportFailure);
+                    observation.disarm();
+                    observation.transport_failure();
                 }
                 Err(error) => match classify_error(error) {
                     ExchangeFailure::LocalRejection => observation.disarm(),
@@ -219,13 +258,24 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
                         observation
                             .report(ObservedOutcome::Reply(AttemptOutcome::OperationFailure));
                     }
-                    ExchangeFailure::TimedOut
+                    ExchangeFailure::UnsentTimeout | ExchangeFailure::TimedOut
                         if exec_deadline.deadline().check().is_err()
                             && !observation.server_authoritative =>
                     {
                         observation.disarm();
                     }
-                    ExchangeFailure::TimedOut | ExchangeFailure::Upstream => observation.fail(),
+                    ExchangeFailure::UnsentTimeout
+                        if observation.server_authoritative
+                            && server_deadline.check().is_err()
+                            && self.attempt().observed_transport().is_some_and(|observed| {
+                                observed.phase == crate::TransportPhase::Session
+                            }) =>
+                    {
+                        observation.report(ObservedOutcome::UnsentDeadline);
+                    }
+                    ExchangeFailure::UnsentTimeout
+                    | ExchangeFailure::TimedOut
+                    | ExchangeFailure::Upstream => observation.fail(),
                 },
             }
         }
@@ -255,7 +305,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     /// Returns the selected prepared endpoint.
     #[must_use]
     pub fn endpoint(&self) -> &Endpoint {
-        &self.report.client.catalog.endpoints[self.report.index].endpoint
+        self.report.endpoint()
     }
 
     /// Returns the selected endpoint's catalog position.
@@ -271,7 +321,7 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
     }
 
     #[cfg(test)]
-    pub(super) fn cached_connection(&self) -> &Arc<Connector::Connection> {
+    pub(crate) fn cached_connection(&self) -> &Arc<Connector::Connection> {
         &self.cached.connection
     }
 
@@ -331,10 +381,6 @@ impl<Connector: EndpointConnector> BoundEndpoint<Connector> {
 
 impl<Connector: EndpointConnector> Drop for BoundEndpoint<Connector> {
     fn drop(&mut self) {
-        let slot = &self.report.client.catalog.endpoints[self.report.index];
-        let last_binding = slot.state().release();
-        if last_binding {
-            self.report.client.retire_if_unused(self.report.index);
-        }
+        self.report.release_binding();
     }
 }

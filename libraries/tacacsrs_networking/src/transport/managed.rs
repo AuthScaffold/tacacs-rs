@@ -88,12 +88,14 @@ pub(crate) struct TransportControl {
     counters: Option<crate::ServerCounters>,
     graceful: AtomicBool,
     record: Option<Arc<crate::statistics::ConnectionRecord>>,
+    slot_permit: Mutex<Option<crate::scheduler::ConnectionSlotPermit>>,
 }
 
 impl TransportControl {
     pub(crate) fn wrap(
         transport: BoxedTransport,
         activity: Arc<TransportActivity>,
+        slot_permit: Option<crate::scheduler::ConnectionSlotPermit>,
     ) -> (BoxedTransport, Arc<Self>) {
         let counters = transport.counters();
         let record = transport.connection_record();
@@ -107,12 +109,37 @@ impl TransportControl {
             counters,
             graceful: AtomicBool::new(false),
             record,
+            slot_permit: Mutex::new(slot_permit),
         });
-        (BoxedTransport::new(ManagedTransport(control.clone())), control)
+        (
+            BoxedTransport::new(ManagedTransport(control.clone()))
+                .with_control(Arc::downgrade(&control)),
+            control,
+        )
     }
 
     pub(crate) fn close(&self) {
         self.finish(false);
+    }
+
+    pub(crate) fn release_pooled_permit(&self) {
+        let permit = self
+            .slot_permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(permit);
+    }
+
+    pub(crate) fn record_eviction(&self) {
+        if let Some(permit) = self
+            .slot_permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            permit.record_eviction();
+        }
     }
 
     fn finish(&self, graceful: bool) {
@@ -122,6 +149,7 @@ impl TransportControl {
             if let Some(record) = &self.record {
                 record.close(graceful);
             }
+            self.release_pooled_permit();
             self.activity.active.fetch_sub(1, Ordering::AcqRel);
             self.activity.changed.notify_waiters();
         }
@@ -258,7 +286,7 @@ mod tests {
         let counters = owner.for_connection(None, None);
         let transport = BoxedTransport::new(client.unwrap()).with_counters(counters);
         let (transport, control) =
-            TransportControl::wrap(transport, Arc::new(TransportActivity::default()));
+            TransportControl::wrap(transport, Arc::new(TransportActivity::default()), None);
         (transport, control, peer.unwrap().0, owner)
     }
 
@@ -273,6 +301,7 @@ mod tests {
         let (transport, control) = TransportControl::wrap(
             BoxedTransport::new(client.unwrap()),
             Arc::new(TransportActivity::default()),
+            None,
         );
         let (mut reader, mut writer) = transport.split();
         let mut byte = [0; 1];
@@ -483,7 +512,7 @@ mod tests {
             .await
             .unwrap();
         let (transport, control) =
-            TransportControl::wrap(transport, Arc::new(TransportActivity::default()));
+            TransportControl::wrap(transport, Arc::new(TransportActivity::default()), None);
         let packet_reader = crate::PacketReader::new(None).with_counters(transport.counters());
         let (mut reader, writer) = transport.split();
         let read_result = {

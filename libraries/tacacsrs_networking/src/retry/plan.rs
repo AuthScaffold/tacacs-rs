@@ -28,6 +28,7 @@ impl From<crate::TransmissionState> for AttemptDisposition {
 #[derive(Debug, Clone, Copy)]
 pub struct FailoverPlan {
     max_attempts: usize,
+    retry_server_errors: bool,
 }
 
 impl FailoverPlan {
@@ -39,7 +40,18 @@ impl FailoverPlan {
     /// its side effects.
     #[must_use]
     pub const fn new(max_attempts: usize) -> Self {
-        Self { max_attempts }
+        Self {
+            max_attempts,
+            retry_server_errors: true,
+        }
+    }
+
+    /// Returns validated server errors immediately while retaining the
+    /// attempt budget for requests proven not to have been sent.
+    #[must_use]
+    pub const fn defer_server_errors(mut self) -> Self {
+        self.retry_server_errors = false;
+        self
     }
 
     /// Returns the total attempt budget, including the initial attempt.
@@ -58,7 +70,11 @@ impl FailoverPlan {
         if completed_attempts >= self.max_attempts {
             return false;
         }
-        !matches!(disposition, AttemptDisposition::OutcomeUnknown)
+        match disposition {
+            AttemptDisposition::NotSent => true,
+            AttemptDisposition::ServerError => self.retry_server_errors,
+            AttemptDisposition::OutcomeUnknown => false,
+        }
     }
 }
 
@@ -67,11 +83,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deferred_failover_never_retries_the_current_request() {
-        let plan = FailoverPlan::new(1);
+    fn deferred_failover_retries_only_proven_non_delivery() {
+        let plan = FailoverPlan::new(2).defer_server_errors();
 
-        assert_eq!(plan.max_attempts(), 1);
+        assert!(plan.retry_after(1, AttemptDisposition::NotSent));
+        assert!(!plan.retry_after(2, AttemptDisposition::NotSent));
         assert!(!plan.retry_after(1, AttemptDisposition::ServerError));
+        assert!(!plan.retry_after(1, AttemptDisposition::OutcomeUnknown));
     }
 
     #[test]
