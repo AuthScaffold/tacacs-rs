@@ -62,6 +62,8 @@ The return path in Figure 1 has two effects. The reader matches a reply to the s
 
 ## Admission, rate, and concurrency limits
 
+The [ownership and synchronization model](design/upstream-routing.md#ownership-model) describes the lifetime of each reservation during cancellation, replacement and shutdown. In particular, returning an operation's queue place does not imply that the upstream transport has released its credits.
+
 Three decisions determine how far a request can progress: whether it may wait, which connection can serve it, and whether the writer can send its next packet. Each decision depends on resources with different lifetimes.
 
 | Resource | Question it answers | What makes room again? |

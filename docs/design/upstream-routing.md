@@ -32,6 +32,12 @@ The routed client uses a small set of terms consistently in source, logs, and di
 
 ## Ownership model
 
+The scheduler has two kinds of ownership. A waiting request holds a place in a queue. A connection holds a physical permit until its transport closes. Cancelling the request can release its place, but cannot release a permit already transferred to a transport. Likewise, a cancelled exchange whose packet the writer has claimed keeps its session identifier and reply credit until a matching reply or disconnect. These distinctions prevent a replacement connection or request from borrowing capacity that is still in use.
+
+The [scheduler synchronization rules](../../libraries/tacacsrs_networking/src/scheduler.rs) describe which locks may nest. Two boundaries matter during recovery. First, the dispatcher releases its state lock before it polls for capacity. Second, a destination handoff releases the budget lock before it asks a member to yield capacity. A member can release its own permit while retiring, so calling it under the budget lock could require that same lock twice.
+
+The [outcome handler](../../libraries/tacacsrs_networking/src/routed/outcome.rs) checks publication, endpoint generation and transport identity before applying a failure. It can detach a connection under those fences, but it closes the detached connection after releasing them. A connector may advance its transport epoch during close. Preference changes follow a different path: they check the published catalog, pin the relevant transport origins in address order, and use atomic generation checks rather than acquiring endpoint state under an origin lock.
+
 The routed client separates immutable configuration, per-endpoint connection state, per-operation routing state, and per-request state. The ownership boundaries decide which lock protects each value and which component can change it. The following diagram shows the owners and the main references between them.
 
 ```mermaid

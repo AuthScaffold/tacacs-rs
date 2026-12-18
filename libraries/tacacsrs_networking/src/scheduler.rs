@@ -12,6 +12,28 @@
 //! next highest-priority live request a turn only when a physical connection slot or
 //! wire window credit is ready. Waiters cancelled or expired before acquiring a
 //! slot never touch the wire and report [`PacketNotSent`].
+//!
+//! # Synchronization and cancellation
+//!
+//! These are nesting constraints, not a sequence of locks taken on every request:
+//!
+//! - The global dispatcher takes its state lock before inspecting operation queues.
+//!   It releases both before polling a transport. A pending poll spends no tokens.
+//! - Pool selection holds the slots read guard and, for least-outstanding, the
+//!   rotation guard. A reservation checks the turn before entering session state.
+//!   The turn and cursor advance only when the reservation succeeds.
+//! - Direct setup takes the turn lock before the destination budget. A permit
+//!   remains charged until the transport drops it, even after an eviction.
+//!   Collect wake targets under the budget lock and notify them after releasing it.
+//! - Handoff takes its own lock before inspecting the budget. It releases the
+//!   budget lock before asking a connection to yield or retire. Cancelling one
+//!   global waiter cannot release another waiter's demand.
+//! - Session state protects the routes, queues and their derived counts together.
+//!   When nested, session state precedes connection state, then publication.
+//!   Release session state before waking turn waiters.
+//!
+//! Routing publication and transport-origin fences have separate constraints;
+//! see the outcome and single-connect cache modules.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
