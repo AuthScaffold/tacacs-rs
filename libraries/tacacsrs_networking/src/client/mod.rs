@@ -12,6 +12,8 @@
 //! one concern:
 //!
 //! - [`selection`]: session selection and the single-connection state machine.
+//! - [`scale_out`]: sibling dials, publication, and early reset detection.
+//! - [`maintenance`]: setup ownership, task registration, and idle pruning.
 //! - [`exchange`]: fixed request/reply execution and reply-header validation.
 //! - [`preflight`]: the configured connection preflight and discovery probe.
 //! - [`lifecycle`]: terminal state, setup ownership, and transport lifetimes.
@@ -36,15 +38,17 @@
 use std::sync::{Arc, Mutex};
 
 use crate::connection::failure::combine_results;
-use crate::connection::task::DriverTask;
 use crate::endpoint::PreparedEndpoint;
 use crate::scheduler::{SharedOperationWeights, TurnScheduler};
 use crate::single_connect::{NegotiationState, SharedConnectionCache, SingleConnectionState};
+use crate::transport_observation::PendingConnect;
 
 mod exchange;
 pub(crate) use exchange::execute_session_until;
 mod lifecycle;
+mod maintenance;
 mod preflight;
+mod scale_out;
 mod selection;
 pub(crate) use selection::{CapacityWait, DispatchCapacity, DispatchGrant};
 
@@ -55,60 +59,7 @@ mod tests;
 mod pool_tests;
 
 use lifecycle::ClientLifecycle;
-use crate::transport_observation::PendingConnect;
-
-/// Serializes pooled setup and owns scale-out maintenance tasks.
-struct PoolTasks {
-    closed: bool,
-    dialling: bool,
-    deferred_setup: bool,
-    pruner_running: bool,
-    tasks: Vec<Arc<DriverTask>>,
-    #[cfg(test)]
-    prune_pause: Option<(tokio::sync::oneshot::Sender<usize>, tokio::sync::oneshot::Receiver<()>)>,
-    #[cfg(test)]
-    owner_recheck_pause:
-        Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
-    #[cfg(test)]
-    scale_out_result_pause:
-        Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
-    #[cfg(test)]
-    registration_pause: Option<Box<dyn FnOnce() + Send>>,
-}
-
-enum PoolTaskKind {
-    ScaleOut,
-    Pruner,
-}
-
-impl PoolTasks {
-    fn spawn(
-        state: &Arc<Mutex<Self>>,
-        kind: PoolTaskKind,
-        future: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
-    ) -> Option<Arc<DriverTask>> {
-        #[cfg(test)]
-        {
-            let pause = state.lock().unwrap().registration_pause.take();
-            if let Some(pause) = pause {
-                pause();
-            }
-        }
-        let mut tasks = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if tasks.closed || (matches!(kind, PoolTaskKind::Pruner) && tasks.pruner_running) {
-            drop(tasks);
-            return None;
-        }
-        if matches!(kind, PoolTaskKind::Pruner) {
-            tasks.pruner_running = true;
-        }
-        let task = Arc::new(DriverTask::spawn(future));
-        tasks.tasks.push(Arc::clone(&task));
-        Some(task)
-    }
-}
+use maintenance::PoolTasks;
 
 /// A configured TACACS+ client that manages a bounded single-connection pool and fair scheduler.
 ///
@@ -165,21 +116,7 @@ impl TacacsClient {
             )),
             pending_connect: Arc::default(),
             turn_scheduler,
-            pool_tasks: Arc::new(Mutex::new(PoolTasks {
-                closed: false,
-                dialling: false,
-                deferred_setup: false,
-                pruner_running: false,
-                tasks: Vec::new(),
-                #[cfg(test)]
-                prune_pause: None,
-                #[cfg(test)]
-                owner_recheck_pause: None,
-                #[cfg(test)]
-                scale_out_result_pause: None,
-                #[cfg(test)]
-                registration_pause: None,
-            })),
+            pool_tasks: Arc::default(),
             report_transport_failure: false,
         }
     }
@@ -251,16 +188,7 @@ impl TacacsClient {
         self.turn_scheduler.close();
         self.shared_connection.mark_closed();
         self.single_connection_state.wake_waiters();
-        {
-            let mut state = self
-                .pool_tasks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.closed = true;
-            for task in &state.tasks {
-                task.abort();
-            }
-        }
+        PoolTasks::close(&self.pool_tasks);
         if let Some(attempt) = self
             .pending_connect
             .lock()
@@ -283,21 +211,7 @@ impl TacacsClient {
     pub async fn close_and_join(&self, deadline: crate::RequestDeadline) -> anyhow::Result<()> {
         self.close();
         self.stop_accepting_new_sessions().await;
-        let scale_tasks = {
-            let state = self
-                .pool_tasks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.tasks.clone()
-        };
-        for task in scale_tasks {
-            let _ = task.join_until(deadline).await;
-        }
-        self.pool_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tasks
-            .retain(|task| !task.is_finished());
+        PoolTasks::join(&self.pool_tasks, deadline).await;
         let setup_result = self.lifecycle.join_setups(deadline).await;
         let _drained = deadline.run(self.lifecycle.wait_for_transports()).await;
         let driver_result = self.retire_shared_until(deadline).await;

@@ -19,6 +19,39 @@ async fn routed_dispatch_can_repopulate_an_empty_confirmed_pool() {
 }
 
 #[tokio::test]
+async fn routed_probe_waits_for_negotiation_without_bypassing_a_direct_turn() {
+    use crate::client::{DispatchCapacity, DispatchGrant};
+
+    let (client, server) = cold_client(ConnectOptions::default(), true).await;
+    let mut owner = client.open_conversation().await.unwrap();
+    let observation = crate::TransportObservation::default();
+    let DispatchCapacity::Busy(mut negotiated) =
+        client.try_dispatch_session(&observation).await.unwrap()
+    else {
+        panic!("a routed probe must wait for the first reply");
+    };
+    assert!(!client.turn_scheduler.has_waiters());
+    let mut direct = Box::pin(client.create_session());
+    assert!(futures::poll!(&mut direct).is_pending());
+    owner
+        .round_trip(accounting_packet(owner.session_id().unwrap()))
+        .await
+        .unwrap();
+    assert!(futures::poll!(&mut negotiated).is_ready());
+    assert!(matches!(
+        client.try_dispatch_session(&observation).await.unwrap(),
+        DispatchCapacity::Busy(_)
+    ));
+    let _direct = direct.await.unwrap();
+    assert!(matches!(
+        client.try_dispatch_session(&observation).await.unwrap(),
+        DispatchCapacity::Granted(DispatchGrant::Shared(_))
+    ));
+    owner.complete().await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn negotiation_followers_keep_fifo_before_new_arrivals() {
     let (client, server) = cold_client(ConnectOptions::default(), true).await;
     let mut owner = client.open_conversation().await.unwrap();
