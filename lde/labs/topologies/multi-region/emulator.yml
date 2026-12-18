@@ -13,6 +13,7 @@ x-emulator: &emulator
     LAB_SESSIONS: ${LAB_SESSIONS:-4096}
     LAB_DELAY_MS: ${LAB_DELAY_MS:-1}
     LAB_JITTER_MS: ${LAB_JITTER_MS:-0}
+    LAB_DELAY_SEED: ${LAB_DELAY_SEED:-}
 
 services:
   tacplus-1-1:

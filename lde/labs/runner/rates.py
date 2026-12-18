@@ -128,7 +128,7 @@ def active_project():
     project = json.loads(subprocess.check_output(COMPOSE + ["config", "--format", "json"]))
     services = project["services"]
     backends = {name: {k: service["environment"][k] for k in
-                       ("LAB_PROCESSING", "LAB_SESSIONS", "LAB_DELAY_MS", "LAB_JITTER_MS")}
+                       ("LAB_PROCESSING", "LAB_SESSIONS", "LAB_DELAY_MS", "LAB_JITTER_MS", "LAB_DELAY_SEED")}
                 for name, service in services.items()
                 if name.startswith("tacplus-") and "LAB_PROCESSING" in service.get("environment", {})}
     if len(backends) != 9 or "meter" not in services:

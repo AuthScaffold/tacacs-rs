@@ -330,6 +330,12 @@ async fn process(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let profile = Profile::load()?;
+    let delay_seed = std::env::var("LAB_DELAY_SEED")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|value| value.parse::<u64>())
+        .transpose()
+        .context("LAB_DELAY_SEED must be an unsigned integer")?;
     let mut tls = SslContextBuilder::new(SslMethod::tls_server())?;
     tls.set_min_proto_version(Some(SslVersion::TLS1_3))?;
     tls.set_certificate_file("/usr/local/etc/certificates/server.crt", SslFiletype::PEM)?;
@@ -362,7 +368,9 @@ async fn main() -> Result<()> {
         serial = serial.wrapping_add(1);
         tokio::spawn(async move {
             if Pin::new(&mut stream).accept().await.is_ok() {
-                if let Err(error) = serve(stream, profile, drain, serial).await {
+                if let Err(error) =
+                    serve(stream, profile, drain, delay_seed.unwrap_or(serial)).await
+                {
                     eprintln!("lab connection {serial}: {error}");
                 }
             }
