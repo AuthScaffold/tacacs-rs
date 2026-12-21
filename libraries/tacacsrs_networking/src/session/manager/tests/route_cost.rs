@@ -30,7 +30,7 @@ impl Batch {
         for (id, packet, reply) in self.requests.drain(..) {
             let expected = ExpectedResponseHeader::for_request(&packet);
             let ticket = table
-                .enqueue(id, OutboundLane::Initial, expected, packet, reply)
+                .enqueue(id, OutboundLane::Initial, expected, packet, reply, None)
                 .unwrap();
             self.tickets.push((id, ticket));
         }

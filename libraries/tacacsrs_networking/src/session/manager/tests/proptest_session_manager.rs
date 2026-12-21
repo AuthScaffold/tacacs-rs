@@ -268,6 +268,7 @@ fn check_routes(st: &RouteTable) {
                     initial.insert((id, *ticket));
                 }
             }
+            RoutePhase::Expired { .. } => live += 1,
             RoutePhase::InFlight { .. } => {
                 live += 1;
                 wire += 1;

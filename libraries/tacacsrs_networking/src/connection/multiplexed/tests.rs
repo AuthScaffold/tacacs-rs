@@ -362,6 +362,55 @@ fn request(session_id: u32) -> Packet {
     conversation_packet(session_id, 1)
 }
 
+#[tokio::test(start_paused = true)]
+async fn writer_skips_expired_packets_before_callers_repoll() {
+    for (sequence, server) in [(1, false), (3, true)] {
+        let conn = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
+        let expired = conn.create_session().unwrap();
+        let live = conn.create_session().unwrap();
+        let deadline = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+        let deadline = if server {
+            crate::ExchangeDeadline::for_server(deadline)
+        } else {
+            deadline.into()
+        };
+        let mut delayed =
+            Box::pin(expired.round_trip_until(
+                conversation_packet(expired.session_id(), sequence),
+                Some(deadline),
+            ));
+        assert!(futures::poll!(&mut delayed).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let mut next = Box::pin(live.round_trip(request(live.session_id())));
+        assert!(futures::poll!(&mut next).is_pending());
+
+        let (socket, mut peer) = tokio::io::duplex(128);
+        let (reader, writer) = tokio::io::split(socket);
+        conn.run_with_halves(reader, writer);
+        let PacketReadResult::Success(packet) =
+            PacketReader::new(None).read_packet(&mut peer).await
+        else {
+            panic!("the live request must progress");
+        };
+        assert_eq!(packet.header().session_id, live.session_id());
+        assert_eq!(conn.wire_in_flight(), 1);
+        let error = delayed.await.unwrap_err();
+        assert!(error.is::<PacketNotSent>());
+        assert_eq!(
+            error
+                .chain()
+                .find_map(|e| e.downcast_ref::<crate::DeadlineElapsed>()),
+            Some(&deadline.elapsed())
+        );
+        assert_eq!(conn.session_manager.orphaned_in_flight(), 0);
+        peer.write_all(&reply(live.session_id()).to_bytes())
+            .await
+            .unwrap();
+        next.await.unwrap();
+        assert_eq!(conn.wire_in_flight(), 0);
+    }
+}
+
 #[tokio::test]
 async fn closed_writer_does_not_count_an_unaccepted_request() {
     let counters = crate::ServerCounters::default();

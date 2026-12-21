@@ -23,6 +23,14 @@ pub(super) enum RoutePhase {
         expected: ExpectedResponseHeader,
         packet: Packet,
         reply: ReplySender,
+        deadline: Option<crate::ExchangeDeadline>,
+    },
+    // The caller's timer is already due. Keep its non-delivery proof until
+    // the round-trip guard withdraws the ticket, even if the future is dropped.
+    Expired {
+        ticket: u64,
+        reply: ReplySender,
+        elapsed: crate::DeadlineElapsed,
     },
     InFlight {
         ticket: u64,
@@ -91,6 +99,9 @@ pub(super) struct RouteTable {
     #[cfg(test)]
     pub(super) queued_removal_visits: usize,
     pub(super) routes: HashMap<u32, SessionRoute>,
+    // Teardown detaches the routes under lock but delivers errors after unlocking.
+    // Keep only the unsent ticket identities until their handles leave.
+    drained_unsent: HashMap<u32, u64>,
     pub(super) queues: OutboundQueues,
     pub(super) next_ticket: u64,
     pub(super) live_sessions: usize,
@@ -133,6 +144,14 @@ impl RouteTable {
     }
 
     pub(super) fn drain(&mut self) -> HashMap<u32, SessionRoute> {
+        for (&id, route) in &self.routes {
+            let sequence = match route.phase {
+                RoutePhase::Queued { ticket, .. } => ticket.sequence,
+                RoutePhase::Expired { ticket, .. } => ticket,
+                _ => continue,
+            };
+            self.drained_unsent.insert(id, sequence);
+        }
         self.queues = OutboundQueues::default();
         self.live_sessions = 0;
         self.wire_in_flight = 0;
@@ -212,6 +231,7 @@ impl RouteTable {
         expected: ExpectedResponseHeader,
         packet: Packet,
         reply: ReplySender,
+        deadline: Option<crate::ExchangeDeadline>,
     ) -> anyhow::Result<u64> {
         self.start_request(session_id, |sequence, queues| RoutePhase::Queued {
             ticket: queues.lane(lane).push(sequence, session_id),
@@ -219,6 +239,7 @@ impl RouteTable {
             expected,
             packet,
             reply,
+            deadline,
         })
     }
 
@@ -260,11 +281,18 @@ impl RouteTable {
     /// Cancelling a ticket can leave its session usable. Dropping the handle
     /// releases the session unless a reply or ABORT is outstanding.
     pub(super) fn withdraw(&mut self, session_id: u32, reason: Withdrawal) -> Option<RouteChange> {
-        let route = self.routes.get_mut(&session_id)?;
+        let Some(route) = self.routes.get_mut(&session_id) else {
+            let ticket = *self.drained_unsent.get(&session_id)?;
+            if matches!(reason, Withdrawal::CancelTicket(expected) if ticket != expected) {
+                return None;
+            }
+            self.drained_unsent.remove(&session_id);
+            return matches!(reason, Withdrawal::CancelTicket(_)).then_some(RouteChange::Unsent);
+        };
         if let Withdrawal::CancelTicket(expected) = reason {
             let current = match route.phase {
                 RoutePhase::Queued { ticket, .. } => ticket.sequence,
-                RoutePhase::InFlight { ticket, .. } => ticket,
+                RoutePhase::Expired { ticket, .. } | RoutePhase::InFlight { ticket, .. } => ticket,
                 _ => return None,
             };
             if current != expected {
@@ -282,7 +310,11 @@ impl RouteTable {
                 self.routes.remove(&session_id);
                 RouteChange::IdleRemoved { answered }
             }
-            RoutePhase::Queued { ticket, lane, .. } => {
+            RoutePhase::Queued { .. } | RoutePhase::Expired { .. } => {
+                let queued = match route.phase {
+                    RoutePhase::Queued { ticket, lane, .. } => Some((ticket, lane)),
+                    _ => None,
+                };
                 if closing || route.session_closed {
                     self.routes.remove(&session_id);
                     self.live_sessions -= 1;
@@ -291,7 +323,9 @@ impl RouteTable {
                     let answered = route.answered;
                     self.enter_idle(answered);
                 }
-                self.remove_queued_ticket(lane, session_id, ticket);
+                if let Some((ticket, lane)) = queued {
+                    self.remove_queued_ticket(lane, session_id, ticket);
+                }
                 RouteChange::Unsent
             }
             RoutePhase::InFlight {
@@ -388,6 +422,7 @@ impl RouteTable {
                     expected,
                     packet,
                     reply,
+                    deadline,
                     ..
                 } => {
                     if reply.is_closed() {
@@ -400,10 +435,20 @@ impl RouteTable {
                         }
                         continue;
                     }
+                    let sent_at = Instant::now();
+                    if let Some(expired) = deadline.filter(|d| sent_at >= d.deadline().expires_at())
+                    {
+                        route.phase = RoutePhase::Expired {
+                            ticket: ticket.sequence,
+                            reply,
+                            elapsed: expired.elapsed(),
+                        };
+                        continue;
+                    }
                     self.wire_in_flight += 1;
                     route.phase = RoutePhase::InFlight {
                         ticket: ticket.sequence,
-                        sent_at: Instant::now(),
+                        sent_at,
                         in_flight_at_send: self.wire_in_flight,
                         delivered_at_send,
                         expected,

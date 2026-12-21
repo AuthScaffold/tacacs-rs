@@ -115,7 +115,9 @@ impl SharedSession {
         packet: Packet,
         deadline: Option<ExchangeDeadline>,
     ) -> anyhow::Result<Packet> {
-        let (ticket, mut reply) = self.manager.enqueue_round_trip(self.id, packet)?;
+        let (ticket, mut reply) = self
+            .manager
+            .enqueue_round_trip_until(self.id, packet, deadline)?;
         let mut guard = RoundTripGuard {
             manager: &self.manager,
             observation: self.observation.as_ref(),

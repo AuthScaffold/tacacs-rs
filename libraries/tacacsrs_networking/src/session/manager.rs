@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tacacsrs_logging::FaultCode;
+use tacacsrs_logging::{FaultClassified as _, FaultCode};
 use tacacsrs_protocol::enumerations::{TacacsMajorVersion, TacacsMinorVersion, TacacsType};
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 use tokio::sync::{Notify, oneshot};
@@ -629,11 +629,21 @@ impl SessionManager {
         Ok(result)
     }
 
-    /// Enqueues one request packet for pull-based transmission on this connection.
+    #[cfg(test)]
     pub(crate) fn enqueue_round_trip(
         &self,
         session_id: u32,
         packet: Packet,
+    ) -> anyhow::Result<(u64, ReplyReceiver)> {
+        self.enqueue_round_trip_until(session_id, packet, None)
+    }
+
+    /// Enqueues a packet with the same absolute deadline used by its caller.
+    pub(crate) fn enqueue_round_trip_until(
+        &self,
+        session_id: u32,
+        packet: Packet,
+        deadline: Option<crate::ExchangeDeadline>,
     ) -> anyhow::Result<(u64, ReplyReceiver)> {
         let expected = ExpectedResponseHeader::for_request(&packet);
         let lane = if packet.header().seq_no >= 3 {
@@ -642,8 +652,9 @@ impl SessionManager {
             OutboundLane::Initial
         };
         let (reply, receiver) = oneshot::channel();
-        let ticket =
-            self.enqueue(lane, |table| table.enqueue(session_id, lane, expected, packet, reply))?;
+        let ticket = self.enqueue(lane, |table| {
+            table.enqueue(session_id, lane, expected, packet, reply, deadline)
+        })?;
         Ok((ticket, receiver))
     }
 
@@ -1157,6 +1168,12 @@ impl SessionManager {
         let session_count = routes.len();
         for (id, route) in routes {
             match route.phase {
+                RoutePhase::Expired { reply, elapsed, .. } => {
+                    let _ =
+                        reply.send(Err(
+                            PacketNotSent::from_source(elapsed.fault_code(), elapsed).into()
+                        ));
+                }
                 RoutePhase::Queued { reply, .. } => {
                     let _ = reply.send(Err(PacketNotSent::new(
                         FaultCode::ConnClosedMidFlight,

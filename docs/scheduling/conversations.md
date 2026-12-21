@@ -81,12 +81,13 @@ The [parked-login fixture](../../libraries/tacacsrs_networking/tests/upstream_ar
 
 ## What cancellation can and cannot undo
 
-The writer's claim is a boundary for replay safety. If the agent withdraws a queued packet before the writer claims it, the agent can prove it was not sent. After the claim, a cancelled caller cannot know how much the peer received. The connection must still be able to recognize a late reply.
+The writer's claim is a boundary for replay safety. The writer checks the exchange deadline under the same lock that grants a wire credit. If the deadline has passed, the writer skips the packet even if the caller has not yet processed its timeout. During connection teardown, the session manager retains the identities of unsent tickets so a concurrent cancellation can still establish non-delivery before the close notification arrives. After a claim, a cancelled caller cannot know how much the peer received. The connection must still be able to recognize a late reply.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Reserved
     Reserved --> Withdrawn: Cancel before writer claim
+    Reserved --> Withdrawn: Deadline reached before writer claim
     Reserved --> Outstanding: Writer claims a credit
     Outstanding --> Matched: Reply arrives
     Outstanding --> Orphan: Caller stops waiting

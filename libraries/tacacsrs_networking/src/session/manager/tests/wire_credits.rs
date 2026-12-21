@@ -1,5 +1,59 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn drained_unsent_ticket_remains_withdrawable_before_close_notification() {
+    for writer_first in [false, true] {
+        let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
+        let session = manager.create_session().unwrap();
+        let id = session.session_id();
+        let deadline = crate::ExchangeDeadline::for_server(
+            crate::RequestDeadline::after(Duration::from_secs(1)).unwrap(),
+        );
+        let mut exchange =
+            Box::pin(session.round_trip_until(accounting_packet(id, 1), Some(deadline)));
+        assert!(futures::poll!(&mut exchange).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        if writer_first {
+            assert!(matches!(manager.poll_next_outbound(), OutboundPoll::Pending));
+        }
+        // The driver has detached the routes but has not yet sent the close errors.
+        manager.begin_driver_close();
+        let drained = manager.lock_state().table.drain();
+        let error = exchange.await.unwrap_err();
+        assert!(error.is::<PacketNotSent>());
+        assert_eq!(
+            error
+                .chain()
+                .find_map(|e| e.downcast_ref::<crate::DeadlineElapsed>()),
+            Some(&deadline.elapsed())
+        );
+        assert_eq!(manager.orphaned_in_flight(), 0);
+        drop(drained);
+    }
+}
+
+#[tokio::test]
+async fn draining_does_not_turn_a_claimed_or_stale_ticket_into_unsent_work() {
+    let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
+    let sent = manager.create_session().unwrap();
+    let queued = manager.create_session().unwrap();
+    let (claimed, _reply) = manager
+        .enqueue_round_trip(sent.session_id(), accounting_packet(sent.session_id(), 1))
+        .unwrap();
+    let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
+        panic!("expected a writer claim");
+    };
+    drop(write);
+    let (pending, _pending_reply) = manager
+        .enqueue_round_trip(queued.session_id(), accounting_packet(queued.session_id(), 1))
+        .unwrap();
+    manager.close_all_sessions_with_error(None);
+    assert!(!manager.cancel_or_orphan_round_trip(sent.session_id(), claimed));
+    assert!(!manager.cancel_or_orphan_round_trip(queued.session_id(), claimed));
+    assert!(manager.cancel_or_orphan_round_trip(queued.session_id(), pending));
+    assert!(!manager.cancel_or_orphan_round_trip(queued.session_id(), pending));
+}
+
 #[tokio::test]
 async fn stale_cancellation_cannot_withdraw_a_new_request_on_the_same_session() {
     let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
