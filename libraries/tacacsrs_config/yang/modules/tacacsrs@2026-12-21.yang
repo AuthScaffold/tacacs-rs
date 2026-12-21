@@ -25,6 +25,13 @@ module tacacsrs {
   description
     "Project-owned TACACS+ configuration extensions for tacacs-rs.";
 
+  revision 2026-12-21 {
+    description
+      "Defines idle timeouts for local connections, separates downstream
+       frame completion from idle waiting, and applies the authentication
+       request timeout independently to each turn.";
+  }
+
   revision 2026-12-10 {
     description
       "Adds independent per-operation pending admission queue limits and
@@ -555,8 +562,9 @@ module tacacsrs {
         default 300;
         description
           "Maximum time a local connection can wait for work with no active
-           proxy session or Client API stream. The idle timer starts on
-           acceptance and restarts when the last session or stream ends.
+           proxy session, pending local reply or Client API stream. The
+           idle timer starts on acceptance and restarts when all sessions,
+           local writes and streams have finished.
            The Client API also uses this interval to bound the wait for
            an incomplete request body, independently of handler execution
            and response streaming.

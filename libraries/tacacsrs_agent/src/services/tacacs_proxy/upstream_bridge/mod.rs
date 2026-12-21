@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 #[cfg(test)]
@@ -154,14 +154,19 @@ where
     let mut mode = DownstreamConnectionMode::Negotiating;
     let mut session_turns = HashMap::<u32, ClientTurnSender>::new();
     let mut session_tasks = JoinSet::new();
+    // The writer is FIFO, so completion of the newest local reply covers all earlier ones.
+    let mut pending_local_write = None;
 
     let mut result = loop {
-        let sessions_in_flight = !session_tasks.is_empty();
+        let connection_active = !session_tasks.is_empty() || pending_local_write.is_some();
         tokio::select! {
             biased;
             writer_result = &mut writer_task => {
                 writer_finished = true;
                 break writer_result;
+            }
+            _ = futures_util::future::OptionFuture::from(pending_local_write.as_mut()), if pending_local_write.is_some() => {
+                pending_local_write = None;
             }
             session_result = session_tasks.join_next(), if !session_tasks.is_empty() => {
                 let Some(session_result) = session_result else { continue };
@@ -195,7 +200,7 @@ where
                     }
                 }
             }
-            packet_result = downstream.next_packet(sessions_in_flight, || provider.max_packet_body_length()) => {
+            packet_result = downstream.next_packet(connection_active, || provider.max_packet_body_length()) => {
                 let received = match packet_result {
                     Ok(Some(packet)) => packet,
                     Ok(None) => {
@@ -256,6 +261,7 @@ where
                         };
                         if let Err(error) = queue_local_error_reply(
                             &reply_sender,
+                            &mut pending_local_write,
                             &oversized.header,
                             obfuscation,
                             "TACACS+ request body exceeds the configured maximum",
@@ -328,6 +334,7 @@ where
                     };
                     if let Err(error) = queue_local_error_reply(
                         &reply_sender,
+                        &mut pending_local_write,
                         packet.packet.header(),
                         packet.reply_obfuscation,
                         "The TACACS+ proxy connection reached its concurrent session limit",
@@ -352,6 +359,7 @@ where
                             .unwrap_or_else(|_| provider.deadline(&routing));
                         if let Err(error) = queue_local_error_reply(
                             &reply_sender,
+                            &mut pending_local_write,
                             packet.packet.header(),
                             packet.reply_obfuscation,
                             GENERIC_ADMISSION_ERROR,
@@ -397,6 +405,7 @@ where
 
 fn queue_local_error_reply(
     reply_sender: &mpsc::Sender<SessionReply>,
+    pending: &mut Option<oneshot::Receiver<()>>,
     header: &tacacsrs_protocol::header::Header,
     obfuscation: packet_io::DownstreamObfuscation,
     message: &str,
@@ -417,14 +426,19 @@ fn queue_local_error_reply(
         flags.insert(tacacsrs_protocol::enumerations::TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG);
         reply = reply.with_flags(flags);
     }
+    let (done, completion) = oneshot::channel();
     reply_sender
-        .try_send(SessionReply::new(reply, obfuscation, deadline).with_untracked_error(ingress))
+        .try_send(
+            SessionReply::new(reply, obfuscation, deadline).with_untracked_error(ingress, done),
+        )
         .map_err(|rejected| {
             rejected.into_inner().fail_rejected();
             ProxyConnectionError::Downstream(anyhow::anyhow!(
                 "The downstream TACACS+ reply queue is full"
             ))
-        })
+        })?;
+    *pending = Some(completion);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1149,6 +1163,52 @@ mod tests {
     fn downstream_obfuscation_uses_no_key_for_unobfuscated_clients() {
         assert_eq!(downstream_obfuscation_key(&PreparedProxyPolicy::unobfuscated()).unwrap(), None);
         assert!(downstream_obfuscation_key(&PreparedProxyPolicy::unavailable()).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_starts_after_the_last_local_reply_finishes() {
+        let mut provider = FakeConversationProvider::new(vec![]);
+        provider.admission = tacacsrs_networking::admission::AdmissionPool::new(1, 0);
+        let _occupied = provider
+            .admission
+            .acquire(tacacsrs_networking::RequestDeadline::after(Duration::from_secs(30)).unwrap())
+            .await
+            .unwrap();
+        // Neither error reply fits in the socket until the client starts reading.
+        let (mut peer, stream) = tokio::io::duplex(16);
+        let proxy = tokio::spawn(proxy_multiplexed_connection(
+            stream,
+            Duration::from_secs(10),
+            Duration::from_secs(1),
+            None,
+            Arc::new(provider),
+        ));
+        for id in 1..=2 {
+            write_packet(
+                &mut peer,
+                &test_packet_with_sequence(
+                    TacacsType::TacPlusAccounting,
+                    id,
+                    1,
+                    TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                    vec![1],
+                ),
+            )
+            .await;
+        }
+        for id in 1..=2 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let reply = read_packet(&mut peer).await;
+            assert_eq!(reply.header().session_id, id);
+            assert_eq!(
+                AccountingReply::from_packet(&reply).unwrap().status,
+                TacacsAccountingStatus::TacPlusAcctStatusError
+            );
+        }
+        let finished = tokio::time::Instant::now();
+        assert!(matches!(proxy.await.unwrap(), Err(ProxyConnectionError::Downstream(_))));
+        assert_eq!(finished.elapsed(), Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]

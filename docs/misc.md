@@ -80,7 +80,7 @@ The defaults suit a single host with many short TACACS+ requests. Size the daemo
 | `--worker-threads` | `1` | Tokio worker threads. TACACS+ requests are small and I/O bound, so extra workers mainly add cross-thread task migration. Raise this value only for CPU-bound workloads. |
 | `max-connections` | `512` | Connections that each listener serves at once. Further connections wait in the operating system listen backlog. |
 | `max-client-api-streams` | `64` | Concurrent HTTP/2 streams on each Client API connection. |
-| `connection-idle-timeout-seconds` | `300` | Time a local connection can wait without an active proxy session or Client API stream. |
+| `connection-idle-timeout-seconds` | `300` | Time a local connection can wait without an active proxy session, pending local reply or Client API stream. |
 | `max-in-flight-requests` | `64` per operation | Active request admissions for each operation, independent of pending queue capacity. |
 | `max-queued-requests` | `64` per operation | Additional pending admissions. Zero permits only immediate admission to an active slot. A full queue returns a local overload error without upstream failover. |
 | `max-packets-per-second` | `128`, `256`, `512` | Steady upstream packet rate for authentication, authorization, and accounting. |

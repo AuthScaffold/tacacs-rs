@@ -1655,8 +1655,9 @@ pub mod tacacsrs {
         #[serde(default = "default_local_services_max_client_api_streams")]
         pub max_client_api_streams: u16,
         /// Maximum time a local connection can wait for work with no active
-        /// proxy session or Client API stream. The idle timer starts on
-        /// acceptance and restarts when the last session or stream ends.
+        /// proxy session, pending local reply or Client API stream. The
+        /// idle timer starts on acceptance and restarts when all sessions,
+        /// local writes and streams have finished.
         /// The Client API also uses this interval to bound the wait for
         /// an incomplete request body, independently of handler execution
         /// and response streaming.

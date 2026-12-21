@@ -69,11 +69,11 @@ where
     /// A close inside a packet returns [`ProxyConnectionError::Downstream`] so
     /// the caller closes only this client connection.
     ///
-    /// The idle timeout applies only between frames with no active sessions.
+    /// Idle time starts between frames after all sessions and local writes finish.
     /// A partial frame retains its own deadline across session completions.
     pub(super) async fn next_packet(
         &mut self,
-        sessions_in_flight: bool,
+        connection_active: bool,
         max_body_length: impl Fn() -> NonZeroU32,
     ) -> Result<Option<DownstreamPacket>, ProxyConnectionError> {
         if let Some(result) = self.poll_read_frame_once(&max_body_length) {
@@ -85,7 +85,7 @@ where
 
         if self.decoder.is_at_frame_boundary() {
             let first_byte = self.stream.fill_buf();
-            let result = if sessions_in_flight {
+            let result = if connection_active {
                 first_byte.await
             } else {
                 tokio::time::timeout(self.idle_timeout, first_byte)
