@@ -1,7 +1,7 @@
 //! Per-session admission, routing, retry, and pinning.
 //!
 //! [`ProxySessionState`] owns RFC 8907 packet validation and sequence
-//! transitions without heap allocation, while [`ExecutionBudget`] and
+//! transitions without heap allocation, while [`ActiveTurn`] and
 //! [`PromptIdleWindow`] separate active upstream execution budgets from
 //! downstream client prompt wait times.
 
@@ -14,8 +14,7 @@ use tacacsrs_networking::retry::{
     Attempt, AttemptDisposition, FailoverAttempt, FailoverOutcome, run_with_failover,
 };
 use tacacsrs_networking::{
-    ActiveTurn, DeadlineElapsed, ExecutionBudget, InvalidConversationRequest, PacketNotSent,
-    RequestDeadline,
+    ActiveTurn, DeadlineElapsed, InvalidConversationRequest, PacketNotSent, RequestDeadline,
 };
 use tacacsrs_protocol::header::Header;
 use tacacsrs_protocol::operations::OperationOutcome;
@@ -70,12 +69,8 @@ impl PromptIdleWindow {
         }
     }
 
-    /// Waits for the client's next `CONTINUE` packet while the active request budget is paused.
-    async fn recv_continue(
-        &self,
-        _downstream_session_id: u32,
-        turn: &mut ClientTurnReceiver,
-    ) -> Option<SessionPacket> {
+    /// Bounds the wait for the client's next `CONTINUE` independently of either turn.
+    async fn recv_continue(&self, turn: &mut ClientTurnReceiver) -> Option<SessionPacket> {
         match tokio::time::timeout(self.timeout, turn.next()).await {
             Ok(packet) => packet,
             Err(_) => {
@@ -274,9 +269,7 @@ fn session_expired(elapsed: DeadlineElapsed) -> ProxyConnectionError {
 async fn complete_conversation<Conversation: ProxyConversation>(
     conversation: &mut Conversation,
     caller_deadline: RequestDeadline,
-    server_deadline: RequestDeadline,
 ) {
-    conversation.set_deadlines(caller_deadline, server_deadline);
     let _completed = caller_deadline.run(conversation.complete()).await;
 }
 
@@ -287,11 +280,11 @@ struct FirstReply<Conversation> {
 
 enum FirstReplyKind<Conversation> {
     Challenge {
-        upstream: FirstUpstreamTurn<Conversation>,
+        upstream: Conversation,
         sent_at: Instant,
     },
-    Decision(FirstUpstreamTurn<Conversation>, OperationOutcome),
-    Error(Option<FirstUpstreamTurn<Conversation>>),
+    Decision(Conversation, OperationOutcome),
+    Error(Option<Conversation>),
 }
 
 impl<Conversation> FirstReplyKind<Conversation> {
@@ -304,19 +297,12 @@ impl<Conversation> FirstReplyKind<Conversation> {
     }
 }
 
-struct FirstUpstreamTurn<Conversation> {
-    conversation: Conversation,
-    budget: ExecutionBudget,
-    turn: ActiveTurn,
-}
-
 /// The first proxy packet, which is the only packet failover can replay.
 struct ProxyAttempt<'session, Provider: ProxyConversationProvider> {
     provider: &'session Provider,
     routing: &'session Provider::Request,
     plan: tacacsrs_networking::retry::FailoverPlan,
     initial_turn: ActiveTurn,
-    request_timeout: Duration,
     operation: OperationKind,
     state: &'session mut ProxySessionState,
     request: Option<Packet>,
@@ -358,13 +344,14 @@ where
         }
         let config_gen = self.provider.generation(self.routing);
         let caller_deadline = self.initial_turn.deadline();
-        let server_budget = ExecutionBudget::new(self.request_timeout, None);
-        let server_turn = if attempt_index == 0 {
-            server_budget.start_turn_at(self.initial_turn.started_at())
+        let server_deadline = if attempt_index == 0 {
+            self.initial_turn.server_deadline()
         } else {
-            server_budget.start_turn()
+            self.provider
+                .budget(self.routing)
+                .start_turn()
+                .server_deadline()
         };
-        let server_deadline = server_turn.deadline();
         let mut conversation = match self
             .provider
             .open_conversation_attempt(
@@ -397,7 +384,7 @@ where
                     &"The TACACS+ server session completed before the proxy session started",
                 );
             }
-            complete_conversation(&mut conversation, caller_deadline, server_deadline).await;
+            complete_conversation(&mut conversation, caller_deadline).await;
             return Attempt::Failed {
                 error: anyhow::anyhow!(
                     "The TACACS+ server session completed before the proxy session started"
@@ -449,7 +436,7 @@ where
                         );
                     }
                 }
-                complete_conversation(&mut conversation, caller_deadline, server_deadline).await;
+                complete_conversation(&mut conversation, caller_deadline).await;
                 if is_invalid_req {
                     return Attempt::Aborted(error);
                 }
@@ -457,20 +444,13 @@ where
             }
         };
 
-        let mut upstream = FirstUpstreamTurn {
-            conversation,
-            budget: server_budget,
-            turn: server_turn,
-        };
         let kind = match self.state.on_reply(&reply) {
             Ok(ReplyClassification::Terminal(OperationOutcome::ProtocolError)) => {
-                upstream
-                    .conversation
-                    .report_outcome(AttemptOutcome::ServerError);
+                conversation.report_outcome(AttemptOutcome::ServerError);
                 if !is_watchdog {
                     let outcome = self
                         .classify_failure_outcome(attempt_index, AttemptDisposition::ServerError);
-                    upstream.conversation.record_server_failure(
+                    conversation.record_server_failure(
                         config_gen,
                         self.operation,
                         tacacsrs_logging::FaultCode::ServerReplyError,
@@ -478,21 +458,19 @@ where
                         &"TACACS+ server returned ERROR status",
                     );
                 }
-                FirstReplyKind::Error(Some(upstream))
+                FirstReplyKind::Error(Some(conversation))
             }
             Ok(ReplyClassification::Terminal(outcome)) => {
-                upstream
-                    .conversation
-                    .report_outcome(AttemptOutcome::Completed);
-                FirstReplyKind::Decision(upstream, outcome)
+                conversation.report_outcome(AttemptOutcome::Completed);
+                FirstReplyKind::Decision(conversation, outcome)
             }
             Ok(ReplyClassification::Challenge) => FirstReplyKind::Challenge {
-                upstream,
+                upstream: conversation,
                 sent_at: turn_sent_at,
             },
             Err(error) => {
                 if !is_watchdog {
-                    upstream.conversation.record_server_failure(
+                    conversation.record_server_failure(
                         config_gen,
                         self.operation,
                         tacacsrs_logging::FaultCode::ProtocolReplyInvalid,
@@ -500,9 +478,8 @@ where
                         &format_args!("{error:#}"),
                     );
                 }
-                upstream.conversation.reject_reply(&reply).await;
-                complete_conversation(&mut upstream.conversation, caller_deadline, server_deadline)
-                    .await;
+                conversation.reject_reply(&reply).await;
+                complete_conversation(&mut conversation, caller_deadline).await;
                 return Attempt::Failed {
                     error,
                     disposition: AttemptDisposition::OutcomeUnknown,
@@ -524,19 +501,13 @@ where
     async fn prepare_retry(&mut self, value: &mut Self::Value) {
         if let FirstReplyKind::Error(upstream) = &mut value.kind {
             if let Some(mut upstream) = upstream.take() {
-                complete_conversation(
-                    &mut upstream.conversation,
-                    self.initial_turn.deadline(),
-                    upstream.turn.deadline(),
-                )
-                .await;
+                complete_conversation(&mut upstream, self.initial_turn.deadline()).await;
             }
         }
     }
 }
 
 pub(super) async fn run_proxy_session<Provider>(
-    downstream_session_id: u32,
     timeout: Duration,
     provider: &Provider,
     routing: Provider::Request,
@@ -547,15 +518,9 @@ pub(super) async fn run_proxy_session<Provider>(
 where
     Provider: ProxyConversationProvider,
 {
-    let result = run_captured_proxy_session(
-        downstream_session_id,
-        provider,
-        routing,
-        reservation,
-        first_request,
-        &mut channel,
-    )
-    .await;
+    let result =
+        run_captured_proxy_session(provider, routing, reservation, first_request, &mut channel)
+            .await;
     let elapsed = match result {
         Err(ProxyConnectionError::Upstream(error)) if error.is::<DeadlineElapsed>() => {
             DeadlineElapsed::caller()
@@ -582,15 +547,12 @@ where
 }
 
 async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
-    downstream_session_id: u32,
     provider: &Provider,
     routing: Provider::Request,
     reservation: Provider::Reservation,
     first_request: SessionPacket,
     channel: &mut SessionChannel,
 ) -> Result<(), ProxyConnectionError> {
-    let mut budget = provider.budget(&routing);
-    let request_timeout = budget.total();
     let initial_turn = provider.initial_turn(&routing);
     let deadline = initial_turn.deadline();
     deadline.check().map_err(session_expired)?;
@@ -642,7 +604,6 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
                 routing: &routing,
                 plan,
                 initial_turn,
-                request_timeout,
                 operation,
                 state: &mut state,
                 request: Some(first_request.packet),
@@ -668,9 +629,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
             };
 
             if let FirstReplyKind::Challenge { upstream, .. } = &kind {
-                upstream
-                    .conversation
-                    .report_outcome(AttemptOutcome::Challenge);
+                upstream.report_outcome(AttemptOutcome::Challenge);
             }
             (PreparedReply::Forwarded(packet, kind.classification()), Some((kind, state)))
         })
@@ -685,14 +644,9 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
     let Some((kind, mut state)) = initial else {
         return Ok(());
     };
-    let paused_at = Instant::now();
-    budget.finish_turn_at(initial_turn, paused_at);
-
     match kind {
         FirstReplyKind::Decision(mut upstream, _) | FirstReplyKind::Error(Some(mut upstream)) => {
-            upstream.budget.finish_turn_at(upstream.turn, paused_at);
-            let cleanup_server = upstream.budget.start_turn().deadline();
-            complete_conversation(&mut upstream.conversation, deadline, cleanup_server).await;
+            complete_conversation(&mut upstream, deadline).await;
             Ok(())
         }
         FirstReplyKind::Error(None) => Ok(()),
@@ -700,41 +654,31 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
             mut upstream,
             sent_at,
         } => {
-            upstream.budget.finish_turn_at(upstream.turn, paused_at);
             let idle_window =
                 PromptIdleWindow::new(provider.prompt_idle_timeout(&routing), sent_at);
+            let mut cleanup_deadline = deadline;
             let result = run_pinned_proxy_session(
-                downstream_session_id,
                 &routing,
                 provider,
-                &mut upstream.conversation,
+                &mut upstream,
                 channel,
-                &mut budget,
-                &mut upstream.budget,
+                &mut cleanup_deadline,
                 &mut state,
                 idle_window,
             )
             .await;
-            let cleanup_caller = budget.start_turn().deadline();
-            let cleanup_server = upstream.budget.start_turn().deadline();
-            complete_conversation(&mut upstream.conversation, cleanup_caller, cleanup_server).await;
+            complete_conversation(&mut upstream, cleanup_deadline).await;
             result
         }
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Keep pinned session state explicit without introducing an extra wrapper struct."
-)]
 async fn run_pinned_proxy_session<Conversation, Provider>(
-    downstream_session_id: u32,
     routing: &Provider::Request,
     provider: &Provider,
     conversation: &mut Conversation,
     channel: &mut SessionChannel,
-    budget: &mut ExecutionBudget,
-    server_budget: &mut ExecutionBudget,
+    cleanup_deadline: &mut RequestDeadline,
     state: &mut ProxySessionState,
     mut idle_window: PromptIdleWindow,
 ) -> Result<(), ProxyConnectionError>
@@ -748,15 +692,17 @@ where
         ))
     })?;
 
-    while let Some(request) = idle_window
-        .recv_continue(downstream_session_id, &mut channel.turn)
-        .await
-    {
-        let resumed_at = Instant::now();
-        let turn = budget.start_turn_at(resumed_at);
-        let server_turn = server_budget.start_turn_at(resumed_at);
+    let budget = provider.budget(routing);
+    loop {
+        let request = idle_window.recv_continue(&mut channel.turn).await;
+        // Prompt expiry also needs bounded cleanup after the previous turn has ended.
+        let turn = budget.start_turn();
         let deadline = turn.deadline();
-        conversation.set_deadlines(deadline, server_turn.deadline());
+        *cleanup_deadline = deadline;
+        conversation.set_deadlines(deadline, turn.server_deadline());
+        let Some(request) = request else {
+            return Ok(());
+        };
 
         let config_gen = provider.generation(routing);
         channel.mark_pending(&request);
@@ -769,13 +715,9 @@ where
                     tacacsrs_logging::FaultCode::InvalidClientRequest,
                     &format_args!("{error:#}"),
                 );
-                let delivery = channel
+                channel
                     .deliver(PreparedReply::LocalError(GENERIC_VALIDATION_ERROR), deadline)
-                    .await;
-                let paused_at = Instant::now();
-                budget.finish_turn_at(turn, paused_at);
-                server_budget.finish_turn_at(server_turn, paused_at);
-                delivery?;
+                    .await?;
                 return Ok(());
             }
         };
@@ -794,17 +736,11 @@ where
                     &error,
                 );
                 if deadline.check().is_err() {
-                    budget.exhaust();
-                    server_budget.exhaust();
                     return Err(session_expired(DeadlineElapsed::caller()));
                 }
-                let delivery = channel
+                channel
                     .deliver(PreparedReply::LocalError(GENERIC_ADMISSION_ERROR), deadline)
-                    .await;
-                let paused_at = Instant::now();
-                budget.finish_turn_at(turn, paused_at);
-                server_budget.finish_turn_at(server_turn, paused_at);
-                delivery?;
+                    .await?;
                 return Ok(());
             }
         };
@@ -892,27 +828,14 @@ where
             })
             .await;
 
-        let reply = match turn_result {
-            Ok(result) => result,
-            Err(elapsed) => {
-                drop(continuation_permit);
-                budget.exhaust();
-                server_budget.exhaust();
-                return Err(session_expired(elapsed));
-            }
+        let Some(reply) = turn_result.map_err(session_expired)? else {
+            return Ok(());
         };
-        let (opens_turn, delivery) = if let Some(reply) = reply {
-            (reply.opens_turn(), channel.deliver(reply, deadline).await)
-        } else {
-            (false, Ok(false))
-        };
-        let paused_at = Instant::now();
-        budget.finish_turn_at(turn, paused_at);
-        server_budget.finish_turn_at(server_turn, paused_at);
+        let opens_turn = reply.opens_turn();
+        let delivered = channel.deliver(reply, deadline).await?;
         drop(continuation_permit);
-        if !delivery? || !opens_turn {
+        if !delivered || !opens_turn {
             return Ok(());
         }
     }
-    Ok(())
 }

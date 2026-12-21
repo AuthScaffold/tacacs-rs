@@ -82,8 +82,8 @@ pub struct ListenerSettings {
     pub max_connections: usize,
     /// Maximum number of concurrent client API streams per connection.
     pub max_client_api_streams: u32,
-    /// Maximum lifetime of one accepted connection.
-    pub connection_lifetime: std::time::Duration,
+    /// Maximum time an accepted connection can remain idle.
+    pub connection_idle_timeout: std::time::Duration,
 }
 
 impl From<&tacacsrs_config::local_services::PreparedLocalServices> for ListenerSettings {
@@ -92,7 +92,7 @@ impl From<&tacacsrs_config::local_services::PreparedLocalServices> for ListenerS
             socket_mode: prepared.unix_socket_mode(),
             max_connections: prepared.max_connections(),
             max_client_api_streams: prepared.max_client_api_streams(),
-            connection_lifetime: prepared.connection_lifetime(),
+            connection_idle_timeout: prepared.connection_idle_timeout(),
         }
     }
 }

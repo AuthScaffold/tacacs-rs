@@ -149,7 +149,7 @@ The `TACACSD_SERVICES_` variables set the canonical `tacacsrs:local-services` re
 | `TACACSD_SERVICES_UNIX_SOCKET_MODE` | Unix socket permissions | `0666` | Octal, `0000` to `0777` |
 | `TACACSD_SERVICES_MAX_CONNECTIONS` | Maximum local connections | `512` | Positive |
 | `TACACSD_SERVICES_MAX_CLIENT_API_STREAMS` | Maximum Client API streams | `64` | Positive |
-| `TACACSD_SERVICES_CONNECTION_LIFETIME_SECONDS` | Maximum local connection lifetime | `300` | Positive |
+| `TACACSD_SERVICES_CONNECTION_IDLE_TIMEOUT_SECONDS` | Seconds a local connection can wait without an active proxy session or Client API stream | `300` | Positive |
 | `TACACSD_PROCESS_WORKER_THREADS` | Async worker threads | `1` | Positive |
 | `TACACSD_PROCESS_HOST_INTEGRATION` | Host notification mode | `none` | `none`, `auto`, or `systemd` |
 | `TACACSD_PROCESS_STATISTICS_FILE` | YANG statistics file | Absent | Absolute path, distinct from protected inputs and listeners |

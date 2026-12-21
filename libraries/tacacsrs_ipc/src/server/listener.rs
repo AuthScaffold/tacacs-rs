@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tokio::sync::watch;
+use tower::ServiceExt;
 use tacacsrs_unix_socket::prepare_unix_listener;
 
 use super::Handler;
 use super::grpc::GrpcService;
 use super::health::{HealthStatus, StandardHealth};
-use super::limited_incoming::LimitedIncoming;
+use super::limited_incoming::{Connection, LimitedIncoming};
 use super::request_tracker::RequestTracker;
 use crate::diagnostics::DiagnosticsService;
 use crate::health_details::{self, AgentHealthService};
@@ -36,8 +37,8 @@ pub struct ListenerOptions {
     pub max_connections: usize,
     /// Maximum number of concurrent HTTP/2 streams per connection.
     pub max_client_api_streams: u32,
-    /// Maximum lifetime of one accepted connection.
-    pub connection_lifetime: Duration,
+    /// Maximum time an accepted connection can spend without an active RPC.
+    pub connection_idle_timeout: Duration,
 }
 
 /// Runs the Unix domain socket IPC listener until shutdown starts.
@@ -120,7 +121,7 @@ where
 {
     let (listener, socket_guard) = prepare_unix_listener(path, options.socket_mode).await?;
     let incoming =
-        LimitedIncoming::new(listener, options.max_connections, options.connection_lifetime);
+        LimitedIncoming::new(listener, options.max_connections, options.connection_idle_timeout);
     let _transports = incoming.close_guard();
     let request_tracker = Arc::new(RequestTracker::default());
     let grpc_service = GrpcService::new(handler, Arc::clone(&request_tracker));
@@ -142,7 +143,21 @@ where
     let serving = server
         .max_concurrent_streams(Some(options.max_client_api_streams))
         .concurrency_limit_per_connection(options.max_client_api_streams as usize)
-        .timeout(options.connection_lifetime)
+        .layer(tower::layer::layer_fn(|routes: tonic::service::Routes| {
+            tower::service_fn(move |request: http::Request<tonic::body::Body>| {
+                let active = request
+                    .extensions()
+                    .get::<Connection>()
+                    .map(Connection::start_stream);
+                let routes = routes.clone();
+                async move {
+                    let active = active
+                        .ok_or_else(|| tonic::Status::internal("Missing IPC connection state"))?;
+                    let Ok(reply) = routes.oneshot(request).await;
+                    Ok::<_, tonic::Status>(reply.map(|body| active.response(body)))
+                }
+            })
+        }))
         .add_service(
             TacacsAgentServer::new(grpc_service)
                 .max_decoding_message_size(MAX_IPC_MESSAGE_BYTES)
@@ -286,7 +301,7 @@ mod tests {
             socket_mode: 0o600,
             max_connections: 4,
             max_client_api_streams: 4,
-            connection_lifetime: Duration::from_secs(30),
+            connection_idle_timeout: Duration::from_secs(30),
         };
         let (_, readiness) = tokio::sync::watch::channel(HealthStatus {
             startup_serving: true,
@@ -372,11 +387,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn quiet_rpc_can_outlast_the_connection_idle_timeout() {
+        struct SlowHealth;
+
+        #[tonic::async_trait]
+        impl crate::HealthDetailsProvider for SlowHealth {
+            async fn health_details(&self) -> crate::proto::HealthDetailsReply {
+                tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+                crate::proto::HealthDetailsReply {
+                    liveness: true,
+                    ..Default::default()
+                }
+            }
+        }
+
+        let services =
+            super::ListenerServices::default().with_health_details(std::sync::Arc::new(SlowHealth));
+        let (path, stop, server, mut client) = serve_health("slow-health", services).await;
+        assert!(client.details().await.unwrap().liveness);
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+        cleanup_paths(&path).await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn incoming_bounds_connections_and_expires_read_and_write() {
         use std::future::Future;
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio_stream::StreamExt;
+        use tonic::transport::server::Connected;
 
         use crate::server::limited_incoming::LimitedIncoming;
 
@@ -393,7 +433,18 @@ mod tests {
             std::task::Poll::Ready(())
         })
         .await;
-        tokio::time::advance(Duration::from_secs(1)).await;
+        let rpc = first.connect_info().start_stream();
+        let watch = first
+            .connect_info()
+            .start_stream()
+            .response(tonic::body::Body::empty());
+        drop(rpc);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        first.write_all(b"active").await.unwrap();
+        drop(watch);
+        tokio::time::advance(Duration::from_millis(900)).await;
+        first.write_all(b"idle").await.unwrap();
+        tokio::time::advance(Duration::from_millis(100)).await;
         assert_eq!(first.read(&mut [0; 1]).await.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(
             first.write_all(b"reply").await.unwrap_err().kind(),

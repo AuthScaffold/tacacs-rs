@@ -313,16 +313,16 @@ module: tacacsrs
 
   augment /sys:system:
     +--rw local-services
-    |  +--rw max-connections?               uint16
-    |  +--rw max-client-api-streams?        uint16
-    |  +--rw connection-lifetime-seconds?   uint32
-    |  +--rw client-api-enabled?            boolean
-    |  +--rw client-api-endpoint?           string
-    |  +--rw tacacs-proxy-enabled?          boolean
-    |  +--rw tacacs-proxy-endpoint?         string
-    |  +--rw unix-socket-mode?              uint16
-    |  +--rw proxy-credential-source?       proxy-credential-source
-    |  +--rw proxy-shared-secret?           string
+    |  +--rw max-connections?                   uint16
+    |  +--rw max-client-api-streams?            uint16
+    |  +--rw connection-idle-timeout-seconds?   uint32
+    |  +--rw client-api-enabled?                boolean
+    |  +--rw client-api-endpoint?               string
+    |  +--rw tacacs-proxy-enabled?              boolean
+    |  +--rw tacacs-proxy-endpoint?             string
+    |  +--rw unix-socket-mode?                  uint16
+    |  +--rw proxy-credential-source?           proxy-credential-source
+    |  +--rw proxy-shared-secret?               string
     +--rw runtime-policy
        +--rw candidate-preparation
        |  +--rw timeout-seconds?               uint32

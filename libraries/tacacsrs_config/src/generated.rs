@@ -1636,7 +1636,7 @@ pub mod tacacsrs {
 
     fn default_local_services_max_connections() -> u16 { 512 }
     fn default_local_services_max_client_api_streams() -> u16 { 64 }
-    fn default_local_services_connection_lifetime_seconds() -> u32 { 300 }
+    fn default_local_services_connection_idle_timeout_seconds() -> u32 { 300 }
     fn default_local_services_client_api_enabled() -> bool { true }
     fn default_local_services_client_api_endpoint() -> String { "/run/tacacs/tacacs.sock".to_owned() }
     fn default_local_services_unix_socket_mode() -> u16 { 432 }
@@ -1654,11 +1654,15 @@ pub mod tacacsrs {
         #[serde(rename = "max-client-api-streams")]
         #[serde(default = "default_local_services_max_client_api_streams")]
         pub max_client_api_streams: u16,
-        /// Maximum lifetime of a served local connection, including setup and reply delivery.
-        /// The listener closes the connection at expiry, even when requests remain active.
-        #[serde(rename = "connection-lifetime-seconds")]
-        #[serde(default = "default_local_services_connection_lifetime_seconds")]
-        pub connection_lifetime_seconds: u32,
+        /// Maximum time a local connection can wait for work with no active
+        /// proxy session or Client API stream. The idle timer starts on
+        /// acceptance and restarts when the last session or stream ends.
+        /// An authentication session waiting for client input remains active.
+        /// Once a proxy frame starts, proxy-frame-read-timeout-seconds
+        /// bounds its completion.
+        #[serde(rename = "connection-idle-timeout-seconds")]
+        #[serde(default = "default_local_services_connection_idle_timeout_seconds")]
+        pub connection_idle_timeout_seconds: u32,
         /// Enables the local client API.
         #[serde(rename = "client-api-enabled")]
         #[serde(default = "default_local_services_client_api_enabled")]
@@ -1697,7 +1701,7 @@ pub mod tacacsrs {
             Self {
                 max_connections: default_local_services_max_connections(),
                 max_client_api_streams: default_local_services_max_client_api_streams(),
-                connection_lifetime_seconds: default_local_services_connection_lifetime_seconds(),
+                connection_idle_timeout_seconds: default_local_services_connection_idle_timeout_seconds(),
                 client_api_enabled: default_local_services_client_api_enabled(),
                 client_api_endpoint: default_local_services_client_api_endpoint(),
                 tacacs_proxy_enabled: Default::default(),
@@ -1753,11 +1757,15 @@ pub mod tacacsrs {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct Authentication {
-        /// Active execution budget from capture before admission through completion.
-        /// Includes admission, connection setup, retries, and active proxy round trips.
-        /// Idle wait at an authentication prompt uses prompt-idle-timeout-seconds instead.
-        /// Server timeouts can shorten individual stages but cannot extend this budget.
-        /// Reload does not change the budget of an existing request.
+        /// Maximum time for one authentication turn. The proxy starts a
+        /// fresh timeout for START and each CONTINUE, from receipt of
+        /// the request through delivery of the reply to the client.
+        /// Admission, connection setup, retries and upstream communication
+        /// share that turn's timeout. Waiting for client input between
+        /// turns uses prompt-idle-timeout-seconds.
+        /// Each turn uses the timeout captured at session start, even
+        /// after a reload. Server timeouts and the original credential
+        /// expiry can shorten the available time.
         #[serde(rename = "request-timeout-seconds")]
         #[serde(default = "default_authentication_request_timeout_seconds")]
         pub request_timeout_seconds: u32,
@@ -1819,11 +1827,10 @@ pub mod tacacsrs {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct Authorization {
-        /// Active execution budget from capture before admission through completion.
-        /// Includes admission, connection setup, retries, and active proxy round trips.
-        /// Idle wait at an authentication prompt uses prompt-idle-timeout-seconds instead.
-        /// Server timeouts can shorten individual stages but cannot extend this budget.
-        /// Reload does not change the budget of an existing request.
+        /// Maximum time to process one request, starting before admission.
+        /// Connection setup, retries and upstream communication share this timeout.
+        /// Server timeouts and credential expiry can shorten the available time.
+        /// Reload does not change the timeout of an existing request.
         #[serde(rename = "request-timeout-seconds")]
         #[serde(default = "default_authorization_request_timeout_seconds")]
         pub request_timeout_seconds: u32,
@@ -1877,11 +1884,10 @@ pub mod tacacsrs {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct Accounting {
-        /// Active execution budget from capture before admission through completion.
-        /// Includes admission, connection setup, retries, and active proxy round trips.
-        /// Idle wait at an authentication prompt uses prompt-idle-timeout-seconds instead.
-        /// Server timeouts can shorten individual stages but cannot extend this budget.
-        /// Reload does not change the budget of an existing request.
+        /// Maximum time to process one request, starting before admission.
+        /// Connection setup, retries and upstream communication share this timeout.
+        /// Server timeouts and credential expiry can shorten the available time.
+        /// Reload does not change the timeout of an existing request.
         #[serde(rename = "request-timeout-seconds")]
         #[serde(default = "default_accounting_request_timeout_seconds")]
         pub request_timeout_seconds: u32,
@@ -2005,9 +2011,8 @@ pub mod tacacsrs {
         #[serde(rename = "max-proxy-sessions-per-connection")]
         #[serde(default = "default_runtime_policy_max_proxy_sessions_per_connection")]
         pub max_proxy_sessions_per_connection: u16,
-        /// Maximum time to complete one downstream TACACS+ proxy packet frame
-        /// or to wait on an idle connection with no active session.
-        /// Allows process preemption between header and body writes.
+        /// Maximum time to complete a downstream TACACS+ proxy frame after
+        /// its first byte arrives. Further bytes do not restart this timer.
         #[serde(rename = "proxy-frame-read-timeout-seconds")]
         #[serde(default = "default_runtime_policy_proxy_frame_read_timeout_seconds")]
         pub proxy_frame_read_timeout_seconds: u32,
