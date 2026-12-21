@@ -129,6 +129,8 @@ The omitted TLS port now defaults to 300, as specified by RFC 9887 and the pinne
 
 `TACPLUS_AGENT|global` replaces the former forwarder table. The proxy defaults to enabled and requires a loopback `local_listen_address`; `local_listen_port` defaults to `49`. Set `proxy_credential_source` to `none` (default) or `global` to use the `TACPLUS|global` passkey. The Client API defaults to `/run/tacacs/tacacs.sock` with `unix_socket_mode` set to `0660`. Other-user permissions are rejected.
 
+`connection_idle_timeout_seconds` controls how long an unused local connection stays open (default 300 seconds). An authentication session waiting for user input remains active. Use `upstream_connection_idle_timeout_seconds` separately to control how long the agent keeps unused connections to TACACS+ servers.
+
 ### Runtime policy in CONFIG_DB
 
 The agent reads the complete `tacacsrs:runtime-policy` resource from `TACPLUS_AGENT`. Use underscores in Redis field names and retain the hyphens in enumeration values. All policy fields are optional. Removing a field restores its YANG default on the next accepted snapshot. Removing an operation row restores all defaults for that operation.
@@ -144,7 +146,7 @@ The following fields belong to `TACPLUS_AGENT|global`. They apply alongside the 
 | `max_upstream_packets_per_second` | 512 | Aggregate admission rate across operations. |
 | `max_packet_body_length` | 65536 | Maximum packet body in bytes for incoming proxy frames and upstream replies. |
 | `max_proxy_sessions_per_connection` | 64 | Concurrent sessions on one proxy connection, up to 65535. |
-| `proxy_frame_read_timeout_seconds` | 15 | Time allowed to read a proxy frame. |
+| `proxy_frame_read_timeout_seconds` | 15 | Time to complete a proxy frame after the first byte arrives. |
 | `source_stale_timeout_seconds` | 300 | Maximum time to retain stale configuration. |
 | `credential_stale_timeout_seconds` | 300 | Maximum time to retain stale credentials. |
 | `credential_refresh_interval_seconds` | 60 | Scheduled interval between credential checks. |
@@ -154,7 +156,7 @@ Use `TACPLUS_AGENT|authentication`, `TACPLUS_AGENT|authorization` and `TACPLUS_A
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `request_timeout_seconds` | 30 | Active request budget including admission and retries. |
+| `request_timeout_seconds` | 30 | Time per request, including admission and retries. Each authentication START or CONTINUE starts a fresh timeout through reply delivery. |
 | `prompt_idle_timeout_seconds` | 120 | Authentication only. Maximum wait for a response to a challenge. |
 | `max_body_length` | 4096 / 16384 / 16384 | Maximum encoded request body in bytes. |
 | `max_in_flight_requests` | 64 | Maximum active requests. |

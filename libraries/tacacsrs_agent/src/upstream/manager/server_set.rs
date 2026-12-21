@@ -108,13 +108,12 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         attempt_index: usize,
         bound: &BoundServer<Connector>,
     ) -> RequestDeadline {
-        let server_budget = ExecutionBudget::new(self.budget.total(), None);
         let turn = if attempt_index == 0 {
-            server_budget.start_turn_at(self.initial_turn.started_at())
+            self.initial_turn
         } else {
-            server_budget.start_turn()
+            self.budget.start_turn()
         };
-        turn.deadline().capped(bound.timeout_duration())
+        turn.server_deadline().capped(bound.timeout_duration())
     }
 
     pub(crate) fn generation(&self) -> u64 {

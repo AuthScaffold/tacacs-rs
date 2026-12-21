@@ -714,7 +714,7 @@ Per-server reconnect attempts are serialized inside `UpstreamManager`. When conc
 
 ### Client API request handling
 
-Each accepted Unix domain socket connection serves HTTP/2 gRPC streams bounded by `max-connections`, `max-client-api-streams`, and `connection-lifetime-seconds`, allowing `tacacsrs_ipc::ServiceClient` to reuse one connection across multiple unary RPCs:
+Each accepted Unix domain socket connection serves HTTP/2 gRPC streams bounded by `max-connections`, `max-client-api-streams`, and `connection-idle-timeout-seconds`, allowing `tacacsrs_ipc::ServiceClient` to reuse one connection across multiple unary RPCs:
 
 1. Decode one protobuf PAP authentication, authorization, or accounting request on an HTTP/2 stream.
 2. Map the typed operation through `services::client_api::upstream_bridge`.

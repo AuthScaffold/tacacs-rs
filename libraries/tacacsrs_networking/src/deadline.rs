@@ -206,15 +206,15 @@ impl From<RequestDeadline> for ExchangeDeadline {
 /// One active execution turn started from an [`ExecutionBudget`].
 #[derive(Debug, Clone, Copy)]
 pub struct ActiveTurn {
-    started_at: Instant,
+    server_deadline: RequestDeadline,
     deadline: RequestDeadline,
 }
 
 impl ActiveTurn {
-    /// Returns the instant when this active turn started.
+    /// Returns the upstream deadline before applying the caller's credential expiry.
     #[must_use]
-    pub const fn started_at(self) -> Instant {
-        self.started_at
+    pub const fn server_deadline(self) -> RequestDeadline {
+        self.server_deadline
     }
 
     /// Returns the absolute deadline bounding this active turn.
@@ -224,69 +224,39 @@ impl ActiveTurn {
     }
 }
 
-/// Pausable active-work budget across one or more turns, optionally capped by a hard expiry.
-///
-/// Interactive proxy sessions spend active budget during admission, upstream
-/// round trips, and reply delivery, then pause the budget via [`Self::finish_turn`]
-/// while waiting on downstream client prompt input.
+/// Per-turn timeout and optional absolute expiry captured at session start.
 #[derive(Debug, Clone, Copy)]
 pub struct ExecutionBudget {
-    total: Duration,
-    remaining: Duration,
+    timeout: Duration,
     hard_expiry: Option<Instant>,
 }
 
 impl ExecutionBudget {
-    /// Creates an execution budget of `total`, optionally capped by `hard_expiry`.
+    /// Creates a budget that applies the same timeout to each turn.
     #[must_use]
-    pub const fn new(total: Duration, hard_expiry: Option<Instant>) -> Self {
+    pub const fn new(timeout: Duration, hard_expiry: Option<Instant>) -> Self {
         Self {
-            total,
-            remaining: total,
+            timeout,
             hard_expiry,
         }
     }
 
-    /// Returns the configured initial budget before any active time was spent.
-    #[must_use]
-    pub const fn total(self) -> Duration {
-        self.total
-    }
-
-    /// Starts an active turn at `now`, bounded by the remaining budget and any hard expiry.
+    /// Starts both deadlines at the same instant. Only the caller is subject to hard expiry.
     #[must_use]
     pub fn start_turn_at(&self, now: Instant) -> ActiveTurn {
-        let unspent_expiry = now.checked_add(self.remaining).unwrap_or(now);
-        let expires_at = self
-            .hard_expiry
-            .map_or(unspent_expiry, |hard| unspent_expiry.min(hard));
+        let expires = now.checked_add(self.timeout).unwrap_or(now);
         ActiveTurn {
-            started_at: now,
-            deadline: RequestDeadline::at(expires_at),
+            server_deadline: RequestDeadline::at(expires),
+            deadline: RequestDeadline::at(
+                self.hard_expiry.map_or(expires, |hard| expires.min(hard)),
+            ),
         }
     }
 
-    /// Starts an active turn bounded by the remaining budget and any hard expiry.
+    /// Starts a fresh turn at the current instant.
     #[must_use]
     pub fn start_turn(&self) -> ActiveTurn {
         self.start_turn_at(Instant::now())
-    }
-
-    /// Deducts the duration elapsed between `turn.started_at()` and `now`, then pauses the budget.
-    pub fn finish_turn_at(&mut self, turn: ActiveTurn, now: Instant) {
-        self.remaining = self
-            .remaining
-            .saturating_sub(now.saturating_duration_since(turn.started_at));
-    }
-
-    /// Deducts the elapsed duration of `turn` and pauses the budget.
-    pub fn finish_turn(&mut self, turn: ActiveTurn) {
-        self.finish_turn_at(turn, Instant::now());
-    }
-
-    /// Marks the remaining active budget as completely exhausted.
-    pub fn exhaust(&mut self) {
-        self.remaining = Duration::ZERO;
     }
 }
 
@@ -316,24 +286,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn execution_budget_pauses_between_turns_and_honors_hard_expiry() {
-        let mut budget = ExecutionBudget::new(Duration::from_secs(10), None);
+    async fn turns_renew_the_timeout_but_not_the_hard_expiry() {
+        let hard = Instant::now() + Duration::from_secs(15);
+        let budget = ExecutionBudget::new(Duration::from_secs(10), Some(hard));
         let first = budget.start_turn();
-        first
-            .deadline()
-            .run(tokio::time::sleep(Duration::from_secs(3)))
-            .await
-            .unwrap();
-        budget.finish_turn(first);
-
-        // Idle wait while paused does not consume the remaining 7s active budget.
-        tokio::time::sleep(Duration::from_secs(120)).await;
-
-        let second = budget.start_turn();
-        assert_eq!(second.deadline().remaining(), Duration::from_secs(7));
-
-        let hard = Instant::now() + Duration::from_secs(2);
-        let capped = ExecutionBudget::new(Duration::from_secs(30), Some(hard));
-        assert_eq!(capped.start_turn().deadline().remaining(), Duration::from_secs(2));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(first.deadline().remaining(), Duration::from_secs(7));
+        assert_eq!(budget.start_turn().deadline().remaining(), Duration::from_secs(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let last = budget.start_turn();
+        assert_eq!(last.deadline().remaining(), Duration::from_secs(2));
+        assert_eq!(last.server_deadline().remaining(), Duration::from_secs(10));
     }
 }
