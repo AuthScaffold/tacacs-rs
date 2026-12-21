@@ -39,7 +39,7 @@ use tacacsrs_protocol::enumerations::{
 use tacacsrs_protocol::exchange::accounting::AccountingExchange;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 use tacacsrs_protocol::body::TacacsBodyTrait;
-use tacacsrs_sonic::{map_sonic_tables_to_tacacs_plus, SonicTacacsTables};
+use tacacsrs_sonic::{map_sonic_tables_to_tacacs_plus, SonicHash, SonicTacacsTables};
 use tacacsrs_testkit::pki::TestIdentity;
 use tacacsrs_testkit::psk_peer::{self, ALLOW_NO_DHE_KEX, NO_SHARED_GROUP};
 
@@ -48,6 +48,16 @@ const PSK_REFERENCE: &str = "prepared-key-reference";
 const SERVER_NAME: &str = "tacacs.example.test";
 const ORIGINAL_KEY: &[u8] = b"original-psk-material-for-preparation";
 const ROTATED_KEY: &[u8] = b"rotated-psk-material-for-preparation";
+
+fn agent_rows(mode: &str) -> BTreeMap<String, SonicHash> {
+    BTreeMap::from([(
+        "global".into(),
+        SonicHash::from([
+            ("transport_mode".into(), mode.into()),
+            ("tacacs_proxy_enabled".into(), "false".into()),
+        ]),
+    )])
+}
 
 fn plain_options() -> ValidationOptions {
     ValidationOptions::new().with_relaxation(ValidationRelaxation::AllowPlainTcpWithoutSharedSecret)
@@ -83,9 +93,11 @@ fn plain_sources(
     if let Some(secret) = secret {
         fields.insert("passkey".to_owned(), secret.to_owned());
     }
-    let sonic = map_sonic_tables_to_tacacs_plus(&SonicTacacsTables::new(
+    let sonic = map_sonic_tables_to_tacacs_plus(&SonicTacacsTables::with_extended_tables(
         BTreeMap::new(),
         BTreeMap::from([(host.clone(), fields)]),
+        BTreeMap::new(),
+        agent_rows("tcp"),
     ))?;
     let mut server = serde_json::json!({
         "name": name, "address": host, "port": address.port(),
@@ -201,7 +213,7 @@ fn referenced_psk_sources(
         BTreeMap::new(),
         BTreeMap::new(),
         BTreeMap::from([(host.clone(), fields)]),
-        BTreeMap::new(),
+        agent_rows("tls"),
     ))?;
     let group_names = if dhe {
         vec!["x25519", "secp384r1"]
@@ -225,6 +237,105 @@ fn referenced_psk_sources(
     )?;
     assert_eq!(sonic, yang);
     Ok([sonic, yang])
+}
+
+#[tokio::test]
+async fn sonic_profile_and_explicit_files_present_the_same_client_identity() -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use tacacsrs_sonic::{SonicCredentialPolicy, SonicCredentialResolver, SonicCredentialRoots};
+    use tacacsrs_testkit::pki::TestPki;
+
+    let pki = TestPki::new()?;
+    let context = pki.mtls_server_context()?;
+    let root = tempfile::tempdir()?;
+    let profile = root.path().join("aaa-east");
+    std::fs::create_dir(&profile)?;
+    for dir in [root.path(), &profile] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750))?;
+    }
+    let meta = profile.metadata()?;
+    let resolver = SonicCredentialResolver::open(
+        SonicCredentialRoots::new(root.path()),
+        SonicCredentialPolicy::new(meta.uid(), meta.gid()),
+    )?;
+    let cert = pki.client.certificate_pem()?;
+    let key = pki.client.private_key_pem()?;
+    let write = |name: &str, bytes: &[u8]| -> Result<String> {
+        let path = profile.join(name);
+        std::fs::write(&path, bytes)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))?;
+        Ok(path.to_string_lossy().into_owned())
+    };
+    let ca = write("ca-bundle.pem", &pki.ca.certificate_pem()?)?;
+    let certificate = write("cert.pem", &cert)?;
+    let private = write("key.pem", &key)?;
+    let combined = write("client.pem", &[cert.as_slice(), &key].concat())?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut agent = agent_rows("tls");
+    agent.insert(
+        "certificate_revocation".into(),
+        SonicHash::from([(
+            "allowed_distribution_point@".into(),
+            "http://pki.example.net/crl/*".into(),
+        )]),
+    );
+    for mut fields in [
+        SonicHash::from([("tls_profile_id".into(), "aaa-east".into())]),
+        SonicHash::from([
+            ("tls_ca_certificate".into(), ca.clone()),
+            ("tls_client_certificate".into(), certificate),
+            ("tls_client_private_key".into(), private),
+        ]),
+        SonicHash::from([
+            ("tls_ca_certificate".into(), ca),
+            ("tls_client_pem".into(), combined),
+        ]),
+    ] {
+        fields.insert("tcp_port".into(), listener.local_addr()?.port().to_string());
+        let combined_layout = fields.contains_key("tls_client_pem");
+        let source = map_sonic_tables_to_tacacs_plus(&SonicTacacsTables::with_extended_tables(
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::from([("127.0.0.1".into(), fields)]),
+            agent.clone(),
+        ))?;
+        let servers =
+            enumerate_materialized_servers(&source, &resolver, &ValidationOptions::default())
+                .await?;
+        let endpoint = prepare_endpoint(&servers[0], PrepareOptions::default())?;
+        let peer = async {
+            let (tcp, _) = listener.accept().await?;
+            let mut stream = SslStream::new(Ssl::new(&context)?, tcp)?;
+            std::pin::Pin::new(&mut stream).accept().await?;
+            assert_eq!(
+                stream
+                    .ssl()
+                    .peer_certificate()
+                    .context("missing client")?
+                    .to_der()?,
+                pki.client.certificate_der()?
+            );
+            reply_to_accounting(&mut stream, None, false).await
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(peer, execute(endpoint))
+        })
+        .await??;
+        if combined_layout {
+            for invalid in [cert.clone(), [cert.as_slice(), &key, &key].concat()] {
+                write("client.pem", &invalid)?;
+                assert!(enumerate_materialized_servers(
+                    &source,
+                    &resolver,
+                    &ValidationOptions::default()
+                )
+                .await
+                .is_err());
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn materialized_endpoint(

@@ -6,20 +6,22 @@ use tacacsrs_provider::CredentialProvider;
 
 use crate::{
     SonicConnection, SonicCredentialChangeSource, SonicCredentialPolicy, SonicCredentialResolver,
-    SonicCredentialRoots,
 };
 
 /// Creates the SONiC credential provider for this connection.
 #[must_use]
 pub fn credentials(settings: &SonicConnection) -> CredentialProvider {
     let resolver = Arc::new(SonicCredentialResolver::reloadable(
-        SonicCredentialRoots::default(),
-        SonicCredentialPolicy::production_from_root_group(),
+        settings.credential_roots.clone(),
+        SonicCredentialPolicy::ssl_profiles(),
     ));
     match &settings.credential_watch_root {
         Some(root) => CredentialProvider::observed(
             resolver,
-            Arc::new(SonicCredentialChangeSource::new(root.clone(), settings.debounce)),
+            Arc::new(
+                SonicCredentialChangeSource::new(root.clone(), settings.debounce)
+                    .with_directories(settings.credential_roots.additional()),
+            ),
         ),
         None => CredentialProvider::resolver(resolver),
     }

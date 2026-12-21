@@ -60,7 +60,7 @@ mod tests {
     use clap::Parser;
     use tacacsrs_config::local_services::{parse_local_services, prepare_local_services};
     use tacacsrs_config::tacacsrs::ProxyCredentialSource;
-    use tacacsrs_sonic::SonicForwarderSettings;
+    use tacacsrs_sonic::{SonicConnection, SonicSource};
 
     use super::*;
 
@@ -68,8 +68,11 @@ mod tests {
         patch(cli)?.apply(source)
     }
 
-    fn sonic(cli: &Cli, forwarder: SonicForwarderSettings) -> anyhow::Result<LocalServices> {
-        forwarder.local_services_with(&patch(cli)?)
+    fn sonic_bootstrap(cli: &Cli) -> anyhow::Result<LocalServices> {
+        Ok(SonicSource::new(SonicConnection::default())
+            .with_listener_patch(patch(cli)?)?
+            .into_source_bundle()?
+            .local_services)
     }
 
     #[test]
@@ -193,69 +196,34 @@ mod tests {
     }
 
     #[test]
-    fn sonic_forwarder_enters_canonical_preparation() {
+    fn sonic_bootstrap_starts_the_client_api_without_reading_configdb() {
         let cli = Cli::parse_from(["agentd", "--sonic"]);
-        let hash = [
-            ("local_listen_address".to_owned(), "127.0.0.1".to_owned()),
-            ("local_listen_port".to_owned(), "49".to_owned()),
-        ]
-        .into_iter()
-        .collect();
-        let forwarder = SonicForwarderSettings::from_hash(&hash).unwrap().unwrap();
-        let source = sonic(&cli, forwarder).unwrap();
+        let source = sonic_bootstrap(&cli).unwrap();
         assert!(source.client_api_enabled);
         assert!(source.tacacs_proxy_enabled);
-        assert_eq!(source.tacacs_proxy_endpoint.as_deref(), Some("127.0.0.1:49"));
-        assert_eq!(source.proxy_credential_source, ProxyCredentialSource::LocalProxyRow);
+        assert_eq!(source.tacacs_proxy_endpoint, None);
+        assert_eq!(source.proxy_credential_source, ProxyCredentialSource::Unobfuscated);
+        assert_eq!(source.client_api_endpoint, "/run/tacacs/tacacs.sock");
+        assert_eq!(source.unix_socket_mode, 0o660);
     }
 
     #[test]
-    fn sonic_cli_and_yang_share_local_service_defaults_and_prepared_behavior() {
-        for address in ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1"] {
-            let hash = tacacsrs_sonic::SonicHash::from([(
-                "local_listen_address".to_owned(),
-                address.to_owned(),
-            )]);
-            let forwarder = SonicForwarderSettings::from_hash(&hash).unwrap().unwrap();
-            let socket = forwarder.socket_address().to_string();
-            let sonic_cli = Cli::parse_from(["agentd", "--sonic"]);
-            let inline = Cli::parse_from([
-                "agentd",
-                "--server-addr",
-                "192.0.2.20:49",
-                "--proxy-endpoint",
-                &socket,
-                "--proxy-credential-source",
-                "local-proxy-row",
-            ]);
-            let document = serde_json::json!({"tacacsrs:local-services": {
-                "tacacs-proxy-enabled": true, "tacacs-proxy-endpoint": socket,
-                "proxy-credential-source": "local-proxy-row"
-            }});
-            let sources = [
-                sonic(&sonic_cli, forwarder).unwrap(),
-                from_cli(&inline, LocalServices::default()).unwrap(),
-                parse_local_services(&serde_json::to_vec(&document).unwrap()).unwrap(),
-            ];
-            assert_eq!(sources[0], forwarder.local_services());
-            assert_eq!(sources[0], sources[1]);
-            assert_eq!(sources[1], sources[2]);
-            for source in &sources {
-                assert_eq!(
-                    prepare_local_services(source).unwrap(),
-                    prepare_local_services(&sources[0]).unwrap()
-                );
-            }
-        }
+    fn sonic_cli_can_override_the_bootstrap_socket() {
+        let cli = Cli::parse_from([
+            "agentd",
+            "--sonic",
+            "--listen-endpoint",
+            "/run/tacacs/custom.sock",
+            "--socket-mode",
+            "600",
+        ]);
+        let source = sonic_bootstrap(&cli).unwrap();
+        assert_eq!(source.client_api_endpoint, "/run/tacacs/custom.sock");
+        assert_eq!(source.unix_socket_mode, 0o600);
     }
 
     #[test]
     fn sonic_listener_conflicts_fail_before_binding() {
-        let hash = tacacsrs_sonic::SonicHash::from([(
-            "local_listen_address".to_owned(),
-            "127.0.0.1".to_owned(),
-        )]);
-        let forwarder = SonicForwarderSettings::from_hash(&hash).unwrap().unwrap();
         for flags in [
             vec!["--proxy-endpoint", "127.0.0.2:49"],
             vec!["--service-mode", "client-api"],
@@ -263,7 +231,9 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(["agentd", "--sonic"].into_iter().chain(flags)).is_err());
         }
-        let invalid_mode = Cli::parse_from(["agentd", "--sonic", "--socket-mode", "1000"]);
-        assert!(sonic(&invalid_mode, forwarder).is_err());
+        for mode in ["1000", "666"] {
+            let invalid_mode = Cli::parse_from(["agentd", "--sonic", "--socket-mode", mode]);
+            assert!(sonic_bootstrap(&invalid_mode).is_err());
+        }
     }
 }

@@ -30,17 +30,16 @@ fn create_root() -> (TempDir, std::path::PathBuf, SonicCredentialPolicy) {
 }
 
 fn write_object(root: &Path, id: &str, bytes: &[u8]) {
-    let path = root.join(id);
+    let directory = root.join(id);
+    fs::create_dir(&directory).unwrap();
+    configure_mode(&directory, 0o750);
+    let path = directory.join("psk.bin");
     fs::write(&path, bytes).expect("write EPSK object");
     configure_mode(&path, 0o640);
 }
 
 fn resolver(root: &Path, policy: SonicCredentialPolicy) -> SonicCredentialResolver {
-    SonicCredentialResolver::open(
-        SonicCredentialRoots::new(root, root.join("unused-acms-root")),
-        policy,
-    )
-    .expect("open provider")
+    SonicCredentialResolver::open(SonicCredentialRoots::new(root), policy).expect("open provider")
 }
 
 fn epsk_plan(reference: &str) -> ServerResolutionPlan {
@@ -119,7 +118,7 @@ async fn unsafe_epsk_objects_are_rejected_with_sanitized_errors() {
     let scenarios: &[UnsafeObjectScenario] = &[
         ("wrong-mode", |root| {
             write_object(root, "wrong-mode", &[0x11; 32]);
-            configure_mode(&root.join("wrong-mode"), 0o644);
+            configure_mode(&root.join("wrong-mode/psk.bin"), 0o644);
         }),
         ("empty-object", |root| write_object(root, "empty-object", &[])),
         ("short-object", |root| write_object(root, "short-object", &[0x22; 15])),
@@ -130,7 +129,7 @@ async fn unsafe_epsk_objects_are_rejected_with_sanitized_errors() {
         }),
         ("hard-link", |root| {
             write_object(root, "hard-link", &[0x44; 32]);
-            fs::hard_link(root.join("hard-link"), root.join("hard-link-copy"))
+            fs::hard_link(root.join("hard-link/psk.bin"), root.join("hard-link-copy"))
                 .expect("create hard link");
         }),
         ("symlink", |root| {
@@ -181,10 +180,10 @@ async fn wrong_file_owner_and_group_are_rejected_when_privileged() {
     }
 
     write_object(&root, "wrong-owner", &[0x66; 32]);
-    rustix::fs::chown(root.join("wrong-owner"), Some(rustix::fs::Uid::from_raw(1)), None)
+    rustix::fs::chown(root.join("wrong-owner/psk.bin"), Some(rustix::fs::Uid::from_raw(1)), None)
         .expect("change owner");
     write_object(&root, "wrong-group", &[0x77; 32]);
-    rustix::fs::chown(root.join("wrong-group"), None, Some(rustix::fs::Gid::from_raw(1)))
+    rustix::fs::chown(root.join("wrong-group/psk.bin"), None, Some(rustix::fs::Gid::from_raw(1)))
         .expect("change group");
 
     let provider = resolver(&root, policy);
@@ -219,6 +218,7 @@ async fn missing_and_invalid_references_fail_before_secret_reads() {
 
     for invalid in [
         "../escape",
+        "gnxi",
         "/absolute",
         "C:\\absolute",
         "contains/slash",
@@ -250,15 +250,15 @@ async fn opaque_id_boundaries_resolve_only_from_the_epsk_root() {
     let one_byte_id = "a";
     let maximum_id = format!("b{}", "_".repeat(63));
     write_object(&root, one_byte_id, &[0x81; 16]);
-    write_object(&root, &maximum_id, &[0x82; 32]);
+    write_object(&root, &maximum_id, &[0x82; 4096]);
     write_object(&acms_root, "acms-only", &[0x83; 32]);
-    let provider =
-        SonicCredentialResolver::open(SonicCredentialRoots::new(&root, &acms_root), policy)
-            .expect("open provider");
+    let mut roots = SonicCredentialRoots::new(&root);
+    roots.allow_directory(acms_root).unwrap();
+    let provider = SonicCredentialResolver::open(roots, policy).expect("open provider");
 
     for (id, expected) in [
         (one_byte_id, &[0x81; 16][..]),
-        (&maximum_id, &[0x82; 32][..]),
+        (&maximum_id, &[0x82; 4096][..]),
     ] {
         let plan = epsk_plan(id);
         let ResolvedCredential::SymmetricKey(material) = provider
@@ -286,7 +286,7 @@ async fn opaque_id_boundaries_resolve_only_from_the_epsk_root() {
 }
 
 #[tokio::test]
-async fn deferred_certificate_requests_are_rejected_without_accessing_acms() {
+async fn unrelated_profile_ids_are_rejected_for_a_single_identity() {
     let (_temp, root, policy) = create_root();
     let provider = resolver(&root, policy);
     let plan = certificate_plan();
@@ -297,7 +297,7 @@ async fn deferred_certificate_requests_are_rejected_without_accessing_acms() {
             &tacacsrs_credential_resolution::WorkScope::unowned(),
         )
         .await
-        .expect_err("certificate provider is deferred");
+        .expect_err("inconsistent profile IDs");
     assert_eq!(error.kind(), ResolutionErrorKind::InvalidMaterial);
 }
 
@@ -309,7 +309,7 @@ async fn reloadable_provider_recovers_when_protected_root_appears() {
     }
     let root = temp.path().join("late-epsk-root");
     let provider = SonicCredentialResolver::reloadable(
-        SonicCredentialRoots::new(&root, temp.path().join("unused-acms-root")),
+        SonicCredentialRoots::new(&root),
         SonicCredentialPolicy::production_from_root_group(),
     );
     let plan = epsk_plan("late-object");
@@ -345,11 +345,8 @@ fn root_metadata_is_validated_before_provider_construction() {
     let (_temp, root, policy) = create_root();
     configure_mode(&root, 0o755);
 
-    let error = SonicCredentialResolver::open(
-        SonicCredentialRoots::new(&root, root.join("unused-acms-root")),
-        policy,
-    )
-    .expect_err("unsafe root mode must fail");
+    let error = SonicCredentialResolver::open(SonicCredentialRoots::new(&root), policy)
+        .expect_err("unsafe root mode must fail");
     assert_eq!(error, SonicCredentialInitializationError::InvalidRootMetadata);
     assert!(!format!("{error:?}").contains(root.to_string_lossy().as_ref()));
 }

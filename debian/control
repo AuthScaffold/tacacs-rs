@@ -1,0 +1,15 @@
+Source: tacacsrs-agentd
+Section: net
+Priority: optional
+Maintainer: AuthScaffold <noreply@github.com>
+Build-Depends: cargo (>= 1.91), debhelper-compat (= 13), libssl-dev, pkg-config, rustc (>= 1.91)
+Rules-Requires-Root: no
+Homepage: https://github.com/AuthScaffold/tacacs-rs
+
+Package: tacacsrs-agentd
+Architecture: linux-any
+Depends: ${shlibs:Depends}, ${misc:Depends}, systemd
+Description: Local TACACS+ client service for SONiC
+ The agent reads SONiC CONFIG_DB and connects local clients to TACACS+
+ servers. This package includes the daemon, a health probe and a systemd
+ service for explicit activation by the host.

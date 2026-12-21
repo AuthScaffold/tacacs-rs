@@ -2,7 +2,28 @@ use std::fs;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use tacacsrs_sonic::watch_credential_changes;
+use tacacsrs_credential_resolution::{CredentialChangeEvent, CredentialChangeSource};
+use tacacsrs_sonic::{SonicCredentialChangeSource, watch_credential_changes};
+
+#[tokio::test]
+async fn atomic_replacement_inside_a_profile_triggers_refresh() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("aaa-east");
+    fs::create_dir(&profile).unwrap();
+    fs::write(profile.join("key.pem"), b"old").unwrap();
+    let source =
+        SonicCredentialChangeSource::new(temp.path().to_owned(), Duration::from_millis(20));
+    let mut events = source.subscribe().await.unwrap();
+    assert!(matches!(events.next().await, Some(CredentialChangeEvent::Recovered)));
+    fs::write(profile.join(".key.tmp"), b"new").unwrap();
+    fs::rename(profile.join(".key.tmp"), profile.join("key.pem")).unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), events.next())
+            .await
+            .unwrap(),
+        Some(CredentialChangeEvent::Changed(_))
+    ));
+}
 
 #[tokio::test]
 async fn watcher_ignores_credential_root_and_object_reads() {
