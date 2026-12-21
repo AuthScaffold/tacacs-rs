@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use tacacsrs_networking::routed::EndpointConnector;
@@ -82,6 +82,7 @@ where
         &self,
         stream: Stream,
         peer_label: String,
+        idle_timeout: Duration,
     ) -> anyhow::Result<()>
     where
         Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -93,6 +94,7 @@ where
         match proxy_multiplexed_connection(
             stream,
             transport.read_timeout(),
+            idle_timeout,
             downstream_obfuscation_key(transport.downstream_obfuscation())?,
             Arc::new(UpstreamConversationProvider::new(router)),
         )
@@ -125,6 +127,7 @@ fn downstream_obfuscation_key(
 async fn proxy_multiplexed_connection<Stream, Provider>(
     stream: Stream,
     timeout: Duration,
+    idle_timeout: Duration,
     obfuscation_key: Option<SecretBytes>,
     provider: Arc<Provider>,
 ) -> Result<(), ProxyConnectionError>
@@ -133,7 +136,8 @@ where
     Provider: ProxyConversationProvider,
 {
     let (reader, writer) = tokio::io::split(stream);
-    let mut downstream = DownstreamReader::new(reader, timeout, obfuscation_key.clone());
+    let mut downstream =
+        DownstreamReader::new(reader, timeout, idle_timeout, obfuscation_key.clone());
     let (reply_sender, reply_receiver) = mpsc::channel(crate::config::default_proxy_reply_buffer());
     let writer_task = run_downstream_writer(writer, obfuscation_key, reply_receiver);
     tokio::pin!(writer_task);
@@ -142,14 +146,19 @@ where
     let mut session_turns = HashMap::<u32, (ClientTurnSender, tokio::task::AbortHandle)>::new();
     let mut session_tasks = JoinSet::new();
     let mut drain_siblings = false;
+    // The writer is FIFO, so completion of the newest local reply covers all earlier ones.
+    let mut pending_local_write = None;
 
     let mut result = loop {
-        let sessions_in_flight = !session_tasks.is_empty();
+        let connection_active = !session_tasks.is_empty() || pending_local_write.is_some();
         tokio::select! {
             biased;
             writer_result = &mut writer_task => {
                 writer_finished = true;
                 break writer_result;
+            }
+            _ = futures_util::future::OptionFuture::from(pending_local_write.as_mut()), if pending_local_write.is_some() => {
+                pending_local_write = None;
             }
             session_result = session_tasks.join_next(), if !session_tasks.is_empty() => {
                 let Some(session_result) = session_result else { continue };
@@ -183,7 +192,7 @@ where
                     }
                 }
             }
-            packet_result = downstream.next_packet(sessions_in_flight, || provider.max_packet_body_length()) => {
+            packet_result = downstream.next_packet(connection_active, || provider.max_packet_body_length()) => {
                 let received = match packet_result {
                     Ok(Some(packet)) => packet,
                     Ok(None) => {
@@ -275,6 +284,7 @@ where
                         };
                         if let Err(error) = queue_local_error_reply(
                             &reply_sender,
+                            &mut pending_local_write,
                             &oversized.header,
                             obfuscation,
                             "TACACS+ request body exceeds the configured maximum",
@@ -359,6 +369,7 @@ where
                     };
                     if let Err(error) = queue_local_error_reply(
                         &reply_sender,
+                        &mut pending_local_write,
                         packet.packet.header(),
                         packet.reply_obfuscation,
                         "The TACACS+ proxy connection reached its concurrent session limit",
@@ -383,6 +394,7 @@ where
                             .unwrap_or_else(|_| provider.deadline(&routing));
                         if let Err(error) = queue_local_error_reply(
                             &reply_sender,
+                            &mut pending_local_write,
                             packet.packet.header(),
                             packet.reply_obfuscation,
                             GENERIC_ADMISSION_ERROR,
@@ -402,7 +414,6 @@ where
                 let reply_sender = reply_sender.clone();
                 let task = session_tasks.spawn(async move {
                     let result = run_proxy_session(
-                        session_id,
                         timeout,
                         provider.as_ref(),
                         routing,
@@ -453,6 +464,7 @@ where
 
 fn queue_local_error_reply(
     reply_sender: &mpsc::Sender<SessionReply>,
+    pending: &mut Option<oneshot::Receiver<()>>,
     header: &tacacsrs_protocol::header::Header,
     obfuscation: packet_io::DownstreamObfuscation,
     message: &str,
@@ -473,14 +485,19 @@ fn queue_local_error_reply(
         flags.insert(tacacsrs_protocol::enumerations::TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG);
         reply = reply.with_flags(flags);
     }
+    let (done, completion) = oneshot::channel();
     reply_sender
-        .try_send(SessionReply::new(reply, obfuscation, deadline).with_untracked_error(ingress))
+        .try_send(
+            SessionReply::new(reply, obfuscation, deadline).with_untracked_error(ingress, done),
+        )
         .map_err(|rejected| {
             rejected.into_inner().fail_rejected();
             ProxyConnectionError::Downstream(anyhow::anyhow!(
                 "The downstream TACACS+ reply queue is full"
             ))
-        })
+        })?;
+    *pending = Some(completion);
+    Ok(())
 }
 
 #[cfg(test)]

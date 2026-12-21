@@ -11,7 +11,7 @@ use tacacsrs_networking::routed::{
     AttemptOutcome, BoundEndpoint, EndpointConnector, ExchangeFailure, RoutedClient,
 };
 use tacacsrs_networking::retry::FailoverPlan;
-use tacacsrs_networking::{ActiveTurn, ExecutionBudget, RequestDeadline};
+use tacacsrs_networking::{ExecutionBudget, RequestDeadline};
 
 use super::prepared_server::PreparedServer;
 use crate::config::{PolicyService, PreparedProxyPolicy, RuntimePolicy};
@@ -42,7 +42,7 @@ pub(crate) struct RoutingLease<
     pub(super) operation: OperationKind,
     plan: FailoverPlan,
     budget: ExecutionBudget,
-    initial_turn: ActiveTurn,
+    deadline: RequestDeadline,
     prompt_idle_timeout: Duration,
     pub(super) request: tacacsrs_networking::routed::RoutedRequest<Connector>,
 }
@@ -69,7 +69,7 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
             runtime.runtime_policy.limits(operation).request_timeout(),
             runtime.credential_lifetime.deadline,
         );
-        let initial_turn = budget.start_turn_at(captured_at);
+        let deadline = budget.start_turn_at(captured_at);
         let prompt_idle_timeout = runtime.runtime_policy.authentication_prompt_idle_timeout();
         let request = runtime.server_set.client.request(operation);
         Self {
@@ -77,7 +77,7 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
             operation,
             plan,
             budget,
-            initial_turn,
+            deadline,
             prompt_idle_timeout,
             request,
         }
@@ -91,12 +91,8 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         self.budget
     }
 
-    pub(crate) const fn initial_turn(&self) -> ActiveTurn {
-        self.initial_turn
-    }
-
     pub(crate) const fn deadline(&self) -> RequestDeadline {
-        self.initial_turn.deadline()
+        self.deadline
     }
 
     pub(crate) const fn prompt_idle_timeout(&self) -> Duration {

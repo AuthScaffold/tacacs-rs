@@ -2599,6 +2599,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "http",
+ "http-body",
  "hyper-util",
  "prost",
  "protoc-bin-vendored",

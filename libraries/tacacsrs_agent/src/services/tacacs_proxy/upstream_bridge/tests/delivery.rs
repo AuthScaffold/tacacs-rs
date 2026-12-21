@@ -3,6 +3,51 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
+async fn idle_timeout_starts_after_the_last_local_reply_finishes() {
+    let mut provider = FakeConversationProvider::new(vec![]);
+    provider.admission = FakeAdmission::new(1, 0);
+    let _occupied = provider
+        .admission
+        .acquire(tacacsrs_networking::RequestDeadline::after(Duration::from_secs(30)).unwrap())
+        .await
+        .unwrap();
+    let (mut peer, stream) = tokio::io::duplex(16);
+    let proxy = tokio::spawn(proxy_multiplexed_connection(
+        stream,
+        Duration::from_secs(10),
+        Duration::from_secs(1),
+        None,
+        Arc::new(provider),
+    ));
+    for id in 1..=2 {
+        write_packet(
+            &mut peer,
+            &test_packet_with_sequence(
+                TacacsType::TacPlusAccounting,
+                id,
+                1,
+                TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                vec![1],
+            ),
+        )
+        .await;
+    }
+    for id in 1..=2 {
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let reply = read_packet(&mut peer).await;
+        assert_eq!(reply.header().session_id, id);
+        assert_eq!(
+            AccountingReply::from_packet(&reply).unwrap().status,
+            TacacsAccountingStatus::TacPlusAcctStatusError
+        );
+    }
+    let finished = tokio::time::Instant::now();
+    assert!(matches!(proxy.await.unwrap(), Err(ProxyConnectionError::Downstream(_))));
+    assert_eq!(finished.elapsed(), Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
 async fn drain_does_not_offer_an_unanswerable_prompt() {
     let session = FakeProxySession::new(
         100,
@@ -17,8 +62,13 @@ async fn drain_does_not_offer_an_unanswerable_prompt() {
     let provider = Arc::new(FakeConversationProvider::new(vec![session]));
     provider.max_packet_body_length.store(64, Ordering::Release);
     let (mut peer, stream) = tokio::io::duplex(4096);
-    let proxy =
-        tokio::spawn(proxy_multiplexed_connection(stream, Duration::from_secs(30), None, provider));
+    let proxy = tokio::spawn(proxy_multiplexed_connection(
+        stream,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        None,
+        provider,
+    ));
     write_packet(
         &mut peer,
         &test_packet_with_sequence(
@@ -75,7 +125,7 @@ async fn partial_downstream_write_closes_at_the_request_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn final_reply_holds_admission_until_physical_delivery() {
+async fn final_reply_releases_admission_but_keeps_ingress_until_physical_delivery() {
     let mut provider = FakeConversationProvider::new(vec![FakeProxySession::new(
         10,
         vec![test_packet(
@@ -90,7 +140,6 @@ async fn final_reply_holds_admission_until_physical_delivery() {
     let (_turn, turn_receiver) = client_turn();
     let (replies, delivered) = mpsc::channel(1);
     let session = run_proxy_session(
-        1,
         Duration::from_secs(30),
         &provider,
         routing,
@@ -208,7 +257,6 @@ async fn queued_prompt_expiry_sends_one_error_and_preserves_the_writer() {
     let (writer, mut peer) = tokio::io::duplex(1);
     queue_accounting(2);
     let session = run_proxy_session(
-        1,
         Duration::from_secs(5),
         &provider,
         routing,
@@ -281,6 +329,7 @@ async fn downstream_write_failures_record_execution_failures_including_challenge
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             stream,
             Duration::from_secs(60),
+            Duration::from_secs(60),
             None,
             Arc::clone(&provider),
         ));
@@ -328,6 +377,7 @@ async fn claimed_terminal_write_completes_on_downstream_half_close() {
     let (mut client, stream) = tokio::io::duplex(48);
     let proxy = tokio::spawn(proxy_multiplexed_connection(
         stream,
+        Duration::from_secs(5),
         Duration::from_secs(5),
         None,
         Arc::clone(&provider),
@@ -381,7 +431,6 @@ async fn continuation_error_delivery_expiry_triggers_fallback_error_and_records_
             let reply_tx = reply_tx.clone();
             async move {
                 run_proxy_session(
-                    1,
                     Duration::from_secs(5),
                     provider.as_ref(),
                     routing,

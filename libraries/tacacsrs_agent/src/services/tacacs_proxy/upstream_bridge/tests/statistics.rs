@@ -27,6 +27,7 @@ async fn accounting_ingress_distinguishes_upstream_error_from_synthesized_error(
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             stream,
             Duration::from_secs(5),
+            Duration::from_secs(5),
             None,
             Arc::clone(&provider),
         ));
@@ -125,7 +126,7 @@ async fn native_proxy_statistics_do_not_count_local_errors_as_upstream_replies()
                 );
             };
             let (result, (), ()) = tokio::join!(
-                bridge.handle_connection(stream, "isolated-test".into()),
+                bridge.handle_connection(stream, "isolated-test".into(), Duration::from_secs(300)),
                 upstream,
                 caller,
             );
@@ -153,6 +154,7 @@ async fn proxy_request_deadline_records_one_failed_logical_request() {
     let (mut client, stream) = tokio::io::duplex(1024);
     let proxy = tokio::spawn(proxy_multiplexed_connection(
         stream,
+        Duration::from_secs(60),
         Duration::from_secs(60),
         None,
         Arc::clone(&provider),

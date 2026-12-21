@@ -24,7 +24,7 @@ where
 {
     let writer = PacketWriter::new(obfuscation_key.clone());
     let (reader, mut write_half) = tokio::io::split(stream);
-    let mut downstream = DownstreamReader::new(reader, timeout, obfuscation_key);
+    let mut downstream = DownstreamReader::new(reader, timeout, timeout, obfuscation_key);
     let result = proxy_connection_loop(
         &mut downstream,
         &mut write_half,
@@ -129,6 +129,7 @@ pub(in super::super) struct FakeProxySession {
     reply_delay: Duration,
     stall_after_replies: bool,
     stall_complete: bool,
+    pub(in super::super) server_deadline: Option<RequestDeadline>,
     pub(super) completing: Option<Arc<tokio::sync::Notify>>,
     completions: Option<Arc<AtomicUsize>>,
     intermediate_replies: Option<Arc<AtomicUsize>>,
@@ -145,6 +146,7 @@ impl FakeProxySession {
             reply_delay: Duration::ZERO,
             stall_after_replies: false,
             stall_complete: false,
+            server_deadline: None,
             completing: None,
             completions: None,
             intermediate_replies: None,
@@ -195,6 +197,10 @@ impl FakeProxySession {
 
 #[async_trait]
 impl ProxyConversation for FakeProxySession {
+    fn server_deadline(&self, caller: RequestDeadline) -> RequestDeadline {
+        self.server_deadline.unwrap_or(caller)
+    }
+
     fn session_id(&self) -> Option<u32> {
         (!self.is_complete()).then_some(self.session_id)
     }
@@ -395,8 +401,7 @@ impl FakeConversationProvider {
 #[async_trait]
 impl ProxyConversationProvider for FakeConversationProvider {
     type Conversation = FakeProxySession;
-    type Request =
-        (FailoverPlan, tacacsrs_networking::ExecutionBudget, tacacsrs_networking::ActiveTurn);
+    type Request = (FailoverPlan, tacacsrs_networking::ExecutionBudget, RequestDeadline);
     type Reservation = FakeReservation;
     type Permit = OwnedSemaphorePermit;
 
@@ -430,7 +435,7 @@ impl ProxyConversationProvider for FakeConversationProvider {
         request: &Self::Request,
         _body_length: usize,
     ) -> Result<Self::Reservation, AdmissionError> {
-        self.admission.reserve(request.2.deadline())
+        self.admission.reserve(request.2)
     }
 
     fn capture_request(&self, _operation: OperationKind) -> Self::Request {
@@ -454,7 +459,7 @@ impl ProxyConversationProvider for FakeConversationProvider {
         request.1
     }
 
-    fn initial_turn(&self, request: &Self::Request) -> tacacsrs_networking::ActiveTurn {
+    fn deadline(&self, request: &Self::Request) -> RequestDeadline {
         request.2
     }
 

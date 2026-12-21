@@ -132,7 +132,7 @@ Example resource for `--local-services`:
         "unix-socket-mode": 432,
         "max-connections": 512,
         "max-client-api-streams": 64,
-        "connection-lifetime-seconds": 300
+        "connection-idle-timeout-seconds": 300
     }
 }
 ```
@@ -141,7 +141,9 @@ The default document is `{"tacacsrs:local-services":{}}`. It enables only the cl
 
 Each listener serves at most `max-connections` connections, with a generated default of 512. Further connections wait in the operating system's bounded listen backlog. The client API permits at most `max-client-api-streams` concurrent HTTP/2 streams on each connection, with a generated default of 64. Both limits accept integers from 1 through 65535. Client API protobuf request and response envelopes are limited to 128 KiB, including framing overhead relative to the TACACS+ body limit.
 
-Each served connection expires after `connection-lifetime-seconds`, including setup, idle time, requests, and reply delivery. The generated default is 300 seconds; zero is invalid. Clients must reconnect after expiry. The lifetime applies even to active requests. Increase it when the deployment requires longer local connections.
+`connection-idle-timeout-seconds` limits how long a local connection can wait for work (default: 300 seconds, minimum: one second). The timer starts when the listener accepts the connection and restarts when all proxy sessions, local reply writes and Client API streams have finished. A queued admission error keeps the connection active until the writer delivers it or its write deadline expires. A proxy session waiting for an authentication response and an open gRPC health watch also count as active, even when no bytes cross the socket. HTTP/2 keepalive traffic alone does not count as an RPC.
+
+The Client API uses the same interval for a separate timer when it has to wait for an incomplete request body. The timer starts on the first wait for data and does not restart as fragments arrive. If the request remains incomplete, the RPC returns `DEADLINE_EXCEEDED`. This timer does not limit handler execution or response streaming.
 
 All endpoint paths must be absolute. Unix paths cannot contain NUL, parent traversal, or more than 107 bytes. These rules apply even to a disabled client API endpoint. Relative paths previously accepted by the IPC parser are no longer valid listener inputs. Preparation normalizes repeated separators and current-directory components to detect lexical Unix path collisions. It does not resolve filesystem symlinks. Proxy TCP targets must use numeric addresses. IPv6 addresses require brackets. Port zero requests an ephemeral port. Wildcard proxy addresses remain supported. Deployments must restrict access to trusted clients.
 
@@ -370,7 +372,7 @@ An omitted field uses its generated YANG default. This example enables same-requ
 
 The default document is `{"tacacsrs:runtime-policy":{}}`. The module-qualified container is required. Unknown fields, trailing JSON, zero recovery or request intervals, zero packet rates, zero body or session limits, scheduler weights outside `1..=1024`, and operation body limits that exceed `max-packet-body-length` are rejected. `upstream-connection-idle-timeout-seconds` accepts zero for immediate unused-connection eviction. Recovery seconds, idle retention seconds, packet rates, body lengths, and `max-queued-requests` are unsigned 32-bit values; `weight` and `max-proxy-sessions-per-connection` are unsigned 16-bit values. An omitted operation or field uses the corresponding YANG default, including authentication's smaller body and packet-rate limits. `max-packet-body-length` (default: 65536) bounds raw frame allocations on downstream proxy connections and upstream server replies, and updates apply at runtime.
 
-The resource is defined by the [project YANG augmentation](../libraries/tacacsrs_config/yang/modules/tacacsrs@2026-12-11.yang) under `ietf-system:system`. It is a sibling of the upstream `tacacs-plus` resource. The policy file remains an independently watched resource, and policy and server changes use the shared runtime-generation publication boundary.
+The resource is defined by the [project YANG augmentation](../libraries/tacacsrs_config/yang/modules/tacacsrs@2026-12-21.yang) under `ietf-system:system`. It is a sibling of the upstream `tacacs-plus` resource, not a field inside the server list. The policy file remains an independently watched resource. Policy and server changes use the shared runtime-generation publication boundary.
 
 `shutdown-timeout-seconds` bounds graceful teardown and defaults to 30 seconds. Its minimum is one second. The daemon captures the applied value when cleanup begins. Service drain and both peer tasks share that absolute deadline. Sequential cleanup steps do not receive new budgets, and policy changes cannot extend cleanup already in progress.
 
@@ -388,11 +390,13 @@ Live updates retain the shared queue budgets, rate limiters, and atomic operatio
 
 When the scheduler first grants capacity, the request consumes one token from the operation's `max-packets-per-second` limiter (defaults: 128 for authentication, 256 for authorization, 512 for accounting) and one token from `max-upstream-packets-per-second` (default: 512). Safe retries retain that charge. Each authentication `CONTINUE` joins the normal authentication FIFO and consumes a fresh turn and rate allowance on its original session. Each proxy turn releases its operation admission permit and per-connection wire in-flight slot as soon as the server round trip finishes, before awaiting downstream client socket delivery or prompt input. `local-services/max-connections` and `runtime-policy/max-proxy-sessions-per-connection` separately bound open listener connections and per-connection sessions.
 
-Each request captures its active `request-timeout-seconds` budget before admission. The default is 30 seconds and the minimum is one second. Admission, setup, retries, and active proxy round trips consume the same budget. Waiting for input after a challenge pauses that budget and starts the separate `authentication/prompt-idle-timeout-seconds` timer (120 seconds by default).
+Each request captures `request-timeout-seconds` before admission. The default is 30 seconds and the minimum is one second. Admission, setup, retries and the upstream exchange share one deadline per turn.
+
+For interactive authentication, each turn begins when the proxy receives a `START` or `CONTINUE` packet and ends when it delivers the corresponding reply. For example, if the server takes 8 seconds to issue a password challenge, the client's answer still gets a full 30 seconds under the default policy. The wait for the answer has its own `authentication/prompt-idle-timeout-seconds` limit (default: 120 seconds). A reload does not change either timeout for an existing session. A new turn cannot extend the original credential lifetime.
 
 After binding, the selected server's timeout covers setup, writer delays, and the reply. An earlier caller deadline stops the attempt without counting a server timeout. Neither a retry nor a policy reload extends the caller budget. See [attribution of caller and server timeouts](scheduling/recovery.md#attribution-of-caller-and-server-timeouts) for a worked example.
 
-The proxy checks admission before creating each session task. An ingress rejection can use the bounded downstream reply queue without starting a session task. The request deadline covers upstream execution, reply queueing, and socket writes, but the agent releases the upstream turn before it waits for downstream delivery. The Client API connection lifetime bounds physical delivery; its operation deadline still bounds upstream execution.
+The proxy checks admission before creating each session task. An ingress rejection can use the bounded downstream reply queue without starting a session task. The turn deadline covers upstream execution, reply queueing and socket writes. The agent releases upstream capacity before waiting for downstream delivery. The Client API operation deadline bounds upstream execution independently of the connection idle timer.
 
 An expiry with confirmed withdrawal before transmission permits a `NotSent` classification. Once the writer might have sent the request, a timeout alone cannot prove non-delivery. The agent does not replay an unknown outcome.
 
@@ -800,7 +804,7 @@ After an ASCII authentication challenge, the proxy retains the original upstream
 
 The first validated challenge releases recovery-trial admission so another request can use the trial while the client supplies a response. The circuit stays open, and the challenge does not commit a fallback preference or clear failure evidence. Later challenges preserve the session's ability to complete recovery. A terminal non-`ERROR` result can complete that recovery only if no newer trial changed the circuit state.
 
-While the session waits for a client `CONTINUE` packet, `authentication/prompt-idle-timeout-seconds` (default: 120 seconds) bounds the prompt wait and pauses the active `request-timeout-seconds` budget. If the prompt wait expires without client input, the proxy closes the session without opening the upstream server's circuit. Under either strategy, the proxy forwards a valid later `ERROR` without replay or preference promotion. If the proxy has no usable upstream reply to forward, it sends a local `ERROR`. Other sessions can continue on the same downstream connection.
+The proxy waits up to `authentication/prompt-idle-timeout-seconds` (default: 120 seconds) for a client `CONTINUE` packet. Receipt starts a new turn with its own deadline. If the prompt wait expires without client input, the proxy closes the session without opening the upstream server's circuit. Under either strategy, the proxy forwards a valid later `ERROR` without replay or preference promotion. If the proxy has no usable upstream reply to forward, it sends a local `ERROR`. Other sessions can continue on the same downstream connection.
 
 Section 4.4 generally recommends leaving a negotiated single-connect connection open after session completion. For an `ERROR` caused by connection issues, it requires refusing new sessions and closing after active sessions finish. The status alone does not identify that cause. The daemon treats a validated request-level `ERROR` separately from observed transport and protocol faults; it does not infer a cause from server message text. When the connector takes more than one second to initiate retirement, the routed client forces closure. Sessions already draining have no separate one-second cutoff.
 

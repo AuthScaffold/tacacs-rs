@@ -99,7 +99,7 @@ An ordinary ASCII `CONTINUE` answers a challenge in an existing session. It join
 
 Figure 3 shows where the two dispatch paths diverge. A new login needs a session or a setup grant before it can leave the FIFO. A continuation already has a session, so the scheduler grants its turn without probing any pool or waiting for a reply credit. The grant releases the FIFO head. The proxy then submits the packet to the [writer on the original connection](conversations.md#credit-lifetime-during-authentication), where it may wait for a credit while the scheduler considers the next login.
 
-Head-of-line blocking can therefore occur in one direction. An earlier login waiting for capacity on every eligible server can delay a continuation, even if its original connection has room. Once the continuation has received its turn, a stalled writer cannot hold the global FIFO head. Both waits consume the login's remaining active time. A full queue or an expired deadline can end the login; neither permits the proxy to transfer the response to another connection. A valid `ABORT` ends the conversation without requesting a reply and bypasses admission.
+Head-of-line blocking can therefore occur in one direction. An earlier login waiting for capacity on every eligible server can delay a continuation, even if its original connection has room. Once the continuation has received its turn, a stalled writer cannot hold the global FIFO head. Both waits count against the deadline that started when the continuation arrived. A full queue or an expired deadline can end the login; neither permits the proxy to transfer the response to another connection. A valid `ABORT` ends the conversation without requesting a reply and bypasses admission.
 
 ## Waiting, expiry, and cancellation
 

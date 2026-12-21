@@ -16,14 +16,15 @@ When tracing a limit back to the configuration, start with the object that owns 
 | Scheduling share | `weight` | 4, 2, 1 | Authentication, authorization, accounting respectively |
 | Operation allowance | `max-packets-per-second` | 128, 256, 512 | Same operation order, shared across local interfaces |
 | Aggregate allowance | `max-upstream-packets-per-second` | 512 | Across operations |
-| Active time | `request-timeout-seconds` | 30 s | One request, including admission and safe retries |
+| Request timeout | `request-timeout-seconds` | 30 s | One request or authentication turn, including admission and safe retries |
 | Prompt wait | `authentication/prompt-idle-timeout-seconds` | 120 s | Each downstream challenge |
 | Pooled sockets | `tacacsrs:max-connections` | 4 | Lowest cap for a shared destination and routing context |
 | Unanswered requests | `tacacsrs:max-in-flight-per-connection` | 56 | Each pooled socket, including orphans |
 | Connection ranking | `tacacsrs:connection-selection` | `latency-preferred` | Each pool |
 | Window control | `tacacsrs:congestion-control` | `active-probing` | Each pooled socket |
 | Downstream sessions | `max-proxy-sessions-per-connection` | 64 | Each downstream proxy connection |
-| Frame completion | `proxy-frame-read-timeout-seconds` | 15 s | One downstream frame or an idle connection without active sessions |
+| Frame completion | `proxy-frame-read-timeout-seconds` | 15 s | One downstream frame from its first byte |
+| Local connection idle time | `connection-idle-timeout-seconds` | 300 s | Between frames or streams when no session, local reply or Client API stream is active |
 | Frame allocation | `max-packet-body-length` | 65,536 bytes | Downstream requests and upstream replies |
 
 At the default hard limit of 56, ordinary requests have at most 48 credits. The remaining eight allow continuations to progress. This is a different count from both the 64 downstream sessions and the 256 waiting requests. See [the credit calculation](conversations.md#calculating-continuation-headroom) for other limits.

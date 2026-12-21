@@ -32,6 +32,7 @@ async fn multiplexed_proxy_routes_out_of_order_session_replies() {
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
         Duration::from_secs(1),
+        Duration::from_secs(1),
         None,
         Arc::clone(&provider),
     ));
@@ -83,6 +84,7 @@ async fn multiplexed_proxy_waits_past_read_timeout_for_in_flight_replies() {
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
         Duration::from_secs(1),
+        Duration::from_secs(1),
         None,
         Arc::clone(&provider),
     ));
@@ -100,11 +102,11 @@ async fn multiplexed_proxy_waits_past_read_timeout_for_in_flight_replies() {
     let reply = read_packet(&mut client_stream).await;
     assert_eq!(reply.header().session_id, 0x1111_2222);
 
-    // With no session in flight, the read timeout limits idle time again.
+    // The idle interval starts after the last session completes.
     let started = tokio::time::Instant::now();
     let result = proxy_task.await.unwrap();
     assert!(matches!(result, Err(ProxyConnectionError::Downstream(_))));
-    assert!(started.elapsed() <= Duration::from_secs(1));
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
 }
 
 #[tokio::test(start_paused = true)]
@@ -117,6 +119,7 @@ async fn multiplexed_proxy_bounds_a_partial_frame_while_sessions_are_in_flight()
     let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
+        Duration::from_secs(1),
         Duration::from_secs(1),
         None,
         Arc::clone(&provider),
@@ -182,6 +185,7 @@ async fn multiplexed_proxy_keeps_framing_when_a_session_ends_mid_header() {
     let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
+        Duration::from_secs(5),
         Duration::from_secs(5),
         None,
         Arc::clone(&provider),
@@ -260,6 +264,7 @@ async fn multiplexed_proxy_preserves_multi_turn_ascii_conversation() {
     let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
+        Duration::from_secs(1),
         Duration::from_secs(1),
         None,
         Arc::clone(&provider),
@@ -356,10 +361,11 @@ async fn split_header_and_body_frame_survives_preemption_past_server_timeout() {
 
         let bridge = UpstreamBridge::new(Arc::clone(&manager));
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
-        let bridge_task =
-            tokio::spawn(
-                async move { bridge.handle_connection(proxy_stream, "peer".into()).await },
-            );
+        let bridge_task = tokio::spawn(async move {
+            bridge
+                .handle_connection(proxy_stream, "peer".into(), Duration::from_secs(300))
+                .await
+        });
 
         let start_bytes = test_packet_with_sequence(
             TacacsType::TacPlusAuthentication,

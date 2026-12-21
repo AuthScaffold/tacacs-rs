@@ -133,6 +133,7 @@ async fn multiplexed_proxy_rejects_cleartext_header_before_opening_upstream() {
             proxy_multiplexed_connection(
                 proxy_stream,
                 Duration::from_secs(30),
+                Duration::from_secs(30),
                 Some(SecretBytes::new(b"proxy-secret".to_vec())),
                 Arc::clone(&provider),
             ),
@@ -310,6 +311,7 @@ async fn multiplexed_proxy_rejects_obfuscated_header_when_unobfuscated_and_strip
             proxy_multiplexed_connection(
                 proxy_stream,
                 Duration::from_secs(30),
+                Duration::from_secs(30),
                 None,
                 Arc::clone(&provider),
             ),
@@ -341,6 +343,7 @@ async fn multiplexed_proxy_rejects_obfuscated_header_when_unobfuscated_and_strip
     let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
+        Duration::from_secs(30),
         Duration::from_secs(30),
         None,
         Arc::clone(&provider),

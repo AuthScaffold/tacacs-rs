@@ -110,6 +110,7 @@ pub(super) struct SessionReply {
     deadline: RequestDeadline,
     next_turn: Option<ClientTurnOpener>,
     acknowledgement: Option<ReplyAcknowledgement>,
+    local_write: Option<oneshot::Sender<()>>,
     ingress: Option<ReplyIngress>,
 }
 
@@ -125,6 +126,7 @@ impl SessionReply {
             deadline,
             next_turn: None,
             acknowledgement: None,
+            local_write: None,
             ingress: None,
         }
     }
@@ -138,8 +140,13 @@ impl SessionReply {
         self
     }
 
-    pub(super) fn with_untracked_error(mut self, ingress: Option<IngressRequest>) -> Self {
+    pub(super) fn with_untracked_error(
+        mut self,
+        ingress: Option<IngressRequest>,
+        done: oneshot::Sender<()>,
+    ) -> Self {
         self.ingress = ingress.map(ReplyIngress::UntrackedError);
+        self.local_write = Some(done);
         self
     }
 
@@ -286,6 +293,9 @@ where
         }
         if let Some(ack) = reply.acknowledgement {
             let _received = ack.sender.send(delivery);
+        }
+        if let Some(done) = reply.local_write {
+            let _ = done.send(());
         }
     }
     let _closed = writer.shutdown().await;

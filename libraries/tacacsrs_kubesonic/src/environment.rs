@@ -249,7 +249,7 @@ const SERVICE_FIELDS: &[(&str, Kind)] = &[
     ("unix-socket-mode", Kind::Octal),
     ("max-connections", Kind::Number),
     ("max-client-api-streams", Kind::Number),
-    ("connection-lifetime-seconds", Kind::Number),
+    ("connection-idle-timeout-seconds", Kind::Number),
 ];
 
 impl Environment {
@@ -598,6 +598,7 @@ mod tests {
             ("UPSTREAM_CONNECTION_SELECTION", "least-outstanding"),
             ("UPSTREAM_CONGESTION_CONTROL", "fixed"),
             ("SERVICES_UNIX_SOCKET_MODE", "0600"),
+            ("SERVICES_CONNECTION_IDLE_TIMEOUT_SECONDS", "45"),
             ("CONFIG_RETRY_INITIAL_MILLISECONDS", "125"),
             ("PROCESS_UPSTREAM_WATCHDOG_INTERVAL_SECONDS", "30"),
         ])
@@ -616,6 +617,7 @@ mod tests {
         let expected = parse_runtime_policy(br#"{"tacacsrs:runtime-policy":{"shutdown-timeout-seconds":20,"max-upstream-packets-per-second":240,"max-packet-body-length":131072,"max-proxy-sessions-per-connection":96,"proxy-frame-read-timeout-seconds":20,"authentication":{"weight":7,"max-queued-requests":2,"max-packets-per-second":16,"prompt-idle-timeout-seconds":180},"authorization":{"max-body-length":131072},"tacacs-proxy-failover-strategy":"ordered-safe-retry","connect-preflight":"accounting-watchdog"}}"#).unwrap();
         assert_eq!(input.runtime_policy, expected);
         assert_eq!(input.local_services.unix_socket_mode, 0o600);
+        assert_eq!(input.local_services.connection_idle_timeout_seconds, 45);
         assert_eq!(input.source.retry_initial, Duration::from_millis(125));
     }
 
@@ -742,6 +744,7 @@ mod tests {
             ("POLICY_AUTHORIZATION_PROMPT_IDLE_TIMEOUT_SECONDS", "120"),
             ("POLICY_CLIENT_API_FAILOVER_STRATEGY", "private-sentinel"),
             ("SERVICES_UNIX_SOCKET_MODE", "888"),
+            ("SERVICES_CONNECTION_IDLE_TIMEOUT_SECONDS", "0"),
             ("PROCESS_WORKER_THREADS", "0"),
             ("PROCESS_UPSTREAM_WATCHDOG_INTERVAL_SECONDS", "0"),
             ("TLS_CLIENT_KEY", ""),

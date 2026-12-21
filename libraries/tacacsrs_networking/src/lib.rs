@@ -86,7 +86,7 @@ pub use statistics::{
     ConnectionDetails, DiagnosticsSnapshot, DisconnectReason, OperationStatistics, ServerCounters,
     StatisticsSnapshot, TlsDetails,
 };
-pub use deadline::{ActiveTurn, DeadlineElapsed, ExchangeDeadline, ExecutionBudget, RequestDeadline};
+pub use deadline::{DeadlineElapsed, ExchangeDeadline, ExecutionBudget, RequestDeadline};
 pub use codec::{
     DecodedFrame, FrameBodyLengthExceeded, FrameDecoder, FramePolicy, PacketBodyLimit,
     PacketReadResult, PacketReader, PacketWriteResult, PacketWriter, WireObfuscation,

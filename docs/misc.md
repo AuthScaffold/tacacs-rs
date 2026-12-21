@@ -81,7 +81,7 @@ The defaults suit a single host with many short TACACS+ requests. Size the daemo
 | `--worker-threads` | `1` | Tokio worker threads. TACACS+ requests are small and I/O bound, so extra workers mainly add cross-thread task migration. Raise this value only for CPU-bound workloads. |
 | `max-connections` | `512` | Connections that each listener serves at once. Further connections wait in the operating system listen backlog. |
 | `max-client-api-streams` | `64` | Concurrent HTTP/2 streams on each Client API connection. |
-| `connection-lifetime-seconds` | `300` | Lifetime of each served connection, including idle time and reply delivery. |
+| `connection-idle-timeout-seconds` | `300` | Time a local connection can wait without an active proxy session, pending local reply or Client API stream. |
 | `tacacsrs:max-connections` (per server) | `4` | Maximum concurrent pooled and draining single-connect sockets per upstream server or VIP (dedicated mode dispatches fire-when-ready under packet rate limiters). |
 | `tacacsrs:max-in-flight-per-connection` (per server) | `56` | Hard unanswered wire packet ceiling per upstream connection (`48` general + `8` express continuation slots). |
 | `weight` | `4`, `2`, `1` | Work-conserving smooth weighted round-robin share for authentication, authorization, and accounting. |
@@ -89,8 +89,8 @@ The defaults suit a single host with many short TACACS+ requests. Size the daemo
 | `max-packets-per-second` | `128`, `256`, `512` | Steady upstream packet rate for authentication, authorization, and accounting. |
 | `max-upstream-packets-per-second` | `512` | Combined upstream packet rate of all operations. |
 | `max-proxy-sessions-per-connection` | `64` | Concurrent sessions on one single-connect proxy connection. |
-| `proxy-frame-read-timeout-seconds` | `15` | Time to complete one downstream proxy packet frame or wait on an idle socket with no active session. |
-| `request-timeout-seconds` | `30` | Active execution budget for each operation, including admission, connection setup, and retries. |
+| `proxy-frame-read-timeout-seconds` | `15` | Time to complete one downstream proxy frame from its first byte. |
+| `request-timeout-seconds` | `30` | Time per request or authentication turn, including admission, connection setup and retries. |
 | `prompt-idle-timeout-seconds` | `120` | Idle wait for one authentication `CONTINUE` packet at a challenge prompt. |
 | `shutdown-timeout-seconds` | `30` | Upper bound for graceful teardown. |
 

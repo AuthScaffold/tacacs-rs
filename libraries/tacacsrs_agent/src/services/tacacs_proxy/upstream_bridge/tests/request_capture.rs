@@ -17,6 +17,7 @@ async fn expired_request_logs_its_captured_generation() {
     let task = tokio::spawn(proxy_multiplexed_connection(
         stream,
         Duration::from_secs(5),
+        Duration::from_secs(5),
         None,
         provider.clone(),
     ));
@@ -54,6 +55,7 @@ async fn uncaptured_rejections_log_the_current_generation() {
         let (mut client, stream) = tokio::io::duplex(4096);
         let task = tokio::spawn(proxy_multiplexed_connection(
             stream,
+            Duration::from_secs(5),
             Duration::from_secs(5),
             None,
             provider.clone(),
@@ -139,6 +141,7 @@ async fn proxy_continuation_deadline_survives_reload_and_releases_capacity() {
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             stream,
             Duration::from_secs(10),
+            Duration::from_secs(10),
             None,
             provider.clone(),
         ));
@@ -166,7 +169,7 @@ async fn proxy_continuation_deadline_survives_reload_and_releases_capacity() {
         assert_eq!(
             upstream.read(&mut [0; 1]).await.unwrap(),
             0,
-            "waiting for a continuation must consume the captured budget"
+            "waiting for a continuation must respect the captured prompt idle timeout"
         );
         assert!(!proxy.is_finished(), "one expired session must not close the connection");
         drop(downstream);
@@ -221,6 +224,7 @@ async fn proxy_retry_and_continuation_keep_captured_generation() {
         let (mut client, downstream) = tokio::io::duplex(4096);
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             downstream,
+            Duration::from_secs(5),
             Duration::from_secs(5),
             None,
             provider,
@@ -301,7 +305,7 @@ async fn proxy_retry_and_continuation_keep_captured_generation() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn delayed_proxy_session_poll_preserves_captured_deadline_and_deducts_delay_before_prompt() {
+async fn scheduling_delay_counts_against_the_dispatched_turn_only() {
     use std::collections::HashMap;
     use crate::EnabledServices;
     use crate::config::RequestLimits;
@@ -328,10 +332,6 @@ async fn delayed_proxy_session_poll_preserves_captured_deadline_and_deducts_dela
 
         fn budget(&self, request: &Self::Request) -> tacacsrs_networking::ExecutionBudget {
             request.budget()
-        }
-
-        fn initial_turn(&self, request: &Self::Request) -> tacacsrs_networking::ActiveTurn {
-            request.initial_turn()
         }
 
         fn deadline(&self, request: &Self::Request) -> tacacsrs_networking::RequestDeadline {
@@ -461,7 +461,6 @@ async fn delayed_proxy_session_poll_preserves_captured_deadline_and_deducts_dela
     let (out_tx1, mut out_rx1) = tokio::sync::mpsc::channel(4);
     let immediate = tokio::time::Instant::now();
     run_proxy_session(
-        1,
         Duration::from_secs(5),
         provider.as_ref(),
         expired_routing,
@@ -489,8 +488,7 @@ async fn delayed_proxy_session_poll_preserves_captured_deadline_and_deducts_dela
         "expired captured turn must not open an upstream session when polled late"
     );
 
-    // 2. If scheduling delays first poll by 600ms (< 1000ms), that 600ms is deducted from the
-    // 1000ms budget before pausing at GETPASS, leaving only 400ms for CONTINUE.
+    // Delay the START task without shortening the next turn.
     let delayed_routing = provider.capture_request(OperationKind::Authentication);
     let delayed_reservation = provider.reserve(&delayed_routing, 5).unwrap();
     tokio::time::advance(Duration::from_millis(600)).await;
@@ -503,7 +501,6 @@ async fn delayed_proxy_session_poll_preserves_captured_deadline_and_deducts_dela
         let provider = Arc::clone(&provider);
         async move {
             run_proxy_session(
-                2,
                 Duration::from_secs(5),
                 provider.as_ref(),
                 delayed_routing,
@@ -531,7 +528,7 @@ async fn delayed_proxy_session_poll_preserves_captured_deadline_and_deducts_dela
         Some(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass as u8)
     );
     tokio::task::yield_now().await;
-    // Pause 2s at prompt (does not consume ExecutionBudget).
+    // The client may wait longer at a prompt than the duration of one turn.
     tokio::time::advance(Duration::from_secs(2)).await;
     let cont_started = tokio::time::Instant::now();
     turn2
@@ -547,11 +544,13 @@ async fn delayed_proxy_session_poll_preserves_captured_deadline_and_deducts_dela
             advertise_single_connect: false,
         })
         .unwrap();
+    // Delay the session task after the read loop has handed off CONTINUE.
+    tokio::time::advance(Duration::from_millis(400)).await;
     let timeout_reply = read_packet(&mut peer).await;
     assert_eq!(
         cont_started.elapsed(),
-        Duration::from_millis(400),
-        "600ms pre-poll delay must be deducted from 1000ms budget before pausing at prompt"
+        Duration::from_secs(1),
+        "CONTINUE must expire one timeout after dispatch"
     );
     assert!(tacacsrs_protocol::proxy_session::is_validated_error_reply(&timeout_reply).unwrap());
     session_task.await.unwrap().unwrap();

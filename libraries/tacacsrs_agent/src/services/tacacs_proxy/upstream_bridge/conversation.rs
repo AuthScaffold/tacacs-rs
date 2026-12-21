@@ -12,7 +12,7 @@ use tacacsrs_networking::retry::FailoverPlan;
 use tacacsrs_networking::routed::{
     AttemptOutcome, EndpointAttempt as _, EndpointConnector, classify_anyhow_exchange_error,
 };
-use tacacsrs_networking::{ActiveTurn, ClientConversation, ExecutionBudget, RequestDeadline};
+use tacacsrs_networking::{ClientConversation, ExecutionBudget, RequestDeadline};
 use tacacsrs_protocol::packet::Packet;
 
 use crate::upstream::manager::BoundServer;
@@ -31,7 +31,6 @@ pub(super) trait ProxyConversation: Send + Sync {
     async fn round_trip(&mut self, packet: Packet) -> anyhow::Result<Packet>;
     async fn send_abort(&mut self, packet: Packet) -> anyhow::Result<()>;
     async fn complete(&mut self);
-    fn set_deadlines(&mut self, _caller: RequestDeadline, _server: RequestDeadline) {}
     fn begin_continuation(&mut self, _caller: RequestDeadline) {}
     fn server_deadline(&self, caller: RequestDeadline) -> RequestDeadline {
         caller
@@ -80,10 +79,7 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
         None
     }
     fn budget(&self, request: &Self::Request) -> ExecutionBudget;
-    fn initial_turn(&self, request: &Self::Request) -> ActiveTurn;
-    fn deadline(&self, request: &Self::Request) -> RequestDeadline {
-        self.initial_turn(request).deadline()
-    }
+    fn deadline(&self, request: &Self::Request) -> RequestDeadline;
     fn prompt_idle_timeout(&self, request: &Self::Request) -> Duration;
     fn reserve(
         &self,
@@ -229,10 +225,6 @@ where
 
     fn budget(&self, request: &Self::Request) -> ExecutionBudget {
         request.budget()
-    }
-
-    fn initial_turn(&self, request: &Self::Request) -> ActiveTurn {
-        request.initial_turn()
     }
 
     fn deadline(&self, request: &Self::Request) -> RequestDeadline {
@@ -450,16 +442,7 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
     }
 
     async fn complete(&mut self) {
-        let _completed = self
-            .caller_deadline
-            .capped(self.bound_server.timeout_duration())
-            .run(self.conversation.complete())
-            .await;
-    }
-
-    fn set_deadlines(&mut self, caller: RequestDeadline, server: RequestDeadline) {
-        self.caller_deadline = caller;
-        self.server_deadline = server;
+        self.conversation.complete().await;
     }
 
     fn server_deadline(&self, _caller: RequestDeadline) -> RequestDeadline {
@@ -467,7 +450,8 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
     }
 
     fn begin_continuation(&mut self, caller: RequestDeadline) {
-        self.set_deadlines(caller, self.bound_server.server_deadline());
+        self.caller_deadline = caller;
+        self.server_deadline = self.bound_server.server_deadline();
     }
 
     fn report_outcome(&self, outcome: AttemptOutcome) {
@@ -494,11 +478,12 @@ impl<Connector: EndpointConnector> ProxyConversation for ManagedProxyConversatio
 
     async fn reject_reply(&mut self, reply: &Packet) {
         self.report_outcome(AttemptOutcome::OperationFailure);
-        let _rejected = self
-            .caller_deadline
-            .capped(self.bound_server.timeout_duration())
-            .run(self.conversation.reject_reply(reply))
-            .await;
+        let _rejected = tacacsrs_networking::ExchangeDeadline::earliest(
+            self.caller_deadline,
+            self.server_deadline,
+        )
+        .run(self.conversation.reject_reply(reply))
+        .await;
     }
 }
 

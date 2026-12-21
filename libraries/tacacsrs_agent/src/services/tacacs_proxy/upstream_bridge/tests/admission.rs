@@ -62,6 +62,7 @@ async fn session_flood_is_rejected_before_task_admission_and_cancel_releases_res
     let proxy = tokio::spawn(proxy_multiplexed_connection(
         stream,
         Duration::from_secs(30),
+        Duration::from_secs(30),
         None,
         provider.clone(),
     ));
@@ -106,6 +107,7 @@ async fn submillisecond_admission_timeout_sends_fixed_ascii_error() {
     let (mut peer, stream) = tokio::io::duplex(256);
     let proxy = tokio::spawn(proxy_multiplexed_connection(
         stream,
+        Duration::from_secs(5),
         Duration::from_secs(5),
         None,
         Arc::new(provider),
@@ -161,10 +163,6 @@ async fn stalled_ascii_prompts_release_permits_and_continuations_are_rate_limite
 
         fn budget(&self, request: &Self::Request) -> tacacsrs_networking::ExecutionBudget {
             request.budget()
-        }
-
-        fn initial_turn(&self, request: &Self::Request) -> tacacsrs_networking::ActiveTurn {
-            request.initial_turn()
         }
 
         fn deadline(&self, request: &Self::Request) -> tacacsrs_networking::RequestDeadline {
@@ -320,6 +318,7 @@ async fn stalled_ascii_prompts_release_permits_and_continuations_are_rate_limite
         stalled_tasks.push(tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
             Duration::from_secs(30),
+            Duration::from_secs(30),
             None,
             Arc::clone(&provider),
         )));
@@ -349,6 +348,7 @@ async fn stalled_ascii_prompts_release_permits_and_continuations_are_rate_limite
     let (login65_proxy, mut login65_client) = tokio::io::duplex(2048);
     let login65_task = tokio::spawn(proxy_multiplexed_connection(
         login65_proxy,
+        Duration::from_secs(30),
         Duration::from_secs(30),
         None,
         Arc::clone(&provider),
@@ -386,6 +386,7 @@ async fn stalled_ascii_prompts_release_permits_and_continuations_are_rate_limite
     let (acct_proxy, mut acct_client) = tokio::io::duplex(2048);
     let acct_task = tokio::spawn(proxy_multiplexed_connection(
         acct_proxy,
+        Duration::from_secs(30),
         Duration::from_secs(30),
         None,
         Arc::clone(&provider),
@@ -499,6 +500,7 @@ async fn stalled_conversation_cleanup_is_bounded_and_releases_admission_immediat
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
         Duration::from_secs(60),
+        Duration::from_secs(60),
         None,
         Arc::clone(&provider),
     ));
@@ -530,6 +532,7 @@ async fn stalled_conversation_cleanup_is_bounded_and_releases_admission_immediat
     let (proxy_stream2, mut client_stream2) = tokio::io::duplex(4096);
     let proxy_task2 = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream2,
+        Duration::from_secs(300),
         Duration::from_secs(300),
         None,
         Arc::clone(&provider),

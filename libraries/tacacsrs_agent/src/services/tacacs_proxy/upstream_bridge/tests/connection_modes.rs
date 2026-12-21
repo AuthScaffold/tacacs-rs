@@ -10,8 +10,13 @@ async fn packet_sent_out_of_turn_closes_the_client_connection() {
             FakeProxySession::new(100, vec![]).with_reply_delay(Duration::from_secs(20))
         ]));
     let (mut peer, stream) = tokio::io::duplex(4096);
-    let proxy =
-        tokio::spawn(proxy_multiplexed_connection(stream, Duration::from_secs(30), None, provider));
+    let proxy = tokio::spawn(proxy_multiplexed_connection(
+        stream,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        None,
+        provider,
+    ));
     for sequence in [1, 3] {
         write_packet(
             &mut peer,
@@ -77,6 +82,7 @@ async fn opaque_proxy_fields_and_empty_arguments_are_forwarded_byte_for_byte() {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(5),
             Duration::from_secs(5),
             None,
             Arc::clone(&provider),
@@ -223,6 +229,7 @@ async fn non_single_connect_connection_closes_immediately_and_rejects_second_ses
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
         Duration::from_secs(30),
+        Duration::from_secs(30),
         None,
         Arc::clone(&provider),
     ));
@@ -265,6 +272,7 @@ async fn non_single_connect_connection_closes_immediately_and_rejects_second_ses
     let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
+        Duration::from_secs(30),
         Duration::from_secs(30),
         None,
         provider,
@@ -326,6 +334,7 @@ async fn single_connect_connection_enforces_runtime_session_and_body_limits() {
     let (proxy_stream, mut client_stream) = tokio::io::duplex(256 * 1024);
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
+        Duration::from_secs(30),
         Duration::from_secs(30),
         None,
         Arc::clone(&provider),
@@ -447,6 +456,7 @@ async fn proxy_preserves_padded_usernames_upstream() {
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
         Duration::from_secs(30),
+        Duration::from_secs(30),
         None,
         provider,
     ));
@@ -498,6 +508,7 @@ async fn invalid_sequence_255_ends_only_offending_session_on_single_connect_stre
     let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
+        Duration::from_secs(30),
         Duration::from_secs(30),
         None,
         Arc::clone(&provider),

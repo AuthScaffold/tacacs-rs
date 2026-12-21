@@ -26,8 +26,13 @@ async fn check_sibling_drain(slow_prefix: bool) {
     let provider = Arc::new(FakeConversationProvider::new(vec![session]));
     provider.max_packet_body_length.store(64, Ordering::Release);
     let (mut peer, stream) = tokio::io::duplex(4096);
-    let proxy =
-        tokio::spawn(proxy_multiplexed_connection(stream, Duration::from_secs(30), None, provider));
+    let proxy = tokio::spawn(proxy_multiplexed_connection(
+        stream,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        None,
+        provider,
+    ));
     write_packet(
         &mut peer,
         &test_packet_with_sequence(
@@ -89,6 +94,7 @@ async fn failed_oversized_prefix_preserves_started_sibling_reply() {
     let (mut peer, stream) = tokio::io::duplex(32);
     let proxy = tokio::spawn(proxy_multiplexed_connection(
         stream,
+        Duration::from_secs(30),
         Duration::from_secs(30),
         None,
         provider.clone(),
@@ -153,6 +159,7 @@ async fn check_header_only_oversize(kind: TacacsType, sequence: u8, length: u32)
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 proxy_stream,
                 Duration::from_secs(5),
+                Duration::from_secs(5),
                 key.clone(),
                 Arc::clone(&provider),
             ));
@@ -216,6 +223,7 @@ async fn oversized_headers_respect_prompt_session_ownership_and_expiry() {
         let (mut peer, stream) = tokio::io::duplex(4096);
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             stream,
+            Duration::from_secs(180),
             Duration::from_secs(180),
             None,
             Arc::clone(&provider),
@@ -296,6 +304,7 @@ async fn oversized_out_of_turn_headers_never_queue_an_extra_reply() {
             let (mut peer, stream) = tokio::io::duplex(4096);
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 stream,
+                Duration::from_secs(60),
                 Duration::from_secs(60),
                 None,
                 Arc::clone(&provider),

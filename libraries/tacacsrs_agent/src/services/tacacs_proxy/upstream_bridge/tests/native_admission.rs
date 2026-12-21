@@ -52,6 +52,7 @@ async fn backup_overload() {
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 stream,
                 Duration::from_secs(5),
+                Duration::from_secs(5),
                 None,
                 provider,
             ));
@@ -252,6 +253,7 @@ async fn spill_while_primary_is_busy(queue_limit: usize) {
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 stream,
                 Duration::from_secs(30),
+                Duration::from_secs(30),
                 None,
                 provider,
             ));
@@ -340,8 +342,13 @@ async fn accounting_during_prompt(rename: bool) {
         PolicyService::TacacsProxy,
     )));
     let (stream, mut downstream) = tokio::io::duplex(4096);
-    let proxy =
-        tokio::spawn(proxy_multiplexed_connection(stream, Duration::from_secs(30), None, provider));
+    let proxy = tokio::spawn(proxy_multiplexed_connection(
+        stream,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        None,
+        provider,
+    ));
     write_packet(
         &mut downstream,
         &test_packet_with_sequence(
@@ -447,6 +454,7 @@ async fn late_abort_after_cleanup(oversized: bool) {
     let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
+        Duration::from_secs(30),
         Duration::from_secs(30),
         None,
         provider,
@@ -695,6 +703,7 @@ async fn native_continuation(
     let (proxy_stream, mut client_stream) = tokio::io::duplex(2048);
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
+        Duration::from_secs(30),
         Duration::from_secs(30),
         key.clone(),
         provider,

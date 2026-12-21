@@ -2,8 +2,14 @@
 
 use super::*;
 
-#[tokio::test]
-async fn prompt_accepts_an_immediate_continuation_in_each_obfuscation_mode() {
+#[tokio::test(start_paused = true)]
+async fn prompt_accepts_immediate_and_delayed_continuations_in_each_obfuscation_mode() {
+    for delay in [Duration::ZERO, Duration::from_secs(10)] {
+        check_prompt_continuation(delay).await;
+    }
+}
+
+async fn check_prompt_continuation(delay: Duration) {
     for key in [None, Some(SecretBytes::new(b"proxy test key".to_vec()))] {
         let (mut peer, stream) = tokio::io::duplex(256);
         let provider = FakeConversationProvider::new(vec![FakeProxySession::new(
@@ -25,6 +31,7 @@ async fn prompt_accepts_an_immediate_continuation_in_each_obfuscation_mode() {
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             stream,
             Duration::from_secs(5),
+            Duration::from_secs(1),
             key.clone(),
             Arc::new(provider),
         ));
@@ -32,6 +39,9 @@ async fn prompt_accepts_an_immediate_continuation_in_each_obfuscation_mode() {
             (1, TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass),
             (3, TacacsAuthenticationStatus::TacPlusAuthenStatusPass),
         ] {
+            if seq_no == 3 && !delay.is_zero() {
+                tokio::time::advance(delay).await;
+            }
             let mut request = test_packet_with_sequence(
                 TacacsType::TacPlusAuthentication,
                 1,
@@ -94,6 +104,7 @@ async fn check_abort_without_reply(block_continuation_admission: bool, sequence:
     let started = tokio::time::Instant::now();
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
+        Duration::from_secs(30),
         Duration::from_secs(30),
         None,
         Arc::clone(&provider),
@@ -184,6 +195,7 @@ async fn late_prompt_answers_during_cleanup_leave_other_sessions_usable() {
     let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
+        Duration::from_secs(180),
         Duration::from_secs(180),
         None,
         provider,

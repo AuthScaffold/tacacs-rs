@@ -88,10 +88,6 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
         self.lease.budget()
     }
 
-    pub(crate) fn initial_turn(&self) -> tacacsrs_networking::ActiveTurn {
-        self.lease.initial_turn()
-    }
-
     pub(crate) fn deadline(&self) -> tacacsrs_networking::RequestDeadline {
         self.lease.deadline()
     }

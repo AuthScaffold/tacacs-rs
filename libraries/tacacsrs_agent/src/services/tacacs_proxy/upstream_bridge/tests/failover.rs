@@ -52,6 +52,7 @@ async fn only_endpoint_expiry_routes_the_next_request_to_backup() {
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 downstream,
                 Duration::from_secs(5),
+                Duration::from_secs(5),
                 None,
                 provider.clone(),
             ));
@@ -112,6 +113,7 @@ async fn only_endpoint_expiry_routes_the_next_request_to_backup() {
             let (mut next_client, downstream) = tokio::io::duplex(4096);
             let next_proxy = tokio::spawn(proxy_multiplexed_connection(
                 downstream,
+                Duration::from_secs(5),
                 Duration::from_secs(5),
                 None,
                 provider,
@@ -180,6 +182,7 @@ async fn ordered_proxy_retry_uses_the_next_server_after_authentication_error() {
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
         Duration::from_secs(1),
+        Duration::from_secs(1),
         None,
         Arc::clone(&provider),
     ));
@@ -235,6 +238,7 @@ async fn ordered_proxy_returns_the_last_error_when_no_alternate_can_open() {
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
         Duration::from_secs(1),
+        Duration::from_secs(1),
         None,
         Arc::clone(&provider),
     ));
@@ -283,6 +287,7 @@ async fn malformed_non_error_reply_is_rejected_locally_without_replay() {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(1),
             Duration::from_secs(1),
             None,
             Arc::clone(&provider),
@@ -337,6 +342,7 @@ async fn ordered_proxy_retry_closes_the_abandoned_upstream_session() {
     let proxy_task = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
         Duration::from_secs(1),
+        Duration::from_secs(1),
         None,
         Arc::clone(&provider),
     ));
@@ -390,6 +396,7 @@ async fn ordered_proxy_does_not_replay_uncertain_requests() {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(1),
             Duration::from_secs(1),
             None,
             Arc::clone(&provider),
@@ -575,6 +582,7 @@ async fn ordered_proxy_rejects_invalid_requests_locally_without_opening_circuits
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
             Duration::from_secs(5),
+            Duration::from_secs(5),
             None,
             Arc::clone(&provider),
         ));
@@ -609,6 +617,7 @@ async fn ordered_proxy_rejects_invalid_requests_locally_without_opening_circuits
     let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
     let proxy = tokio::spawn(proxy_multiplexed_connection(
         proxy_stream,
+        Duration::from_secs(5),
         Duration::from_secs(5),
         None,
         Arc::clone(&provider),
@@ -720,6 +729,7 @@ async fn client_stalled_continuation_expiry_preserves_healthy_upstream_circuit()
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
             Duration::from_secs(5),
+            Duration::from_secs(5),
             None,
             Arc::clone(&provider),
         ));
@@ -768,9 +778,9 @@ async fn client_stalled_continuation_expiry_preserves_healthy_upstream_circuit()
         .await;
         let _prompt = read_packet(&mut client_stream).await;
 
-        // Wait 500 ms at GETPASS (450 ms + 500 ms = 950 ms > 800 ms active budget),
-        // proving prompt idle wait pauses ExecutionBudget instead of consuming it.
+        // The initial turn and prompt wait together exceed the request timeout.
         tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = tokio::time::Instant::now();
         write_packet(
             &mut client_stream,
             &test_packet_with_sequence(
@@ -784,8 +794,9 @@ async fn client_stalled_continuation_expiry_preserves_healthy_upstream_circuit()
         .await;
         let _continued = read_packet(&mut backup_peer).await;
 
-        // Caller's ~350 ms remaining budget expires before backup's 800 ms server budget.
+        // The pinned server gets a full turn even after the initial retry.
         let expired = read_packet(&mut client_stream).await;
+        assert!(started.elapsed() >= Duration::from_millis(800));
         assert_eq!(expired.header().session_id, 1);
         assert!(tacacsrs_protocol::proxy_session::is_validated_error_reply(&expired).unwrap());
         proxy.await.unwrap().unwrap();
@@ -850,6 +861,7 @@ async fn continuation_error_at_prompt_idle_boundary_preserves_healthy_upstream_c
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(5),
             Duration::from_secs(5),
             None,
             Arc::clone(&provider),
@@ -969,6 +981,7 @@ async fn continuation_error_after_fallback_does_not_commit_a_preference() {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(5),
             Duration::from_secs(5),
             None,
             Arc::clone(&provider),
