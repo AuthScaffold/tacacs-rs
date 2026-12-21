@@ -499,7 +499,7 @@ Each operation container (`authentication`, `authorization`, and `accounting`) s
 | `max-queued-requests` | `256` | Waiting places shared by this operation's normal and retry FIFOs across both interfaces. Zero permits no waiting. `CONTINUE` joins the normal authentication queue. Valid `ABORT` packets bypass admission. |
 | `max-packets-per-second` | `128` for authentication, `256` for authorization, `512` for accounting | Steady upstream packet rate for the operation. |
 
-Set the physical limits in each server entry. `tacacsrs:max-connections` accepts `1..=256` and defaults to `4`. Single-connect entries for the same configured network destination and local routing constraints share the lowest cap. Dedicated sockets do not consume that allowance.
+Set the pool limits in each server entry. `tacacsrs:max-connections` accepts `1..=256` and defaults to `4`. Single-connect entries for the same configured network destination and local routing constraints share the lowest cap in the active configuration. [Allow extra server capacity](scheduling/connections.md#allow-for-overlap-during-configuration-changes) for retiring configurations, round-robin destinations that reach the same backend, and dedicated sockets.
 
 `tacacsrs:max-in-flight-per-connection` accepts `1..=255` and defaults to `56`. The default leaves eight credits for continuations above a maximum of 48 ordinary requests. For [connection selection](scheduling/connections.md#connection-ranking-behind-a-load-balancer), choose `latency-preferred` (default) or `least-outstanding` in `tacacsrs:connection-selection`. Either ranking works with any [window policy](scheduling/congestion.md): set `tacacsrs:congestion-control` to `active-probing` (default), `passive` or `fixed`.
 

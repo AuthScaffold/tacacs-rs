@@ -190,6 +190,79 @@ async fn proxy_continuation_deadline_survives_reload_and_releases_capacity() {
 }
 
 #[tokio::test]
+async fn feedback_rollover_start_progresses_while_old_prompt_holds_the_only_socket() {
+    use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
+    use crate::upstream::NetworkUpstreamConnector;
+    use crate::EnabledServices;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut server = native_server(&listener);
+        server.single_connection = true;
+        server.max_connections = 1;
+        let manager = Arc::new(UpstreamManager::new(
+            vec![server.clone()],
+            NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
+            Duration::from_secs(30),
+            RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+        ));
+        let provider = Arc::new(UpstreamConversationProvider::new(OperationRouter::new(
+            manager.clone(),
+            PolicyService::TacacsProxy,
+        )));
+        let (mut client, downstream) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(proxy_multiplexed_connection(
+            downstream,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            None,
+            provider,
+        ));
+        let auth = TacacsType::TacPlusAuthentication;
+        let share = TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG;
+        write_packet(&mut client, &test_packet_with_sequence(auth, 1, 1, share, vec![1])).await;
+        let (mut old, _) = listener.accept().await.unwrap();
+        let first = read_packet(&mut old).await;
+        assert!(first.header().flags.contains(share));
+        write_packet(
+            &mut old,
+            &test_packet_with_sequence(
+                auth,
+                first.header().session_id,
+                2,
+                share,
+                authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass),
+            ),
+        )
+        .await;
+        assert_eq!(read_packet(&mut client).await.header().session_id, 1);
+
+        server.timeout += 1;
+        manager.reload_servers(vec![server]).await.unwrap();
+        write_packet(&mut client, &test_packet_with_sequence(auth, 2, 1, share, vec![1])).await;
+        let (mut new, _) = listener.accept().await.unwrap();
+        let second = read_packet(&mut new).await;
+        let pass = TacacsAuthenticationStatus::TacPlusAuthenStatusPass;
+        write_authentication_reply(&mut new, &second, pass).await;
+        assert_eq!(read_packet(&mut client).await.header().session_id, 2);
+
+        write_packet(
+            &mut client,
+            &test_packet_with_sequence(auth, 1, 3, TacacsFlags::empty(), vec![0; 5]),
+        )
+        .await;
+        let continued = read_packet(&mut old).await;
+        assert_eq!(continued.header().session_id, first.header().session_id);
+        write_authentication_reply(&mut old, &continued, pass).await;
+        assert_eq!(read_packet(&mut client).await.header().seq_no, 4);
+        drop(client);
+        proxy.await.unwrap().unwrap();
+    })
+    .await
+    .expect("a replacement START must not wait for the old prompt to finish");
+}
+
+#[tokio::test]
 async fn proxy_retry_and_continuation_keep_captured_generation() {
     use crate::config::RequestLimits;
     use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};

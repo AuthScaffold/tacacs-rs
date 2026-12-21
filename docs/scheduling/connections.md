@@ -4,7 +4,7 @@ Connection reuse reduces the frequency with which a TACACS+ client must establis
 
 Opening additional connections can improve throughput in the second case, provided the server has spare capacity and permits the additional sockets. Some servers instead reject connections above a configured limit or close an established connection to admit a new one. In the latter case an attempt to expand the pool can interrupt work that was already progressing. Because the server does not advertise these limits during single-connect negotiation, the agent combines a configured limit on physical sockets with a policy that adjusts pool growth in response to observed connection failures.
 
-The agent applies the two controls at different levels. A *pool* owns the connections that share a compatible transport configuration and ranks them using their individual loads and reply times. A *destination budget* limits how many pooled sockets may be established for a configured network destination, even when several pools use different credentials to reach it. The default `tacacsrs:max-connections` is four. Establishing and draining sockets retain permits, so removing a socket from the selectable pool does not immediately make its permit reusable.
+The agent applies the two controls at different levels. A *pool* owns the connections that share a compatible transport configuration and ranks them using their individual loads and reply times. A *destination budget* limits pooled sockets for the active configuration of a network destination, even when several pools use different credentials to reach it. The default `tacacsrs:max-connections` is four. Within that budget, establishing and draining sockets retain permits until they close.
 
 ## Endpoint configuration and single-connect negotiation
 
@@ -193,7 +193,11 @@ Scale-in follows a different clock. After expansion, a maintenance task checks a
 
 ## Reload and shutdown
 
-On publication, the agent applies the lowest cap across the new set of matching entries. A rename can preserve a compatible pool. Repointing a name to another destination selects another budget. Connections from an older generation can still hold permits while they drain, so reducing a cap may temporarily leave usage above the new limit. The pool does not revoke a live conversation merely to make the numbers match.
+### Allow for overlap during configuration changes
+
+The agent applies the lowest cap across matching entries. A rename or cap change can preserve a compatible pool. Reducing a cap does not revoke existing permits. If a reload removes or replaces a transport pool, the agent gives the affected destination a new budget and retires its previous pools together. Other destinations retain their pools. An authentication prompt can then finish on the old socket while the next login starts on a new socket, even with a cap of one.
+
+Size each upstream server for the number of sockets that can reach it, including retiring connections. For example, two round-robin destinations can both land on the same backend. With a cap of four each, that backend could receive eight pooled connections from one agent, or sixteen while both destinations replace a full set of pools. Allow additional capacity for other agents, dedicated sessions and overlapping reloads. If the server rejects new connections or evicts existing ones, new logins can stall or an existing prompt can fail. Check the backend's connection limit and placement before raising the agent's cap.
 
 The pool registers connection drivers before it makes them available for selection. If the first reply never arrives or the initiating client disappears, the owner still has a handle for cleanup. Shutdown closes admission, stops new setup, and joins owned work within the shutdown deadline. Connections that never finished negotiating still need cleanup.
 

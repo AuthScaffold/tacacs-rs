@@ -82,7 +82,7 @@ The defaults suit a single host with many short TACACS+ requests. Size the daemo
 | `max-connections` | `512` | Connections that each listener serves at once. Further connections wait in the operating system listen backlog. |
 | `max-client-api-streams` | `64` | Concurrent HTTP/2 streams on each Client API connection. |
 | `connection-idle-timeout-seconds` | `300` | Time a local connection can wait without an active proxy session, pending local reply or Client API stream. |
-| `tacacsrs:max-connections` (per server) | `4` | Maximum concurrent pooled and draining single-connect sockets per upstream server or VIP (dedicated mode dispatches fire-when-ready under packet rate limiters). |
+| `tacacsrs:max-connections` (per server) | `4` | Maximum pooled sockets per active destination budget. Allow [extra backend capacity](scheduling/connections.md#allow-for-overlap-during-configuration-changes) for retiring configurations, overlapping destinations and dedicated sessions. |
 | `tacacsrs:max-in-flight-per-connection` (per server) | `56` | Hard unanswered wire packet ceiling per upstream connection (`48` general + `8` express continuation slots). |
 | `weight` | `4`, `2`, `1` | Work-conserving smooth weighted round-robin share for authentication, authorization, and accounting. |
 | `max-queued-requests` | `256` per operation | Normal and retry FIFOs share one limit. Zero requires immediate dispatch. |

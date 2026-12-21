@@ -27,7 +27,7 @@ use tacacsrs_networking::routed::EndpointConnector;
 
 use self::publication::PublicationController;
 use self::server_set::{RuntimeRoutingSnapshot, ServerSet};
-use self::prepared_server::{PreparedServer, SocketBudgetKey, SocketBudgets};
+use self::prepared_server::{PreparedServer, SocketBudgets};
 use crate::config::{PreparedProxyPolicy, RuntimePolicy};
 #[cfg(test)]
 use crate::config::{FailoverStrategy, OperationPolicies};
@@ -72,13 +72,6 @@ pub(crate) struct UpstreamManager<
     /// old `RoutingLease` or `BoundServer` references so periodic and shutdown
     /// flushes continue draining their suppressed failure buckets.
     retiring_rollups: std::sync::Mutex<Vec<(u64, std::sync::Weak<PreparedServer>)>>,
-    /// Retains destination budgets across aliases, renames, and draining generations.
-    socket_budgets: std::sync::Mutex<
-        std::collections::HashMap<
-            SocketBudgetKey,
-            std::sync::Weak<tacacsrs_networking::PhysicalSocketBudget>,
-        >,
-    >,
 }
 
 #[cfg(test)]
@@ -179,10 +172,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             prepared.push(Arc::new(entry));
         }
         let servers = prepared;
-        let initial_budgets = PreparedServer::apply_committed_socket_caps(&servers)
-            .into_iter()
-            .map(|(key, budget)| (key, Arc::downgrade(&budget)))
-            .collect();
+        PreparedServer::apply_committed_socket_caps(&servers);
         let credential_lifetime = crate::runtime::CredentialLifetime::unbounded();
         let server_set = Arc::new(ServerSet::new(servers, connector));
         server_set
@@ -206,7 +196,6 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             ingress: crate::upstream::ingress::IngressStatistics::new(),
             ingress_rejections: tacacsrs_logging::FailureRollupTable::new(),
             retiring_rollups: std::sync::Mutex::new(Vec::new()),
-            socket_budgets: std::sync::Mutex::new(initial_budgets),
         })
     }
 

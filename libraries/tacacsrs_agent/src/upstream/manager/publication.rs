@@ -56,7 +56,7 @@ use tacacsrs_config::TacacsPlusServer;
 use tacacsrs_networking::routed::EndpointConnector;
 
 use super::server_set::{RuntimeRoutingSnapshot, ServerSet};
-use super::prepared_server::{PreparedServer, SocketBudgets};
+use super::prepared_server::{PreparedServer, SocketBudgetKey, SocketBudgets};
 use super::UpstreamManager;
 use crate::config::{PreparedProxyPolicy, RuntimePolicy};
 use crate::runtime::{RuntimeGeneration, RuntimeHealthPublisher, UpstreamAvailability};
@@ -123,7 +123,6 @@ impl NativePreparation {
     fn run(
         mut self,
         baseline: &[Arc<PreparedServer>],
-        live_budgets: &SocketBudgets,
         options: tacacsrs_config::prepare::PrepareOptions,
         #[cfg(test)] pause: Option<Box<dyn FnOnce() + Send>>,
     ) -> Self {
@@ -143,7 +142,12 @@ impl NativePreparation {
         if let Some(pause) = pause {
             pause();
         }
-        let mut budgets = live_budgets.clone();
+        let mut budgets: SocketBudgets = baseline
+            .iter()
+            .map(|s| s.endpoint.prepared())
+            .filter(|endpoint| endpoint.single_connection())
+            .map(|endpoint| (SocketBudgetKey::from(endpoint), endpoint.socket_budget()))
+            .collect();
         for server in self.servers.drain(..) {
             let reusable = baseline
                 .iter()
@@ -551,14 +555,14 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             .preparation_base
             .take()
             .unwrap_or_else(|| self.current_server_set());
+        let baseline = PreparedServer::reusable_servers(&previous.servers, &candidate.servers);
         if let Some(preparation) = &candidate.preparation {
             let mut retained_pools: Vec<&tacacsrs_networking::routed::Endpoint> = Vec::new();
             for server in &candidate.servers {
-                if let Some(slot) = previous
-                    .servers
+                if let Some(slot) = baseline
                     .iter()
                     .find(|slot| slot.server.as_ref() == server.as_ref())
-                    .or_else(|| PreparedServer::compatible(server, previous.servers.iter()))
+                    .or_else(|| PreparedServer::compatible(server, baseline.iter()))
                 {
                     let prepared = slot.endpoint.prepared();
                     let shared = prepared.transport_payload_bytes();
@@ -598,17 +602,6 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 None => None,
             },
         };
-        let live_budgets: SocketBudgets = {
-            let mut map = self
-                .socket_budgets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.retain(|_, weak| weak.strong_count() > 0);
-            map.iter()
-                .filter_map(|(name, weak)| Some((name.clone(), weak.upgrade()?)))
-                .collect()
-        };
-        let baseline = previous.clone();
         let options = match candidate.preparation.as_ref() {
             Some(preparation) => self
                 .connect_options
@@ -621,7 +614,6 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         let requires_native = worker.servers.iter().any(|server| {
             (server.client_identity.is_some() || server.server_authentication.is_some())
                 && !baseline
-                    .servers
                     .iter()
                     .any(|slot| slot.server.as_ref() == server.as_ref())
         });
@@ -629,8 +621,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         let requires_native = requires_native || pause.is_some();
         let prepare = move || {
             worker.run(
-                &baseline.servers,
-                &live_budgets,
+                &baseline,
                 options,
                 #[cfg(test)]
                 pause,
@@ -778,18 +769,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                     materialization
                 },
             );
-            // Enforce updated socket caps and record weak budget handles BEFORE releasing
-            // `active_snapshot` so readers of `new_set` immediately observe any cap reduction.
-            {
-                let mut budgets = self
-                    .socket_budgets
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                budgets.retain(|_, weak| weak.strong_count() > 0);
-                for (key, budget) in PreparedServer::apply_committed_socket_caps(&new_set.servers) {
-                    budgets.insert(key, Arc::downgrade(&budget));
-                }
-            }
+            PreparedServer::apply_committed_socket_caps(&new_set.servers);
             generation
         };
         after_commit();
@@ -924,7 +904,6 @@ mod tests {
             let mut handle = Box::pin(tokio::task::spawn_blocking(move || {
                 worker.run(
                     &[],
-                    &std::collections::HashMap::new(),
                     options,
                     Some(Box::new(move || {
                         let _ = barrier.recv();

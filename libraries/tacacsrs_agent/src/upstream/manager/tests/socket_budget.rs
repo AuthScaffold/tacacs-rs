@@ -151,7 +151,7 @@ async fn dedicated_entry_neither_clamps_nor_reports_a_pool() {
 }
 
 #[tokio::test]
-async fn changing_either_pool_policy_replaces_the_pool_but_keeps_the_socket_budget() {
+async fn feedback_rollover_replacing_pool_policy_isolates_the_retiring_budget() {
     use tacacsrs_config::tacacsrs::{CongestionControlMode, ConnectionSelectionMode};
 
     let mut server = test_server("192.0.2.1:49");
@@ -175,13 +175,50 @@ async fn changing_either_pool_policy_replaces_the_pool_but_keeps_the_socket_budg
     state.reload_servers(vec![server]).await.unwrap();
     let resized = current();
     for endpoint in [&reranked, &resized] {
-        assert!(Arc::ptr_eq(
+        assert!(!Arc::ptr_eq(
             &initial.prepared().socket_budget(),
             &endpoint.prepared().socket_budget()
         ));
     }
     assert!(!initial.shares_pool(&reranked));
     assert!(!reranked.shares_pool(&resized));
+}
+
+#[tokio::test]
+async fn feedback_rollover_replaces_only_the_affected_destination_budget() {
+    let mut first = test_server("192.0.2.1:49");
+    first.single_connection = true;
+    first.max_connections = 1;
+    let mut sibling = first.clone();
+    sibling.name = "sibling".into();
+    sibling.timeout += 1;
+    let mut other = first.clone();
+    other.name = "other".into();
+    other.address = "192.0.2.2".into();
+    let manager = UpstreamManager::new(
+        vec![first.clone(), sibling.clone(), other.clone()],
+        Arc::new(FakeConnector::new(HashMap::new())),
+        Duration::from_secs(30),
+        test_health(),
+    );
+    let budgets = || {
+        manager
+            .current_server_set()
+            .servers
+            .iter()
+            .map(|s| s.endpoint.prepared().socket_budget())
+            .collect::<Vec<_>>()
+    };
+    let old = budgets();
+    sibling.timeout += 1;
+    manager
+        .reload_servers(vec![sibling, first, other])
+        .await
+        .unwrap();
+    let new = budgets();
+    assert!(Arc::ptr_eq(&new[0], &new[1]));
+    assert!(!Arc::ptr_eq(&old[0], &new[0]));
+    assert!(Arc::ptr_eq(&old[2], &new[2]));
 }
 
 #[tokio::test]

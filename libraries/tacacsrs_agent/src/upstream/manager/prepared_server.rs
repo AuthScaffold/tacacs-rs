@@ -1,6 +1,6 @@
 //! Source metadata paired with a reusable prepared endpoint identity.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -61,6 +61,33 @@ impl Drop for PreparedServer {
 }
 
 impl PreparedServer {
+    /// Reuse a destination budget only if all its transport pools survive.
+    /// Otherwise an old prompt could hold the last permit needed by a new
+    /// authentication request ahead of its continuation in the FIFO.
+    pub(super) fn reusable_servers(
+        previous: &[Arc<Self>],
+        next: &[Arc<TacacsPlusServer>],
+    ) -> Vec<Arc<Self>> {
+        let replaced: HashSet<_> = previous
+            .iter()
+            .filter(|old| {
+                old.server.single_connection
+                    && !next
+                        .iter()
+                        .any(|server| Self::compatible(server, std::iter::once(*old)).is_some())
+            })
+            .map(|old| SocketBudgetKey::from(old.endpoint.prepared()))
+            .collect();
+        previous
+            .iter()
+            .filter(|old| {
+                !old.server.single_connection
+                    || !replaced.contains(&SocketBudgetKey::from(old.endpoint.prepared()))
+            })
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn compatible<'a>(
         server: &TacacsPlusServer,
         candidates: impl Iterator<Item = &'a Arc<Self>>,
@@ -171,7 +198,7 @@ impl PreparedServer {
     }
 
     /// Applies the lowest configured cap per destination after catalog commit.
-    pub(super) fn apply_committed_socket_caps(servers: &[Arc<Self>]) -> SocketBudgets {
+    pub(super) fn apply_committed_socket_caps(servers: &[Arc<Self>]) {
         let mut grouped: HashMap<
             SocketBudgetKey,
             (Arc<tacacsrs_networking::PhysicalSocketBudget>, u16),
@@ -187,13 +214,9 @@ impl PreparedServer {
                 .and_modify(|(_, minimum)| *minimum = (*minimum).min(cap))
                 .or_insert_with(|| (endpoint.socket_budget(), cap));
         }
-        grouped
-            .into_iter()
-            .map(|(key, (budget, cap))| {
-                budget.set_configured_max(usize::from(cap));
-                (key, budget)
-            })
-            .collect()
+        for (budget, cap) in grouped.into_values() {
+            budget.set_configured_max(usize::from(cap));
+        }
     }
 
     pub(crate) fn note_generation(&self, config_gen: u64) {

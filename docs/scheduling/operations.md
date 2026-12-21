@@ -123,7 +123,7 @@ The `passed`, `denied`, `errors`, and `invalid-replies` counters describe outcom
 | `connection[].effective-window` | Current ordinary window; zero indicates a handoff pause, absence means no confirmed pooled window |
 | `configured-max-connections`, `shared-max-connections` | This entry's cap and the cap shared by matching destinations |
 | `scale-out-max-connections` | Current ceiling for additional sockets, which can be below existing usage |
-| `pooled-connections-in-use` | Permits held across owners, including setup and draining generations |
+| `pooled-connections-in-use` | Permits held in the current destination budget, including setup and ordinary draining. [Retiring configurations](connections.md#allow-for-overlap-during-configuration-changes) may still have sockets open outside this count. |
 | `configured-connection-selection`, `configured-congestion-control`, `configured-max-in-flight-per-connection` | Applied ranking, window policy and hard limit |
 | `last-disconnect-reason`, `send-timeouts`, `receive-timeouts`, `resets` | Evidence about how the transport stopped making progress |
 | `connection-policy`, `routing` | Connection generation, remaining delays, retirement reason, operation preference, and recovery state |

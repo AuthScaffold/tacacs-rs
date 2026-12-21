@@ -559,9 +559,9 @@ pub mod tacacs_plus {
         #[serde(rename = "tacacsrs:binding-policy")]
         #[serde(default = "default_tacacs_plus_server_binding_policy")]
         pub binding_policy: tacacsrs::BindingPolicy,
-        /// Maximum concurrent active, establishing, and draining connections
-        /// in the single-connect pool for this server. Dedicated conversations
-        /// are outside this pool cap.
+        /// Maximum concurrent active, establishing, and draining pooled
+        /// connections in the current destination budget. Allow extra server
+        /// capacity for retiring configurations and dedicated conversations.
         /// Entries with the same configured destination and local binding
         /// constraints share the lowest configured limit. Each connection
         /// retains its own in-flight window.
