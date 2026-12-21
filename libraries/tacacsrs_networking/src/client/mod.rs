@@ -203,6 +203,15 @@ impl TacacsClient {
         }
     }
 
+    /// Stops new work when the owner guarantees a deadline-bound [`Self::close_and_join`].
+    ///
+    /// Use [`Self::close`] for an unbounded drain. Waiting authentication
+    /// requests must not depend on a prompt that only they can unblock.
+    pub fn close_for_bounded_drain(&self) {
+        self.turn_scheduler.mark_bounded_drain();
+        self.close();
+    }
+
     /// Closes the client, drains sessions, and joins setup and driver tasks.
     ///
     /// At `deadline`, remaining transports close even if callers retain idle

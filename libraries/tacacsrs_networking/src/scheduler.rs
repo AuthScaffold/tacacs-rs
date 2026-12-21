@@ -117,6 +117,7 @@ impl<T> DispatchQueue<T> {
 #[derive(Debug)]
 struct TurnState {
     closed: bool,
+    bounded_drain: bool,
     weights: Arc<SharedOperationWeights>,
     queue: DispatchQueue<Arc<Notify>>,
     available_notifiers: Vec<Arc<Notify>>,
@@ -272,6 +273,7 @@ impl TurnScheduler {
             broadcasts: std::sync::atomic::AtomicUsize::new(0),
             state: Mutex::new(TurnState {
                 closed: false,
+                bounded_drain: false,
                 weights,
                 queue: DispatchQueue::new(),
                 available_notifiers: vec![Arc::new(Notify::new())],
@@ -398,11 +400,18 @@ impl TurnScheduler {
         self.budget.register_member(connection);
     }
 
-    pub(crate) fn is_closed(&self) -> bool {
+    pub(crate) fn mark_bounded_drain(&self) {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .closed
+            .bounded_drain = true;
+    }
+
+    pub(crate) fn bounded_drain(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bounded_drain
     }
 
     #[cfg(test)]

@@ -375,7 +375,7 @@ fn distinct_pair() -> RoutedClient<ControlledConnector> {
 async fn wait_for_retired(client: &RoutedClient<ControlledConnector>, expected: usize) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while client.connector.retired.load(Ordering::Acquire) < expected {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await

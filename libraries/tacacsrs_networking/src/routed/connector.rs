@@ -68,6 +68,14 @@ pub trait EndpointConnector: Send + Sync + 'static {
     /// Permanently rejects new work on this connection owner.
     fn close(&self, connection: &Self::Connection);
 
+    /// Stops new work when the pool owns a bounded drain of this generation.
+    /// A connector wrapping a native client should call
+    /// [`TacacsClient::close_for_bounded_drain`] so queued logins can wait for
+    /// the scheduled release rather than treating the socket as pinned.
+    fn close_for_bounded_drain(&self, connection: &Self::Connection) {
+        self.close(connection);
+    }
+
     /// Closes and joins the connection within the supplied retirement budget.
     ///
     /// # Errors
@@ -170,6 +178,10 @@ impl EndpointConnector for NativeConnector {
 
     fn close(&self, connection: &Self::Connection) {
         connection.close();
+    }
+
+    fn close_for_bounded_drain(&self, connection: &Self::Connection) {
+        connection.close_for_bounded_drain();
     }
 
     async fn close_and_join(

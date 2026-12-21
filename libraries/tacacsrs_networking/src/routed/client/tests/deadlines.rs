@@ -434,8 +434,12 @@ async fn deferred_setup_timeout_settles_grace_period_catalog_across_two_reloads_
     );
 
     tokio::time::advance(Duration::from_secs(1)).await;
-    wait_for_retired(&intermediate, 1).await;
-    assert!(primary_slot.state().connection.is_none());
+    let state = primary_slot.state();
+    assert!(state.connection.is_some());
+    assert_eq!(
+        state.last_retirement.unwrap().reason,
+        crate::routed::ConnectionRetirementReason::ConfigurationRemoved
+    );
 }
 
 #[tokio::test(start_paused = true)]

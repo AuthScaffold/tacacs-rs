@@ -461,6 +461,98 @@ async fn recovered_trial_rechecks_closed_revision_and_generation_under_route_loc
 }
 
 #[tokio::test]
+async fn direct_retirement_does_not_park_the_fifo_behind_a_live_prompt() {
+    use tacacsrs_protocol::enumerations::{TacacsFlags, TacacsType};
+    use tacacsrs_protocol::packet::Packet;
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let prepared = PreparedEndpoint::new(
+        listener.local_addr().unwrap().try_into().unwrap(),
+        crate::PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default().with_pool_options(
+            crate::PoolOptions::new(1, 8, crate::CongestionControl::Fixed).unwrap(),
+        ),
+    );
+    let client =
+        RoutedClient::new(vec![Endpoint::new("old", prepared.clone(), OperationKind::ALL)]);
+    let auth = OperationKind::Authentication;
+    let bound = client.bind(auth, HOLD).await.unwrap();
+    let mut conversation = bound
+        .attempt()
+        .open_conversation(test_setup_deadline())
+        .await
+        .unwrap();
+    let bound_session = conversation.session_id().unwrap();
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let packet = |seq_no, body: Vec<u8>| {
+        Packet::new(
+            tacacsrs_protocol::header::Header {
+                major_version:
+                    tacacsrs_protocol::enumerations::TacacsMajorVersion::TacacsPlusMajor1,
+                minor_version:
+                    tacacsrs_protocol::enumerations::TacacsMinorVersion::TacacsPlusMinorVerDefault,
+                tacacs_type: TacacsType::TacPlusAuthentication,
+                seq_no,
+                flags: if seq_no == 2 {
+                    TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG
+                        | TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
+                } else {
+                    TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG
+                },
+                session_id: bound_session,
+                length: u32::try_from(body.len()).unwrap(),
+            },
+            body,
+        )
+        .unwrap()
+    };
+    let mut start = Box::pin(conversation.round_trip(packet(1, vec![1, 15, 1, 1, 0, 0, 0, 0])));
+    if let Poll::Ready(result) = futures::poll!(&mut start) {
+        panic!("unexpected early START result: {result:?}");
+    }
+    let reader = crate::PacketReader::new(None);
+    assert!(matches!(reader.read_packet(&mut peer).await, crate::PacketReadResult::Success(_)));
+    peer.write_all(&packet(2, vec![5, 0, 0, 0, 0, 0]).to_bytes())
+        .await
+        .unwrap();
+    start.await.unwrap();
+
+    let next = client
+        .with_endpoints(vec![Endpoint::new("new", prepared, OperationKind::ALL)])
+        .await;
+    client.retire_replaced(&next).await;
+    let rate = std::num::NonZeroU32::new(10).unwrap();
+    let scheduler = crate::admission::DispatchScheduler::new([rate; 3], rate);
+    scheduler.queue(auth).update(2);
+    let deadline = crate::RequestDeadline::after(HOLD).unwrap();
+    let permit = scheduler
+        .queue(auth)
+        .reserve(deadline)
+        .unwrap()
+        .into_dispatch_permit(deadline)
+        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        permit.scope_wire_activation(scheduler.dispatch(
+            auth,
+            deadline,
+            true,
+            next.bind(auth, HOLD),
+        )),
+    )
+    .await;
+    assert!(matches!(result, Ok(Ok(Err(_)))), "START waited on a prompt without a drain deadline");
+    drop(permit);
+    conversation
+        .send_abort(packet(3, vec![0, 0, 0, 0, 1]))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn routed_generation_replacement_shares_endpoint_max_connections_with_draining_getpass() {
     replace_generation_with_prompt(true).await;
 }

@@ -355,7 +355,7 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
 
     /// Gives established sessions a bounded grace period on a detached connection.
     pub(super) fn retire_detached(&self, connection: Arc<Connector::Connection>) {
-        self.connector.close(&connection);
+        self.connector.close_for_bounded_drain(&connection);
         let mut state = self
             .state
             .lock()

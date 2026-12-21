@@ -219,6 +219,10 @@ impl EndpointConnector for ServiceConnector {
         connection.close();
     }
 
+    fn close_for_bounded_drain(&self, connection: &Self::Connection) {
+        self.0.close_for_bounded_drain(connection);
+    }
+
     async fn close_and_join(
         &self,
         connection: &Self::Connection,

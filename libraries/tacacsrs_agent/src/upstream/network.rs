@@ -74,6 +74,9 @@ impl tacacsrs_networking::routed::EndpointConnector for NetworkUpstreamConnector
     fn close(&self, connection: &Self::Connection) {
         connection.close();
     }
+    fn close_for_bounded_drain(&self, connection: &Self::Connection) {
+        connection.connection.close_for_bounded_drain();
+    }
     async fn close_and_join(
         &self,
         connection: &Self::Connection,
@@ -169,6 +172,9 @@ impl tacacsrs_networking::routed::EndpointConnector for ErasedNetworkConnector {
     fn close(&self, connection: &Self::Connection) {
         connection.close();
     }
+    fn close_for_bounded_drain(&self, connection: &Self::Connection) {
+        connection.close_for_bounded_drain();
+    }
     async fn close_and_join(
         &self,
         connection: &Self::Connection,
@@ -214,6 +220,11 @@ impl UpstreamConnection for TacacsUpstreamConnection {
 
     fn close(&self) {
         self.connection.close();
+    }
+
+    #[cfg(test)]
+    fn close_for_bounded_drain(&self) {
+        self.connection.close_for_bounded_drain();
     }
 
     async fn close_and_join(

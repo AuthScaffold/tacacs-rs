@@ -318,12 +318,15 @@ async fn late_failure_updates_live_catalogs_across_two_reloads() {
         }
         drop(held);
         tokio::time::advance(Duration::from_secs(1)).await;
-        wait_for_retired(&original, 1).await;
-        let primary = original.endpoint_diagnostics(HOLD).next().unwrap();
-        assert_eq!(
-            primary.last_retirement.unwrap().reason,
+        let reason = if retain_primary {
+            wait_for_retired(&original, 1).await;
             crate::routed::ConnectionRetirementReason::IdleExpiry
-        );
+        } else {
+            assert!(original.catalog.endpoints[0].state().connection.is_some());
+            crate::routed::ConnectionRetirementReason::ConfigurationRemoved
+        };
+        let primary = original.endpoint_diagnostics(HOLD).next().unwrap();
+        assert_eq!(primary.last_retirement.unwrap().reason, reason);
     }
 }
 

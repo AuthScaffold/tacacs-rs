@@ -36,6 +36,11 @@ pub(crate) trait UpstreamConnection: Send + Sync {
 
     fn close(&self);
 
+    #[cfg(test)]
+    fn close_for_bounded_drain(&self) {
+        self.close();
+    }
+
     async fn close_and_join(
         &self,
         deadline: tacacsrs_networking::RequestDeadline,
