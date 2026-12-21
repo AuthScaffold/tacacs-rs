@@ -127,43 +127,39 @@ The client accepts a connection only when the negotiated PSK key exchange matche
 
 The omitted TLS port now defaults to 300, as specified by RFC 9887 and the pinned YANG module. This replaces the previous SONiC TLS default of 449. An explicit `tcp_port` remains unchanged. Compatibility server rows and the local forwarder still default to legacy TCP port 49.
 
-`TACPLUS_AGENT|global` replaces the former forwarder table. The proxy defaults to enabled and requires a loopback `local_listen_address`; `local_listen_port` defaults to `49`. Set `proxy_credential_source` to `none` (default) or `global` to use the `TACPLUS|global` passkey. The Client API defaults to `/run/tacacs/tacacs.sock` with `unix_socket_mode` set to `0660`. Other-user permissions are rejected.
+`TACPLUS_AGENT|global` maps listener settings to {yang}`tacacsrs:local-services`. SONiC enables the proxy by default and requires a loopback `local_listen_address`. The `local_listen_port` defaults to `49`. Together these fields supply the {yang}`proxy endpoint <tacacsrs:local-services/tacacs-proxy-endpoint>`. Set `proxy_credential_source` to `none` (default) or `global` to use the `TACPLUS|global` passkey. The Client API defaults to `/run/tacacs/tacacs.sock` with {yang}`unix_socket_mode <tacacsrs:local-services/unix-socket-mode>` set to `0660`. Other-user permissions are rejected.
+
+`TACPLUS_AGENT|certificate_revocation` maps to {yang}`tacacsrs:certificate-revocation`. For mTLS, configure at least one {yang}`allowed_distribution_point <tacacsrs:certificate-revocation/allowed-distribution-point>`. SONiC defaults {yang}`enforcement <tacacsrs:certificate-revocation/enforcement>` to `hard-fail` and rejects `disabled`.
 
 ### Runtime policy in CONFIG_DB
 
-The agent reads the complete `tacacsrs:runtime-policy` resource from `TACPLUS_AGENT`. Use underscores in Redis field names and retain the hyphens in enumeration values. All policy fields are optional. Removing a field restores its YANG default on the next accepted snapshot. Removing an operation row restores all defaults for that operation.
+The agent reads the complete {yang}`tacacsrs:runtime-policy` resource from `TACPLUS_AGENT`. Use underscores in Redis field names and retain the hyphens in enumeration values. All policy fields are optional. Removing a field restores its YANG default on the next accepted snapshot. Removing an operation row restores all defaults for that operation.
 
 The following fields belong to `TACPLUS_AGENT|global`. They apply alongside the required `transport_mode` and listener settings.
 
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `client_api_failover_strategy`, `tacacs_proxy_failover_strategy` | `ordered-safe-retry` | Select `ordered-safe-retry` or `deferred-failover` independently for each interface. |
-| `failover_recovery_interval_seconds` | 30 | Delay before a failed route becomes eligible for a recovery trial. |
-| `upstream_connection_idle_timeout_seconds` | 60 | Retention time for unused upstream connections. Zero evicts them immediately. |
-| `connect_preflight` | `disabled` | Set `accounting-watchdog` to probe accounting-capable clients when opening a connection. |
-| `max_upstream_packets_per_second` | 512 | Aggregate admission rate across operations. |
-| `max_packet_body_length` | 65536 | Maximum packet body in bytes for incoming proxy frames and upstream replies. |
-| `max_proxy_sessions_per_connection` | 64 | Concurrent sessions on one proxy connection, up to 65535. |
-| `proxy_frame_read_timeout_seconds` | 15 | Time allowed to read a proxy frame. |
-| `source_stale_timeout_seconds` | 300 | Maximum time to retain stale configuration. |
-| `credential_stale_timeout_seconds` | 300 | Maximum time to retain stale credentials. |
-| `credential_refresh_interval_seconds` | 60 | Scheduled interval between credential checks. |
-| `shutdown_timeout_seconds` | 30 | Graceful shutdown budget. Allow additional time in the systemd stop timeout. |
+| Setting | Redis fields and YANG definitions |
+| --- | --- |
+| Failover | {yang}`client_api_failover_strategy <tacacsrs:runtime-policy/client-api-failover-strategy>`, {yang}`tacacs_proxy_failover_strategy <tacacsrs:runtime-policy/tacacs-proxy-failover-strategy>`, {yang}`failover_recovery_interval_seconds <tacacsrs:runtime-policy/failover-recovery-interval-seconds>` |
+| Upstream connections | {yang}`upstream_connection_idle_timeout_seconds <tacacsrs:runtime-policy/upstream-connection-idle-timeout-seconds>`, {yang}`connect_preflight <tacacsrs:runtime-policy/connect-preflight>` |
+| Rate and packet limits | {yang}`max_upstream_packets_per_second <tacacsrs:runtime-policy/max-upstream-packets-per-second>`, {yang}`max_packet_body_length <tacacsrs:runtime-policy/max-packet-body-length>` |
+| Proxy sessions | {yang}`max_proxy_sessions_per_connection <tacacsrs:runtime-policy/max-proxy-sessions-per-connection>`, {yang}`proxy_frame_read_timeout_seconds <tacacsrs:runtime-policy/proxy-frame-read-timeout-seconds>` |
+| Configuration and credential freshness | {yang}`source_stale_timeout_seconds <tacacsrs:runtime-policy/source-stale-timeout-seconds>`, {yang}`credential_stale_timeout_seconds <tacacsrs:runtime-policy/credential-stale-timeout-seconds>`, {yang}`credential_refresh_interval_seconds <tacacsrs:runtime-policy/credential-refresh-interval-seconds>` |
+| Graceful shutdown | {yang}`shutdown_timeout_seconds <tacacsrs:runtime-policy/shutdown-timeout-seconds>` |
 
-Use `TACPLUS_AGENT|authentication`, `TACPLUS_AGENT|authorization` and `TACPLUS_AGENT|accounting` for independent operation limits. The defaults below follow that order. Each `max_body_length` must fit within `max_packet_body_length`, including when the operation uses its default.
+Use `TACPLUS_AGENT|authentication`, `TACPLUS_AGENT|authorization` and `TACPLUS_AGENT|accounting` for independent operation limits. Follow the link for the relevant operation to check its default. Each `max_body_length` must fit within `max_packet_body_length`, including when the operation uses its default.
 
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `request_timeout_seconds` | 30 | Active request budget including admission and retries. |
-| `prompt_idle_timeout_seconds` | 120 | Authentication only. Maximum wait for a response to a challenge. |
-| `max_body_length` | 4096 / 16384 / 16384 | Maximum encoded request body in bytes. |
-| `max_in_flight_requests` | 64 | Maximum active requests. |
-| `max_queued_requests` | 64 | Additional waiting requests. Zero requires immediate admission. |
-| `max_packets_per_second` | 128 / 256 / 512 | Admission rate for this operation. |
+| Redis field | Authentication | Authorization | Accounting |
+| --- | --- | --- | --- |
+| `request_timeout_seconds` | {yang}`Timeout <tacacsrs:runtime-policy/authentication/request-timeout-seconds>` | {yang}`Timeout <tacacsrs:runtime-policy/authorization/request-timeout-seconds>` | {yang}`Timeout <tacacsrs:runtime-policy/accounting/request-timeout-seconds>` |
+| `prompt_idle_timeout_seconds` | {yang}`Prompt timeout <tacacsrs:runtime-policy/authentication/prompt-idle-timeout-seconds>` | Not applicable | Not applicable |
+| `max_body_length` | {yang}`Body size <tacacsrs:runtime-policy/authentication/max-body-length>` | {yang}`Body size <tacacsrs:runtime-policy/authorization/max-body-length>` | {yang}`Body size <tacacsrs:runtime-policy/accounting/max-body-length>` |
+| `max_in_flight_requests` | {yang}`Concurrency <tacacsrs:runtime-policy/authentication/max-in-flight-requests>` | {yang}`Concurrency <tacacsrs:runtime-policy/authorization/max-in-flight-requests>` | {yang}`Concurrency <tacacsrs:runtime-policy/accounting/max-in-flight-requests>` |
+| `max_queued_requests` | {yang}`Queue size <tacacsrs:runtime-policy/authentication/max-queued-requests>` | {yang}`Queue size <tacacsrs:runtime-policy/authorization/max-queued-requests>` | {yang}`Queue size <tacacsrs:runtime-policy/accounting/max-queued-requests>` |
+| `max_packets_per_second` | {yang}`Rate <tacacsrs:runtime-policy/authentication/max-packets-per-second>` | {yang}`Rate <tacacsrs:runtime-policy/authorization/max-packets-per-second>` | {yang}`Rate <tacacsrs:runtime-policy/accounting/max-packets-per-second>` |
 
-`TACPLUS_AGENT|candidate_preparation` limits preparation of a new configuration. `timeout_seconds` defaults to 30 seconds, `max_resolution_requests` to 256 credential resolution attempts and `max_retained_material_bytes` to 67108864 bytes of retained material.
+`TACPLUS_AGENT|candidate_preparation` limits preparation of a new configuration through {yang}`timeout_seconds <tacacsrs:runtime-policy/candidate-preparation/timeout-seconds>`, {yang}`max_resolution_requests <tacacsrs:runtime-policy/candidate-preparation/max-resolution-requests>` and {yang}`max_retained_material_bytes <tacacsrs:runtime-policy/candidate-preparation/max-retained-material-bytes>`.
 
-Numeric policy fields accept positive unsigned 32-bit integers unless the table specifies a smaller bound or permits zero. The agent validates all rows together. An invalid update leaves the previously accepted policy in effect. For example, to allow authorization request bodies up to 32768 bytes with the default packet limit, set `max_body_length` on `TACPLUS_AGENT|authorization`. Other operations retain their existing limits.
+The agent validates all rows together. An invalid update leaves the previously accepted policy in effect. For example, to allow authorization request bodies up to 32768 bytes with the default packet limit, set `max_body_length` on `TACPLUS_AGENT|authorization`. Other operations retain their existing limits.
 
 SONiC mode rejects `--runtime-policy` and unknown agent rows or fields. Process settings such as `--worker-threads` remain startup options outside YANG. There is no `TACPLUS_AGENT|process` row. See [runtime policy](agent.md#runtime-policy) for details about admission and retry behavior.
 

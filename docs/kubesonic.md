@@ -118,7 +118,7 @@ The optional `TACACSD_REVOCATION_` variables set the global `tacacsrs:certificat
 
 | Variable | Meaning | Default | Validation |
 | --- | --- | --- | --- |
-| `TACACSD_REVOCATION_ENFORCEMENT` | Revocation policy | `disabled` | `disabled`, `hard-fail`, `soft-fail`, or `warn-only` |
+| {yang}`TACACSD_REVOCATION_ENFORCEMENT <tacacsrs:certificate-revocation/enforcement>` | Revocation policy | `disabled` | `disabled`, `hard-fail`, `soft-fail`, or `warn-only` |
 | `TACACSD_REVOCATION_SOFT_FAIL_GRACE_SECONDS` | Time after `nextUpdate` during which `soft-fail` accepts a validated CRL | `86400` | Canonical range |
 | `TACACSD_REVOCATION_ALLOWED_DISTRIBUTION_POINTS` | Whitespace-separated `http://` URL patterns that the agent can fetch CRLs from | Absent | Not empty; required when enforcement is enabled |
 | `TACACSD_REVOCATION_PREFETCH_DISTRIBUTION_POINTS` | Whitespace-separated CRL URLs that the agent fetches at startup and keeps fresh | Absent | Not empty; each URL must match an allowed pattern |
@@ -138,7 +138,7 @@ TACACSD_REVOCATION_CACHE_DIRECTORY=/var/cache/tacacsrs/crl
 
 ### Local services and process
 
-The `TACACSD_SERVICES_` variables set the canonical `tacacsrs:local-services` resource, and the `TACACSD_PROCESS_` and `TACACSD_LOG_` variables control the process. The profile enables both the Client API and the TACACS+ proxy by default. See [canonical listener resource](agent.md#canonical-listener-resource) for the meaning of each listener field.
+The `TACACSD_SERVICES_` variables set the canonical {yang}`tacacsrs:local-services` resource, and the `TACACSD_PROCESS_` and `TACACSD_LOG_` variables control the process. The profile enables both the Client API and the TACACS+ proxy by default. See [canonical listener resource](agent.md#canonical-listener-resource) for the meaning of each listener field.
 
 | Variable | Meaning | Default | Validation |
 | --- | --- | --- | --- |
@@ -161,7 +161,7 @@ The profile emits compact single-line JSON (`v: 1`), enriches the `device` objec
 
 ### Runtime policy
 
-Each canonical runtime policy leaf maps to a `TACACSD_POLICY_` variable. To form the name, replace hyphens and path separators in the YANG path with underscores and use uppercase. The canonical validators own the ranges, and [runtime policy](agent.md#runtime-policy) explains each leaf. Unlike `--runtime-policy` in the other profiles, these values are fixed at startup.
+Each leaf under {yang}`tacacsrs:runtime-policy` maps to a `TACACSD_POLICY_` variable. To form the suffix, replace hyphens and path separators in the relative YANG path with underscores and use uppercase. The profile reads these values at startup. See [runtime policy](agent.md#runtime-policy) for admission and failover behavior.
 
 | Variable | Default |
 | --- | --- |
@@ -172,7 +172,7 @@ Each canonical runtime policy leaf maps to a `TACACSD_POLICY_` variable. To form
 | `TACACSD_POLICY_FAILOVER_RECOVERY_INTERVAL_SECONDS` | `30` |
 | `TACACSD_POLICY_UPSTREAM_CONNECTION_IDLE_TIMEOUT_SECONDS` | `60` |
 | `TACACSD_POLICY_MAX_UPSTREAM_PACKETS_PER_SECOND` | `512` |
-| `TACACSD_POLICY_MAX_PACKET_BODY_LENGTH` | `65536` |
+| {yang}`TACACSD_POLICY_MAX_PACKET_BODY_LENGTH <tacacsrs:runtime-policy/max-packet-body-length>` | `65536` |
 | `TACACSD_POLICY_MAX_PROXY_SESSIONS_PER_CONNECTION` | `64` |
 | `TACACSD_POLICY_PROXY_FRAME_READ_TIMEOUT_SECONDS` | `15` |
 | `TACACSD_POLICY_CLIENT_API_FAILOVER_STRATEGY` | `ordered-safe-retry` |
@@ -196,7 +196,7 @@ Connect preflight accepts `disabled` or `accounting-watchdog`. The `TACACSD_POLI
 | --- | --- | --- | --- |
 | `REQUEST_TIMEOUT_SECONDS` | `30` | `30` | `30` |
 | `PROMPT_IDLE_TIMEOUT_SECONDS` | `120` | — | — |
-| `MAX_BODY_LENGTH` | `4096` | `16384` | `16384` |
+| `MAX_BODY_LENGTH` | {yang}`4096 <tacacsrs:runtime-policy/authentication/max-body-length>` | {yang}`16384 <tacacsrs:runtime-policy/authorization/max-body-length>` | {yang}`16384 <tacacsrs:runtime-policy/accounting/max-body-length>` |
 | `MAX_IN_FLIGHT_REQUESTS` | `64` | `64` | `64` |
 | `MAX_QUEUED_REQUESTS` | `64` | `64` | `64` |
 | `MAX_PACKETS_PER_SECOND` | `128` | `256` | `512` |

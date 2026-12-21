@@ -204,11 +204,22 @@ assert!(server.is_obfuscation());
 
 The builder is for runtime construction of valid server shapes. It is not a replacement for schema validation of submitted YANG JSON.
 
+## Linking to YANG nodes
+
+The [YANG configuration reference](yang-reference.md) uses Sphinx objects for the expanded containers, leaves and leaf lists. Link to a node with its module-qualified resource name and relative path. For example, the following MyST role links a Redis field to the authorization limit:
+
+```markdown
+{yang}`max_body_length <tacacsrs:runtime-policy/authorization/max-body-length>`
+```
+
+Use the operation path even for leaves defined in a shared grouping. For example, authentication refines `max-body-length` to 4096 bytes, while authorization inherits the grouping default. Sphinx reports an unresolved path as a warning, which fails the documentation check.
+
 ## Code generation workflow
 
 The generated Rust types come from the checked-in YANG tooling under `libraries/tacacsrs_config/yang/`:
 
 - `plugins/yang2rust.py` emits Rust structs, enums, bitflags, and helper methods.
+- `plugins/yang2myst.py` emits `reference.md` from the same expanded schema. Sphinx includes this checked-in file without fetching upstream modules.
 - `expand_yang_tree.py` refreshes the expanded tree reference and generated Rust output.
 - `modules/` contains project-owned YANG modules passed to `pyang` alongside the upstream TACACS+ model.
 - `generated_types.rs` is copied into `src/generated.rs` after regeneration.
@@ -216,12 +227,12 @@ The generated Rust types come from the checked-in YANG tooling under `libraries/
 Regenerate after YANG module updates:
 
 ```bash
-python -m pip install -r requirements.txt
-
 cd libraries/tacacsrs_config/yang
+python -m pip install -r requirements.txt
 python expand_yang_tree.py --list-features
 python expand_yang_tree.py --list-features --list-features-format ini > feature-flags.ini
 python expand_yang_tree.py --features-ini feature-flags.ini > expanded-tree.txt
+python expand_yang_tree.py --features-ini feature-flags.ini -f yang-reference -o reference.md
 python expand_yang_tree.py \
   -f rust \
   --features-ini feature-flags.ini \
@@ -229,4 +240,4 @@ python expand_yang_tree.py \
 cp generated_types.rs ../src/generated.rs
 ```
 
-Run formatting, clippy, build, and tests after regeneration.
+Review the changes and update the SHA-256 hashes of changed artifacts in `generation-manifest.json` using LF line endings. Run `python verify_generated.py` to regenerate each artifact twice and compare it with the checked-in version. Run formatting, Clippy, build and tests after regeneration.

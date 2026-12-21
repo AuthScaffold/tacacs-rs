@@ -66,6 +66,7 @@ configuration
 agent
 tacon
 yang
+yang-reference
 sonic
 kubesonic
 legacy-clients

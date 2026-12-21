@@ -92,7 +92,7 @@ Exactly one configuration source selector (`--server-addr`, `--config`, `--sonic
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--local-services <FILE>` | none | Startup YANG listener resource, exclusive with listener flags and SONiC mode |
+| `--local-services <FILE>` | none | Startup {yang}`listener resource <tacacsrs:local-services>`, exclusive with listener flags and SONiC mode |
 | `--listen-endpoint <ENDPOINT>` | `/run/tacacs/tacacs.sock` | Absolute Unix domain socket path |
 | `--proxy-endpoint <ENDPOINT>` | *(disabled)* | Absolute Unix socket path or numeric IP socket address |
 | `--service-mode <MODE>` | `client-api`, or `both` when `--proxy-endpoint` is set | Runtime services to host: `client-api`, `tacacs-proxy`, or `both` |
@@ -317,7 +317,7 @@ The optional periodic upstream watchdog acts as an in-process client and submits
 
 ## Runtime policy
 
-The optional policy file contains a `tacacsrs:runtime-policy` YANG resource with no credentials. The daemon watches the file and atomically applies each valid update. An invalid update leaves the last-known-good policy active and marks runtime health as degraded.
+The optional policy file contains a {yang}`tacacsrs:runtime-policy` YANG resource with no credentials. The daemon watches the file and atomically applies each valid update. An invalid update leaves the last-known-good policy active and marks runtime health as degraded.
 
 An omitted field uses its generated YANG default. This example enables same-request failover for both local services:
 
