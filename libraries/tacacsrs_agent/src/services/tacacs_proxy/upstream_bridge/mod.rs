@@ -5329,7 +5329,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn delayed_first_poll_consumes_only_the_start_turn_timeout() {
+    async fn scheduling_delay_counts_against_the_dispatched_turn_only() {
         use std::collections::HashMap;
         use crate::EnabledServices;
         use crate::config::RequestLimits;
@@ -5572,11 +5572,13 @@ mod tests {
                 advertise_single_connect: false,
             })
             .unwrap();
+        // Move the clock before the woken session gets to dequeue CONTINUE.
+        tokio::time::advance(Duration::from_millis(400)).await;
         let timeout_reply = read_packet(&mut peer).await;
         assert_eq!(
             cont_started.elapsed(),
             Duration::from_secs(1),
-            "CONTINUE must receive the full captured timeout"
+            "CONTINUE must expire one timeout after dispatch"
         );
         assert!(tacacsrs_protocol::proxy_session::is_validated_error_reply(&timeout_reply).unwrap());
         session_task.await.unwrap().unwrap();

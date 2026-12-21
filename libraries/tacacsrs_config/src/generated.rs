@@ -1657,6 +1657,9 @@ pub mod tacacsrs {
         /// Maximum time a local connection can wait for work with no active
         /// proxy session or Client API stream. The idle timer starts on
         /// acceptance and restarts when the last session or stream ends.
+        /// The Client API also uses this interval to bound the wait for
+        /// an incomplete request body, independently of handler execution
+        /// and response streaming.
         /// An authentication session waiting for client input remains active.
         /// Once a proxy frame starts, proxy-frame-read-timeout-seconds
         /// bounds its completion.

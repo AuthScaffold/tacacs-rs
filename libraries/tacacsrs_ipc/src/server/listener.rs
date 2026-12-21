@@ -12,7 +12,7 @@ use tacacsrs_unix_socket::prepare_unix_listener;
 use super::Handler;
 use super::grpc::GrpcService;
 use super::health::{HealthStatus, StandardHealth};
-use super::limited_incoming::{Connection, LimitedIncoming};
+use super::limited_incoming::{Connection, LimitedIncoming, RequestBody};
 use super::request_tracker::RequestTracker;
 use crate::diagnostics::DiagnosticsService;
 use crate::health_details::{self, AgentHealthService};
@@ -37,7 +37,7 @@ pub struct ListenerOptions {
     pub max_connections: usize,
     /// Maximum number of concurrent HTTP/2 streams per connection.
     pub max_client_api_streams: u32,
-    /// Maximum time an accepted connection can spend without an active RPC.
+    /// Bounds connection idle time and the wait for an incomplete RPC request body.
     pub connection_idle_timeout: Duration,
 }
 
@@ -143,7 +143,7 @@ where
     let serving = server
         .max_concurrent_streams(Some(options.max_client_api_streams))
         .concurrency_limit_per_connection(options.max_client_api_streams as usize)
-        .layer(tower::layer::layer_fn(|routes: tonic::service::Routes| {
+        .layer(tower::layer::layer_fn(move |routes: tonic::service::Routes| {
             tower::service_fn(move |request: http::Request<tonic::body::Body>| {
                 let active = request
                     .extensions()
@@ -153,6 +153,8 @@ where
                 async move {
                     let active = active
                         .ok_or_else(|| tonic::Status::internal("Missing IPC connection state"))?;
+                    let request =
+                        request.map(|body| RequestBody::new(body, options.connection_idle_timeout));
                     let Ok(reply) = routes.oneshot(request).await;
                     Ok::<_, tonic::Status>(reply.map(|body| active.response(body)))
                 }
@@ -383,6 +385,51 @@ mod tests {
             transport.read(&mut [0; 1]).await.unwrap_err().kind(),
             std::io::ErrorKind::ConnectionAborted
         );
+        cleanup_paths(&path).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incomplete_rpc_expires_without_blocking_another_rpc_or_shutdown() {
+        use std::time::Duration;
+        use crate::proto::{HealthDetailsReply, HealthDetailsRequest};
+
+        let services =
+            super::ListenerServices::default().with_health_details(std::sync::Arc::new(Draining));
+        let (path, stop, server, _client) = serve_health("partial-health", services).await;
+        let channel = crate::IpcEndpoint::Unix(path.clone())
+            .connect_channel()
+            .await
+            .unwrap();
+        let mut grpc = tonic::client::Grpc::new(channel.clone());
+        grpc.ready().await.unwrap();
+        // Send a message but leave the request stream open while Tonic waits for trailers.
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender.send(HealthDetailsRequest {}).await.unwrap();
+        let pending = grpc.client_streaming(
+            tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+            http::uri::PathAndQuery::from_static("/tacacsrs.agent.v1.AgentHealth/Details"),
+            tonic_prost::ProstCodec::<HealthDetailsRequest, HealthDetailsReply>::default(),
+        );
+        let status = tokio::time::timeout(Duration::from_secs(35), pending)
+            .await
+            .expect("request assembly must be bounded")
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        let mut client = crate::proto::agent_health_client::AgentHealthClient::new(channel);
+        assert!(
+            client
+                .details(HealthDetailsRequest {})
+                .await
+                .unwrap()
+                .into_inner()
+                .liveness
+        );
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         cleanup_paths(&path).await;
     }
 

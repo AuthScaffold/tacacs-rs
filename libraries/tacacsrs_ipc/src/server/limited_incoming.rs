@@ -45,6 +45,52 @@ pub(crate) struct Connection(Arc<Mutex<StreamState>>);
 
 pub(crate) struct ActiveStream(Arc<Mutex<StreamState>>);
 
+/// One timer for the whole incomplete request, allocated only if decoding stalls.
+pub(crate) struct RequestBody {
+    body: tonic::body::Body,
+    timeout: Duration,
+    timer: Option<Pin<Box<Sleep>>>,
+}
+
+impl RequestBody {
+    pub(crate) fn new(body: tonic::body::Body, timeout: Duration) -> Self {
+        Self {
+            body,
+            timeout,
+            timer: None,
+        }
+    }
+}
+
+impl http_body::Body for RequestBody {
+    type Data = <tonic::body::Body as http_body::Body>::Data;
+    type Error = tonic::Status;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Poll::Ready(frame) = Pin::new(&mut this.body).poll_frame(cx) {
+            return Poll::Ready(frame);
+        }
+        let timer = this
+            .timer
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(this.timeout)));
+        timer.as_mut().poll(cx).map(|()| {
+            Some(Err(tonic::Status::deadline_exceeded("Timed out reading IPC request body")))
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
 /// Keep the RPC active through response streaming, including a quiet health watch.
 pub(crate) struct ActiveBody {
     body: tonic::body::Body,

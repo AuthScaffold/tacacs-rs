@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::GENERIC_ADMISSION_ERROR;
-use super::client_turn::ClientTurnReceiver;
+use super::client_turn::{ClientTurnReceiver, Continuation};
 use super::conversation::{ProxyConversation, ProxyConversationProvider};
 use super::downstream_writer::{ReplyDelivery, SessionReply, TrackedReplyKind};
 use super::error::ProxyConnectionError;
@@ -70,7 +70,7 @@ impl PromptIdleWindow {
     }
 
     /// Bounds the wait for the client's next `CONTINUE` independently of either turn.
-    async fn recv_continue(&self, turn: &mut ClientTurnReceiver) -> Option<SessionPacket> {
+    async fn recv_continue(&self, turn: &mut ClientTurnReceiver) -> Option<Continuation> {
         match tokio::time::timeout(self.timeout, turn.next()).await {
             Ok(packet) => packet,
             Err(_) => {
@@ -696,11 +696,16 @@ where
     loop {
         let request = idle_window.recv_continue(&mut channel.turn).await;
         // Prompt expiry also needs bounded cleanup after the previous turn has ended.
-        let turn = budget.start_turn();
+        let turn = request
+            .as_ref()
+            .map_or_else(|| budget.start_turn(), |input| budget.start_turn_at(input.received_at));
         let deadline = turn.deadline();
         *cleanup_deadline = deadline;
         conversation.set_deadlines(deadline, turn.server_deadline());
-        let Some(request) = request else {
+        let Some(Continuation {
+            packet: request, ..
+        }) = request
+        else {
             return Ok(());
         };
 

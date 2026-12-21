@@ -141,6 +141,8 @@ Each listener serves at most `max-connections` connections, with a generated def
 
 `connection-idle-timeout-seconds` limits how long a local connection can wait for work (default: 300 seconds, minimum: one second). The timer starts when the listener accepts the connection and restarts after the last proxy session or Client API stream ends. A connection can carry successive requests indefinitely. A proxy session waiting for an authentication response and an open gRPC health watch both count as active, even when no bytes cross the socket. HTTP/2 keepalive traffic alone does not count as an RPC.
 
+The Client API uses the same interval for a separate timer when it has to wait for an incomplete request body. The timer starts on the first wait for data and does not restart as fragments arrive. If the request remains incomplete, the RPC returns `DEADLINE_EXCEEDED`. This timer does not limit handler execution or response streaming.
+
 All endpoint paths must be absolute. Unix paths cannot contain NUL, parent traversal, or more than 107 bytes. These rules apply even to a disabled client API endpoint. Relative paths previously accepted by the IPC parser are no longer valid listener inputs. Preparation normalizes repeated separators and current-directory components to detect lexical Unix path collisions. It does not resolve filesystem symlinks. Proxy TCP targets must use numeric addresses. IPv6 addresses require brackets. Port zero requests an ephemeral port. Wildcard proxy addresses remain supported. Deployments must restrict access to trusted clients.
 
 The resource also selects downstream credentials through `proxy-credential-source`:
