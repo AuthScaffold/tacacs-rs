@@ -109,6 +109,47 @@ async fn busy_factory_does_not_supersede_a_challenged_recovery_trial() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn busy_backup_does_not_mask_trial_success() {
+    let client = blocked_factory_pair();
+    let op = OperationKind::Accounting;
+    let circuit = client.catalog.endpoints[0].circuit(op);
+    circuit.open();
+    let trial = circuit.try_begin_recovery(Duration::ZERO).unwrap();
+    let rate = std::num::NonZeroU32::new(1).unwrap();
+    let scheduler = crate::admission::DispatchScheduler::new([rate; 3], rate);
+    let deadline = crate::RequestDeadline::after(HOLD).unwrap();
+    let mut request = Box::pin(scheduler.dispatch(op, deadline, true, client.bind(op, HOLD)));
+    assert!(futures::poll!(&mut request).is_pending());
+    client.connector.entered.notified().await;
+    let now = tokio::time::Instant::now();
+    assert!(trial.succeed().is_some());
+    let binding = request.await.unwrap().unwrap();
+    assert_eq!(binding.index(), 0);
+    assert_eq!(tokio::time::Instant::now(), now);
+    client.connector.release.notify_one();
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_backup_does_not_mask_scheduled_recovery() {
+    let client = blocked_factory_pair();
+    let op = OperationKind::Accounting;
+    let circuit = client.catalog.endpoints[0].circuit(op);
+    circuit.open();
+    let rate = std::num::NonZeroU32::new(1).unwrap();
+    let scheduler = crate::admission::DispatchScheduler::new([rate; 3], rate);
+    let deadline = crate::RequestDeadline::after(HOLD * 2).unwrap();
+    let mut request = Box::pin(scheduler.dispatch(op, deadline, true, client.bind(op, HOLD)));
+    assert!(futures::poll!(&mut request).is_pending());
+    client.connector.entered.notified().await;
+    let now = tokio::time::Instant::now();
+    let binding = request.await.unwrap().unwrap();
+    assert_eq!(binding.index(), 0);
+    assert_eq!(now.elapsed(), HOLD);
+    assert!(circuit.trial_active());
+    client.connector.release.notify_one();
+}
+
+#[tokio::test(start_paused = true)]
 async fn unleased_background_backup_expires_after_idle_timeout() {
     let client = blocked_factory_pair();
     client.set_idle_timeout(Duration::from_secs(5)).unwrap();

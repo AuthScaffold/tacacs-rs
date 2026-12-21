@@ -1,11 +1,14 @@
 //! Endpoint selection, reconnect serialization, and binding outcomes.
 
+use std::future::poll_fn;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::bail;
 
 use crate::admission::AdmissionContext;
+use crate::scheduler::CapacityWait;
 
 use super::{Endpoint, EndpointAttempt, EndpointConnector, NativeConnector, OperationKind};
 use super::binding::BoundEndpoint;
@@ -20,6 +23,42 @@ enum SelectionPass {
     ScheduledRecovery(Duration),
     Available,
     LastResort,
+}
+
+#[derive(Default)]
+struct ScanWaits {
+    signals: Vec<CapacityWait>,
+    capacity_count: usize,
+}
+
+impl ScanWaits {
+    fn watch_recovery<Connector: EndpointConnector>(
+        &mut self,
+        slot: Arc<EndpointSlot<Connector>>,
+        operation: OperationKind,
+        interval: Duration,
+    ) {
+        self.signals.push(CapacityWait::new(async move {
+            let circuit = slot.circuit(operation);
+            // Subscribe before rechecking eligibility. A trial may have ended
+            // during the scan, or it may end before we poll the notification.
+            let changed = circuit.trial_changed();
+            let state = circuit.snapshot(tokio::time::Instant::now(), interval);
+            let recovery = async {
+                if state.trial_in_progress {
+                    changed.await;
+                } else if let Some(delay) = state.recovery_eligible_in {
+                    if !delay.is_zero() {
+                        let _ = tokio::time::timeout(delay, changed).await;
+                    }
+                }
+            };
+            tokio::select! {
+                () = recovery => {},
+                () = slot.lifecycle.wait_closed() => {},
+            }
+        }));
+    }
 }
 
 enum CircuitAccess {
@@ -437,30 +476,44 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         recovery_interval: Duration,
         admission: &AdmissionContext,
     ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
-        let mut capacity = Vec::new();
+        let mut waits = ScanWaits::default();
         let mut demands = crate::scheduler::DispatchDemands::default();
         let mut waiting = None;
         loop {
             let result = self
-                .scan_endpoints(request, recovery_interval, admission, &mut capacity)
+                .scan_endpoints(request, recovery_interval, admission, &mut waits)
                 .await?;
-            if result.is_some() || capacity.is_empty() {
+            if result.is_some() || waits.signals.is_empty() {
                 if let Some(guard) = waiting {
                     crate::admission::WireWaitGuard::finish_pre_session_wait(guard);
                 }
                 return Ok(result);
             }
+            // Do not charge a queue slot if a skipped route is already usable.
+            if poll_fn(|cx| {
+                Poll::Ready(
+                    waits.signals[waits.capacity_count..]
+                        .iter_mut()
+                        .any(|wait| wait.signal.as_mut().poll(cx).is_ready()),
+                )
+            })
+            .await
+            {
+                waits.signals.clear();
+                continue;
+            }
             let deadline = admission.caller().map(crate::ExchangeDeadline::from);
             admission.enter_or_resume(&mut waiting, deadline)?;
-            demands.refresh(capacity.iter().filter_map(|wait| wait.budget.as_ref()));
-            let changed = std::future::poll_fn(|cx| {
-                if capacity
+            demands.refresh(waits.signals.iter().filter_map(|wait| wait.budget.as_ref()));
+            let changed = poll_fn(|cx| {
+                if waits
+                    .signals
                     .iter_mut()
                     .any(|wait| wait.signal.as_mut().poll(cx).is_ready())
                 {
-                    std::task::Poll::Ready(())
+                    Poll::Ready(())
                 } else {
-                    std::task::Poll::Pending
+                    Poll::Pending
                 }
             });
             if let Some(deadline) = deadline {
@@ -468,7 +521,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             } else {
                 changed.await;
             }
-            capacity.clear();
+            waits.signals.clear();
         }
     }
 
@@ -477,7 +530,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         request: &RoutedRequest<Connector>,
         recovery_interval: Duration,
         admission: &AdmissionContext,
-        capacity: &mut Vec<crate::scheduler::CapacityWait>,
+        waits: &mut ScanWaits,
     ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
         self.runtime.ensure_open()?;
         let operation = request.operation;
@@ -489,6 +542,8 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         // Busy endpoints are excluded from this scan, but not from the next
         // scan of the same request after a capacity notification.
         let mut attempted = request.attempted();
+        let capacity = &mut waits.signals;
+        let mut interval = Duration::ZERO;
         for pass in [
             SelectionPass::ScheduledRecovery(recovery_interval),
             SelectionPass::Available,
@@ -540,6 +595,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                             continue;
                         }
                         if deferred && !binding.claim_recovery() {
+                            attempted.pop();
                             continue;
                         }
                         request.exclude(&[index]);
@@ -564,7 +620,20 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             // Only a busy closed circuit prevents an early last-resort trial.
             // Waits from scheduled recovery alone do not imply a healthy route.
             if matches!(pass, SelectionPass::Available) && capacity.len() > prior_waits {
+                interval = recovery_interval;
                 break;
+            }
+        }
+        // Busy endpoints already have a capacity signal. Only skipped circuits
+        // need a recovery signal; an eligible but busy trial must not wake itself.
+        waits.capacity_count = capacity.len();
+        for &index in &route.indices {
+            if self.untried_endpoint(index, &attempted).is_some() {
+                waits.watch_recovery(
+                    Arc::clone(&self.catalog.endpoints[index]),
+                    operation,
+                    interval,
+                );
             }
         }
         Ok(None)

@@ -1,8 +1,6 @@
 //! Request-scoped endpoint exclusions and provisional routing outcomes.
 
-use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::Poll;
 use std::time::Duration;
 
 use super::{BoundEndpoint, EndpointConnector, OperationKind, RoutedClient};
@@ -78,74 +76,6 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
             return Ok(binding);
         }
 
-        loop {
-            let attempted = self.attempted();
-            let mut waiters = self
-                .client
-                .catalog
-                .route(self.operation)
-                .indices
-                .iter()
-                .filter_map(|&index| {
-                    let slot = self.client.untried_endpoint(index, &attempted)?;
-                    // `notify_waiters` reaches this notification from creation,
-                    // even if the trial ends before the scan returns.
-                    let changed = slot.circuit(self.operation).trial_changed();
-                    let wait = Box::pin(async move {
-                        tokio::select! {
-                            () = changed => {},
-                            () = slot.lifecycle.wait_closed() => {},
-                        }
-                    });
-                    Some((index, wait))
-                })
-                .collect::<Vec<_>>();
-            if waiters.is_empty() {
-                break;
-            }
-            if let Some(binding) = self
-                .client
-                .bind_attempt(self, recovery_interval, &admission)
-                .await?
-            {
-                return Ok(binding);
-            }
-            {
-                let state = self.lock_state();
-                waiters.retain(|(index, _)| !state.attempted.contains(index));
-            }
-            let mut wait_fut = std::pin::pin!(poll_fn(|cx| {
-                let mut trial_active = false;
-                for (index, waiter) in &mut waiters {
-                    let slot = &self.client.catalog.endpoints[*index];
-                    trial_active |= slot.circuit(self.operation).trial_active();
-                    if waiter.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(true);
-                    }
-                }
-                if trial_active {
-                    Poll::Pending
-                } else {
-                    Poll::Ready(false)
-                }
-            }));
-            // A trial may have ended during the rescan. Charge only a pending wait.
-            match poll_fn(|cx| Poll::Ready(wait_fut.as_mut().poll(cx))).await {
-                Poll::Ready(true) => continue,
-                Poll::Ready(false) => break,
-                Poll::Pending => {}
-            }
-            let caller_dl = admission.caller().map(crate::ExchangeDeadline::from);
-            let wait_guard = admission.wait(caller_dl)?;
-            let retry = match caller_dl {
-                Some(dl) => dl.run(wait_fut).await.map_err(anyhow::Error::from)?,
-                None => wait_fut.await,
-            };
-            wait_guard.finish_pre_session_wait();
-            if !retry {
-                break;
-            }
-        }
         let setup_wait_error = self.lock_state().setup_wait_error.take();
         if admission.wire_wait_refused() {
             return Err(crate::PacketNotSent::with_reason_and_source(
