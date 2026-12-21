@@ -85,7 +85,7 @@ Maximum concurrent active TACACS+ sessions on one single-connect proxy connectio
 
 **Type:** `uint32` | **Range:** `1..max` | **Default:** `15` | **Units:** `seconds`
 
-Maximum time to complete one downstream TACACS+ proxy packet frame or to wait on an idle connection with no active session. Allows process preemption between header and body writes.
+Maximum time to complete a downstream TACACS+ proxy frame after its first byte arrives. Further bytes do not restart this timer.
 ```
 
 ```{yang} tacacsrs:runtime-policy/client-api-failover-strategy
@@ -157,13 +157,15 @@ Maximum decoded candidate payload and additional retained payload copies.
 
 Authentication establishes whether a user can prove the claimed identity. A TACACS+ server can return a final result immediately or ask the client for more information. A login can therefore span several request and reply exchanges.
 
-When the proxy delivers a challenge, it releases the active authentication slot while the client waits for user input. The prompt idle timeout bounds this wait separately from the active request budget. A continuation must obtain admission again and returns to the server handling the conversation. It does not receive a new request budget.
+When the proxy delivers a challenge, it releases the active authentication slot while the client waits for user input. The prompt idle timeout bounds this wait. When the client responds, the continuation starts a new turn with a fresh timeout. It must obtain admission again and returns to the server handling the conversation.
+
+For example, if the server asks for a password after four seconds, the client has up to 120 seconds to respond under the default policy. The proxy then has another 30 seconds to process the response and deliver the next reply, subject to any shorter server timeout or credential expiry.
 
 ```{yang} tacacsrs:runtime-policy/authentication/request-timeout-seconds
 
 **Type:** `uint32` | **Range:** `1..max` | **Default:** `30` | **Units:** `seconds`
 
-Active execution budget from capture before admission through completion. Includes admission, connection setup, retries, and active proxy round trips. Idle wait at an authentication prompt uses prompt-idle-timeout-seconds instead. Server timeouts can shorten individual stages but cannot extend this budget. Reload does not change the budget of an existing request.
+Maximum time for one authentication turn. The proxy starts a fresh timeout for START and each CONTINUE, from receipt of the request through delivery of the reply to the client. Admission, connection setup, retries and upstream communication share that turn's timeout. Waiting for client input between turns uses {yang}`prompt-idle-timeout-seconds <tacacsrs:runtime-policy/authentication/prompt-idle-timeout-seconds>`. Each turn uses the timeout captured at session start, even after a reload. Server timeouts and the original credential expiry can shorten the available time.
 ```
 
 ```{yang} tacacsrs:runtime-policy/authentication/max-body-length
@@ -198,7 +200,7 @@ Maximum steady upstream request packet rate for one operation, with a one-second
 
 **Type:** `uint32` | **Range:** `1..max` | **Default:** `120` | **Units:** `seconds`
 
-Maximum idle wait for one downstream authentication CONTINUE packet after a server challenge reply. Wait time at a prompt does not consume request-timeout-seconds. Reload does not change the prompt timeout of an existing session.
+Maximum idle wait for one downstream authentication CONTINUE packet after a server challenge reply. When the proxy receives the continuation, it starts a fresh turn using {yang}`request-timeout-seconds <tacacsrs:runtime-policy/authentication/request-timeout-seconds>`. Reload does not change the prompt timeout of an existing session.
 ```
 
 ### Authorization
@@ -215,7 +217,7 @@ The body limit applies to the complete encoded request, including the fixed fiel
 
 **Type:** `uint32` | **Range:** `1..max` | **Default:** `30` | **Units:** `seconds`
 
-Active execution budget from capture before admission through completion. Includes admission, connection setup, retries, and active proxy round trips. Idle wait at an authentication prompt uses prompt-idle-timeout-seconds instead. Server timeouts can shorten individual stages but cannot extend this budget. Reload does not change the budget of an existing request.
+Maximum time to process one request, starting before admission. Connection setup, retries and upstream communication share this timeout. Server timeouts and credential expiry can shorten the available time. Reload does not change the timeout of an existing request.
 ```
 
 ```{yang} tacacsrs:runtime-policy/authorization/max-body-length
@@ -262,7 +264,7 @@ Accounting traffic does not consume authentication or authorization slots. It do
 
 **Type:** `uint32` | **Range:** `1..max` | **Default:** `30` | **Units:** `seconds`
 
-Active execution budget from capture before admission through completion. Includes admission, connection setup, retries, and active proxy round trips. Idle wait at an authentication prompt uses prompt-idle-timeout-seconds instead. Server timeouts can shorten individual stages but cannot extend this budget. Reload does not change the budget of an existing request.
+Maximum time to process one request, starting before admission. Connection setup, retries and upstream communication share this timeout. Server timeouts and credential expiry can shorten the available time. Reload does not change the timeout of an existing request.
 ```
 
 ```{yang} tacacsrs:runtime-policy/accounting/max-body-length
@@ -326,11 +328,11 @@ Maximum served connections per enabled listener.
 Maximum concurrent HTTP/2 streams on one client API connection.
 ```
 
-```{yang} tacacsrs:local-services/connection-lifetime-seconds
+```{yang} tacacsrs:local-services/connection-idle-timeout-seconds
 
 **Type:** `uint32` | **Range:** `1..max` | **Default:** `300` | **Units:** `seconds`
 
-Maximum lifetime of a served local connection, including setup and reply delivery. The listener closes the connection at expiry, even when requests remain active.
+Maximum time a local connection can wait for work with no active proxy session, pending local reply or Client API stream. The idle timer starts on acceptance and restarts when all sessions, local writes and streams have finished. The Client API also uses this interval to bound the wait for an incomplete request body, independently of handler execution and response streaming. An authentication session waiting for client input remains active. Once a proxy frame starts, proxy-frame-read-timeout-seconds bounds its completion.
 ```
 
 ```{yang} tacacsrs:local-services/client-api-enabled

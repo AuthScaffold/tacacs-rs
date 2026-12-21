@@ -80,9 +80,9 @@ where
                 let (stream, peer_label) = accepted?;
                 let service = service.clone();
                 connections.spawn(async move {
-                    let result = tokio::time::timeout(options.connection_lifetime,
-                        service.handle_connection(stream, peer_label.clone())).await;
-                    if let Err(error) = result.map_err(anyhow::Error::from).and_then(std::convert::identity) {
+                    if let Err(error) = service.handle_connection(
+                        stream, peer_label.clone(), options.connection_idle_timeout,
+                    ).await {
                         tracing::debug!(
                             downstream.peer = %peer_label,
                             error = %format_args!("{error:#}"),
@@ -167,7 +167,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn connection_limit_resumes_after_expiry_and_reaps_completed_tasks() {
+    async fn connection_limit_resumes_after_idle_timeout_and_reaps_completed_tasks() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher, ShutdownCoordinator};
         use crate::services::ListenerOptions;
@@ -198,7 +198,7 @@ mod tests {
         let prepared = tacacsrs_config::local_services::prepare_local_services(
             &tacacsrs_config::tacacsrs::LocalServices {
                 max_connections: 1,
-                connection_lifetime_seconds: 1,
+                connection_idle_timeout_seconds: 1,
                 ..Default::default()
             },
         )
@@ -212,8 +212,9 @@ mod tests {
         ));
         accepted.notified().await;
         assert_eq!(count.load(Ordering::Acquire), 1);
-        tokio::time::advance(Duration::from_secs(1)).await;
-        accepted.notified().await;
+        tokio::time::timeout(Duration::from_secs(2), accepted.notified())
+            .await
+            .expect("idle expiry must release capacity before the 15s frame timeout");
         assert_eq!(count.load(Ordering::Acquire), 2);
         shutdown.initiate_shutdown();
         drop((first_peer, second_peer));

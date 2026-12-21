@@ -25,6 +25,13 @@ module tacacsrs {
   description
     "Project-owned TACACS+ configuration extensions for tacacs-rs.";
 
+  revision 2026-12-21 {
+    description
+      "Defines idle timeouts for local connections, separates downstream
+       frame completion from idle waiting, and applies the authentication
+       request timeout independently to each turn.";
+  }
+
   revision 2026-12-10 {
     description
       "Adds independent per-operation pending admission queue limits and
@@ -292,11 +299,10 @@ module tacacsrs {
       units "seconds";
       default 30;
       description
-        "Active execution budget from capture before admission through completion.
-         Includes admission, connection setup, retries, and active proxy round trips.
-         Idle wait at an authentication prompt uses prompt-idle-timeout-seconds instead.
-         Server timeouts can shorten individual stages but cannot extend this budget.
-         Reload does not change the budget of an existing request.";
+        "Maximum time to process one request, starting before admission.
+         Connection setup, retries and upstream communication share this timeout.
+         Server timeouts and credential expiry can shorten the available time.
+         Reload does not change the timeout of an existing request.";
     }
     leaf max-body-length {
       type uint32 { range "1..max"; }
@@ -577,13 +583,21 @@ module tacacsrs {
         default 64;
         description "Maximum concurrent HTTP/2 streams on one client API connection.";
       }
-      leaf connection-lifetime-seconds {
+      leaf connection-idle-timeout-seconds {
         type uint32 { range "1..max"; }
         units "seconds";
         default 300;
         description
-          "Maximum lifetime of a served local connection, including setup and reply delivery.
-           The listener closes the connection at expiry, even when requests remain active.";
+          "Maximum time a local connection can wait for work with no active
+           proxy session, pending local reply or Client API stream. The
+           idle timer starts on acceptance and restarts when all sessions,
+           local writes and streams have finished.
+           The Client API also uses this interval to bound the wait for
+           an incomplete request body, independently of handler execution
+           and response streaming.
+           An authentication session waiting for client input remains active.
+           Once a proxy frame starts, proxy-frame-read-timeout-seconds
+           bounds its completion.";
       }
       must "client-api-enabled = 'true' or tacacs-proxy-enabled = 'true'";
       must "tacacs-proxy-enabled = 'true' or not(tacacs-proxy-endpoint)";
@@ -772,9 +786,8 @@ module tacacsrs {
         units "seconds";
         default 15;
         description
-          "Maximum time to complete one downstream TACACS+ proxy packet frame
-           or to wait on an idle connection with no active session.
-           Allows process preemption between header and body writes.";
+          "Maximum time to complete a downstream TACACS+ proxy frame after
+           its first byte arrives. Further bytes do not restart this timer.";
       }
       leaf client-api-failover-strategy {
         type failover-strategy;
@@ -804,11 +817,30 @@ module tacacsrs {
 
            When the proxy delivers a challenge, it releases the active
            authentication slot while the client waits for user input.
-           The prompt idle timeout bounds this wait separately from the
-           active request budget. A continuation must obtain admission
-           again and returns to the server handling the conversation.
-           It does not receive a new request budget.";
+           The prompt idle timeout bounds this wait. When the client
+           responds, the continuation starts a new turn with a fresh
+           timeout. It must obtain admission again and returns to the
+           server handling the conversation.
+
+           For example, if the server asks for a password after four
+           seconds, the client has up to 120 seconds to respond under
+           the default policy. The proxy then has another 30 seconds
+           to process the response and deliver the next reply, subject
+           to any shorter server timeout or credential expiry.";
         uses request-limits {
+          refine request-timeout-seconds {
+            description
+              "Maximum time for one authentication turn. The proxy starts a
+               fresh timeout for START and each CONTINUE, from receipt of
+               the request through delivery of the reply to the client.
+               Admission, connection setup, retries and upstream communication
+               share that turn's timeout. Waiting for client input between
+               turns uses prompt-idle-timeout-seconds.
+               Each turn uses the timeout captured at session start, even
+               after a reload. Server timeouts and the original credential
+               expiry can shorten the available time.";
+            reference "tacacsrs:runtime-policy/authentication/prompt-idle-timeout-seconds";
+          }
           refine max-body-length { default 4096; }
           refine max-packets-per-second { default 128; }
         }
@@ -819,8 +851,10 @@ module tacacsrs {
           description
             "Maximum idle wait for one downstream authentication CONTINUE
              packet after a server challenge reply.
-             Wait time at a prompt does not consume request-timeout-seconds.
+             When the proxy receives the continuation, it starts a fresh
+             turn using request-timeout-seconds.
              Reload does not change the prompt timeout of an existing session.";
+          reference "tacacsrs:runtime-policy/authentication/request-timeout-seconds";
         }
       }
       container authorization {

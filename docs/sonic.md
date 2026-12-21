@@ -129,6 +129,8 @@ The omitted TLS port now defaults to 300, as specified by RFC 9887 and the pinne
 
 `TACPLUS_AGENT|global` maps listener settings to {yang}`tacacsrs:local-services`. SONiC enables the proxy by default and requires a loopback `local_listen_address`. The `local_listen_port` defaults to `49`. Together these fields supply the {yang}`proxy endpoint <tacacsrs:local-services/tacacs-proxy-endpoint>`. Set `proxy_credential_source` to `none` (default) or `global` to use the `TACPLUS|global` passkey. The Client API defaults to `/run/tacacs/tacacs.sock` with {yang}`unix_socket_mode <tacacsrs:local-services/unix-socket-mode>` set to `0660`. Other-user permissions are rejected.
 
+{yang}`connection_idle_timeout_seconds <tacacsrs:local-services/connection-idle-timeout-seconds>` controls how long an unused local connection stays open. An authentication session waiting for user input remains active. Use {yang}`upstream_connection_idle_timeout_seconds <tacacsrs:runtime-policy/upstream-connection-idle-timeout-seconds>` separately for connections to TACACS+ servers.
+
 `TACPLUS_AGENT|certificate_revocation` maps to {yang}`tacacsrs:certificate-revocation`. For mTLS, configure at least one {yang}`allowed_distribution_point <tacacsrs:certificate-revocation/allowed-distribution-point>`. SONiC defaults {yang}`enforcement <tacacsrs:certificate-revocation/enforcement>` to `hard-fail` and rejects `disabled`.
 
 ### Runtime policy in CONFIG_DB
@@ -150,7 +152,7 @@ Use `TACPLUS_AGENT|authentication`, `TACPLUS_AGENT|authorization` and `TACPLUS_A
 
 | Redis field | Authentication | Authorization | Accounting |
 | --- | --- | --- | --- |
-| `request_timeout_seconds` | {yang}`Timeout <tacacsrs:runtime-policy/authentication/request-timeout-seconds>` | {yang}`Timeout <tacacsrs:runtime-policy/authorization/request-timeout-seconds>` | {yang}`Timeout <tacacsrs:runtime-policy/accounting/request-timeout-seconds>` |
+| `request_timeout_seconds` | {yang}`Timeout per turn <tacacsrs:runtime-policy/authentication/request-timeout-seconds>` | {yang}`Timeout <tacacsrs:runtime-policy/authorization/request-timeout-seconds>` | {yang}`Timeout <tacacsrs:runtime-policy/accounting/request-timeout-seconds>` |
 | `prompt_idle_timeout_seconds` | {yang}`Prompt timeout <tacacsrs:runtime-policy/authentication/prompt-idle-timeout-seconds>` | Not applicable | Not applicable |
 | `max_body_length` | {yang}`Body size <tacacsrs:runtime-policy/authentication/max-body-length>` | {yang}`Body size <tacacsrs:runtime-policy/authorization/max-body-length>` | {yang}`Body size <tacacsrs:runtime-policy/accounting/max-body-length>` |
 | `max_in_flight_requests` | {yang}`Concurrency <tacacsrs:runtime-policy/authentication/max-in-flight-requests>` | {yang}`Concurrency <tacacsrs:runtime-policy/authorization/max-in-flight-requests>` | {yang}`Concurrency <tacacsrs:runtime-policy/accounting/max-in-flight-requests>` |

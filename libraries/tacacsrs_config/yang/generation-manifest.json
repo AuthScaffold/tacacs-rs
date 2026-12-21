@@ -10,11 +10,11 @@
     "pyang": "2.7.1"
   },
   "artifacts": {
-    "reference.md": "26b8d13e5908f87af69e4dbd1e613d46da7886e4791f3042ee47ebb0256d583f",
+    "reference.md": "887a7441377aff36269a3e5a4f4b7a398768352bb7198199c24836262f78a453",
     "feature-flags.ini": "b26b330ef0da9d2de3ca4194ada15d5ed200f5774a4123c230d389ec8193f320",
     "secret-fields.toml": "223ac5374a618666581a11bf8bc2c15acec7ef41b0b64b5ee97b80adb11b9fb0",
-    "expanded-tree.txt": "82f9aaa898e2c71fb9ba5cbe474c7d76ba98c1099f9bf0268a1b894d0c018ff8",
-    "../src/generated.rs": "84d3492aacb6c64e897633a76fe74dc3cba24b338f658605961e58efc66240b2",
-    "modules/tacacsrs@2026-12-10.yang": "f8639335be26776db4f9337e6321b869c30629f422f725c060403b9a8ec8b38e"
+    "expanded-tree.txt": "1b2939e87ba659afbd23201c10a18b25503038e71315c8c4edc6624f5fcc991a",
+    "../src/generated.rs": "966af9e2dd034cdb55e4aee2c5ffe36be3359131bbdd3cc165a6321e5121b1cc",
+    "modules/tacacsrs@2026-12-21.yang": "8dccc31a852d358ffd81e0bab66948b32a2abe74e1a42046512b3ed2961859dc"
   }
 }

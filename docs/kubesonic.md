@@ -149,7 +149,7 @@ The `TACACSD_SERVICES_` variables set the canonical {yang}`tacacsrs:local-servic
 | `TACACSD_SERVICES_UNIX_SOCKET_MODE` | Unix socket permissions | `0666` | Octal, `0000` to `0777` |
 | `TACACSD_SERVICES_MAX_CONNECTIONS` | Maximum local connections | `512` | Positive |
 | `TACACSD_SERVICES_MAX_CLIENT_API_STREAMS` | Maximum Client API streams | `64` | Positive |
-| `TACACSD_SERVICES_CONNECTION_LIFETIME_SECONDS` | Maximum local connection lifetime | `300` | Positive |
+| {yang}`TACACSD_SERVICES_CONNECTION_IDLE_TIMEOUT_SECONDS <tacacsrs:local-services/connection-idle-timeout-seconds>` | Seconds a local connection can wait without an active proxy session, pending local reply or Client API stream | `300` | Positive |
 | `TACACSD_PROCESS_WORKER_THREADS` | Async worker threads | `1` | Positive |
 | `TACACSD_PROCESS_HOST_INTEGRATION` | Host notification mode | `none` | `none`, `auto`, or `systemd` |
 | `TACACSD_PROCESS_STATISTICS_FILE` | YANG statistics file | Absent | Absolute path, distinct from protected inputs and listeners |
@@ -194,8 +194,8 @@ Connect preflight accepts `disabled` or `accounting-watchdog`. The `TACACSD_POLI
 
 | Suffix | Authentication default | Authorization default | Accounting default |
 | --- | --- | --- | --- |
-| `REQUEST_TIMEOUT_SECONDS` | `30` | `30` | `30` |
-| `PROMPT_IDLE_TIMEOUT_SECONDS` | `120` | — | — |
+| `REQUEST_TIMEOUT_SECONDS` | {yang}`30 per turn <tacacsrs:runtime-policy/authentication/request-timeout-seconds>` | {yang}`30 <tacacsrs:runtime-policy/authorization/request-timeout-seconds>` | {yang}`30 <tacacsrs:runtime-policy/accounting/request-timeout-seconds>` |
+| `PROMPT_IDLE_TIMEOUT_SECONDS` | {yang}`120 <tacacsrs:runtime-policy/authentication/prompt-idle-timeout-seconds>` | — | — |
 | `MAX_BODY_LENGTH` | {yang}`4096 <tacacsrs:runtime-policy/authentication/max-body-length>` | {yang}`16384 <tacacsrs:runtime-policy/authorization/max-body-length>` | {yang}`16384 <tacacsrs:runtime-policy/accounting/max-body-length>` |
 | `MAX_IN_FLIGHT_REQUESTS` | `64` | `64` | `64` |
 | `MAX_QUEUED_REQUESTS` | `64` | `64` | `64` |

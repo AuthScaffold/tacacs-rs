@@ -215,7 +215,7 @@ impl AgentSettings {
                 "unix_socket_mode",
                 "max_connections",
                 "max_client_api_streams",
-                "connection_lifetime_seconds",
+                "connection_idle_timeout_seconds",
                 "credential_refresh_interval_seconds",
                 "credential_stale_timeout_seconds",
                 "source_stale_timeout_seconds",
@@ -457,7 +457,7 @@ fn agent_services(hash: &SonicHash, global: &SonicGlobal) -> anyhow::Result<Loca
         services,
         max_connections,
         max_client_api_streams,
-        connection_lifetime_seconds
+        connection_idle_timeout_seconds
     );
     prepare_local_services(&services)?;
     Ok(services)
@@ -1677,6 +1677,7 @@ mod tests {
                 ("tacacs_proxy_enabled", "false"),
                 ("client_api_endpoint", "/run/tacacs/local.sock"),
                 ("unix_socket_mode", "0600"),
+                ("connection_idle_timeout_seconds", "90"),
                 ("credential_refresh_interval_seconds", "12"),
                 ("credential_stale_timeout_seconds", "42"),
                 ("source_stale_timeout_seconds", "52"),
@@ -1687,6 +1688,7 @@ mod tests {
         assert!(!mapped.services.tacacs_proxy_enabled);
         assert_eq!(mapped.services.client_api_endpoint, "/run/tacacs/local.sock");
         assert_eq!(mapped.services.unix_socket_mode, 0o600);
+        assert_eq!(mapped.services.connection_idle_timeout_seconds, 90);
         assert_eq!(mapped.policy.credential_refresh_interval_seconds, 12);
         assert_eq!(mapped.policy.credential_stale_timeout_seconds, 42);
         assert_eq!(mapped.policy.source_stale_timeout_seconds, 52);
