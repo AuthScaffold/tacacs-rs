@@ -120,7 +120,11 @@ impl ClientSession {
                         session.receive_packet().await
                     };
                     match deadline.run(io).await {
-                        Ok(result) => result,
+                        Ok(Ok(reply)) => {
+                            deadline.check()?;
+                            Ok(reply)
+                        }
+                        Ok(Err(error)) => Err(error),
                         Err(elapsed)
                             if session
                                 .observation

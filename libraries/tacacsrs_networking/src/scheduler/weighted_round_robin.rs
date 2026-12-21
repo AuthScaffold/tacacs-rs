@@ -6,6 +6,23 @@ use super::OperationWeights;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SmoothWrr {
     current: [i32; 3],
+    weights: OperationWeights,
+}
+
+#[test]
+fn feedback_weights_live_change_starts_a_fresh_round() {
+    let mut selector = SmoothWrr::default();
+    for _ in 0..342 {
+        selector.select([true; 3], OperationWeights::new(1024, 1, 1).unwrap());
+    }
+    let mut grants = [0; 3];
+    for _ in 0..300 {
+        let op = selector
+            .select([true; 3], OperationWeights::new(1, 1, 1).unwrap())
+            .unwrap();
+        grants[op.index()] += 1;
+    }
+    assert_eq!(grants, [100; 3]);
 }
 
 impl SmoothWrr {
@@ -29,6 +46,10 @@ impl SmoothWrr {
         ready: [bool; 3],
         weights: OperationWeights,
     ) -> Option<OperationKind> {
+        if self.weights != weights {
+            self.current = [0; 3];
+            self.weights = weights;
+        }
         let mut total: i32 = 0;
         let mut best_index: Option<usize> = None;
         let mut best_weight = i32::MIN;

@@ -490,6 +490,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn feedback_dedicated_late_ready_reply_cannot_outrun_expiry() {
+        use std::time::Duration;
+
+        tokio::time::pause();
+        let mock = MockTransport::new();
+        let peer = mock.coordinator();
+        let session = DedicatedSession::new(BoxedTransport::new(mock), None);
+        let id = session.session_id();
+        let flags = TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG;
+        peer.add_reply(test_packet(id, 2, flags, b"reply"))
+            .await
+            .unwrap();
+        let session = crate::session::ClientSession::dedicated(session);
+        let deadline = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+        let mut exchange = Box::pin(
+            session.round_trip_until(test_packet(id, 1, flags, b"request"), Some(deadline.into())),
+        );
+        assert!(futures::poll!(&mut exchange).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(peer
+            .get_requests_for_session(id)
+            .await
+            .unwrap()
+            .contains_key(&1));
+        assert!(exchange.await.unwrap_err().is::<crate::DeadlineElapsed>());
+    }
+
+    #[tokio::test]
     async fn dedicated_session_respects_disabled_single_connection_config() {
         let mock = MockTransport::new();
         let coordinator = mock.coordinator();
