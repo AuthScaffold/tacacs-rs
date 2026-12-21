@@ -1,5 +1,58 @@
 use super::*;
 
+fn negotiating_manager(counters: &crate::ServerCounters) -> SessionManager {
+    SessionManager::new_pooled(
+        SingleConnectionState::Negotiating,
+        None,
+        Some(counters.clone()),
+        PoolOptions::default(),
+        DEFAULT_ORPHAN_WEDGE_TIMEOUT,
+        None,
+    )
+}
+
+#[test]
+fn feedback_registry_disconnect_during_negotiation_preserves_a_coherent_snapshot() {
+    let counters = crate::ServerCounters::default().for_connection(None, None);
+    let record = crate::statistics::ConnectionRecord::new(counters.clone());
+    let manager = negotiating_manager(&counters);
+    std::thread::scope(|scope| {
+        let wire = manager.lock_state();
+        scope.spawn(|| manager.set_single_connection_state(true));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while manager.single_connection_state() == SingleConnectionState::Negotiating {
+            assert!(Instant::now() < deadline, "negotiation did not progress");
+            std::thread::yield_now();
+        }
+        let pending = counters.snapshot().diagnostics;
+        // Freeze the last connection before the manager can publish its window.
+        record.close(true);
+        drop(wire);
+        for detail in pending.connections.iter().chain(&pending.last_connection) {
+            assert_eq!((detail.single_connect, detail.effective_window), (None, None));
+        }
+    });
+    let last = counters.snapshot().diagnostics.last_connection.unwrap();
+    assert_eq!((last.single_connect, last.effective_window), (None, None));
+}
+
+#[test]
+fn feedback_registry_negotiation_publishes_support_and_window_together() {
+    for supported in [false, true] {
+        let counters = crate::ServerCounters::default().for_connection(None, None);
+        let record = crate::statistics::ConnectionRecord::new(counters.clone());
+        let manager = negotiating_manager(&counters);
+        manager.set_single_connection_state(supported);
+        let diagnostics = counters.snapshot().diagnostics;
+        let connection = &diagnostics.connections[0];
+        assert_eq!(connection.single_connect, Some(supported));
+        assert_eq!(connection.effective_window.is_some(), supported);
+        assert_eq!(diagnostics.last_connection.as_ref(), Some(connection));
+        record.close(true);
+        assert_eq!(counters.snapshot().diagnostics.last_connection.as_ref(), Some(connection));
+    }
+}
+
 #[tokio::test]
 async fn test_single_connection_state_starts_initial() {
     let session_manager = SessionManager::new();

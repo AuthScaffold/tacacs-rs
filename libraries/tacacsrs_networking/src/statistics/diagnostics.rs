@@ -7,7 +7,7 @@
 //! fences late updates before releasing the server lock.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -190,6 +190,8 @@ pub struct DiagnosticsSnapshot {
 #[derive(Debug)]
 pub(super) struct ConnectionScope {
     details: ConnectionDetails,
+    // Only the registry lock protects this index. The atomic permits updates through Arc.
+    registry_index: AtomicUsize,
     reason: AtomicU8,
     wire: Mutex<ConnectionWireState>,
 }
@@ -199,7 +201,17 @@ struct ConnectionWireState {
     disconnected: bool,
     in_flight: u64,
     orphaned: u64,
+    single_connect: Option<bool>,
     window: Option<u64>,
+}
+
+impl ConnectionWireState {
+    fn sample(&self, connection: &mut ConnectionDetails) {
+        connection.wire_in_flight = self.in_flight;
+        connection.orphaned_in_flight = self.orphaned;
+        connection.single_connect = self.single_connect;
+        connection.effective_window = self.window;
+    }
 }
 
 impl ServerCounters {
@@ -219,9 +231,7 @@ impl ServerCounters {
                 .chain(diagnostics.last_connection.iter_mut())
             {
                 if connection.id == scope.details.id {
-                    connection.wire_in_flight = wire.in_flight;
-                    connection.orphaned_in_flight = wire.orphaned;
-                    connection.effective_window = wire.window;
+                    wire.sample(connection);
                 }
             }
         }
@@ -271,15 +281,14 @@ impl ServerCounters {
         } else {
             diagnostics.connections_omitted += 1;
         }
+        let mut scopes = self.3.lock().unwrap_or_else(PoisonError::into_inner);
         let scope = Arc::new(ConnectionScope {
             details,
+            registry_index: AtomicUsize::new(scopes.len()),
             reason: AtomicU8::new(0),
             wire: Mutex::default(),
         });
-        self.3
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Arc::clone(&scope));
+        scopes.push(Arc::clone(&scope));
         Self(
             Arc::clone(&self.0),
             Some(scope),
@@ -320,13 +329,15 @@ impl ServerCounters {
         wire.disconnected = true;
         wire.in_flight = 0;
         wire.orphaned = 0;
-        scopes.retain(|registered| registered.details.id != scope.details.id);
+        let index = scope.registry_index.load(Ordering::Relaxed);
+        scopes.swap_remove(index);
+        if let Some(moved) = scopes.get(index) {
+            moved.registry_index.store(index, Ordering::Relaxed);
+        }
         let diagnostics = &mut snapshot.diagnostics;
         if let Some(last) = &mut diagnostics.last_connection {
             if last.id == scope.details.id {
-                last.wire_in_flight = 0;
-                last.orphaned_in_flight = 0;
-                last.effective_window = wire.window;
+                wire.sample(last);
             }
         }
         drop(wire);
@@ -385,24 +396,14 @@ impl ServerCounters {
         requests.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn single_connect(&self, supported: bool) {
+    pub(crate) fn single_connect(&self, supported: bool, initial_window: usize) {
         let Some(scope) = &self.1 else {
             return;
         };
-        let mut snapshot = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let diagnostics = &mut snapshot.diagnostics;
-        for connection in &mut diagnostics.connections {
-            if connection.id == scope.details.id {
-                connection.single_connect = Some(supported);
-            }
-        }
-        if let Some(connection) = &mut diagnostics.last_connection {
-            if connection.id == scope.details.id {
-                connection.single_connect = Some(supported);
-            }
+        let mut wire = scope.wire.lock().unwrap_or_else(PoisonError::into_inner);
+        if !wire.disconnected {
+            wire.single_connect = Some(supported);
+            wire.window = supported.then(|| u64::try_from(initial_window).unwrap_or(u64::MAX));
         }
     }
 
@@ -723,6 +724,30 @@ impl Drop for WatchdogPreflight {
 mod tests {
     use super::*;
     use crate::statistics::ConnectionRecord;
+
+    #[test]
+    fn feedback_registry_disconnect_moves_only_the_last_scope() {
+        let counters = ServerCounters::default();
+        let connections = (0..128)
+            .map(|_| counters.for_connection(None, None))
+            .collect::<Vec<_>>();
+        connections[1].disconnected(true);
+        {
+            let scopes = counters.3.lock().unwrap();
+            assert_eq!(scopes.len(), 127);
+            assert!(Arc::ptr_eq(&scopes[1], connections[127].1.as_ref().unwrap()));
+            assert!(Arc::ptr_eq(&scopes[2], connections[2].1.as_ref().unwrap()));
+        }
+        connections[127].disconnected(true);
+        connections[1].disconnected(true);
+        for connection in &connections {
+            connection.update_connection_wire_state(1, 0, None);
+        }
+        let snapshot = counters.snapshot().diagnostics;
+        assert_eq!(snapshot.expected_replies, 126);
+        assert_eq!(snapshot.connections_omitted, 95);
+        assert_eq!(snapshot.last_connection.unwrap().wire_in_flight, 0);
+    }
 
     #[test]
     fn connection_details_are_bounded_and_close_once() {

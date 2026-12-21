@@ -39,6 +39,10 @@ impl std::error::Error for InvalidConversationRequest {
 /// conversation enforces one session identifier, packet type, protocol
 /// version, and monotonically increasing sequence numbers.
 ///
+/// Use [`send_abort`](Self::send_abort) for authentication aborts. Neither
+/// round-trip method accepts an abort because the server sends no reply.
+/// Cancelling either method after request validation ends the conversation.
+///
 /// Keep the originating [`crate::TacacsClient`] alive while using a conversation.
 /// Dropping that client closes its transports. Terminal client shutdown can also
 /// force a retained conversation closed when its drain deadline expires.
@@ -74,9 +78,7 @@ impl ClientConversation {
     /// shared connection returns [`crate::PacketNotSent`]. Other packet I/O
     /// failures and mismatched replies return separate errors.
     pub async fn round_trip(&mut self, request: Packet) -> anyhow::Result<Packet> {
-        self.state
-            .validate_request(request.header())
-            .map_err(InvalidConversationRequest)?;
+        self.validate_round_trip(&request)?;
         let result = self.round_trip_inner(request, None).await;
         if result.is_err() {
             self.complete().await;
@@ -152,9 +154,7 @@ impl ClientConversation {
         request: Packet,
         deadline: impl Into<crate::ExchangeDeadline>,
     ) -> anyhow::Result<Packet> {
-        self.state
-            .validate_request(request.header())
-            .map_err(InvalidConversationRequest)?;
+        self.validate_round_trip(&request)?;
         let deadline = deadline.into();
         if let Err(elapsed) = deadline.check() {
             self.state.complete();
@@ -186,21 +186,42 @@ impl ClientConversation {
         result
     }
 
+    fn validate_round_trip(&mut self, request: &Packet) -> anyhow::Result<()> {
+        if AuthenticationContinue::is_abort(request.header(), request.body()) {
+            return Err(InvalidConversationRequest(anyhow::anyhow!(
+                "Use send_abort for an authentication CONTINUE with the ABORT flag"
+            ))
+            .into());
+        }
+        self.state
+            .validate_request(request.header())
+            .map_err(InvalidConversationRequest)?;
+        Ok(())
+    }
+
     async fn round_trip_inner(
         &mut self,
         request: Packet,
         deadline: Option<crate::ExchangeDeadline>,
     ) -> anyhow::Result<Packet> {
+        // The future owns the session during I/O so cancellation releases it
+        // even if the caller retains the conversation. Restore it on ordinary
+        // errors so the caller can attribute the failure before teardown.
         let session = self
             .session
-            .as_ref()
+            .take()
             .context("TACACS+ conversation is complete")?;
-        let response = session.round_trip_until(request, deadline).await?;
-        if let Err(error) = self.state.validate_response(response.header()) {
-            session.reject_reply_header().await;
-            return Err(protocol_reply_failure(error));
+        let result = async {
+            let response = session.round_trip_until(request, deadline).await?;
+            if let Err(error) = self.state.validate_response(response.header()) {
+                session.reject_reply_header().await;
+                return Err(protocol_reply_failure(error));
+            }
+            session.record_terminal_reply(&response);
+            Ok(response)
         }
-        session.record_terminal_reply(&response);
-        Ok(response)
+        .await;
+        self.session = Some(session);
+        result
     }
 }

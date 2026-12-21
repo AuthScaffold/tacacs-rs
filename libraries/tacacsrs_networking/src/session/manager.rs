@@ -852,13 +852,13 @@ impl SessionManager {
             *state = new_state;
             drop(state);
 
-            if let Some(counters) = &self.counters {
-                counters.single_connect(server_supports_single_connection);
-            }
             {
                 let mut wire = self.lock_state();
                 wire.window_confirmed = server_supports_single_connection;
-                self.publish_wire_state(&wire);
+                if let Some(counters) = &self.counters {
+                    counters
+                        .single_connect(server_supports_single_connection, wire.initial_window());
+                }
             }
             crate::telemetry::log_single_connect_negotiated(
                 self.endpoint_identity.as_deref(),

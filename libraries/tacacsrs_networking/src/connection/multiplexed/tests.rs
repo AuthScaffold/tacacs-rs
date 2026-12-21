@@ -533,6 +533,37 @@ async fn abort_is_written_before_last_session_closes(single_connect: bool) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn feedback_session_round_trips_reject_abort_without_consuming_the_turn() {
+    let (_owner, mut conversation, mut peer) = draining_authentication_conversation(true).await;
+    let id = conversation.session_id().unwrap();
+    let abort = authentication_packet(id, 3, TacacsFlags::empty(), &[0, 0, 0, 0, 1]);
+    let deadline = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+    for timed in [false, true] {
+        let attempt = async {
+            if timed {
+                conversation.round_trip_until(abort.clone(), deadline).await
+            } else {
+                conversation.round_trip(abort.clone()).await
+            }
+        };
+        assert!(matches!(
+            futures::poll!(Box::pin(attempt)),
+            std::task::Poll::Ready(Err(error)) if error.is::<crate::InvalidConversationRequest>()
+        ));
+        assert_eq!(conversation.session_id(), Some(id));
+    }
+    let expected = abort.to_bytes();
+    let mut received = Vec::new();
+    tokio::try_join!(conversation.send_abort(abort), async {
+        peer.read_to_end(&mut received).await?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(received, expected);
+    assert_eq!(conversation.session_id(), None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn no_reply_lane_requires_an_abort() {
     let (_owner, mut conversation, _peer) = draining_authentication_conversation(true).await;
     let id = conversation.session_id().unwrap();

@@ -1441,6 +1441,38 @@ async fn rejected_conversation_reply_counts_one_invalid_reply() {
 }
 
 #[tokio::test]
+async fn feedback_session_cancelled_dedicated_round_trip_releases_wire_load() {
+    use crate::session::{ClientSession, DedicatedSession};
+    use crate::transport::BoxedTransport;
+    use crate::transport::mock::MockTransport;
+
+    for timed in [false, true] {
+        let counters = crate::ServerCounters::default();
+        let transport = BoxedTransport::new(MockTransport::new())
+            .with_counters(counters.for_connection(None, None));
+        let _record = transport.connection_record().unwrap();
+        let session = DedicatedSession::new(transport, None);
+        let packet = test_packet(session.session_id(), 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG);
+        let mut conversation = crate::ClientConversation::new(ClientSession::dedicated(session));
+        {
+            let attempt = async {
+                if timed {
+                    let deadline = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+                    conversation.round_trip_until(packet, deadline).await
+                } else {
+                    conversation.round_trip(packet).await
+                }
+            };
+            tokio::pin!(attempt);
+            assert!(futures::poll!(&mut attempt).is_pending());
+            assert_eq!(counters.snapshot().diagnostics.expected_replies, 1);
+        }
+        assert_eq!(counters.snapshot().diagnostics.expected_replies, 0);
+        assert_eq!(conversation.session_id(), None);
+    }
+}
+
+#[tokio::test]
 async fn local_conversation_request_rejection_sends_no_packet_and_is_not_malformed() {
     use tokio::io::AsyncReadExt;
 
