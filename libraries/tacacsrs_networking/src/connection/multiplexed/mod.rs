@@ -73,7 +73,7 @@ struct ConnectionRuntime {
     negotiate_single_connect: bool,
     abrupt_close: AtomicBool,
     endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
-    transport_control: OnceLock<Weak<crate::transport::managed::TransportControl>>,
+    pooled_permit: OnceLock<Weak<crate::scheduler::ConnectionSlotPermit>>,
 }
 
 struct DriverQueue {
@@ -314,7 +314,7 @@ impl MultiplexedConnection {
                 negotiate_single_connect,
                 abrupt_close: AtomicBool::new(false),
                 endpoint_identity,
-                transport_control: OnceLock::new(),
+                pooled_permit: OnceLock::new(),
             }),
             session_manager,
             created_at: tokio::time::Instant::now(),
@@ -327,8 +327,11 @@ impl MultiplexedConnection {
     }
 
     pub(crate) fn run(self: &Arc<Self>, transport: BoxedTransport) {
-        if let Some(control) = transport.control() {
-            let _ = self.runtime.transport_control.set(control);
+        if let Some(permit) = transport
+            .control()
+            .and_then(|control| control.upgrade()?.pooled_permit())
+        {
+            let _ = self.runtime.pooled_permit.set(permit);
         }
         let (reader, writer) = transport.split();
         self.run_with_halves(reader, writer);
@@ -372,9 +375,13 @@ impl MultiplexedConnection {
     }
 
     pub(crate) fn record_eviction(&self) {
-        if let Some(control) = self.runtime.transport_control.get().and_then(Weak::upgrade) {
-            control.record_eviction();
+        if let Some(permit) = self.pooled_permit().and_then(Weak::upgrade) {
+            permit.record_eviction();
         }
+    }
+
+    pub(crate) fn pooled_permit(&self) -> Option<&Weak<crate::scheduler::ConnectionSlotPermit>> {
+        self.runtime.pooled_permit.get()
     }
 
     fn note_peer_idle_eof(&self) {
@@ -719,9 +726,8 @@ impl ConnectionRuntime {
                         && self.session_manager.single_connection_state()
                             == SingleConnectionState::Negotiating
                     {
-                        if let Some(control) = self.transport_control.get().and_then(Weak::upgrade)
-                        {
-                            control.release_pooled_permit();
+                        if let Some(permit) = self.pooled_permit.get().and_then(Weak::upgrade) {
+                            permit.release(false);
                         }
                     }
                     self.session_manager

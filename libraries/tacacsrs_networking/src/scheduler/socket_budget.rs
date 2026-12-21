@@ -297,7 +297,7 @@ impl PhysicalSocketBudget {
         }
         Some(ConnectionSlotPermit {
             budget: Arc::clone(self),
-            evicted: false,
+            state: Mutex::new(SlotState::Held),
         })
     }
 }
@@ -340,7 +340,7 @@ impl DispatchDemands {
 #[derive(Debug, Default)]
 struct SocketHandoff {
     paused: Weak<MultiplexedConnection>,
-    retiring: Weak<MultiplexedConnection>,
+    retiring: Weak<ConnectionSlotPermit>,
 }
 
 impl SocketDemand {
@@ -350,10 +350,11 @@ impl SocketDemand {
             .handoff
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // Release wakes the front demand before the driver reports its exit.
         if handoff
             .retiring
             .upgrade()
-            .is_some_and(|member| !member.driver_finished())
+            .is_some_and(|permit| permit.held())
         {
             return;
         }
@@ -387,7 +388,7 @@ impl SocketHandoff {
         // remains charged until its transport actually releases its permit.
         for member in members.iter().rev() {
             if member.can_create_sessions() && member.retire_for_scale_in() {
-                self.retiring = Arc::downgrade(member);
+                self.retiring = member.pooled_permit().cloned().unwrap_or_default();
                 self.resume();
                 return;
             }
@@ -462,44 +463,103 @@ impl Drop for SocketDemand {
 /// RAII lease on one physical upstream connection within `max_connections`.
 pub(crate) struct ConnectionSlotPermit {
     budget: Arc<PhysicalSocketBudget>,
-    evicted: bool,
+    state: Mutex<SlotState>,
+}
+
+enum SlotState {
+    Held,
+    Evicted,
+    // Managed I/O closes the socket before the driver can correlate the failure.
+    Failed { surviving: usize },
+    Released,
 }
 
 impl Drop for ConnectionSlotPermit {
     fn drop(&mut self) {
+        self.release(false);
+    }
+}
+
+impl ConnectionSlotPermit {
+    fn held(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            SlotState::Held | SlotState::Evicted
+        )
+    }
+
+    pub(crate) fn release(&self, io_failure: bool) {
         let to_wake = {
+            let mut slot = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let evicted = match *slot {
+                SlotState::Held => false,
+                SlotState::Evicted => true,
+                SlotState::Failed { .. } | SlotState::Released => return,
+            };
             let mut state = self
                 .budget
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            state.connections_in_use = state.connections_in_use.saturating_sub(1);
-            if self.evicted {
+            state.connections_in_use -= 1;
+            if evicted {
                 state.evicted_in_use -= 1;
             }
+            *slot = if io_failure && !evicted {
+                SlotState::Failed {
+                    surviving: state.connections_in_use - state.evicted_in_use,
+                }
+            } else {
+                SlotState::Released
+            };
             state.live_schedulers()
         };
         for sched in to_wake {
             sched.wake_selected_waiter();
         }
     }
-}
 
-impl ConnectionSlotPermit {
-    /// Failed transports retain their physical charge until close. They do
-    /// not count as surviving capacity when estimating a peer's socket limit.
-    pub(crate) fn record_eviction(&mut self) {
-        if self.evicted {
-            return;
-        }
+    /// Exclude the failed socket once, whether the driver or managed I/O reports it first.
+    pub(crate) fn record_eviction(&self) {
+        let mut slot = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut state = self
             .budget
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.evicted = true;
-        state.evicted_in_use += 1;
-        let surviving = state.connections_in_use - state.evicted_in_use;
+        let surviving = match *slot {
+            SlotState::Held => {
+                *slot = SlotState::Evicted;
+                state.evicted_in_use += 1;
+                state.connections_in_use - state.evicted_in_use
+            }
+            SlotState::Failed { surviving } => {
+                *slot = SlotState::Released;
+                surviving
+            }
+            SlotState::Evicted | SlotState::Released => return,
+        };
         state.clamp(surviving, Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_eviction_excludes_an_earlier_eviction_and_a_later_replacement() {
+        let budget = PhysicalSocketBudget::new(4);
+        let _healthy = budget.try_expand().unwrap();
+        let draining = budget.try_expand().unwrap();
+        let reset = budget.try_expand().unwrap();
+        draining.record_eviction();
+        reset.release(true);
+        let _replacement = budget.try_dispatch().unwrap();
+        reset.record_eviction();
+        assert_eq!(budget.snapshot().scale_out_max, 1);
+        assert_eq!(budget.connections_in_use(), 3);
+        drop((draining, reset));
+        assert_eq!(budget.connections_in_use(), 2);
     }
 }

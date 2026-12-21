@@ -1,8 +1,118 @@
+use std::sync::Arc;
+
+use crate::connection::MultiplexedConnection;
+use crate::transport::{BoxedTransport, Transport};
+use crate::transport::managed::TransportControl;
+
 use super::*;
+
+#[tokio::test(start_paused = true)]
+async fn physical_reset_clamps_once_after_managed_io_closes() {
+    struct Reset;
+    impl tokio::io::AsyncRead for Reset {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+    impl Transport for Reset {
+        type ReadHalf = Self;
+        type WriteHalf = tokio::io::Sink;
+
+        fn split(self) -> (Self, Self::WriteHalf) {
+            (self, tokio::io::sink())
+        }
+    }
+
+    let options = crate::PoolOptions::new(4, 2, crate::CongestionControl::Fixed).unwrap();
+    let (client, server) =
+        warm_client_with_options(ConnectOptions::default().with_pool_options(options)).await;
+    let budget = client.endpoint.socket_budget();
+    let cache = &client.shared_connection;
+    let origin = cache.begin_sibling_transport().unwrap();
+    let mut dial = cache.begin_sibling_dial(&origin);
+    let incumbent = Arc::new(MultiplexedConnection::new_scale_out(
+        None,
+        None,
+        crate::PacketBodyLimit::default(),
+        None,
+        Arc::downgrade(cache),
+        Arc::downgrade(&client.single_connection_state),
+        origin,
+        options,
+        Duration::from_secs(15),
+        Some(client.turn_scheduler.clone()),
+    ));
+    let permit = client.turn_scheduler.try_acquire_scale_out_slot().unwrap();
+    let (transport, control) =
+        TransportControl::wrap(BoxedTransport::new(Reset), Arc::default(), Some(permit));
+    incumbent.run(transport);
+    assert!(
+        cache
+            .publish_scale_out_if_current(
+                cache.generation(),
+                incumbent.clone(),
+                &budget,
+                &mut dial,
+                || {},
+            )
+            .await
+    );
+    let _incoming = client.turn_scheduler.try_acquire_scale_out_slot().unwrap();
+    let _dial = cache.begin_sibling_dial(&cache.begin_sibling_transport().unwrap());
+    incumbent.wait_driver_exited().await;
+    assert_eq!(budget.connections_in_use(), 2);
+    assert_eq!(budget.snapshot().scale_out_max, 2);
+    tokio::time::advance(Duration::from_secs(31)).await;
+    control.close();
+    incumbent.record_eviction();
+    assert_eq!(budget.connections_in_use(), 2);
+    assert_eq!(budget.snapshot().scale_out_max, 4);
+    server.abort();
+}
+
+#[tokio::test]
+async fn physical_handoff_reclaims_again_before_retired_driver_exits() {
+    let (client, server) = warm_client().await;
+    let budget = client.endpoint.socket_budget();
+    let primary = client.shared_connection.current().await.unwrap();
+    let member = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
+    let permit = client.turn_scheduler.try_acquire_scale_out_slot().unwrap();
+    let (transport, control) = TransportControl::wrap(
+        BoxedTransport::new(crate::transport::mock::MockTransport::new()),
+        Arc::default(),
+        Some(permit),
+    );
+    member.run(transport);
+    client.turn_scheduler.register_member(&member);
+    budget.set_configured_max(1);
+    let mut demand = crate::scheduler::DispatchDemands::default();
+    demand.refresh(std::iter::once(&budget));
+    demand.refresh(std::iter::once(&budget));
+    assert!(!member.can_create_sessions());
+    assert!(primary.can_create_sessions());
+    let mut changed = Box::pin(client.turn_scheduler.capacity_changed());
+    assert!(futures::poll!(&mut changed).is_pending());
+    control.close();
+    assert!(futures::poll!(&mut changed).is_ready());
+    assert!(!member.driver_finished());
+    assert_eq!(budget.connections_in_use(), 1);
+    demand.refresh(std::iter::once(&budget));
+    assert!(!primary.can_create_sessions(), "the released permit must unblock the next retirement");
+    tokio::time::timeout(Duration::from_secs(2), primary.wait_driver_exited())
+        .await
+        .unwrap();
+    let replacement = client.turn_scheduler.try_dispatch_socket().unwrap();
+    assert_eq!(budget.connections_in_use(), 1);
+    drop(replacement);
+    server.abort();
+}
 
 #[tokio::test]
 async fn two_disconnected_members_wake_only_the_oldest_blocked_direct_acquisition() {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Wake, Waker};
 
