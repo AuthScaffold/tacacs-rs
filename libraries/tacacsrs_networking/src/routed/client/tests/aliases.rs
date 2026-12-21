@@ -1,5 +1,130 @@
 use super::*;
 
+fn shared_routes(block_first: bool) -> RoutedClient<ControlledConnector> {
+    let primary = &distinct_pair().catalog.endpoints[0].endpoint;
+    RoutedClient::with_connector(
+        vec![
+            primary.pool_alias("auth", [OperationKind::Authentication]),
+            primary.pool_alias("acct", [OperationKind::Accounting]),
+        ],
+        ControlledConnector {
+            block_first,
+            ..Default::default()
+        },
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn feedback_route_removed_alias_expires_without_closing_shared_transport() {
+    let client = shared_routes(false);
+    let auth = OperationKind::Authentication;
+    let acct = OperationKind::Accounting;
+    let request = client.request(acct);
+    let held = client.bind(auth, HOLD).await.unwrap();
+    let replacement = client.with_endpoints(vec![held.endpoint().clone()]).await;
+    let grace = Duration::from_secs(2);
+    client.retire_replaced_until(&replacement, crate::RequestDeadline::after(grace).unwrap());
+    client.bind(acct, HOLD).await.unwrap();
+    tokio::time::advance(grace).await;
+    assert!(request.bind(HOLD).await.is_err(), "removed accounting route bound after cutoff");
+    assert!(!client.request(acct).has_untried());
+    for catalog in [&client, &replacement] {
+        let retained = catalog.bind(auth, HOLD).await.unwrap();
+        assert!(Arc::ptr_eq(held.cached_connection(), retained.cached_connection()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn feedback_route_shorten_history_without_retiring_reintroduced_alias() {
+    let client = shared_routes(false);
+    let auth = client.catalog.endpoints[0].endpoint.clone();
+    let acct = client.catalog.endpoints[1].endpoint.clone();
+    let middle = client.with_endpoints(vec![auth.clone()]).await;
+    client.retire_replaced_until(&middle, crate::RequestDeadline::after(HOLD).unwrap());
+    let latest = middle.with_endpoints(vec![auth, acct]).await;
+    middle.retire_replaced_with_deadlines(&latest, |name| {
+        assert_eq!(name, "acct");
+        crate::RequestDeadline::at(tokio::time::Instant::now())
+    });
+    let operation = OperationKind::Accounting;
+    assert!(!client.request(operation).has_untried(), "historical cutoff was not shortened");
+    latest.bind(operation, HOLD).await.unwrap();
+    let renewed = client
+        .with_endpoints(vec![client.catalog.endpoints[1].endpoint.clone()])
+        .await;
+    renewed.bind(operation, HOLD).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn feedback_route_cutoff_wakes_capacity_wait_before_factory_finishes() {
+    let client = shared_routes(true);
+    let auth = OperationKind::Authentication;
+    let acct = OperationKind::Accounting;
+    let mut owner = Box::pin(client.bind(auth, HOLD));
+    assert!(futures::poll!(&mut owner).is_pending());
+    client.connector.entered.notified().await;
+    let rate = std::num::NonZeroU32::new(1).unwrap();
+    let scheduler = crate::admission::DispatchScheduler::new([rate; 3], rate);
+    let deadline = crate::RequestDeadline::after(HOLD).unwrap();
+    let mut waiting = Box::pin(scheduler.dispatch(acct, deadline, true, client.bind(acct, HOLD)));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let replacement = client
+        .with_endpoints(vec![client.catalog.endpoints[0].endpoint.clone()])
+        .await;
+    let grace = Duration::from_secs(2);
+    client.retire_replaced_until(&replacement, crate::RequestDeadline::after(grace).unwrap());
+    let result = tokio::time::timeout(grace * 2, waiting).await;
+    assert!(matches!(result, Ok(Ok(Err(_)))), "removed route remained queued past cutoff");
+    client.connector.release.notify_one();
+    owner.await.unwrap();
+    replacement.bind(auth, HOLD).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_alias_cannot_start_a_factory_when_the_setup_lock_becomes_available() {
+    let client = shared_routes(true);
+    let auth = OperationKind::Authentication;
+    let acct = OperationKind::Accounting;
+    let mut owner = Box::pin(client.bind(auth, HOLD));
+    assert!(futures::poll!(&mut owner).is_pending());
+    client.connector.entered.notified().await;
+    let mut follower = Box::pin(client.bind(acct, HOLD));
+    assert!(futures::poll!(&mut follower).is_pending());
+    let replacement = client
+        .with_endpoints(vec![client.catalog.endpoints[0].endpoint.clone()])
+        .await;
+    client.retire_replaced_until(
+        &replacement,
+        crate::RequestDeadline::at(tokio::time::Instant::now()),
+    );
+    drop(owner);
+    assert!(matches!(futures::poll!(&mut follower), Poll::Ready(Err(_))));
+    tokio::task::yield_now().await;
+    assert_eq!(client.connector.attempts.load(Ordering::Acquire), 1);
+    replacement.bind(auth, HOLD).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn last_pool_removal_preserves_the_longer_alias_grace_period() {
+    let client = shared_routes(false);
+    let empty = client.with_endpoints(Vec::new()).await;
+    client.retire_replaced_with_deadlines(&empty, |name| {
+        crate::RequestDeadline::after(if name == "acct" {
+            HOLD
+        } else {
+            Duration::ZERO
+        })
+        .unwrap()
+    });
+    assert!(client
+        .bind(OperationKind::Authentication, HOLD)
+        .await
+        .is_err());
+    client.bind(OperationKind::Accounting, HOLD).await.unwrap();
+    tokio::time::advance(HOLD).await;
+    assert!(!client.request(OperationKind::Accounting).has_untried());
+}
+
 #[tokio::test(start_paused = true)]
 async fn renamed_pool_idle_retirement_uses_the_latest_preferences_after_old_binding_drops() {
     for still_preferred in [false, true] {
@@ -95,7 +220,7 @@ async fn pool_preflight_uses_all_compatible_roles() {
 }
 
 #[tokio::test]
-async fn historical_deadline_uses_last_published_name() {
+async fn historical_deadlines_include_each_captured_name_after_pool_removal() {
     let client = controlled_client(ControlledConnector::default());
     let _held = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
     let renamed = client
@@ -124,7 +249,7 @@ async fn historical_deadline_uses_last_published_name() {
         names.push(name.to_owned());
         deadline
     });
-    assert_eq!(names, ["renamed"]);
+    assert_eq!(names, ["primary", "renamed"]);
 }
 
 #[tokio::test]

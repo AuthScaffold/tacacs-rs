@@ -15,7 +15,7 @@ use super::catalog::{Catalog, Catalogs};
 use super::circuit::OperationCircuit;
 use super::diagnostics::RetirementRecord;
 use super::health::EndpointHealth;
-use super::lifecycle::{EndpointLifecycle, PendingConnection, RoutingRuntime};
+use super::lifecycle::{EndpointLifecycle, PendingConnection, RouteCutoff, RoutingRuntime};
 
 pub(super) struct CachedConnection<Connection: ?Sized> {
     pub(super) generation: u64,
@@ -194,6 +194,7 @@ impl<Connection: ?Sized> EndpointState<Connection> {
 /// Shared state for one endpoint across catalog publications.
 pub(super) struct EndpointSlot<Connector: EndpointConnector> {
     pub(super) endpoint: Endpoint,
+    pub(super) cutoff: RouteCutoff,
     circuits: [Arc<OperationCircuit>; 3],
     pool: Arc<TransportPool<Connector>>,
 }
@@ -315,6 +316,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             Arc::new(std::sync::RwLock::new(endpoint.prepared().log_identity().clone()));
         Self {
             endpoint,
+            cutoff: RouteCutoff::default(),
             circuits: Default::default(),
             pool: Arc::new(TransportPool {
                 log_identity,
@@ -332,6 +334,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
     pub(super) fn alias(&self, endpoint: Endpoint) -> Self {
         Self {
             endpoint,
+            cutoff: RouteCutoff::default(),
             circuits: Default::default(),
             pool: Arc::clone(&self.pool),
         }
@@ -349,8 +352,13 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         &self.circuits[operation.index()]
     }
 
-    pub(super) fn can_rebind(&self, generation: u64) -> bool {
+    pub(super) fn is_open(&self) -> bool {
         self.lifecycle.ensure_open().is_ok()
+            && self.cutoff.get().is_none_or(|at| at > Instant::now())
+    }
+
+    pub(super) fn can_rebind(&self, generation: u64) -> bool {
+        self.is_open()
             && self
                 .state()
                 .connection

@@ -115,6 +115,8 @@ Strict and best-effort binding policies share a socket budget if the requested c
 
 Transport reuse has stricter requirements. The agent compares the materialized transport settings, including credentials, server identity checks, binding policy, timeout, wire limit, and congestion mode. The logical name, supported operations, and configured socket cap may differ. Compatible entries keep their own operation circuits while sharing a transport pool and its counter epoch. A dedicated-only entry neither lowers the shared cap nor consumes pooled permits.
 
+Removal applies to the logical route even when another entry retains the pool. For example, if a reload removes an accounting alias but keeps an authentication alias, an earlier request can still select the accounting route during its grace period. At the cutoff, a waiting request must reconsider its alternatives. Authentication can continue on the existing connection. Reintroducing the accounting alias does not reopen the retired route for old requests.
+
 ### Permit handoff between pools
 
 Suppose the cap is one and Pool P holds the socket. If the audit route uses P, it can send accounting traffic on that socket while a login waits at a password prompt. If the audit route requires Q, it cannot borrow P's authenticated transport. The coordinator first looks for an idle socket to retire. If all suitable sockets are busy, it can temporarily pause new sessions on a confirmed socket and let its current exchanges finish.

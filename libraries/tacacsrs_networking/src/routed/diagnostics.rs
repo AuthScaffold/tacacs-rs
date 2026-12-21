@@ -199,7 +199,14 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 let bindings = state.bindings;
                 let timeout = self.runtime.idle_timeout();
                 let unused = state.unused_since;
-                let (retired, retirement_cutoff_in) = slot.lifecycle.retirement_snapshot(now);
+                let (mut retired, mut retirement_cutoff_in) =
+                    slot.lifecycle.retirement_snapshot(now);
+                if let Some(at) = slot.cutoff.get() {
+                    let remaining = at.saturating_duration_since(now);
+                    retired |= remaining.is_zero();
+                    retirement_cutoff_in =
+                        Some(retirement_cutoff_in.map_or(remaining, |pool| pool.min(remaining)));
+                }
                 let preferred = self.catalog.is_active_anywhere(index);
                 let epoch = state
                     .connection

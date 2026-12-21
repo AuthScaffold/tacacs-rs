@@ -153,6 +153,8 @@ Direct turns and outbound packets use the same [indexed FIFO](../../libraries/ta
 
 The storage can grow during a burst. Insertion has constant amortized cost, and an empty lane releases its storage if capacity exceeded 1,024 entries. Each direct scheduler retains at most 256 reusable notification objects. These are memory retention thresholds, not admission limits.
 
+For a positive waiting limit, the admission queue can reuse the request slot and its initial FIFO head after the permit is released. Both must be exclusively owned. A retained probe waker or outstanding wait guard prevents reuse, so a late notification cannot wake a different request. A warmed, uncontended admission can reuse both allocations; a burst can still require new storage.
+
 An ordinary middle cancellation does not wake unrelated dispatch heads. When a pool member retires, the selected direct turn and routed probes can reconsider capacity. The driver completes its own outstanding requests and drains its routes without walking the direct queue. Selecting among eligible servers and ranking connections depend on the route and pool sizes, independently of the number of queued requests.
 
 The pool decides whether a failed connection affects all direct callers. Concurrent drivers can each observe that no usable member remains. Only the first driver to record the pool failure for the current transport epoch broadcasts, after releasing the membership and epoch locks. A single-connect denial also affects every caller once the pool publishes the decision to use dedicated connections. A member's local negotiation result alone cannot trigger that broadcast. See [Who wakes when a connection retires](verification.md#who-wakes-when-a-connection-retires) for the tested cases.

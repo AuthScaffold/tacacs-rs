@@ -795,7 +795,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         let kind = failure.kind;
         let revision = failure.revision;
         if matches!(kind, FailureKind::SetupTimeout | FailureKind::CapacityTimeout)
-            && (self.lifecycle.ensure_open().is_err()
+            && (!self.is_open()
                 || state.connection.as_ref().is_none_or(|cached| {
                     cached.generation != failed_generation
                         || connector

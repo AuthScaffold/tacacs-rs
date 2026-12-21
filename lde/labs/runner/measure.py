@@ -10,11 +10,10 @@ from agent import agent_process, running, snapshot
 
 
 def measure(config):
-    with ExitStack() as stack:
+    with ExitStack() as stack, open("/out/agent.jsonl", "w") as samples:
         endpoints = [stack.enter_context(agent_process(
             config["mode"], config["raised"], device, config["window"]
         )) for device in range(config["devices"])]
-        samples = stack.enter_context(open("/out/agent.jsonl", "w"))
         origin = time.monotonic()
 
         def sample():

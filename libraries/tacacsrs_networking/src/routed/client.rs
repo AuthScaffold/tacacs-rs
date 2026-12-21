@@ -32,6 +32,22 @@ struct ScanWaits {
 }
 
 impl ScanWaits {
+    fn watch_capacity<Connector: EndpointConnector>(
+        wait: CapacityWait,
+        slot: Arc<EndpointSlot<Connector>>,
+    ) -> CapacityWait {
+        CapacityWait {
+            budget: wait.budget,
+            signal: Box::pin(async move {
+                tokio::select! {
+                    () = wait.signal => {},
+                    () = slot.cutoff.expired() => {},
+                    () = slot.lifecycle.wait_closed() => {},
+                }
+            }),
+        }
+    }
+
     fn watch_recovery<Connector: EndpointConnector>(
         &mut self,
         slot: Arc<EndpointSlot<Connector>>,
@@ -56,6 +72,7 @@ impl ScanWaits {
             tokio::select! {
                 () = recovery => {},
                 () = slot.lifecycle.wait_closed() => {},
+                () = slot.cutoff.expired() => {},
             }
         }));
     }
@@ -200,15 +217,16 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     ) -> Vec<Arc<EndpointSlot<Connector>>> {
         let mut slots: Vec<Arc<EndpointSlot<Connector>>> = Vec::with_capacity(endpoints.len());
         for endpoint in endpoints {
-            let slot = if let Some(slot) = previous
-                .iter()
-                .find(|s| s.endpoint.same_identity(&endpoint))
-            {
+            let slot = if let Some(slot) = previous.iter().find(|s| {
+                s.endpoint.same_identity(&endpoint)
+                    && s.cutoff.get().is_none()
+                    && s.lifecycle.reusable()
+            }) {
                 Arc::clone(slot)
             } else if let Some(owner) = slots
                 .iter()
                 .chain(previous)
-                .find(|s| s.endpoint.shares_pool(&endpoint))
+                .find(|s| s.endpoint.shares_pool(&endpoint) && s.lifecycle.reusable())
             {
                 Arc::new(owner.alias(endpoint))
             } else {
@@ -320,6 +338,8 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
 
     /// Selects a terminal retirement deadline from each removed endpoint's name.
     ///
+    /// Each removed route has its own cutoff. A shared pool remains open until
+    /// its last route is removed and all route grace periods expire.
     /// Already-retiring historical endpoints are also considered. Retained endpoint
     /// identities and unpublished candidates are excluded. The selector runs synchronously
     /// and must not block. Earlier cutoffs cannot be extended by a later call.
@@ -333,14 +353,28 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         for index in 0..replacement.catalog.endpoints.len() {
             replacement.schedule_unused(index, true);
         }
-        let historical = self.runtime.retiring_endpoints();
-        for slot in self.catalog.endpoints.iter().filter(|old| {
-            !replacement
-                .catalog
-                .endpoints
-                .iter()
-                .any(|new| old.shares_pool(new))
-        }) {
+        for lifecycle in self.runtime.retiring_endpoints() {
+            lifecycle.shorten_routes(&mut deadline);
+        }
+        let mut draining = Vec::new();
+        for slot in &self.catalog.endpoints {
+            let retained = &replacement.catalog.endpoints;
+            if retained.iter().any(|new| Arc::ptr_eq(slot, new)) {
+                continue;
+            }
+            if slot.cutoff.get().is_none() {
+                slot.cutoff.shorten(deadline(slot.endpoint.name()));
+                slot.lifecycle
+                    .record_retired_route(slot.endpoint.name(), &slot.cutoff);
+            }
+            if retained.iter().any(|new| slot.shares_pool(new))
+                || draining
+                    .iter()
+                    .any(|pool| Arc::ptr_eq(pool, &slot.lifecycle))
+            {
+                continue;
+            }
+            draining.push(Arc::clone(&slot.lifecycle));
             let retired_generation = {
                 let mut state = slot.state();
                 let generation = state.connection.as_ref().map(|cached| cached.generation);
@@ -362,20 +396,9 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     None,
                 );
             }
-            slot.lifecycle.record_retired_name(slot.endpoint.name());
-            slot.lifecycle.retire(deadline(slot.endpoint.name()));
         }
-        for lifecycle in historical.into_iter().filter(|historical| {
-            !self
-                .catalog
-                .endpoints
-                .iter()
-                .chain(&replacement.catalog.endpoints)
-                .any(|slot| Arc::ptr_eq(&slot.lifecycle, historical))
-        }) {
-            for name in lifecycle.retired_names() {
-                lifecycle.retire(deadline(&name));
-            }
+        for lifecycle in draining {
+            lifecycle.retire_pool();
         }
     }
 
@@ -467,7 +490,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         attempted: &[usize],
     ) -> Option<&EndpointSlot<Connector>> {
         let slot = &self.catalog.endpoints[index];
-        (!attempted.contains(&index) && slot.lifecycle.ensure_open().is_ok()).then_some(slot)
+        (!attempted.contains(&index) && slot.is_open()).then_some(slot)
     }
 
     pub(super) async fn bind_attempt(
@@ -567,15 +590,17 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         "Using open-circuit server as last resort"
                     );
                 }
-                let acquired = slot
-                    .acquire(
+                let acquired = tokio::select! {
+                    biased;
+                    () = slot.cutoff.expired() => continue,
+                    result = slot.acquire(
                         &self.connector,
                         operation,
                         recovery_interval,
                         &self.catalog,
                         admission,
-                    )
-                    .await;
+                    ) => result,
+                };
                 match acquired {
                     Ok(Acquisition::Ready(cached)) => {
                         let deferred = matches!(access, CircuitAccess::Deferred(_));
@@ -588,10 +613,15 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                             revision,
                             Arc::clone(&request.state),
                         );
-                        if !self
-                            .reserve_capacity(request, admission, revision, &binding, capacity)
-                            .await?
-                        {
+                        if !slot.is_open() {
+                            continue;
+                        }
+                        let reserved = tokio::select! {
+                            biased;
+                            () = slot.cutoff.expired() => continue,
+                            result = self.reserve_capacity(request, admission, revision, &binding, capacity) => result?,
+                        };
+                        if !reserved || !slot.is_open() {
                             continue;
                         }
                         if deferred && !binding.claim_recovery() {
@@ -608,8 +638,16 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         return Ok(Some(binding));
                     }
                     Ok(Acquisition::Unavailable) => request.exclude(&[index]),
-                    Ok(Acquisition::Busy(changed)) => capacity.push(changed),
+                    Ok(Acquisition::Busy(changed)) => {
+                        capacity.push(ScanWaits::watch_capacity(
+                            changed,
+                            Arc::clone(&self.catalog.endpoints[index]),
+                        ));
+                    }
                     Err(error) => {
+                        if !slot.is_open() {
+                            continue;
+                        }
                         request.exclude(&[index]);
                         self.handle_acquire_failure(
                             request, admission, pass, index, revision, error,
@@ -656,11 +694,19 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         };
         match native.try_dispatch(admission).await {
             Ok(None) => return Ok(true),
-            Ok(Some(changed)) => capacity.push(changed),
+            Ok(Some(changed)) => {
+                capacity.push(ScanWaits::watch_capacity(
+                    changed,
+                    Arc::clone(&self.catalog.endpoints[binding.index()]),
+                ));
+            }
             Err(source) => {
                 let index = binding.index();
                 deadline.check()?;
                 self.runtime.ensure_open()?;
+                if !self.catalog.endpoints[index].is_open() {
+                    return Ok(false);
+                }
                 request.exclude(&[index]);
                 if let Some(observed) = native.observed_transport() {
                     self.note_connect_failure(

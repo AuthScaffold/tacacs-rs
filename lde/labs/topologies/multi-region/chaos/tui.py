@@ -13,7 +13,6 @@ from chaos import (
     Client,
     LOAD_BANDS,
     MODES,
-    PROXIES,
     REGION_BACKENDS,
     VIP_PROXIES,
     load_toxics,

@@ -87,6 +87,7 @@ struct QueueBudgetState {
     active: usize,
     queued: usize,
     lanes: dispatch::Lanes,
+    idle: Vec<Arc<RequestAdmissionSlot>>,
     queue_full_rejections: u64,
 }
 
@@ -146,7 +147,7 @@ impl OperationQueueBudget {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // A saved upstream ERROR can still supersede a refused retry.
                 let deferred = with_slot(|slot| {
-                    if !Arc::ptr_eq(&slot.budget, &self.0) || !slot.charged.load(Ordering::Acquire)
+                    if !Arc::ptr_eq(slot.budget(), &self.0) || !slot.charged.load(Ordering::Acquire)
                     {
                         return false;
                     }
@@ -185,6 +186,7 @@ impl OperationQueueBudget {
                 active: 0,
                 queued: 0,
                 lanes: dispatch::Lanes::default(),
+                idle: Vec::new(),
                 queue_full_rejections: 0,
             }),
             wait_expiries: AtomicU64::new(0),
@@ -217,6 +219,7 @@ impl OperationQueueBudget {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.queued_limit = queued_limit;
+        state.idle.truncate(queued_limit);
     }
 
     /// Permanently closes the budget to new work.
@@ -228,6 +231,7 @@ impl OperationQueueBudget {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.closed = true;
+            state.idle.clear();
             std::mem::take(&mut state.lanes)
         };
         lanes.close();
@@ -280,20 +284,10 @@ impl OperationQueueBudget {
             }
             Phase::Queued
         };
-        let slot = Arc::new_cyclic(|owner| RequestAdmissionSlot {
-            budget: Arc::clone(&self.0),
-            initial: (phase == Phase::Queued)
-                .then(|| dispatch::Head::new(deadline, false, owner.clone())),
-            deadline,
-            waits: Mutex::default(),
-            phase: AtomicU8::new(Phase::Dispatching as u8),
-            expired_recorded: std::sync::atomic::AtomicBool::new(false),
-            spill_recorded: std::sync::atomic::AtomicBool::new(false),
-            charged: false.into(),
-        });
+        let slot = RequestAdmissionSlot::checkout(&self.0, &mut state, deadline, phase);
         if let Some(head) = &slot.initial {
             slot.transition_locked(&mut state, Phase::Queued);
-            state.lanes.push(head);
+            state.lanes.push(head, Arc::downgrade(&slot));
         }
         Ok(QueueTicket {
             slot,
@@ -350,7 +344,8 @@ enum WaitKind {
 }
 
 struct RequestAdmissionSlot {
-    budget: Arc<QueueBudgetInner>,
+    // Idle slots must not keep their own budget alive.
+    budget: Option<Arc<QueueBudgetInner>>,
     initial: Option<Arc<dispatch::Head>>,
     deadline: RequestDeadline,
     /// When nested, acquire the budget before this lock.
@@ -364,6 +359,44 @@ struct RequestAdmissionSlot {
 }
 
 impl RequestAdmissionSlot {
+    fn budget(&self) -> &Arc<QueueBudgetInner> {
+        self.budget.as_ref().expect("only idle slots lack a budget")
+    }
+
+    fn checkout(
+        budget: &Arc<QueueBudgetInner>,
+        state: &mut QueueBudgetState,
+        deadline: RequestDeadline,
+        phase: Phase,
+    ) -> Arc<Self> {
+        let fresh = |initial| Self {
+            budget: Some(Arc::clone(budget)),
+            initial,
+            deadline,
+            waits: Mutex::default(),
+            phase: AtomicU8::new(Phase::Dispatching as u8),
+            expired_recorded: false.into(),
+            spill_recorded: false.into(),
+            charged: false.into(),
+        };
+        if phase != Phase::Queued {
+            return Arc::new(fresh(None));
+        }
+        let head = dispatch::Head::new(deadline, false);
+        if let Some(mut cached) = state.idle.pop() {
+            // A concurrent drop can still hold its final reference. Never
+            // reset a slot or a probe waker that another task can observe.
+            if let Some(slot) = Arc::get_mut(&mut cached) {
+                if let Some(storage) = slot.initial.as_mut().and_then(Arc::get_mut) {
+                    *storage = head;
+                    *slot = fresh(slot.initial.take());
+                    return cached;
+                }
+            }
+        }
+        Arc::new(fresh(Some(Arc::new(head))))
+    }
+
     fn phase(&self) -> Phase {
         use Phase::*;
         match self.phase.load(Ordering::Acquire) {
@@ -418,7 +451,7 @@ impl RequestAdmissionSlot {
 
     fn record_expiry(&self) -> AdmissionError {
         if !self.expired_recorded.swap(true, Ordering::Relaxed) {
-            self.budget.wait_expiries.fetch_add(1, Ordering::Relaxed);
+            self.budget().wait_expiries.fetch_add(1, Ordering::Relaxed);
         }
         AdmissionError::Expired
     }
@@ -440,7 +473,7 @@ impl RequestAdmissionSlot {
             return Err(err);
         }
         let mut state = self
-            .budget
+            .budget()
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -497,7 +530,7 @@ impl RequestAdmissionSlot {
             return err;
         }
         if self
-            .budget
+            .budget()
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -512,7 +545,7 @@ impl RequestAdmissionSlot {
 
     fn finish_wait(&self, guard: Option<(u64, RequestDeadline)>, handoff: bool) {
         let mut state = self
-            .budget
+            .budget()
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -557,7 +590,7 @@ impl RequestAdmissionSlot {
             return;
         }
         let mut state = self
-            .budget
+            .budget()
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -587,17 +620,38 @@ impl RequestAdmissionSlot {
             return;
         }
         let mut state = self
-            .budget
+            .budget()
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = self.release_from(&mut state);
+        drop(state);
+        if let Some(next) = next {
+            next.wake.notify_one();
+        }
+    }
+
+    fn release_from(&self, state: &mut QueueBudgetState) -> Option<Arc<dispatch::Head>> {
         let wait_deadline = self
             .waits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unguarded_deadline;
-        self.release_locked(&mut state, wait_deadline.unwrap_or(self.deadline).check().is_err());
-        let next = state.remove(self);
+        self.release_locked(state, wait_deadline.unwrap_or(self.deadline).check().is_err());
+        state.remove(self)
+    }
+
+    fn release_and_recycle(slot: &mut Arc<Self>) {
+        if slot.phase() == Phase::Released {
+            return;
+        }
+        let budget = Arc::clone(slot.budget());
+        let mut state = budget
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = slot.release_from(&mut state);
+        state.recycle(slot);
         drop(state);
         if let Some(next) = next {
             next.wake.notify_one();
@@ -609,6 +663,26 @@ impl RequestAdmissionSlot {
             self.record_expiry();
         }
         self.transition_locked(state, Phase::Released);
+    }
+}
+
+impl QueueBudgetState {
+    fn recycle(&mut self, slot: &mut Arc<RequestAdmissionSlot>) {
+        let limit = self
+            .queued_limit
+            .min(crate::indexed_fifo::MAX_IDLE_CAPACITY);
+        if self.closed || self.idle.len() >= limit {
+            return;
+        }
+        // A captured admission context, outstanding guard or retained probe
+        // waker keeps its original state. Only cache an exclusive pair.
+        let Some(unique) = Arc::get_mut(slot) else {
+            return;
+        };
+        if unique.initial.as_mut().and_then(Arc::get_mut).is_some() {
+            unique.budget = None;
+            self.idle.push(Arc::clone(slot));
+        }
     }
 }
 
@@ -708,7 +782,7 @@ impl AdmissionContext {
             return;
         };
         let mut state = slot
-            .budget
+            .budget()
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -724,7 +798,7 @@ impl AdmissionContext {
         };
         if slot.phase() == Phase::Spill {
             let mut state = slot
-                .budget
+                .budget()
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -759,7 +833,7 @@ impl AdmissionContext {
             return;
         };
         let mut state = slot
-            .budget
+            .budget()
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -887,7 +961,7 @@ impl QueueTicket {
             deadline.check().map_err(|_| slot.record_expiry())?;
             {
                 let mut state = slot
-                    .budget
+                    .budget()
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -940,7 +1014,7 @@ impl QueueTicket {
         }
         let closed = {
             let state = slot
-                .budget
+                .budget()
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -961,7 +1035,7 @@ impl QueueTicket {
 impl Drop for QueueTicket {
     fn drop(&mut self) {
         if !self.consumed {
-            self.slot.release();
+            RequestAdmissionSlot::release_and_recycle(&mut self.slot);
         }
     }
 }
@@ -1002,7 +1076,7 @@ impl ActivePermit {
 
 impl Drop for ActivePermit {
     fn drop(&mut self) {
-        self.slot.release();
+        RequestAdmissionSlot::release_and_recycle(&mut self.slot);
     }
 }
 

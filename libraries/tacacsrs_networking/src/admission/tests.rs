@@ -8,6 +8,129 @@ fn deadline() -> RequestDeadline {
 }
 
 #[tokio::test(start_paused = true)]
+async fn feedback_alloc_uncontended_admission_after_warmup() {
+    use futures::FutureExt as _;
+
+    let rate = NonZeroU32::new(100).unwrap();
+    let scheduler = DispatchScheduler::new([rate; 3], rate);
+    let op = crate::routed::OperationKind::Accounting;
+    let queue = scheduler.queue(op);
+    queue.update(256);
+    let run = || {
+        async {
+            let dl = deadline();
+            let ticket = queue.reserve(dl).unwrap();
+            ticket.wait_for_front(dl).await.unwrap();
+            let permit = ticket.into_dispatch_permit(dl).unwrap();
+            permit
+                .scope_wire_activation(async {
+                    scheduler
+                        .dispatch(op, dl, queue.allows_waiting(), async { Ok::<_, ()>(()) })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    notify_wire_slot_acquired();
+                })
+                .await;
+            assert_eq!(queue.snapshot().active, 1);
+            drop(permit);
+        }
+        .now_or_never()
+        .expect("an uncontended request must complete immediately");
+    };
+    run();
+    let allocations = allocation_counter::measure(|| {
+        for _ in 0..32 {
+            run();
+        }
+    });
+    assert_eq!(queue.snapshot(), AdmissionSnapshot::default());
+    assert_eq!(allocations.count_total, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn feedback_alloc_paid_retry_does_not_exempt_the_next_request() {
+    let rate = NonZeroU32::MIN;
+    let scheduler = DispatchScheduler::new([rate; 3], rate);
+    let op = crate::routed::OperationKind::Accounting;
+    let queue = scheduler.queue(op);
+    queue.update(1);
+    let dl = RequestDeadline::after(Duration::from_millis(100)).unwrap();
+    let admit = || queue.reserve(dl).unwrap().into_dispatch_permit(dl).unwrap();
+    let first = admit();
+    first
+        .scope_wire_activation(async {
+            scheduler.acquire(op, dl).await.unwrap();
+            notify_wire_slot_acquired();
+            scheduler.acquire(op, dl).await.unwrap();
+        })
+        .await;
+    drop(first);
+    let fresh = admit();
+    assert_eq!(
+        fresh.scope_wire_activation(scheduler.acquire(op, dl)).await,
+        Err(AdmissionError::RateLimited)
+    );
+    drop(fresh);
+    let weak = Arc::downgrade(&queue.0);
+    drop(scheduler);
+    assert!(weak.upgrade().is_none(), "idle tickets retained their budget");
+}
+
+#[tokio::test(start_paused = true)]
+async fn feedback_alloc_retained_probe_waker_cannot_repoll_a_new_request() {
+    use std::task::Poll;
+
+    let rate = NonZeroU32::new(10).unwrap();
+    let scheduler = DispatchScheduler::new([rate; 3], rate);
+    let op = crate::routed::OperationKind::Accounting;
+    let queue = scheduler.queue(op);
+    queue.update(1);
+    let dl = deadline();
+    let admit = || queue.reserve(dl).unwrap().into_dispatch_permit(dl).unwrap();
+    let old = admit();
+    let waker = old
+        .scope_wire_activation(scheduler.dispatch(
+            op,
+            dl,
+            true,
+            std::future::poll_fn(|cx| Poll::Ready(Ok::<_, ()>(cx.waker().clone()))),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(old);
+
+    let fresh = admit();
+    let polls = std::cell::Cell::new(0);
+    let probe = std::future::poll_fn(|_| {
+        polls.set(polls.get() + 1);
+        Poll::Pending::<Result<(), ()>>
+    });
+    let mut dispatch =
+        std::pin::pin!(fresh.scope_wire_activation(scheduler.dispatch(op, dl, true, probe)));
+    assert!(futures::poll!(&mut dispatch).is_pending());
+    waker.wake();
+    assert!(futures::poll!(&mut dispatch).is_pending());
+    assert_eq!(polls.get(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn feedback_alloc_old_context_cannot_activate_a_new_ticket() {
+    let queue = OperationQueueBudget::new(1);
+    let dl = deadline();
+    let old = queue.reserve(dl).unwrap().into_dispatch_permit(dl).unwrap();
+    let context = old
+        .scope_wire_activation(async { AdmissionContext::current() })
+        .await;
+    drop(old);
+    let _fresh = queue.reserve(dl).unwrap();
+    context.activate();
+    assert_eq!(queue.snapshot().queued, 1);
+    assert_eq!(queue.snapshot().active, 0);
+}
+
+#[tokio::test(start_paused = true)]
 #[ignore = "manual scheduler complexity measurement"]
 async fn backlog_cost_expired_fronts() {
     use crate::complexity::{DEPTHS, measure};

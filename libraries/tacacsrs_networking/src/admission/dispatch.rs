@@ -50,25 +50,19 @@ pub(super) struct Head {
     runnable: AtomicBool,
     pub(super) wake: Notify,
     position: AtomicUsize,
-    owner: Weak<super::RequestAdmissionSlot>,
     deadline: RequestDeadline,
     paid: bool,
 }
 
 impl Head {
-    pub(super) fn new(
-        deadline: RequestDeadline,
-        paid: bool,
-        owner: Weak<super::RequestAdmissionSlot>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    pub(super) fn new(deadline: RequestDeadline, paid: bool) -> Self {
+        Self {
             runnable: AtomicBool::new(false),
             wake: Notify::new(),
             position: AtomicUsize::new(usize::MAX),
-            owner,
             deadline,
             paid,
-        })
+        }
     }
 
     pub(super) fn retired(&self) -> bool {
@@ -78,6 +72,8 @@ impl Head {
 
 struct Entry {
     head: Arc<Head>,
+    // Retiring the entry detaches the owner even if a probe retains its waker.
+    owner: Weak<super::RequestAdmissionSlot>,
     previous: Option<usize>,
     next: Option<usize>,
 }
@@ -92,13 +88,18 @@ struct Fifo {
 }
 
 impl Fifo {
-    fn front(&self) -> Option<&Arc<Head>> {
-        Some(&self.entries[self.first?].head)
+    fn front_entry(&self) -> Option<&Entry> {
+        Some(&self.entries[self.first?])
     }
 
-    fn push(&mut self, head: &Arc<Head>) {
+    fn front(&self) -> Option<&Arc<Head>> {
+        Some(&self.front_entry()?.head)
+    }
+
+    fn push(&mut self, head: &Arc<Head>, owner: Weak<super::RequestAdmissionSlot>) {
         let index = self.entries.insert(Entry {
             head: Arc::clone(head),
+            owner,
             previous: self.last,
             next: None,
         });
@@ -150,15 +151,16 @@ impl super::QueueBudgetState {
     pub(super) fn expire_fronts(&mut self, now: Instant) {
         for retry in [true, false] {
             let mut successor = None;
-            while let Some(head) = self
+            while let Some(entry) = self
                 .lanes
                 .lane(retry)
-                .front()
-                .filter(|head| head.deadline.expires_at() <= now)
-                .cloned()
+                .front_entry()
+                .filter(|entry| entry.head.deadline.expires_at() <= now)
             {
+                let head = Arc::clone(&entry.head);
+                let owner = entry.owner.upgrade();
                 successor = self.lanes.retire(&head);
-                if let Some(owner) = head.owner.upgrade() {
+                if let Some(owner) = owner {
                     if owner.deadline.expires_at() <= now {
                         owner.release_locked(self, true);
                     }
@@ -181,8 +183,8 @@ impl Lanes {
         }
     }
 
-    pub(super) fn push(&mut self, head: &Arc<Head>) {
-        self.lane(head.paid).push(head);
+    pub(super) fn push(&mut self, head: &Arc<Head>, owner: Weak<super::RequestAdmissionSlot>) {
+        self.lane(head.paid).push(head, owner);
     }
 
     pub(super) fn normal_len(&self) -> usize {
@@ -263,7 +265,7 @@ impl OperationQueueBudget {
             .as_ref()
             .map(|slot| {
                 let paid = slot.charged.load(Ordering::Acquire);
-                if !Arc::ptr_eq(&slot.budget, &self.0) {
+                if !Arc::ptr_eq(slot.budget(), &self.0) {
                     return (paid, None, Weak::new());
                 }
                 if !paid {
@@ -278,7 +280,7 @@ impl OperationQueueBudget {
             return Ok(head);
         }
 
-        let head = Head::new(deadline, paid, owner);
+        let head = Arc::new(Head::new(deadline, paid));
         let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
             return Err(AdmissionError::Closed);
@@ -289,7 +291,7 @@ impl OperationQueueBudget {
         if lane.first.is_some() && (!allow_wait || lane.entries.len() >= limit) {
             return Err(AdmissionError::Full);
         }
-        lane.push(&head);
+        lane.push(&head, owner);
         Ok(head)
     }
 

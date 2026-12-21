@@ -190,6 +190,45 @@ async fn cold_negotiation_backlog_obeys_weights_and_fifo_after_publication() {
 }
 
 #[tokio::test]
+async fn feedback_dedicated_denial_is_scoped_to_the_negotiating_socket() {
+    let (client, server) = cold_client(ConnectOptions::default(), false).await;
+    let mut discovery = client.open_conversation().await.unwrap();
+    discovery
+        .round_trip(accounting_packet(discovery.session_id().unwrap()))
+        .await
+        .unwrap();
+    let counters = client.endpoint.counters();
+    let first = counters.snapshot().diagnostics.last_connection.unwrap();
+    assert_eq!(first.single_connect, Some(false));
+    assert_eq!(
+        client.single_connection_state(),
+        crate::single_connect::SingleConnectionState::NotSupported
+    );
+    let mut dedicated = client.open_conversation().await.unwrap();
+    dedicated
+        .round_trip(accounting_packet(dedicated.session_id().unwrap()))
+        .await
+        .unwrap();
+    let snapshot = counters.snapshot().diagnostics;
+    let second = snapshot.last_connection.unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(second.single_connect, None);
+    assert_eq!(second.effective_window, None);
+    assert_eq!(second.wire_in_flight, 0);
+    assert!(snapshot
+        .connections
+        .iter()
+        .any(|row| row.id == first.id && row.single_connect == Some(false)));
+    assert!(snapshot
+        .connections
+        .iter()
+        .any(|row| row.id == second.id && row.single_connect.is_none()));
+    dedicated.complete().await;
+    discovery.complete().await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn dedicated_socket_does_not_invent_a_negotiation_result() {
     let (source, server) = cold_client(ConnectOptions::default(), false).await;
     let client = TacacsClient::from_prepared(PreparedEndpoint::new(

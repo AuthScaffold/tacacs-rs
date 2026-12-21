@@ -117,6 +117,7 @@ The `passed`, `denied`, `errors`, and `invalid-replies` counters describe outcom
 | --- | --- |
 | `connecting`, `connected` | Transport setup and open connections in this counter epoch |
 | `expected-replies` | Outstanding requests across the epoch's connection scopes |
+| `connection[].single-connect` | First-reply negotiation on this socket. `true` means the server agreed and `false` means it declined. The field is absent before negotiation and on sockets opened directly in dedicated mode, including later sockets after a denial. |
 | `connection[].wire-in-flight` | Packets awaiting replies on the socket |
 | `connection[].orphaned-in-flight` | The subset whose callers stopped waiting; do not add it again |
 | `connection[].effective-window` | Current ordinary window; zero indicates a handoff pause, absence means no confirmed pooled window |

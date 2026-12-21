@@ -58,7 +58,7 @@ async fn prefix_expiry_notifies_each_expired_waiter_and_the_new_front_once() {
                     } else {
                         now + Duration::from_secs(1)
                     };
-                    Head::new(RequestDeadline::at(at), retry, Weak::new())
+                    Arc::new(Head::new(RequestDeadline::at(at), retry))
                 })
                 .collect();
             let mut signals: Vec<_> = heads
@@ -71,7 +71,7 @@ async fn prefix_expiry_notifies_each_expired_waiter_and_the_new_front_once() {
             {
                 let mut state = budget.0.state.lock().unwrap();
                 for head in &heads {
-                    state.lanes.push(head);
+                    state.lanes.push(head, Weak::new());
                 }
                 state.expire_fronts(now);
             }
@@ -145,15 +145,15 @@ fn expiring_a_prefix_keeps_the_live_head_and_releases_peak_storage_after_drain()
 fn deep_retry_backlog_cannot_nominate_a_younger_entry() {
     let deadline = RequestDeadline::after(Duration::from_secs(30)).unwrap();
     let mut lanes = Lanes::default();
-    let normal = Head::new(deadline, false, Weak::new());
+    let normal = Arc::new(Head::new(deadline, false));
     normal.runnable.store(true, Ordering::Release);
-    lanes.push(&normal);
-    let blocked = Head::new(deadline, true, Weak::new());
-    lanes.push(&blocked);
+    lanes.push(&normal, Weak::new());
+    let blocked = Arc::new(Head::new(deadline, true));
+    lanes.push(&blocked, Weak::new());
     for _ in 0..100_000 {
-        let retry = Head::new(deadline, true, Weak::new());
+        let retry = Arc::new(Head::new(deadline, true));
         retry.runnable.store(true, Ordering::Release);
-        lanes.push(&retry);
+        lanes.push(&retry, Weak::new());
     }
     assert!(Arc::ptr_eq(&lanes.candidate(true).1.unwrap(), &normal));
     assert!(lanes.candidate(false).1.is_none());

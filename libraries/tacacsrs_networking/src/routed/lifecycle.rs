@@ -3,7 +3,8 @@
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, ensure};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+use tokio::time::Instant;
 
 use crate::{PreparedEndpoint, RequestDeadline};
 use crate::connection::failure::{combine_results, record_failure};
@@ -15,8 +16,52 @@ use super::catalog::{Catalog, Catalogs};
 /// Maximum graceful retirement wait before forcing connector cleanup.
 const FAILURE_RETIREMENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
+#[derive(Clone)]
+pub(super) struct RouteCutoff(watch::Sender<Option<Instant>>);
+
+impl Default for RouteCutoff {
+    fn default() -> Self {
+        Self(watch::Sender::new(None))
+    }
+}
+
+impl RouteCutoff {
+    pub(super) fn get(&self) -> Option<Instant> {
+        *self.0.borrow()
+    }
+
+    pub(super) fn shorten(&self, deadline: RequestDeadline) {
+        let expiry = deadline.expires_at();
+        self.0.send_if_modified(|current| {
+            if current.is_some_and(|at| at <= expiry) {
+                return false;
+            }
+            *current = Some(expiry);
+            true
+        });
+    }
+
+    pub(super) async fn expired(&self) {
+        let mut updates = self.0.subscribe();
+        loop {
+            let expiry = *updates.borrow_and_update();
+            if let Some(at) = expiry {
+                if at <= Instant::now()
+                    || tokio::time::timeout_at(at, updates.changed())
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+            } else {
+                let _ = updates.changed().await;
+            }
+        }
+    }
+}
+
 struct State<Connection: ?Sized> {
-    retired_names: Vec<String>,
+    retired_routes: Vec<(String, RouteCutoff)>,
     closed: bool,
     cutoff: Option<RequestDeadline>,
     connections: Vec<Arc<Connection>>,
@@ -72,7 +117,7 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
             endpoint_identity: None,
             connector,
             state: Mutex::new(State {
-                retired_names: Vec::new(),
+                retired_routes: Vec::new(),
                 closed: false,
                 cutoff: None,
                 connections: Vec::new(),
@@ -94,22 +139,66 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         lifecycle
     }
 
-    pub(super) fn record_retired_name(&self, name: &str) {
+    pub(super) fn record_retired_route(&self, name: &str, cutoff: &RouteCutoff) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.retired_names.iter().any(|retired| retired == name) {
-            state.retired_names.push(name.to_owned());
+        if !state
+            .retired_routes
+            .iter()
+            .any(|(_, old)| old.0.same_channel(&cutoff.0))
+        {
+            state.retired_routes.push((name.to_owned(), cutoff.clone()));
         }
     }
 
-    pub(super) fn retired_names(&self) -> Vec<String> {
-        self.state
+    pub(super) fn shorten_routes(
+        self: &Arc<Self>,
+        deadline: &mut impl FnMut(&str) -> RequestDeadline,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Once the pool itself drains, its cleanup deadline must remain selectable
+        // even if the last catalog has already dropped.
+        let draining = state.cutoff.is_some();
+        if !draining {
+            state
+                .retired_routes
+                .retain(|(_, cutoff)| cutoff.0.sender_count() > 1);
+        }
+        let routes = state.retired_routes.clone();
+        drop(state);
+        for (name, cutoff) in routes {
+            cutoff.shorten(deadline(&name));
+        }
+        if draining {
+            self.retire_pool();
+        }
+    }
+
+    pub(super) fn reusable(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !state.closed && state.cutoff.is_none()
+    }
+
+    pub(super) fn retire_pool(self: &Arc<Self>) {
+        let last = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retired_names
-            .clone()
+            .retired_routes
+            .iter()
+            .filter_map(|(_, cutoff)| cutoff.get())
+            .max();
+        if let Some(at) = last {
+            self.retire(RequestDeadline::at(at));
+        }
     }
 
     pub(super) fn connector(&self) -> &Connector {
@@ -494,7 +583,7 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.cutoff.is_some() && !state.closed
+        !state.retired_routes.is_empty() && !state.closed
     }
 
     fn finished(&self) -> bool {
