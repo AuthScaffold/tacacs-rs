@@ -50,6 +50,7 @@ mod maintenance;
 #[cfg(test)]
 mod test_hooks;
 mod preflight;
+pub(crate) use preflight::PreflightCapacityTimeout;
 mod scale_out;
 mod selection;
 pub(crate) use selection::{DispatchCapacity, DispatchGrant};

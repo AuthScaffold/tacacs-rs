@@ -703,7 +703,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     return Err(error.source);
                 }
             }
-            AcquireFailureKind::ConnectLockTimeout => {
+            AcquireFailureKind::SetupWaitTimeout => {
                 if let Some(caller) = admission.caller() {
                     caller.check()?;
                 }

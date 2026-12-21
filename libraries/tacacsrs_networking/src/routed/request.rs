@@ -58,7 +58,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
     ///
     /// # Errors
     /// Returns an error when no eligible, untried endpoint can be used.
-    /// If setup-lock waits expired, preserves their last deadline error after
+    /// If local setup waits expired, preserves their last deadline error after
     /// trying alternatives rather than reporting endpoint unavailability.
     pub async fn bind(
         &self,

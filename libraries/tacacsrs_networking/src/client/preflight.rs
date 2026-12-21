@@ -16,6 +16,15 @@ use crate::establish::ConnectPreflight;
 
 use super::TacacsClient;
 
+#[derive(Debug)]
+pub(crate) struct PreflightCapacityTimeout;
+
+impl std::fmt::Display for PreflightCapacityTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The preflight timed out waiting for local socket capacity")
+    }
+}
+
 impl TacacsClient {
     pub(super) async fn run_preflight(&self) -> anyhow::Result<()> {
         match self.endpoint.options.preflight() {
@@ -42,8 +51,11 @@ impl TacacsClient {
                     .map_err(|error| {
                         // The server timer also covers local socket admission. Until a dial
                         // starts, expiry says nothing about the upstream server.
-                        if error.is_timeout() && transport.observed().is_none() {
-                            crate::DeadlineElapsed::caller().into()
+                        if deadline.server_deadline().is_some()
+                            && error.is_timeout()
+                            && transport.observed().is_none()
+                        {
+                            error.into_error().context(PreflightCapacityTimeout)
                         } else {
                             error.into_error()
                         }

@@ -1164,7 +1164,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     AcquireFailureKind::Establishment => FailureFence::Establishment,
                     AcquireFailureKind::Cached(origin) => FailureFence::Cached(origin),
                     AcquireFailureKind::AdmissionRejected
-                    | AcquireFailureKind::ConnectLockTimeout => return,
+                    | AcquireFailureKind::SetupWaitTimeout => return,
                 },
                 policy: FailurePolicy::from_request(request),
                 require_published_retainer: false,

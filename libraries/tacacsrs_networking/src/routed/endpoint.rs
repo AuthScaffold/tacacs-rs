@@ -32,7 +32,7 @@ pub(super) enum AcquireFailureKind {
     Establishment,
     Cached(crate::TransportOrigin),
     AdmissionRejected,
-    ConnectLockTimeout,
+    SetupWaitTimeout,
 }
 
 pub(super) struct AcquireFailure {
@@ -72,6 +72,13 @@ impl<Connection: ?Sized> EndpointState<Connection> {
         recovery_interval: Duration,
         source: anyhow::Error,
     ) -> AcquireFailure {
+        if source.is::<crate::client::PreflightCapacityTimeout>() {
+            return AcquireFailure {
+                generation,
+                source,
+                kind: AcquireFailureKind::SetupWaitTimeout,
+            };
+        }
         if let Some(elapsed) = source.chain().find_map(|cause| {
             cause
                 .downcast_ref::<crate::DeadlineElapsed>()
@@ -260,7 +267,7 @@ impl<Connector: EndpointConnector> TransportPool<Connector> {
             }
             Err(error) => {
                 let failure = state.setup_failure(generation, recovery_interval, error);
-                if matches!(failure.kind, AcquireFailureKind::AdmissionRejected) {
+                if !matches!(failure.kind, AcquireFailureKind::Establishment) {
                     return;
                 }
                 Some(failure.source)
@@ -481,7 +488,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                     Some(dl) => dl.run(lock_fut).await.map_err(|elapsed| AcquireFailure {
                         generation: self.generation(),
                         source: elapsed.into(),
-                        kind: AcquireFailureKind::ConnectLockTimeout,
+                        kind: AcquireFailureKind::SetupWaitTimeout,
                     })?,
                     None => lock_fut.await,
                 };

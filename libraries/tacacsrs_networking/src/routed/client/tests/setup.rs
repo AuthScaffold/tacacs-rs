@@ -1,8 +1,7 @@
 use super::*;
 
-#[tokio::test(start_paused = true)]
-async fn background_preflight_socket_wait_timeout_does_not_penalize_the_pool() {
-    let endpoint = PreparedEndpoint::new(
+fn preflight_endpoint() -> PreparedEndpoint {
+    PreparedEndpoint::new(
         crate::ServerAddress::new("127.0.0.1", 49).unwrap(),
         crate::PreparedTransport::Tcp,
         true,
@@ -13,7 +12,36 @@ async fn background_preflight_socket_wait_timeout_does_not_penalize_the_pool() {
             .with_pool_options(
                 crate::PoolOptions::new(1, 56, crate::CongestionControl::ActiveProbing).unwrap(),
             ),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreground_preflight_capacity_timeout_allows_a_healthy_alternate() {
+    let primary = preflight_endpoint();
+    let draining =
+        crate::scheduler::TurnScheduler::with_budget(primary.socket_budget(), Arc::default());
+    let _occupied = draining.claim_test_permit().unwrap();
+    let backup = PreparedEndpoint::new(
+        crate::ServerAddress::new("127.0.0.2", 49).unwrap(),
+        crate::PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default(),
     );
+    let client = RoutedClient::new(vec![
+        Endpoint::new("primary", primary, OperationKind::ALL),
+        Endpoint::new("backup", backup, OperationKind::ALL),
+    ]);
+    let bound = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
+    assert_eq!(bound.index(), 1);
+    let pool = client.endpoint_diagnostics(HOLD).next().unwrap();
+    assert!(pool.operations.iter().all(|operation| !operation.on_hold));
+    assert!(pool.reconnect.allowed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_preflight_socket_wait_timeout_does_not_penalize_the_pool() {
+    let endpoint = preflight_endpoint();
     let counters = endpoint.counters();
     let draining =
         crate::scheduler::TurnScheduler::with_budget(endpoint.socket_budget(), Arc::default());
