@@ -125,7 +125,7 @@ The following fields control the TLS connection. Use `psk_*` options only with E
 
 The client accepts a connection only when the negotiated PSK key exchange matches `psk_key_exchange`. A `psk-only` row rejects a peer-selected DHE exchange, even if the native TLS handshake succeeds. Both modes reject certificate-authenticated fallback before sending TACACS+ data. The ClientHello can still advertise both modes, so a PSK-only peer must select no-DHE exchange.
 
-The omitted TLS port now defaults to 300, as specified by RFC 9887 and the pinned YANG module. This replaces the previous SONiC TLS default of 449. An explicit `tcp_port` remains unchanged. Compatibility server rows and the local forwarder still default to legacy TCP port 49.
+The omitted TLS port now defaults to 300, as specified by RFC 9887 and the pinned YANG module. This replaces the previous SONiC TLS default of 449. An explicit `tcp_port` remains unchanged. Compatibility server rows and the local proxy still default to TCP port 49.
 
 `TACPLUS_AGENT|global` maps listener settings to {yang}`tacacsrs:local-services`. SONiC enables the proxy by default and requires a loopback `local_listen_address`. The `local_listen_port` defaults to `49`. Together these fields supply the {yang}`proxy endpoint <tacacsrs:local-services/tacacs-proxy-endpoint>`. Set `proxy_credential_source` to `none` (default) or `global` to use the `TACPLUS|global` passkey. The Client API defaults to `/run/tacacs/tacacs.sock` with {yang}`unix_socket_mode <tacacsrs:local-services/unix-socket-mode>` set to `0660`. Other-user permissions are rejected.
 
@@ -177,7 +177,7 @@ redis-cli -n 4 CONFIG SET notify-keyspace-events KEA
 
 `KEA` enables `K`eyspace events, `E`vent expiration, and `A`ll command classes. The bridge subscribes to `__keyspace@4__:TACPLUS*`.
 
-### Configure the local forwarder
+### Configure the SONiC agent
 
 On a test switch with the `aaa-east` profile provisioned, configure the allowed CRL distribution points and TLS server before selecting TLS. Substitute the actual server address, DNS identity and distribution points. These Redis commands assume empty rows. Keep `use_agent=false` while verifying the service so that a host integration implementing the HLD continues to route existing clients directly.
 
@@ -238,7 +238,7 @@ The agent resolves and validates all selected servers before publishing a config
 
 When Redis and every referenced credential become available, the same process applies the first complete snapshot and becomes ready. Subscription failures and ended streams trigger a fresh load before resubscription. Invalid ConfigDB or credential candidates leave the previous known-good runtime configuration active and mark health degraded. The reload-safe provider reopens the root for each candidate. This lets a credential mount that appears after startup, or an explicitly replaced provider root, recover without a process restart.
 
-The daemon validates forwarder changes against the same complete ConfigDB snapshot as live upstream changes. Server and credential updates continue to apply.
+The daemon validates local listener settings, upstream servers and credentials together in one ConfigDB snapshot.
 
 A change to the proxy endpoint moves the listener at runtime. The proxy binds the new endpoint first, and then stops the old endpoint and drains its connections. If the two endpoints use the same port, the proxy stops the old endpoint first. To disable the proxy, set `tacacs_proxy_enabled=false` and omit the proxy address, port and credential source.
 
@@ -258,7 +258,7 @@ Loop validation checks every DNS answer when the upstream port matches the proxy
 
 The agent supplements this publication-time snapshot with a live connection guard. The guard checks each resolved destination before TCP connect and the resulting socket before TLS or TACACS+ traffic. It uses actual listener ports, refreshed interface addresses, and connected socket addresses. DNS changes after publication cannot bypass the connection check. Unbound or closed TCP proxies block new upstream connections. Listener shutdown and task cancellation retire the guard registration.
 
-A forwarder-only change does not replace the server set. It changes only the local services. After a rejected reload, the datastore waits for the next ConfigDB notification.
+If only the local listener settings change, the agent updates the local services without replacing the server set.
 
 If the new endpoint cannot bind, the old endpoint continues to serve. The listener tries the bind again after 1 s, and doubles the delay up to 30 s.
 
@@ -385,9 +385,9 @@ This command loads `tacacsrs/tacacsrs-agentd:dev` into local Docker. TACACS-RS d
 
 The container needs access to the SONiC Redis socket and to the same outbound network path that the host uses to reach upstream TACACS+ servers. On SONiC, the built-in service containers commonly use Docker host networking, and that is the recommended mode for this agent.
 
-### Configure the local forwarder
+### Configure the container's proxy listener
 
-Before you start the container, add the required proxy listener row to CONFIG_DB:
+Before you start the container, configure the proxy endpoint in `TACPLUS_AGENT|global` in CONFIG_DB:
 
 ```bash
 redis-cli -n 4 HSET 'TACPLUS_AGENT|global' \
@@ -416,7 +416,7 @@ The flags mean:
 | `--network host` | Share the SONiC host network namespace. Outbound TACACS+ connections use the host route table instead of Docker bridge NAT. |
 | `-v /var/run/redis/redis.sock:/var/run/redis/redis.sock` | Let the agent read SONiC CONFIG_DB through the Redis Unix domain socket. |
 | `-p 127.0.0.1:49:49` | Harmless with host networking, but ignored by Docker because there is no separate container network namespace to publish from. |
-| `--sonic` | Load TACACS+ server and local forwarder configuration from SONiC CONFIG_DB, database `4`. |
+| `--sonic` | Load TACACS+ server and agent settings from SONiC CONFIG_DB, database `4`. |
 | `--host-integration none` | Disable systemd notification inside the container. |
 | `TACPLUS_AGENT|global` | Supplies the loopback proxy endpoint. The proxy binds after the daemon reads this row. |
 | `-v /run/tacacs:/run/tacacs` | Expose the Client API UDS and standard gRPC health service to host consumers and exec probes. |
@@ -438,7 +438,7 @@ docker run --rm --network host \
 
 With `--network host`, the container shares the host network namespace. Exposure is controlled by the address that `tacacsrs-agentd` binds and by SONiC firewall policy.
 
-The forwarder row in the example configures a loopback-only proxy endpoint:
+Check the loopback address and port in `TACPLUS_AGENT|global`:
 
 ```bash
 redis-cli -n 4 HGETALL 'TACPLUS_AGENT|global'

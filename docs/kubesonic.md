@@ -4,7 +4,7 @@ This chapter explains how to run `tacacsrs-agentd` with the `--kubesonic` profil
 
 ## KubeSONiC compared with SONiC mode
 
-Both profiles read TACACS+ servers from CONFIG_DB, but they serve different deployments. The `--sonic` profile, described in [SONiC](sonic.md), maps all SONiC TACACS+ tables, including shared secrets, TLS PSK rows, and the local forwarder row. The `--kubesonic` profile reads only the existing `TACPLUS_SERVER` rows and connects to each server with TLS 1.3 and a mounted client certificate (mutual TLS). It does not use a Kubernetes API client or require new ConfigDB tables. Use `--kubesonic` when the switch runs the agent as a Kubernetes workload with kubelet-managed certificates. Use `--sonic` when the agent runs as a native SONiC service or when the servers use shared secrets or PSK.
+Both profiles read TACACS+ servers from CONFIG_DB, but they serve different deployments. The [SONiC profile](sonic.md) reads agent settings from `TACPLUS_AGENT` and uses `transport_mode` in `TACPLUS_AGENT|global` to select the server tables. The `--kubesonic` profile reads only the existing `TACPLUS_SERVER` rows and connects to each server with TLS 1.3 and a mounted client certificate (mutual TLS). It does not use a Kubernetes API client or require new ConfigDB tables. Use `--kubesonic` when the switch runs the agent as a Kubernetes workload with kubelet-managed certificates. Use `--sonic` when the agent runs as a native SONiC service or when the servers use shared secrets or PSK.
 
 The following table summarizes the differences:
 
