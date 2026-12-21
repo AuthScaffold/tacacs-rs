@@ -28,6 +28,16 @@ pub(super) struct DownstreamPacket {
     pub(super) reply_obfuscation: DownstreamObfuscation,
 }
 
+// A resumed reader can find both the timer and the remaining bytes ready.
+// Unlike timeout_at, check the frame deadline before consuming those bytes.
+async fn read_before<T>(deadline: Instant, read: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline) => None,
+        result = read => Some(result),
+    }
+}
+
 /// Cancellation-safe packet reader for one downstream proxy client.
 ///
 /// The connection loop polls [`next_packet`](Self::next_packet) inside
@@ -82,13 +92,12 @@ where
         connection_active: bool,
         max_body_length: impl Fn() -> NonZeroU32,
     ) -> Result<Option<DownstreamPacket>, ProxyConnectionError> {
-        if let Some(result) = self.poll_read_frame_once(&max_body_length) {
-            if result.is_ok() {
-                self.deadline = None;
+        if self.deadline.is_none() {
+            if let Some(result) = self.poll_read_frame_once(&max_body_length) {
+                return result
+                    .map(|frame| frame.map(Self::into_packet))
+                    .map_err(ProxyConnectionError::Downstream);
             }
-            return result
-                .map(|frame| frame.map(Self::into_packet))
-                .map_err(ProxyConnectionError::Downstream);
         }
 
         if self.decoder.is_at_frame_boundary() {
@@ -116,18 +125,15 @@ where
             .get_or_insert_with(|| Instant::now() + self.timeout);
         let timeout = self.timeout;
 
-        match tokio::time::timeout_at(
-            deadline,
-            self.decoder.read_frame(&mut self.stream, &max_body_length),
-        )
-        .await
+        match read_before(deadline, self.decoder.read_frame(&mut self.stream, &max_body_length))
+            .await
         {
-            Ok(Ok(frame)) => {
+            Some(Ok(frame)) => {
                 self.deadline = None;
                 Ok(frame.map(Self::into_packet))
             }
-            Ok(Err(error)) => Err(ProxyConnectionError::Downstream(error)),
-            Err(_) => Err(ProxyConnectionError::Downstream(anyhow::anyhow!(
+            Some(Err(error)) => Err(ProxyConnectionError::Downstream(error)),
+            None => Err(ProxyConnectionError::Downstream(anyhow::anyhow!(
                 "No downstream TACACS+ packet arrived within {timeout:?}"
             ))),
         }
@@ -144,7 +150,7 @@ where
         let deadline = *self
             .deadline
             .get_or_insert_with(|| Instant::now() + self.timeout);
-        tokio::time::timeout_at(deadline, self.stream.read_exact(&mut prefix))
+        read_before(deadline, self.stream.read_exact(&mut prefix))
             .await
             .context("Timed out reading the rejected authentication continuation prefix")?
             .context("Failed to read the rejected authentication continuation prefix")?;
@@ -208,20 +214,67 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn rejected_continuation_prefix_keeps_the_original_frame_deadline() {
-        let (mut peer, stream) = tokio::io::duplex(64);
-        let mut reader =
-            DownstreamReader::new(stream, Duration::from_secs(1), Duration::from_secs(10), None);
-        let header = Header {
+    fn continuation_header(length: u32) -> Header {
+        Header {
             major_version: TacacsMajorVersion::TacacsPlusMajor1,
             minor_version: TacacsMinorVersion::TacacsPlusMinorVerDefault,
             tacacs_type: TacacsType::TacPlusAuthentication,
             seq_no: 3,
             flags: TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG,
             session_id: 1,
-            length: 10,
-        };
+            length,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_frame_cannot_overtake_its_deadline_after_preemption() {
+        let (mut peer, stream) = tokio::io::duplex(64);
+        let mut reader =
+            DownstreamReader::new(stream, Duration::from_secs(1), Duration::from_secs(10), None);
+        let header = continuation_header(1);
+        peer.write_all(&header.to_bytes()).await.unwrap();
+        let mut frame = Box::pin(reader.next_packet(true, || NonZeroU32::MIN));
+        assert!(frame
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(Waker::noop()))
+            .is_pending());
+        drop(frame);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        peer.write_all(&[0]).await.unwrap();
+        assert!(matches!(
+            reader.next_packet(false, || NonZeroU32::MIN).await,
+            Err(ProxyConnectionError::Downstream(error)) if error.to_string().contains("within")
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_rejected_prefix_cannot_overtake_its_frame_deadline() {
+        let (mut peer, stream) = tokio::io::duplex(64);
+        let mut reader =
+            DownstreamReader::new(stream, Duration::from_secs(1), Duration::from_secs(10), None);
+        let header = continuation_header(10);
+        peer.write_all(&header.to_bytes()).await.unwrap();
+        assert!(matches!(reader.next_packet(true, || NonZeroU32::MIN).await,
+            Err(ProxyConnectionError::Downstream(error))
+                if error.is::<tacacsrs_networking::FrameBodyLengthExceeded>()));
+        let mut prefix = Box::pin(reader.oversized_is_abort(&header));
+        assert!(prefix
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(Waker::noop()))
+            .is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        peer.write_all(&[0; AuthenticationContinue::HEADER_LENGTH])
+            .await
+            .unwrap();
+        assert!(prefix.await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_continuation_prefix_keeps_the_original_frame_deadline() {
+        let (mut peer, stream) = tokio::io::duplex(64);
+        let mut reader =
+            DownstreamReader::new(stream, Duration::from_secs(1), Duration::from_secs(10), None);
+        let header = continuation_header(10);
         let started = Instant::now();
         peer.write_all(&header.to_bytes()[..1]).await.unwrap();
         let mut frame = Box::pin(reader.next_packet(false, || NonZeroU32::new(8).unwrap()));

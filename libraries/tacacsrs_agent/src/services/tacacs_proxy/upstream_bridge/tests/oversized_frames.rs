@@ -3,6 +3,34 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
+async fn expired_oversized_prefix_closes_without_sending_an_error() {
+    let provider = Arc::new(FakeConversationProvider::new(vec![]));
+    provider.max_packet_body_length.store(64, Ordering::Release);
+    let (mut peer, stream) = tokio::io::duplex(256);
+    let mut proxy = Box::pin(proxy_multiplexed_connection(
+        stream,
+        Duration::from_secs(1),
+        Duration::from_secs(10),
+        None,
+        provider.clone(),
+    ));
+    let header = test_packet_with_sequence(
+        TacacsType::TacPlusAuthentication,
+        1,
+        3,
+        TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+        vec![0; 100],
+    );
+    peer.write_all(&header.header().to_bytes()).await.unwrap();
+    assert!(futures_util::poll!(&mut proxy).is_pending());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    peer.write_all(&[0, 0, 0, 95, 0]).await.unwrap();
+    assert!(matches!(proxy.await, Err(ProxyConnectionError::Downstream(_))));
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(provider.opened(), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn oversized_frame_drains_pending_sibling() {
     check_sibling_drain(false).await;
 }
