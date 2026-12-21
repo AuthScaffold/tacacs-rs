@@ -461,6 +461,18 @@ async fn no_wait_arrivals_only_count_active_after_dispatch() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn feedback_ticket_wait_cannot_extend_the_reservation() {
+    let queue = OperationQueueBudget::new(2);
+    let _head = queue.reserve(deadline()).unwrap();
+    let short = RequestDeadline::after(Duration::from_secs(1)).unwrap();
+    let follower = queue.reserve(short).unwrap();
+    let mut wait = Box::pin(follower.wait_for_front(deadline()));
+    assert!(futures::poll!(&mut wait).is_pending());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(futures::poll!(&mut wait), std::task::Poll::Ready(Err(AdmissionError::Expired)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn unpolled_expired_head_releases_its_place_exactly_once() {
     let budget = OperationQueueBudget::new(1);
     let short = RequestDeadline::after(Duration::from_secs(1)).unwrap();

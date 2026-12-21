@@ -191,6 +191,15 @@ async fn proxy_continuation_deadline_survives_reload_and_releases_capacity() {
 
 #[tokio::test]
 async fn feedback_rollover_start_progresses_while_old_prompt_holds_the_only_socket() {
+    rollover_with_prompt(false).await;
+}
+
+#[tokio::test]
+async fn feedback_alias_accounting_cannot_pin_a_replaced_authentication_budget() {
+    rollover_with_prompt(true).await;
+}
+
+async fn rollover_with_prompt(keep_accounting: bool) {
     use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
     use crate::upstream::NetworkUpstreamConnector;
     use crate::EnabledServices;
@@ -237,8 +246,16 @@ async fn feedback_rollover_start_progresses_while_old_prompt_holds_the_only_sock
         .await;
         assert_eq!(read_packet(&mut client).await.header().session_id, 1);
 
+        let mut accounting = server.clone();
+        accounting.name = "audit".into();
+        accounting.server_type = tacacsrs_config::TacacsPlusServerType::ACCOUNTING;
         server.timeout += 1;
-        manager.reload_servers(vec![server]).await.unwrap();
+        server.server_type = tacacsrs_config::TacacsPlusServerType::AUTHENTICATION;
+        let mut replacement = vec![server];
+        if keep_accounting {
+            replacement.push(accounting);
+        }
+        manager.reload_servers(replacement).await.unwrap();
         write_packet(&mut client, &test_packet_with_sequence(auth, 2, 1, share, vec![1])).await;
         let (mut new, _) = listener.accept().await.unwrap();
         let second = read_packet(&mut new).await;

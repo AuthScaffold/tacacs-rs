@@ -195,7 +195,7 @@ Scale-in follows a different clock. After expansion, a maintenance task checks a
 
 ### Allow for overlap during configuration changes
 
-The agent applies the lowest cap across matching entries. A rename or cap change can preserve a compatible pool. Reducing a cap does not revoke existing permits. If a reload removes or replaces a transport pool, the agent gives the affected destination a new budget and retires its previous pools together. Other destinations retain their pools. An authentication prompt can then finish on the old socket while the next login starts on a new socket, even with a cap of one.
+The agent applies the lowest cap across matching entries. A rename or cap change can preserve a compatible pool. Reducing a cap does not revoke existing permits. If a reload removes a transport pool or takes away its authentication role, the agent gives the affected destination a new budget and retires its previous pools together. Other destinations retain their pools. An authentication prompt can then finish on the old socket while the next login starts on a new socket, even with a cap of one.
 
 Size each upstream server for the number of sockets that can reach it, including retiring connections. For example, two round-robin destinations can both land on the same backend. With a cap of four each, that backend could receive eight pooled connections from one agent, or sixteen while both destinations replace a full set of pools. Allow additional capacity for other agents, dedicated sessions and overlapping reloads. If the server rejects new connections or evicts existing ones, new logins can stall or an existing prompt can fail. Check the backend's connection limit and placement before raising the agent's cap.
 

@@ -61,7 +61,7 @@ impl Drop for PreparedServer {
 }
 
 impl PreparedServer {
-    /// Reuse a destination budget only if all its transport pools survive.
+    /// Reuse a destination budget only if all pools retain their authentication role.
     /// Otherwise an old prompt could hold the last permit needed by a new
     /// authentication request ahead of its continuation in the FIFO.
     pub(super) fn reusable_servers(
@@ -71,10 +71,13 @@ impl PreparedServer {
         let replaced: HashSet<_> = previous
             .iter()
             .filter(|old| {
+                let auth = TacacsPlusServerType::AUTHENTICATION;
                 old.server.single_connection
-                    && !next
-                        .iter()
-                        .any(|server| Self::compatible(server, std::iter::once(*old)).is_some())
+                    && !next.iter().any(|server| {
+                        (!old.server.supports_server_type(auth)
+                            || server.supports_server_type(auth))
+                            && Self::compatible(server, std::iter::once(*old)).is_some()
+                    })
             })
             .map(|old| SocketBudgetKey::from(old.endpoint.prepared()))
             .collect();

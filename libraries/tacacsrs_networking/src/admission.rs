@@ -954,7 +954,9 @@ impl QueueTicket {
     /// Returns an error if the budget closes or the deadline expires.
     pub async fn wait_for_front(&self, deadline: RequestDeadline) -> Result<(), AdmissionError> {
         let slot = &self.slot;
+        let deadline = RequestDeadline::at(deadline.expires_at().min(slot.deadline.expires_at()));
         let Some(head) = &slot.initial else {
+            deadline.check().map_err(|_| slot.record_expiry())?;
             return Ok(());
         };
         loop {
