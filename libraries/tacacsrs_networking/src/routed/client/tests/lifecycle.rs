@@ -2,6 +2,15 @@ use super::*;
 
 #[tokio::test(start_paused = true)]
 async fn configuration_retirement_logs_once_with_the_published_pool_name() {
+    check_configuration_retirement(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_release_during_grace_does_not_log_a_second_retirement() {
+    check_configuration_retirement(true).await;
+}
+
+async fn check_configuration_retirement(idle: bool) {
     let capture = tacacsrs_logging::MemoryJsonCapture::new();
     let subscriber = tacacsrs_logging::build_subscriber(
         "agent",
@@ -14,9 +23,11 @@ async fn configuration_retirement_logs_once_with_the_published_pool_name() {
     let _guard = tracing::subscriber::set_default(subscriber);
     let client = controlled_client(ControlledConnector::default());
     let held = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
-    let renamed = client
-        .with_endpoints(vec![held.endpoint().pool_alias("published", OperationKind::ALL)])
-        .await;
+    let mut entries = vec![held.endpoint().pool_alias("published", OperationKind::ALL)];
+    if idle {
+        entries.insert(0, distinct_pair().catalog.endpoints[1].endpoint.clone());
+    }
+    let renamed = client.with_endpoints(entries).await;
     client.retire_replaced(&renamed).await;
     let empty = renamed.with_endpoints(Vec::new()).await;
     for seconds in [30, 10] {
@@ -35,9 +46,16 @@ async fn configuration_retirement_logs_once_with_the_published_pool_name() {
     assert_eq!(names, ["published"]);
     let captured = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
     assert!(Arc::ptr_eq(held.cached_connection(), captured.cached_connection()));
-    captured
-        .observe_failure(crate::RequestDeadline::after(HOLD).unwrap())
-        .fail();
+    if idle {
+        client.set_idle_timeout(Duration::ZERO).unwrap();
+        drop(captured);
+        drop(held);
+        wait_for_retired(&client, 1).await;
+    } else {
+        captured
+            .observe_failure(crate::RequestDeadline::after(HOLD).unwrap())
+            .fail();
+    }
     assert!(client.catalog.endpoints[0].state().connection.is_none());
     assert_eq!(
         capture

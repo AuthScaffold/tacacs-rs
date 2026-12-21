@@ -713,7 +713,8 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             self.schedule_unused(fallback_catalog, false);
         }
         if let Some(connection) = effect.detached {
-            self.lifecycle.retire_detached(connection);
+            self.lifecycle
+                .retire_detached(connection, super::lifecycle::Drain::Failed);
         }
     }
 
@@ -751,9 +752,7 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             {
                 return None;
             }
-            let already_retiring = state
-                .last_retirement
-                .is_some_and(|record| record.generation == failed_generation);
+            let already_retiring = state.retirement_reported(failed_generation);
             let mut effect = if kind == FailureKind::Transport {
                 self.apply_transport_failure(routes, operation, &failure, state, origin)
             } else {

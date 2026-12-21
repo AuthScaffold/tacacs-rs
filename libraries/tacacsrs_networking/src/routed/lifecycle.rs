@@ -16,6 +16,12 @@ use super::catalog::{Catalog, Catalogs};
 /// Maximum graceful retirement wait before forcing connector cleanup.
 const FAILURE_RETIREMENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Drain {
+    Idle,
+    Failed,
+}
+
 #[derive(Clone)]
 pub(super) struct RouteCutoff(watch::Sender<Option<Instant>>);
 
@@ -354,8 +360,11 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
     }
 
     /// Gives established sessions a bounded grace period on a detached connection.
-    pub(super) fn retire_detached(&self, connection: Arc<Connector::Connection>) {
-        self.connector.close_for_bounded_drain(&connection);
+    pub(super) fn retire_detached(&self, connection: Arc<Connector::Connection>, drain: Drain) {
+        match drain {
+            Drain::Idle => self.connector.close(&connection),
+            Drain::Failed => self.connector.close_for_bounded_drain(&connection),
+        }
         let mut state = self
             .state
             .lock()
@@ -372,10 +381,13 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         state
             .cleanups
             .push(Arc::new(DriverTask::spawn_on(&runtime, async move {
-                // Retirement can return while a parked prompt still holds a socket.
-                // Join against the same deadline even when retirement returns early.
-                let _ = deadline.run(connector.retire(&connection)).await;
-                connector.close_and_join(&connection, deadline).await
+                // Idle eviction need not interrupt a direct conversation. On a
+                // failed generation, even a parked prompt must release its socket.
+                let retired = deadline.run(connector.retire(&connection)).await;
+                if drain == Drain::Failed || retired.is_err() {
+                    connector.close_and_join(&connection, deadline).await?;
+                }
+                Ok(())
             })));
     }
 

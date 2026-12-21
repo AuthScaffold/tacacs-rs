@@ -163,15 +163,17 @@ impl<Connection: ?Sized> EndpointState<Connection> {
         Some((since, self.eviction_epoch))
     }
 
+    pub(super) fn retirement_reported(&self, generation: u64) -> bool {
+        self.last_retirement
+            .is_some_and(|record| record.generation == generation)
+    }
+
     pub(super) fn record_retirement(
         &mut self,
         generation: u64,
         reason: ConnectionRetirementReason,
     ) -> bool {
-        if self
-            .last_retirement
-            .is_some_and(|record| record.generation == generation)
-        {
+        if self.retirement_reported(generation) {
             return false;
         }
         self.last_retirement = Some(RetirementRecord {
@@ -653,8 +655,7 @@ impl<Connector: EndpointConnector> TransportPool<Connector> {
         reschedule: bool,
     ) {
         let mut state = self.state();
-        if state.connection.is_none() || active || state.bindings != 0 || !self.lifecycle.reusable()
-        {
+        if state.connection.is_none() || active || state.bindings != 0 {
             state.cancel_idle();
             self.lifecycle.cancel_eviction();
             return;
@@ -683,23 +684,28 @@ impl<Connector: EndpointConnector> TransportPool<Connector> {
                     || state.eviction_epoch != epoch
                     || pool.generation() != generation
                     || state.bindings != 0
-                    || !pool.lifecycle.reusable()
                     || active
                 {
                     return None;
                 }
-                state.detach(ConnectionRetirementReason::IdleExpiry)
+                let reported = state.retirement_reported(generation);
+                state
+                    .detach(ConnectionRetirementReason::IdleExpiry)
+                    .map(|cached| (cached, reported))
             });
-            if let Some(detached) = detached {
-                crate::telemetry::log_connection_retired(
-                    &pool.pool_log_identity(),
-                    detached.generation,
-                    ConnectionRetirementReason::IdleExpiry,
-                    None,
-                    None,
-                    None,
-                );
-                pool.lifecycle.retire_detached(detached.connection);
+            if let Some((detached, reported)) = detached {
+                if !reported {
+                    crate::telemetry::log_connection_retired(
+                        &pool.pool_log_identity(),
+                        detached.generation,
+                        ConnectionRetirementReason::IdleExpiry,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                pool.lifecycle
+                    .retire_detached(detached.connection, super::lifecycle::Drain::Idle);
             }
             Ok(())
         });
