@@ -89,10 +89,10 @@ Build this package on a Debian system matching the switch image's architecture a
 
 ### Build and inspect the package
 
-Use the Rust toolchain described above and a checkout that includes `debian/`. From the repository root, run:
+Use a build environment whose Debian repositories provide `cargo` and `rustc` version 1.91 or later. A rustup-only installation does not satisfy Debian's build dependency checks. From the repository root, run:
 
 ```bash
-sudo apt-get install build-essential debhelper libssl-dev pkg-config
+sudo apt-get build-dep .
 dpkg-buildpackage -b -us -uc
 deb="../tacacsrs-agentd_$(dpkg-parsechangelog -S Version)_$(dpkg --print-architecture).deb"
 dpkg-deb --field "$deb" Package Version Architecture Depends

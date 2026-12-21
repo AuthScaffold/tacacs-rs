@@ -693,14 +693,18 @@ impl ParsedSonicTables {
         let agent = AgentSettings::parse(&tables.agent, &global)?;
         let mut candidates = Vec::with_capacity(tables.servers.len() + tables.tls_servers.len());
 
-        for (address, fields) in &tables.servers {
-            let row = SonicServerRow::from_hash(address, fields)?;
-            candidates.push(SonicCandidateRow::Compatibility(row));
+        if agent.mode != TransportMode::Tls {
+            for (address, fields) in &tables.servers {
+                let row = SonicServerRow::from_hash(address, fields)?;
+                candidates.push(SonicCandidateRow::Compatibility(row));
+            }
         }
 
-        for (address, fields) in &tables.tls_servers {
-            let row = SonicTlsServerRow::from_hash(address, fields)?;
-            candidates.push(SonicCandidateRow::Tls(row));
+        if agent.mode != TransportMode::Tcp {
+            for (address, fields) in &tables.tls_servers {
+                let row = SonicTlsServerRow::from_hash(address, fields)?;
+                candidates.push(SonicCandidateRow::Tls(row));
+            }
         }
 
         let mut logical_names = BTreeSet::new();
@@ -714,11 +718,6 @@ impl ParsedSonicTables {
             }
         }
 
-        candidates.retain(|row| match agent.mode {
-            TransportMode::Both => true,
-            TransportMode::Tcp => matches!(row, SonicCandidateRow::Compatibility(_)),
-            TransportMode::Tls => matches!(row, SonicCandidateRow::Tls(_)),
-        });
         candidates.sort_by(|left, right| {
             matches!(right, SonicCandidateRow::Tls(_))
                 .cmp(&matches!(left, SonicCandidateRow::Tls(_)))
@@ -1326,6 +1325,35 @@ mod tests {
             assert_eq!(parsed.candidates.len(), 2, "address {address}");
             assert_eq!(parsed.candidates[0].endpoint().port, 49);
             assert_eq!(parsed.candidates[1].endpoint().port, 50);
+        }
+    }
+
+    #[test]
+    fn single_transport_ignores_inactive_duplicates_and_malformed_rows() {
+        for mode in ["tcp", "tls"] {
+            let mut snapshot = tables();
+            snapshot
+                .agent
+                .get_mut("global")
+                .unwrap()
+                .insert("transport_mode".into(), mode.into());
+            snapshot
+                .tls_servers
+                .insert("192.0.2.10".into(), tls_fields("48"));
+            let expected = if mode == "tcp" {
+                2
+            } else {
+                1
+            };
+            assert_eq!(map_snapshot(&snapshot).unwrap().config.server.len(), expected);
+
+            let inactive = if mode == "tcp" {
+                &mut snapshot.tls_servers
+            } else {
+                &mut snapshot.servers
+            };
+            inactive.insert("192.0.2.30".into(), h(&[("priority", "invalid")]));
+            assert_eq!(map_snapshot(&snapshot).unwrap().config.server.len(), expected);
         }
     }
 

@@ -87,7 +87,7 @@ The bridge tolerates unknown compatibility fields and logs their names. It does 
 
 #### TLS credentials and transport selection
 
-Set `transport_mode` in `TACPLUS_AGENT|global` to `tls`, `tcp`, or `both`. With `tls`, an outage cannot send requests to a staged TCP row. Each `TACPLUS_SERVER_TLS|<addr>` row selects exactly one credential layout. Replace the entire row atomically when changing layouts so that obsolete fields cannot remain in Redis.
+Set `transport_mode` in `TACPLUS_AGENT|global` to `tls`, `tcp`, or `both`. The agent parses and checks for duplicate servers only in the selected tables. With `tls`, an outage cannot send requests to a staged TCP row. Each `TACPLUS_SERVER_TLS|<addr>` row selects exactly one credential layout. Replace the entire row atomically when changing layouts so that obsolete fields cannot remain in Redis.
 
 | Layout | Required fields |
 | --- | --- |
