@@ -4,8 +4,10 @@ import copy
 import importlib.util
 from pathlib import Path
 import random
+import ssl
 import sys
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -64,6 +66,16 @@ class FakeClient(chaos.Client):
 
 
 class MultiRegionChaosTests(unittest.TestCase):
+    def test_health_probe_requires_the_agents_tls_version(self):
+        context = ssl.create_default_context()
+        with (
+            patch.object(chaos.ssl, "create_default_context", return_value=context),
+            patch.object(chaos.socket, "create_connection", side_effect=OSError),
+            self.assertLogs(chaos.LOG, level="WARNING"),
+        ):
+            chaos.healthy_paths("http://localhost", None)
+        self.assertEqual(context.minimum_version, ssl.TLSVersion.TLSv1_3)
+
     def assert_clean(self, client):
         self.assertEqual(len(client.states), 12)
         self.assertTrue(all(

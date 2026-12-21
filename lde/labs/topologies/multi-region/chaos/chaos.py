@@ -322,6 +322,7 @@ def plan(mode_name, rng, healthy, backend_load="auto"):
 def healthy_paths(api_url, ca_file, ports=None):
     host = urlsplit(api_url).hostname
     context = ssl.create_default_context(cafile=ca_file)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
     healthy = []
     for region in VIP_PROXIES:
         proxy = next(item for item in PROXIES if item["name"] == region)
