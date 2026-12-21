@@ -1,5 +1,41 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn background_preflight_socket_wait_timeout_does_not_penalize_the_pool() {
+    let endpoint = PreparedEndpoint::new(
+        crate::ServerAddress::new("127.0.0.1", 49).unwrap(),
+        crate::PreparedTransport::Tcp,
+        true,
+        None,
+        ConnectOptions::default()
+            .with_timeout(Duration::from_secs(1))
+            .with_preflight(crate::ConnectPreflight::AccountingWatchdog)
+            .with_pool_options(
+                crate::PoolOptions::new(1, 56, crate::CongestionControl::ActiveProbing).unwrap(),
+            ),
+    );
+    let counters = endpoint.counters();
+    let draining =
+        crate::scheduler::TurnScheduler::with_budget(endpoint.socket_budget(), Arc::default());
+    let _occupied = draining.claim_test_permit().unwrap();
+    let client = RoutedClient::new(vec![Endpoint::new("primary", endpoint, OperationKind::ALL)]);
+    let rate = std::num::NonZeroU32::new(1).unwrap();
+    let scheduler = crate::admission::DispatchScheduler::new([rate; 3], rate);
+    let op = OperationKind::Accounting;
+    let deadline = crate::RequestDeadline::after(HOLD).unwrap();
+    let mut request = Box::pin(scheduler.dispatch(op, deadline, true, client.bind(op, HOLD)));
+    assert!(futures::poll!(&mut request).is_pending());
+    drop(request);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    let snapshot = counters.snapshot();
+    assert_eq!(snapshot.diagnostics.watchdog_failures, 1);
+    assert_eq!(snapshot.connection_opens, 0);
+    let pool = client.endpoint_diagnostics(HOLD).next().unwrap();
+    assert!(pool.operations.iter().all(|operation| !operation.on_hold));
+    assert!(pool.reconnect.allowed);
+}
+
 #[tokio::test]
 async fn retired_native_owner_does_not_abort_the_dispatch_scan() {
     let endpoints = ["127.0.0.1", "127.0.0.2"].map(|host| {

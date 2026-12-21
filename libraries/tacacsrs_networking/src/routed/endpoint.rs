@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use tacacsrs_logging::{FaultClassified as _, FaultCode};
 
 use super::{ConnectionRetirementReason, Endpoint, EndpointConnector, OperationKind};
-use super::catalog::Catalog;
+use super::catalog::{Catalog, Catalogs};
 use super::circuit::OperationCircuit;
 use super::diagnostics::RetirementRecord;
 use super::health::EndpointHealth;
@@ -66,6 +66,49 @@ impl<Connection: ?Sized> Default for EndpointState<Connection> {
 }
 
 impl<Connection: ?Sized> EndpointState<Connection> {
+    fn setup_failure(
+        &mut self,
+        generation: u64,
+        recovery_interval: Duration,
+        source: anyhow::Error,
+    ) -> AcquireFailure {
+        if let Some(elapsed) = source.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<crate::DeadlineElapsed>()
+                .copied()
+                .filter(|elapsed| !elapsed.is_server_authoritative())
+        }) {
+            return AcquireFailure {
+                generation,
+                source: elapsed.into(),
+                kind: AcquireFailureKind::AdmissionRejected,
+            };
+        }
+        let admission_closed = source.chain().any(|cause| {
+            cause
+                .downcast_ref::<crate::PacketNotSent>()
+                .is_some_and(|error| error.fault_code() == FaultCode::ServiceClosed)
+        });
+        let kind = if admission_closed
+            || matches!(
+                super::binding::classify_anyhow_exchange_error(&source),
+                super::binding::ExchangeFailure::LocalRejection
+            ) {
+            AcquireFailureKind::AdmissionRejected
+        } else {
+            // Arm backoff before releasing the factory lock so a fresh caller cannot
+            // overtake a failed dial. A local wait does not count as a dial.
+            self.completed_connect_attempts = self.completed_connect_attempts.wrapping_add(1);
+            self.health.transport_failure(generation, recovery_interval);
+            AcquireFailureKind::Establishment
+        };
+        AcquireFailure {
+            generation,
+            source,
+            kind,
+        }
+    }
+
     pub(super) fn lease(&mut self) -> Option<CachedConnection<Connection>> {
         let cached = self.connection.as_ref()?;
         let lease = CachedConnection {
@@ -177,6 +220,23 @@ impl Drop for FactoryOwner {
 }
 
 impl<Connector: EndpointConnector> TransportPool<Connector> {
+    pub(super) fn pool_log_identity(&self) -> Arc<tacacsrs_logging::EndpointLogIdentity> {
+        self.log_identity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn state(&self) -> MutexGuard<'_, EndpointState<Connector::Connection>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     fn publish_setup(
         &self,
         generation: u64,
@@ -184,18 +244,13 @@ impl<Connector: EndpointConnector> TransportPool<Connector> {
         recovery_interval: Duration,
         result: anyhow::Result<PendingConnection<Connector>>,
     ) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.generation.load(Ordering::Acquire) != generation
-            || self.lifecycle.ensure_open().is_err()
-        {
+        let mut state = self.state();
+        if self.generation() != generation || self.lifecycle.ensure_open().is_err() {
             return;
         }
-        state.completed_connect_attempts = state.completed_connect_attempts.wrapping_add(1);
         let failure = match result {
             Ok(pending) => {
+                state.completed_connect_attempts = state.completed_connect_attempts.wrapping_add(1);
                 state.connection = Some(CachedConnection {
                     generation,
                     connection: pending.adopt(),
@@ -204,10 +259,11 @@ impl<Connector: EndpointConnector> TransportPool<Connector> {
                 None
             }
             Err(error) => {
-                state
-                    .health
-                    .transport_failure(generation, recovery_interval);
-                Some(error)
+                let failure = state.setup_failure(generation, recovery_interval, error);
+                if matches!(failure.kind, AcquireFailureKind::AdmissionRejected) {
+                    return;
+                }
+                Some(failure.source)
             }
         };
         drop(state);
@@ -278,21 +334,8 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         Arc::ptr_eq(&self.pool, &other.pool)
     }
 
-    pub(super) fn pool_log_identity(&self) -> Arc<tacacsrs_logging::EndpointLogIdentity> {
-        self.log_identity
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
     pub(super) fn runtime(&self) -> Option<Arc<RoutingRuntime<Connector>>> {
         self.runtime.upgrade()
-    }
-
-    pub(super) fn state(&self) -> MutexGuard<'_, EndpointState<Connector::Connection>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(super) fn circuit(&self, operation: OperationKind) -> &Arc<OperationCircuit> {
@@ -306,10 +349,6 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
                 .connection
                 .as_ref()
                 .is_none_or(|cached| cached.generation != generation)
-    }
-
-    pub(super) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
     }
 
     pub(super) fn is_current(&self, generation: u64) -> bool {
@@ -529,52 +568,8 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             self.lifecycle.connect(prepared, operation, admission).await
         };
         let mut state = self.state();
-        let pending = match result {
-            Ok(pending) => pending,
-            Err(source) => {
-                let caller_expiry = source.chain().find_map(|cause| {
-                    cause
-                        .downcast_ref::<crate::DeadlineElapsed>()
-                        .copied()
-                        .filter(|elapsed| !elapsed.is_server_authoritative())
-                });
-                if let Some(elapsed) = caller_expiry {
-                    return Err(AcquireFailure {
-                        generation,
-                        source: elapsed.into(),
-                        kind: AcquireFailureKind::AdmissionRejected,
-                    });
-                }
-                let admission_closed = source.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<crate::PacketNotSent>()
-                        .is_some_and(|error| error.fault_code() == FaultCode::ServiceClosed)
-                });
-                if admission_closed
-                    || matches!(
-                        super::binding::classify_anyhow_exchange_error(&source),
-                        super::binding::ExchangeFailure::LocalRejection
-                    )
-                {
-                    return Err(AcquireFailure {
-                        generation,
-                        source,
-                        kind: AcquireFailureKind::AdmissionRejected,
-                    });
-                }
-                // Arm generation-idempotent backoff before releasing `connect_lock` so a
-                // concurrent fresh arrival cannot overtake this failure and dial immediately.
-                state.completed_connect_attempts = state.completed_connect_attempts.wrapping_add(1);
-                let _ = state
-                    .health
-                    .transport_failure(generation, recovery_interval);
-                return Err(AcquireFailure {
-                    generation,
-                    source,
-                    kind: AcquireFailureKind::Establishment,
-                });
-            }
-        };
+        let pending =
+            result.map_err(|source| state.setup_failure(generation, recovery_interval, source))?;
         state.completed_connect_attempts = state.completed_connect_attempts.wrapping_add(1);
         self.lifecycle
             .ensure_open()
@@ -597,24 +592,40 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         };
         let timeout = runtime.idle_timeout();
         runtime.with_catalogs(|catalogs| {
-            let active = if let Some((catalog, index)) = catalogs.retaining(self).next_back() {
-                catalog.is_active_anywhere(index)
-            } else if let Some(captured) =
-                fallback_catalog.filter(|captured| !catalogs.is_published(captured))
-            {
-                captured
-                    .endpoint_index(self)
-                    .is_some_and(|index| captured.is_active_anywhere(index))
-            } else {
-                false
-            };
-            self.schedule_unused_with_activity(
-                active,
+            self.pool.schedule_unused_with_activity(
+                self.pool.is_preferred(catalogs, fallback_catalog),
                 fallback_catalog.map(Arc::downgrade),
                 timeout,
                 reschedule,
             );
         });
+    }
+}
+
+impl<Connector: EndpointConnector> TransportPool<Connector> {
+    fn is_preferred(
+        &self,
+        catalogs: &Catalogs<Connector>,
+        fallback: Option<&Arc<Catalog<Connector>>>,
+    ) -> bool {
+        // A reload can replace every logical alias without replacing the physical pool.
+        let preference = |catalog: &Arc<Catalog<Connector>>| {
+            catalog
+                .endpoints
+                .iter()
+                .position(|slot| std::ptr::eq(slot.pool.as_ref(), self))
+                .map(|index| catalog.is_active_anywhere(index))
+        };
+        catalogs
+            .live()
+            .rev()
+            .find_map(|catalog| preference(&catalog))
+            .or_else(|| {
+                fallback
+                    .filter(|catalog| !catalogs.is_published(catalog))
+                    .and_then(preference)
+            })
+            .unwrap_or(false)
     }
 
     fn schedule_unused_with_activity(
@@ -633,37 +644,26 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
         let Some((since, epoch)) = state.start_idle(reschedule) else {
             return;
         };
-        let slot_weak = Arc::downgrade(self);
+        let pool = Arc::downgrade(self);
         let generation = self.generation();
         self.lifecycle.schedule_eviction(async move {
             let deadline = since.checked_add(timeout).ok_or_else(|| {
                 anyhow::anyhow!("The upstream idle deadline exceeds the monotonic clock")
             })?;
             tokio::time::sleep_until(deadline).await;
-            let Some(slot) = slot_weak.upgrade() else {
+            let Some(pool) = pool.upgrade() else {
                 return Ok(());
             };
-            let Some(runtime) = slot.runtime.upgrade() else {
+            let Some(runtime) = pool.runtime.upgrade() else {
                 return Ok(());
             };
             let detached = runtime.with_catalogs(|catalogs| {
-                let active = if let Some((catalog, index)) = catalogs.retaining(&slot).next_back() {
-                    catalog.is_active_anywhere(index)
-                } else if let Some(captured) = fallback_catalog
-                    .as_ref()
-                    .and_then(Weak::upgrade)
-                    .filter(|captured| !catalogs.is_published(captured))
-                {
-                    captured
-                        .endpoint_index(&slot)
-                        .is_some_and(|index| captured.is_active_anywhere(index))
-                } else {
-                    false
-                };
-                let mut state = slot.state();
+                let fallback = fallback_catalog.as_ref().and_then(Weak::upgrade);
+                let active = pool.is_preferred(catalogs, fallback.as_ref());
+                let mut state = pool.state();
                 if state.unused_since != Some(since)
                     || state.eviction_epoch != epoch
-                    || slot.generation() != generation
+                    || pool.generation() != generation
                     || state.bindings != 0
                     || active
                 {
@@ -673,14 +673,14 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             });
             if let Some(detached) = detached {
                 crate::telemetry::log_connection_retired(
-                    &slot.pool_log_identity(),
+                    &pool.pool_log_identity(),
                     detached.generation,
                     ConnectionRetirementReason::IdleExpiry,
                     None,
                     None,
                     None,
                 );
-                slot.lifecycle.retire_detached(detached.connection);
+                pool.lifecycle.retire_detached(detached.connection);
             }
             Ok(())
         });

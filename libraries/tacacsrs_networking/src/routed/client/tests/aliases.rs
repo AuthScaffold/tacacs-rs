@@ -1,5 +1,39 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn renamed_pool_idle_retirement_uses_the_latest_preferences_after_old_binding_drops() {
+    for still_preferred in [false, true] {
+        let client = distinct_pair();
+        client.set_idle_timeout(Duration::from_secs(1)).unwrap();
+        let held = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
+        let renamed = held.endpoint().pool_alias("renamed", OperationKind::ALL);
+        let mut endpoints = vec![client.catalog.endpoints[1].endpoint.clone(), renamed];
+        if still_preferred {
+            endpoints[0] = endpoints[0].pool_alias("backup", [OperationKind::Accounting]);
+            endpoints[1] = held
+                .endpoint()
+                .pool_alias("renamed", [OperationKind::Accounting]);
+            endpoints.push(
+                held.endpoint()
+                    .pool_alias("auth", [OperationKind::Authentication]),
+            );
+        }
+        let replacement = client.with_endpoints(endpoints).await;
+        client.retire_replaced(&replacement).await;
+        drop(client);
+        drop(held);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            replacement.catalog.endpoints[1]
+                .state()
+                .connection
+                .is_some(),
+            still_preferred
+        );
+    }
+}
+
 #[tokio::test]
 async fn alias_evidence_is_visible_only_for_eligible_operations() {
     let client = split_roles();

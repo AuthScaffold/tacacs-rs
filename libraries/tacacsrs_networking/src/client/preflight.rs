@@ -35,10 +35,20 @@ impl TacacsClient {
         let deadline = crate::admission::AdmissionContext::current().setup_deadline(server);
         let exchange = AccountingExchange::new(accounting_watchdog_preflight_request())?;
         let reply = match deadline {
-            Some(deadline) => self
-                .execute_classified_until_inner(&exchange, deadline, None)
-                .await
-                .map_err(crate::FixedExchangeError::into_error)?,
+            Some(deadline) => {
+                let transport = crate::TransportObservation::default();
+                self.execute_classified_until_inner(&exchange, deadline, Some(&transport))
+                    .await
+                    .map_err(|error| {
+                        // The server timer also covers local socket admission. Until a dial
+                        // starts, expiry says nothing about the upstream server.
+                        if error.is_timeout() && transport.observed().is_none() {
+                            crate::DeadlineElapsed::caller().into()
+                        } else {
+                            error.into_error()
+                        }
+                    })?
+            }
             None => self.execute(&exchange).await?,
         };
 
