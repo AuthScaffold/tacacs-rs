@@ -462,6 +462,15 @@ async fn recovered_trial_rechecks_closed_revision_and_generation_under_route_loc
 
 #[tokio::test]
 async fn routed_generation_replacement_shares_endpoint_max_connections_with_draining_getpass() {
+    replace_generation_with_prompt(true).await;
+}
+
+#[tokio::test]
+async fn aggregate_failure_releases_socket_while_getpass_is_parked() {
+    replace_generation_with_prompt(false).await;
+}
+
+async fn replace_generation_with_prompt(finish_prompt: bool) {
     use std::sync::atomic::AtomicUsize;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -652,7 +661,6 @@ async fn routed_generation_replacement_shares_endpoint_max_connections_with_drai
     );
     assert_eq!(peak_sockets.load(Ordering::Acquire), 1);
 
-    // 4. Finish the draining `GETPASS` conversation on Generation A -> closes A's socket -> unblocks Generation B!
     let cont_pkt = make_pkt(
         TacacsType::TacPlusAuthentication,
         3,
@@ -660,16 +668,24 @@ async fn routed_generation_replacement_shares_endpoint_max_connections_with_drai
         conv.session_id().unwrap(),
         vec![0, 0, 0, 0, 0],
     );
-    let pass_reply = conv.round_trip_until(cont_pkt, dl).await.unwrap();
-    assert_eq!(pass_reply.body()[0], 0x01);
-    drop(conv);
-    drop(bound_auth);
+    let parked = if finish_prompt {
+        let pass_reply = conv.round_trip_until(cont_pkt, dl).await.unwrap();
+        assert_eq!(pass_reply.body()[0], 0x01);
+        drop(conv);
+        drop(bound_auth);
+        None
+    } else {
+        Some((conv, cont_pkt))
+    };
 
     let gen_b_reply = tokio::time::timeout(Duration::from_secs(2), gen_b_task)
         .await
         .expect("Generation B must proceed once Generation A releases its socket permit")
         .unwrap();
     assert_eq!(gen_b_reply.body()[0], 0x01);
+    if let Some((mut conv, cont_pkt)) = parked {
+        assert!(conv.round_trip_until(cont_pkt, dl).await.is_err());
+    }
     assert_eq!(
         peak_sockets.load(Ordering::Acquire),
         1,

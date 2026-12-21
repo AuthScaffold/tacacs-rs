@@ -221,6 +221,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 s.endpoint.same_identity(&endpoint)
                     && s.cutoff.get().is_none()
                     && s.lifecycle.reusable()
+                    && !slots.iter().any(|used| Arc::ptr_eq(used, s))
             }) {
                 Arc::clone(slot)
             } else if let Some(owner) = slots
@@ -291,6 +292,8 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     /// Retires cached connections absent from a published replacement catalog.
     ///
     /// Existing bindings retain their connection handles and can finish.
+    /// A pool already scheduled for terminal retirement stays available to
+    /// captured requests until its cutoff or the last holder drops.
     /// Retained endpoints that no operation routes to in the replacement also
     /// retire their idle connection, either now or when their last binding ends.
     pub async fn retire_replaced(&self, replacement: &Self) {
@@ -308,11 +311,14 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         }) {
             let cached = {
                 let mut state = slot.state();
+                if slot.cutoff.get().is_some() || !slot.lifecycle.reusable() {
+                    continue;
+                }
                 state.detach(super::ConnectionRetirementReason::ConfigurationRemoved)
             };
             if let Some(cached) = cached {
                 crate::telemetry::log_connection_retired(
-                    slot.endpoint.prepared().log_identity(),
+                    &slot.pool_log_identity(),
                     cached.generation,
                     super::ConnectionRetirementReason::ConfigurationRemoved,
                     None,
@@ -378,17 +384,16 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             let retired_generation = {
                 let mut state = slot.state();
                 let generation = state.connection.as_ref().map(|cached| cached.generation);
-                if let Some(generation) = generation {
+                generation.filter(|&generation| {
                     state.record_retirement(
                         generation,
                         super::ConnectionRetirementReason::ConfigurationRemoved,
-                    );
-                }
-                generation
+                    )
+                })
             };
             if let Some(generation) = retired_generation {
                 crate::telemetry::log_connection_retired(
-                    slot.endpoint.prepared().log_identity(),
+                    &slot.pool_log_identity(),
                     generation,
                     super::ConnectionRetirementReason::ConfigurationRemoved,
                     None,
@@ -695,6 +700,17 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         match native.try_dispatch(admission).await {
             Ok(None) => return Ok(true),
             Ok(Some(changed)) => {
+                // A START at the authentication FIFO head cannot wait for a
+                // socket that only a CONTINUE behind it can release. Try the
+                // remaining routes, including a last-resort recovery trial.
+                if request.operation == OperationKind::Authentication
+                    && changed
+                        .budget
+                        .as_ref()
+                        .is_some_and(|budget| budget.pinned_by_prompts())
+                {
+                    return Ok(false);
+                }
                 capacity.push(ScanWaits::watch_capacity(
                     changed,
                     Arc::clone(&self.catalog.endpoints[binding.index()]),

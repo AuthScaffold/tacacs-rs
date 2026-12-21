@@ -113,17 +113,21 @@ flowchart TD
     E["Attempt reaches a deadline"] --> C{"Caller expired first?"}
     C -->|Yes| Local["End caller wait without blaming the server"]
     C -->|No| Setup{"Transport setup still incomplete?"}
-    Setup -->|Yes| Transport["Setup timeout: endpoint failure"]
-    Setup -->|No| Sent{"No session or proven withdrawal?"}
-    Sent -->|Yes| Capacity["Capacity timeout: operation evidence only"]
-    Sent -->|No| Reply["Session timeout: delivery may be unknown"]
+    Setup -->|Yes| Transport["transport_failure: endpoint failure"]
+    Setup -->|No| Sent{"Waiting for shared capacity or proven withdrawal?"}
+    Sent -->|Yes| Capacity["capacity_timeout: operation evidence only"]
+    Sent -->|No| Session{"Session submitted?"}
+    Session -->|No| Operation["setup_timeout: operation evidence only"]
+    Session -->|Yes| Reply["server_timeout: delivery may be unknown"]
 ```
 
 *Figure 3. The first comparison identifies whose budget expired. The second and third locate the work when the server budget ran out.*
 
 For example, if local pacing consumes 26 seconds of a 30-second caller budget, only four seconds remain when the agent binds the attempt. With a configured server timeout of five seconds, the caller's deadline arrives one second before the server's. The agent ends the wait without opening the server's circuit. Conversely, if the caller has ample time remaining and TLS setup takes 4.6 seconds of the five-second server budget, only about 0.4 seconds remain for the write and reply. Sending the packet does not restart the timer.
 
-Before binding, a global queue wait uses the caller budget. At the networking layer a server-authoritative deadline can also expire before a session exists or while an unsent packet is removable. This `capacity_timeout` can move the affected operation without adding aggregate missing-reply evidence. A genuine timeout during TCP or TLS setup is `setup_timeout`. An established session with no delivery proof can contribute `server-timeout` evidence. A caller deadline by itself never proves the packet was unsent.
+Before binding, a global queue wait uses the caller budget. If the server deadline expires while TCP or TLS setup is still incomplete, the circuit opens with reason `transport_failure`. This failure can affect every operation on the pool. If the transport connected in time but the operation timed out during subsequent setup, the reason is `setup_timeout` for that operation.
+
+Waiting for shared capacity or withdrawing a packet before transmission can produce `capacity_timeout` without adding aggregate missing-reply evidence. A submitted request with no reply can contribute `server_timeout` evidence. A caller deadline by itself never proves the packet was unsent.
 
 ## Four clocks that can delay recovery
 

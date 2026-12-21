@@ -357,9 +357,9 @@ async fn reload_preserves_unchanged_cached_connection() {
     assert_eq!(connector.connect_attempts_for(&second.address).await, 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[cfg_attr(miri, ignore)] // Miri does not support Tokio tasks or time.
-async fn reload_drops_removed_or_modified_cached_connection() {
+async fn reload_reconnects_modified_server_without_closing_a_captured_binding() {
     let first = Arc::new(FakeConnection {
         address: "server-a:49".to_owned(),
         usable: AtomicBool::new(true),
@@ -395,7 +395,11 @@ async fn reload_drops_removed_or_modified_cached_connection() {
         .unwrap();
 
     let bound = state.bind_server_for_new_session().await.unwrap();
-    assert_eq!(bound.attempt().server_address(), second.address);
+    assert_eq!(bound.attempt().server_address(), first.address);
     assert_eq!(connector.connect_attempts_for(&first.address).await, 2);
+    assert_eq!(connector.connect_attempts_for(&second.address).await, 0);
+    assert!(first.usable.load(Ordering::Relaxed));
+    drop(initial);
+    tokio::time::sleep(Duration::from_millis(10)).await;
     assert!(!first.usable.load(Ordering::Relaxed));
 }

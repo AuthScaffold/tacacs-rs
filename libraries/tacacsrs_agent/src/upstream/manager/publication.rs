@@ -815,7 +815,6 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
 
         #[cfg(test)]
         self.publication.wait_for_publication_pause().await;
-        previous.client.retire_replaced(&new_set.client).await;
 
         Ok(())
     }

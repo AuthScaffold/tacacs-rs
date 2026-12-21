@@ -191,7 +191,25 @@ async fn proxy_continuation_deadline_survives_reload_and_releases_capacity() {
 
 #[tokio::test]
 async fn feedback_rollover_start_progresses_while_old_prompt_holds_the_only_socket() {
+    let capture = tacacsrs_logging::MemoryJsonCapture::new();
+    let subscriber = tacacsrs_logging::build_subscriber(
+        "tacacsrs-agentd",
+        None,
+        "info",
+        tacacsrs_logging::DeviceMetadataSlot::default(),
+        capture.clone(),
+    )
+    .unwrap();
+    let _guard = tracing::subscriber::set_default(subscriber);
     rollover_with_prompt(false).await;
+    assert_eq!(
+        capture
+            .records()
+            .iter()
+            .filter(|record| record["event"] == "routing.connection.retired")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -203,6 +221,7 @@ async fn rollover_with_prompt(keep_accounting: bool) {
     use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
     use crate::upstream::NetworkUpstreamConnector;
     use crate::EnabledServices;
+    use super::packet_io::DownstreamObfuscation;
 
     tokio::time::timeout(Duration::from_secs(3), async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -225,7 +244,7 @@ async fn rollover_with_prompt(keep_accounting: bool) {
             Duration::from_secs(5),
             Duration::from_secs(5),
             None,
-            provider,
+            provider.clone(),
         ));
         let auth = TacacsType::TacPlusAuthentication;
         let share = TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG;
@@ -246,6 +265,26 @@ async fn rollover_with_prompt(keep_accounting: bool) {
         .await;
         assert_eq!(read_packet(&mut client).await.header().session_id, 1);
 
+        let captured = provider.capture_request(OperationKind::Authentication);
+        let packet = test_packet_with_sequence(auth, 3, 1, share, vec![1]);
+        let ticket = provider.reserve(&captured, packet.body().len()).unwrap();
+        let (_turn, receiver) = client_turn(provider.prompt_idle_timeout(&captured));
+        let (sender, replies) = tokio::sync::mpsc::channel(1);
+        let (writer, mut peer) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(run_downstream_writer(writer, None, replies));
+        let delayed = run_proxy_session(
+            Duration::from_secs(5),
+            provider.as_ref(),
+            captured,
+            ticket,
+            SessionPacket {
+                packet,
+                reply_obfuscation: DownstreamObfuscation::Unobfuscated,
+                advertise_single_connect: false,
+            },
+            SessionChannel::new(receiver, sender),
+        );
+
         let mut accounting = server.clone();
         accounting.name = "audit".into();
         accounting.server_type = tacacsrs_config::TacacsPlusServerType::ACCOUNTING;
@@ -257,21 +296,42 @@ async fn rollover_with_prompt(keep_accounting: bool) {
         }
         manager.reload_servers(replacement).await.unwrap();
         write_packet(&mut client, &test_packet_with_sequence(auth, 2, 1, share, vec![1])).await;
-        let (mut new, _) = listener.accept().await.unwrap();
-        let second = read_packet(&mut new).await;
-        let pass = TacacsAuthenticationStatus::TacPlusAuthenStatusPass;
-        write_authentication_reply(&mut new, &second, pass).await;
-        assert_eq!(read_packet(&mut client).await.header().session_id, 2);
-
         write_packet(
             &mut client,
             &test_packet_with_sequence(auth, 1, 3, TacacsFlags::empty(), vec![0; 5]),
         )
         .await;
+        let pass = TacacsAuthenticationStatus::TacPlusAuthenStatusPass;
+        let check_pass = |reply: Packet, session, sequence| {
+            assert_eq!(reply.header().session_id, session);
+            assert_eq!(reply.header().seq_no, sequence);
+            assert_eq!(AuthenticationReply::status_from_packet(&reply), Some(pass as u8));
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(delayed, async {
+                let start = read_packet(&mut old).await;
+                assert_eq!(start.header().seq_no, 1);
+                assert_ne!(start.header().session_id, first.header().session_id);
+                write_authentication_reply(&mut old, &start, pass).await;
+                check_pass(read_packet(&mut peer).await, 3, 2);
+            })
+        })
+        .await
+        .expect("a captured START must reuse the socket held by the prompt");
+        result.unwrap();
+        writer.await.unwrap().unwrap();
+
+        let (mut new, _) = listener.accept().await.unwrap();
+        let second = read_packet(&mut new).await;
+        write_authentication_reply(&mut new, &second, pass).await;
+        check_pass(read_packet(&mut client).await, 2, 2);
         let continued = read_packet(&mut old).await;
         assert_eq!(continued.header().session_id, first.header().session_id);
         write_authentication_reply(&mut old, &continued, pass).await;
-        assert_eq!(read_packet(&mut client).await.header().seq_no, 4);
+        check_pass(read_packet(&mut client).await, 1, 4);
+        if !keep_accounting {
+            assert_eq!(old.read(&mut [0; 1]).await.unwrap(), 0);
+        }
         drop(client);
         proxy.await.unwrap().unwrap();
     })

@@ -3,6 +3,95 @@
 use super::*;
 
 #[tokio::test]
+async fn gemini_authentication_does_not_wait_for_its_own_pinned_prompt() {
+    use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
+    use crate::upstream::NetworkUpstreamConnector;
+    use crate::EnabledServices;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut primary = native_server(&listener);
+        primary.single_connection = true;
+        primary.max_connections = 1;
+        let mut alternate = primary.clone();
+        alternate.name = "incompatible".into();
+        alternate.timeout += 1;
+        let manager = Arc::new(UpstreamManager::new(
+            vec![primary, alternate],
+            NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
+            Duration::from_secs(30),
+            RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+        ));
+        let provider = Arc::new(UpstreamConversationProvider::new(OperationRouter::new(
+            manager,
+            PolicyService::TacacsProxy,
+        )));
+        let (mut client, downstream) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(proxy_multiplexed_connection(
+            downstream,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            None,
+            provider,
+        ));
+        let auth = TacacsType::TacPlusAuthentication;
+        let share = TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG;
+        let start = |id| test_packet_with_sequence(auth, id, 1, share, vec![1]);
+        write_packet(&mut client, &start(1)).await;
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let first = read_packet(&mut peer).await;
+        let pinned = first.header().session_id;
+        write_packet(
+            &mut peer,
+            &test_packet_with_sequence(
+                auth,
+                pinned,
+                2,
+                share,
+                authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass),
+            ),
+        )
+        .await;
+        assert_eq!(read_packet(&mut client).await.header().session_id, 1);
+
+        // A malformed body opens only the authentication circuit, leaving the
+        // original prompt on the sole socket and the alternate unable to dial.
+        write_packet(&mut client, &start(2)).await;
+        let second = read_packet(&mut peer).await;
+        write_packet(
+            &mut peer,
+            &test_packet_with_sequence(auth, second.header().session_id, 2, share, vec![1]),
+        )
+        .await;
+        let error = read_packet(&mut client).await;
+        assert_eq!(error.body()[0], TacacsAuthenticationStatus::TacPlusAuthenStatusError as u8);
+
+        write_packet(&mut client, &start(3)).await;
+        write_packet(
+            &mut client,
+            &test_packet_with_sequence(auth, 1, 3, TacacsFlags::empty(), vec![0; 5]),
+        )
+        .await;
+        let pass = TacacsAuthenticationStatus::TacPlusAuthenStatusPass;
+        let mut requests = [read_packet(&mut peer).await, read_packet(&mut peer).await];
+        requests.sort_by_key(|request| request.header().seq_no);
+        assert_eq!(requests[0].header().seq_no, 1);
+        assert_eq!(requests[1].header().session_id, pinned);
+        assert_eq!(requests[1].header().seq_no, 3);
+        for request in requests {
+            write_authentication_reply(&mut peer, &request, pass).await;
+        }
+        for _ in 0..2 {
+            assert_eq!(read_packet(&mut client).await.body()[0], pass as u8);
+        }
+        drop(client);
+        proxy.await.unwrap().unwrap();
+    })
+    .await
+    .expect("a blocked alternate must not strand the START and pinned CONTINUE");
+}
+
+#[tokio::test]
 #[allow(
     clippy::too_many_lines,
     reason = "Keep both native timeout scenarios and their cleanup in one test."

@@ -15,6 +15,20 @@ fn shared_routes(block_first: bool) -> RoutedClient<ControlledConnector> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn gemini_duplicate_clones_retain_independent_circuits_across_reload() {
+    let endpoint = distinct_pair().catalog.endpoints[0].endpoint.clone();
+    let entries = vec![endpoint.clone(), endpoint];
+    let client = RoutedClient::with_connector(entries.clone(), ControlledConnector::default());
+    let auth = OperationKind::Authentication;
+    client.catalog.endpoints[1].circuit(auth).open();
+    let next = client.with_endpoints(entries).await;
+    client.retire_replaced_until(&next, crate::RequestDeadline::at(tokio::time::Instant::now()));
+    assert!(!next.catalog.endpoints[0].circuit(auth).is_open());
+    assert!(next.catalog.endpoints[1].circuit(auth).is_open());
+    assert!(client.catalog.endpoints[1].is_open());
+}
+
+#[tokio::test(start_paused = true)]
 async fn feedback_route_removed_alias_expires_without_closing_shared_transport() {
     let client = shared_routes(false);
     let auth = OperationKind::Authentication;

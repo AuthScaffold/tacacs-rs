@@ -167,17 +167,19 @@ impl<Connection: ?Sized> EndpointState<Connection> {
         &mut self,
         generation: u64,
         reason: ConnectionRetirementReason,
-    ) {
+    ) -> bool {
         if self
             .last_retirement
-            .is_none_or(|record| record.generation != generation || record.reason != reason)
+            .is_some_and(|record| record.generation == generation && record.reason == reason)
         {
-            self.last_retirement = Some(RetirementRecord {
-                generation,
-                reason,
-                at: Instant::now(),
-            });
+            return false;
         }
+        self.last_retirement = Some(RetirementRecord {
+            generation,
+            reason,
+            at: Instant::now(),
+        });
+        true
     }
 
     pub(super) fn detach(

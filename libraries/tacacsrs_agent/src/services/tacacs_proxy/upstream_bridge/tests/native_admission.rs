@@ -307,6 +307,109 @@ async fn spill_while_primary_is_busy(queue_limit: usize) {
 }
 
 #[tokio::test]
+async fn aggregate_failure_unblocks_start_ahead_of_pinned_continue() {
+    tokio::time::timeout(Duration::from_secs(4), failed_generation_with_prompt())
+        .await
+        .expect("a parked login blocked the authentication queue beyond the drain deadline");
+}
+
+async fn failed_generation_with_prompt() {
+    use tacacsrs_config::TacacsPlusServerType;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut server = native_server(&listener);
+    server.server_type = TacacsPlusServerType::AUTHENTICATION | TacacsPlusServerType::ACCOUNTING;
+    server.single_connection = true;
+    server.max_connections = 1;
+    let manager = Arc::new(UpstreamManager::new(
+        vec![server],
+        NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
+        Duration::from_secs(30),
+        RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
+    ));
+    let provider = Arc::new(UpstreamConversationProvider::new(OperationRouter::new(
+        manager.clone(),
+        PolicyService::TacacsProxy,
+    )));
+    let (stream, mut client) = tokio::io::duplex(4096);
+    let proxy = tokio::spawn(proxy_multiplexed_connection(
+        stream,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        None,
+        provider,
+    ));
+    let auth = TacacsType::TacPlusAuthentication;
+    let share = TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG;
+    let start = |kind, id| test_packet_with_sequence(kind, id, 1, share, vec![1]);
+    write_packet(&mut client, &start(auth, 1)).await;
+    let (mut old, _) = listener.accept().await.unwrap();
+    let prompt = authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass);
+    let error = authentication_reply_body(TacacsAuthenticationStatus::TacPlusAuthenStatusError);
+    let acct_error = accounting_reply_body(TacacsAccountingStatus::TacPlusAcctStatusError);
+    for (id, kind, body) in [
+        (1, auth, prompt),
+        (2, auth, error),
+        (3, TacacsType::TacPlusAccounting, acct_error),
+    ] {
+        if id != 1 {
+            write_packet(&mut client, &start(kind, id)).await;
+        }
+        let request = read_packet(&mut old).await;
+        let reply = test_packet_with_sequence(kind, request.header().session_id, 2, share, body);
+        write_packet(&mut old, &reply).await;
+        assert_eq!(read_packet(&mut client).await.body(), reply.body());
+    }
+
+    let stats = manager.statistics();
+    let diagnostics = stats.servers[0].diagnostics.as_ref().unwrap();
+    assert_eq!(
+        diagnostics
+            .connection_policy
+            .as_ref()
+            .unwrap()
+            .last_retirement_reason,
+        Some("aggregate-failure")
+    );
+    write_packet(&mut client, &start(auth, 4)).await;
+    while manager.statistics().local_ingress.unwrap().admission[0].queued == 0 {
+        tokio::task::yield_now().await;
+    }
+    write_packet(
+        &mut client,
+        &test_packet_with_sequence(auth, 1, 3, TacacsFlags::empty(), vec![0; 5]),
+    )
+    .await;
+    assert_eq!(old.read(&mut [0]).await.unwrap(), 0);
+    let (mut new, _) = listener.accept().await.unwrap();
+    let request = read_packet(&mut new).await;
+    assert_eq!(request.header().seq_no, 1);
+    let pass = TacacsAuthenticationStatus::TacPlusAuthenStatusPass;
+    write_authentication_reply(&mut new, &request, pass).await;
+    let mut replies = [
+        read_packet(&mut client).await,
+        read_packet(&mut client).await,
+    ];
+    replies.sort_by_key(|reply| reply.header().session_id);
+    assert_eq!(replies[0].header().session_id, 1);
+    assert_eq!(
+        AuthenticationReply::from_packet(&replies[0])
+            .unwrap()
+            .status,
+        TacacsAuthenticationStatus::TacPlusAuthenStatusError
+    );
+    assert_eq!(replies[1].header().session_id, 4);
+    assert_eq!(
+        AuthenticationReply::from_packet(&replies[1])
+            .unwrap()
+            .status,
+        pass
+    );
+    drop(client);
+    proxy.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn live_alias_reuses_capacity_during_prompt() {
     accounting_during_prompt(false).await;
 }

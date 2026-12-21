@@ -230,6 +230,34 @@ impl PhysicalSocketBudget {
         self.dispatch_demand.clone().notified_owned()
     }
 
+    pub(super) fn notify_prompt_pinned(&self) {
+        self.dispatch_demand.notify_waiters();
+    }
+
+    pub(crate) fn pinned_by_prompts(&self) -> bool {
+        let (limit, members) = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.connections_in_use < state.configured_max {
+                return false;
+            }
+            (state.configured_max, state.members.clone())
+        };
+        // Never take a session or permit lock under the budget lock.
+        members
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|member| {
+                member.can_create_sessions()
+                    && member.has_parked_prompt()
+                    && member
+                        .pooled_permit()
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|p| p.held())
+            })
+            .nth(limit - 1)
+            .is_some()
+    }
+
     pub(super) fn request_socket(self: &Arc<Self>, notify: &Arc<Notify>) -> SocketDemand {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let global = Arc::ptr_eq(notify, &self.dispatch_demand);

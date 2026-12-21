@@ -407,6 +407,10 @@ impl TurnScheduler {
         self.budget.notify_idle();
     }
 
+    pub(crate) fn notify_prompt_pinned(&self) {
+        self.budget.notify_prompt_pinned();
+    }
+
     #[cfg(test)]
     pub(crate) fn claim_test_permit(self: &Arc<Self>) -> Option<ConnectionSlotPermit> {
         let turn = self.enqueue(OperationKind::Authentication).ok()?;

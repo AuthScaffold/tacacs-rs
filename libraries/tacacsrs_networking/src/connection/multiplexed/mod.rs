@@ -809,6 +809,10 @@ impl MultiplexedConnection {
         self.session_manager.yielding_capacity()
     }
 
+    pub(crate) fn has_parked_prompt(&self) -> bool {
+        self.session_manager.has_parked_prompt()
+    }
+
     pub(crate) fn has_live_sessions(&self) -> bool {
         self.session_manager.has_live_sessions()
     }

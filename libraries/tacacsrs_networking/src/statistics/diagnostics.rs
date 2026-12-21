@@ -221,22 +221,28 @@ impl ServerCounters {
     ) {
         diagnostics.expected_replies = 0;
         diagnostics.orphaned_in_flight = 0;
+        diagnostics.connections = Vec::with_capacity(scopes.len().min(MAX_CONNECTION_DETAILS));
+        diagnostics.connections_omitted =
+            u64::try_from(scopes.len().saturating_sub(MAX_CONNECTION_DETAILS)).unwrap_or(u64::MAX);
         for scope in scopes {
+            let detail = (diagnostics.connections.len() < MAX_CONNECTION_DETAILS)
+                .then(|| scope.details.clone());
             let wire = scope.wire.lock().unwrap_or_else(PoisonError::into_inner);
             diagnostics.expected_replies =
                 diagnostics.expected_replies.saturating_add(wire.in_flight);
             diagnostics.orphaned_in_flight =
                 diagnostics.orphaned_in_flight.saturating_add(wire.orphaned);
-            for connection in diagnostics
-                .connections
-                .iter_mut()
-                .chain(diagnostics.last_connection.iter_mut())
-            {
-                if connection.id == scope.details.id {
-                    wire.sample(connection);
+            if let Some(mut detail) = detail {
+                wire.sample(&mut detail);
+                diagnostics.connections.push(detail);
+            }
+            if let Some(last) = &mut diagnostics.last_connection {
+                if last.id == scope.details.id {
+                    wire.sample(last);
                 }
             }
         }
+        diagnostics.connections.sort_unstable_by_key(|row| row.id);
     }
 
     pub(crate) fn connection_details(&self) -> Option<&ConnectionDetails> {
@@ -279,11 +285,6 @@ impl ServerCounters {
         };
         diagnostics.connected += 1;
         diagnostics.last_connection = Some(details.clone());
-        if diagnostics.connections.len() < MAX_CONNECTION_DETAILS {
-            diagnostics.connections.push(details.clone());
-        } else {
-            diagnostics.connections_omitted += 1;
-        }
         let scope = Arc::new(ConnectionScope {
             details,
             registry_index: AtomicUsize::new(scopes.len()),
@@ -345,13 +346,6 @@ impl ServerCounters {
         drop(wire);
         drop(scopes);
         diagnostics.connected = diagnostics.connected.saturating_sub(1);
-        let length = diagnostics.connections.len();
-        diagnostics
-            .connections
-            .retain(|connection| connection.id != scope.details.id);
-        if diagnostics.connections.len() == length {
-            diagnostics.connections_omitted = diagnostics.connections_omitted.saturating_sub(1);
-        }
         diagnostics.last_disconnect = Some(SystemTime::now());
         diagnostics.last_disconnect_reason = Some(reason);
         if reason != DisconnectReason::Graceful {
@@ -747,8 +741,30 @@ mod tests {
         }
         let snapshot = counters.snapshot().diagnostics;
         assert_eq!(snapshot.expected_replies, 126);
-        assert_eq!(snapshot.connections_omitted, 95);
+        assert_eq!(snapshot.connections_omitted, 94);
         assert_eq!(snapshot.last_connection.unwrap().wire_in_flight, 0);
+    }
+
+    #[test]
+    fn gemini_snapshot_shows_surviving_socket_after_a_burst() {
+        let counters = ServerCounters::default();
+        let records = (0..MAX_CONNECTION_DETAILS)
+            .map(|_| ConnectionRecord::new(counters.for_connection(None, None)))
+            .collect::<Vec<_>>();
+        let survivor = counters.for_connection(None, None);
+        survivor.single_connect(true, 12);
+        survivor.update_connection_wire_state(3, 1, Some(12));
+        assert_eq!(counters.snapshot().diagnostics.connections_omitted, 1);
+        drop(records);
+        let snapshot = counters.snapshot().diagnostics;
+        assert_eq!(snapshot.connected, 1);
+        assert_eq!(snapshot.connections_omitted, 0);
+        assert_eq!(snapshot.connections.len(), 1);
+        let row = &snapshot.connections[0];
+        assert_eq!(row.id, survivor.connection_details().unwrap().id);
+        assert_eq!(row.single_connect, Some(true));
+        assert_eq!(row.effective_window, Some(12));
+        assert_eq!((row.wire_in_flight, row.orphaned_in_flight), (3, 1));
     }
 
     #[test]

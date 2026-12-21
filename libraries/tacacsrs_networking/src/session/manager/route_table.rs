@@ -59,6 +59,7 @@ pub(super) struct SessionRoute {
     pub(super) phase: RoutePhase,
     /// An answered session or completed ABORT no longer reserves initial capacity.
     pub(super) answered: bool,
+    at_prompt: bool,
     /// The owning session handle has completed or dropped.
     pub(super) session_closed: bool,
     _reservation: ReservedSessionId,
@@ -111,6 +112,7 @@ pub(super) struct RouteTable {
     pub(super) orphan_order: BTreeSet<(Instant, u32)>,
     pub(super) unstarted_sessions: usize,
     pub(super) answered_idle: usize,
+    pub(super) parked_prompts: usize,
 }
 
 pub(super) enum MatchedReply {
@@ -161,6 +163,7 @@ impl RouteTable {
         self.orphan_order.clear();
         self.unstarted_sessions = 0;
         self.answered_idle = 0;
+        self.parked_prompts = 0;
         std::mem::take(&mut self.routes)
     }
 
@@ -173,6 +176,7 @@ impl RouteTable {
             SessionRoute {
                 phase: RoutePhase::Idle,
                 answered: false,
+                at_prompt: false,
                 session_closed: false,
                 _reservation: reservation,
             },
@@ -222,6 +226,9 @@ impl RouteTable {
             .into());
         }
         route.phase = phase(ticket, &mut self.queues);
+        if std::mem::take(&mut route.at_prompt) {
+            self.parked_prompts -= 1;
+        }
         self.leave_idle(answered);
         Ok(ticket)
     }
@@ -306,6 +313,9 @@ impl RouteTable {
         let change = match route.phase {
             RoutePhase::Idle => {
                 let answered = route.answered;
+                if route.at_prompt {
+                    self.parked_prompts -= 1;
+                }
                 if !route.session_closed {
                     self.leave_idle(answered);
                     self.live_sessions -= 1;
@@ -533,6 +543,16 @@ impl RouteTable {
                     self.live_sessions -= 1;
                 } else {
                     route.answered = true;
+                    if packet.header().tacacs_type
+                        == tacacsrs_protocol::enumerations::TacacsType::TacPlusAuthentication
+                        && matches!(
+                            tacacsrs_protocol::proxy_session::classify_reply_packet(packet),
+                            Some(tacacsrs_protocol::proxy_session::ReplyClassification::Challenge)
+                        )
+                    {
+                        route.at_prompt = true;
+                        self.parked_prompts += 1;
+                    }
                     self.enter_idle(true);
                 }
                 Ok(MatchedReply::Waiting {

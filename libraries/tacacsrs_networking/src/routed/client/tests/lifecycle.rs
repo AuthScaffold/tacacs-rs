@@ -1,5 +1,44 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn configuration_retirement_logs_once_with_the_published_pool_name() {
+    let capture = tacacsrs_logging::MemoryJsonCapture::new();
+    let subscriber = tacacsrs_logging::build_subscriber(
+        "agent",
+        None,
+        "info",
+        tacacsrs_logging::DeviceMetadataSlot::default(),
+        capture.clone(),
+    )
+    .unwrap();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let client = controlled_client(ControlledConnector::default());
+    let held = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
+    let renamed = client
+        .with_endpoints(vec![held.endpoint().pool_alias("published", OperationKind::ALL)])
+        .await;
+    client.retire_replaced(&renamed).await;
+    let empty = renamed.with_endpoints(Vec::new()).await;
+    for seconds in [30, 10] {
+        client.retire_replaced_until(
+            &empty,
+            crate::RequestDeadline::after(Duration::from_secs(seconds)).unwrap(),
+        );
+    }
+    client.retire_replaced(&empty).await;
+    let records = capture.records();
+    let names: Vec<_> = records
+        .iter()
+        .filter(|record| record["event"] == "routing.connection.retired")
+        .map(|record| record["server"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["published"]);
+    let captured = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
+    assert!(Arc::ptr_eq(held.cached_connection(), captured.cached_connection()));
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(client.bind(OperationKind::Accounting, HOLD).await.is_err());
+}
+
 #[tokio::test]
 async fn discarded_replacement_releases_speculative_lifecycle() {
     let client = controlled_client(ControlledConnector::default());

@@ -596,6 +596,10 @@ impl SessionManager {
         self.lock_state().yielding_capacity
     }
 
+    pub(crate) fn has_parked_prompt(&self) -> bool {
+        self.lock_state().table.parked_prompts != 0
+    }
+
     /// Retires a spillover connection for scale-in ONLY when zero live session handles
     /// (including idle `GETPASS` prompts), zero orphans, and zero active writes remain.
     pub(crate) fn retire_for_scale_in(&self) -> bool {
@@ -1231,10 +1235,13 @@ impl SessionManager {
         let now = Instant::now();
         let should_signal_close;
         let mut recheck_destination = false;
+        let first_prompt;
         let dispatch = {
             let mut guard = self.lock_state();
             let state = &mut *guard;
+            let previous_prompts = state.table.parked_prompts;
             let matched = state.table.match_reply(&packet, now)?;
+            first_prompt = previous_prompts == 0 && state.table.parked_prompts != 0;
             state.delivered_total = state.delivered_total.wrapping_add(1);
             state.last_reply_at = Some(now);
             let reply = match matched {
@@ -1245,13 +1252,7 @@ impl SessionManager {
                     closed_session,
                     reply,
                 } => {
-                    if state.yielding_capacity
-                        && !closed_session
-                        && matches!(
-                            tacacsrs_protocol::proxy_session::classify_reply_packet(&packet),
-                            Some(tacacsrs_protocol::proxy_session::ReplyClassification::Challenge)
-                        )
-                    {
+                    if state.yielding_capacity && first_prompt {
                         state.yielding_capacity = false;
                         state.retry_yield_after_prompt = true;
                         recheck_destination = true;
@@ -1289,6 +1290,11 @@ impl SessionManager {
 
         self.write_notify.notify_one();
         self.notify_capacity_one();
+        if first_prompt {
+            if let Some(scheduler) = &self.turn_scheduler {
+                scheduler.notify_prompt_pinned();
+            }
+        }
         if should_signal_close || recheck_destination {
             if let Some(scheduler) = &self.turn_scheduler {
                 scheduler.notify_socket_idle();

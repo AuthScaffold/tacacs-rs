@@ -197,6 +197,11 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
             .filter_map(|(_, cutoff)| cutoff.get())
             .max();
         if let Some(at) = last {
+            // An immediate cutoff must reject work on existing handles before
+            // publication returns, even if the cleanup task has not run yet.
+            if at <= Instant::now() {
+                self.close();
+            }
             self.retire(RequestDeadline::at(at));
         }
     }
@@ -348,7 +353,7 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
             })));
     }
 
-    /// Stops new sessions on a detached connection and lets established sessions finish.
+    /// Gives established sessions a bounded grace period on a detached connection.
     pub(super) fn retire_detached(&self, connection: Arc<Connector::Connection>) {
         self.connector.close(&connection);
         let mut state = self
@@ -363,21 +368,14 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
             return;
         };
         let connector = self.connector.clone();
+        let deadline = RequestDeadline::at(Instant::now() + FAILURE_RETIREMENT_BUDGET);
         state
             .cleanups
             .push(Arc::new(DriverTask::spawn_on(&runtime, async move {
-                if tokio::time::timeout(FAILURE_RETIREMENT_BUDGET, connector.retire(&connection))
-                    .await
-                    .is_err()
-                {
-                    connector
-                        .close_and_join(
-                            &connection,
-                            RequestDeadline::at(tokio::time::Instant::now()),
-                        )
-                        .await?;
-                }
-                Ok(())
+                // Retirement can return while a parked prompt still holds a socket.
+                // Join against the same deadline even when retirement returns early.
+                let _ = deadline.run(connector.retire(&connection)).await;
+                connector.close_and_join(&connection, deadline).await
             })));
     }
 
@@ -667,6 +665,22 @@ impl<Connector: EndpointConnector> RoutingRuntime<Connector> {
     }
 
     pub(super) fn discard_idle(&self, endpoint: &Arc<EndpointLifecycle<Connector>>) {
+        // The last pool reference is gone. No retained route can use the rest
+        // of the grace period, and Drop can run outside the original runtime.
+        let runtime = {
+            let state = endpoint
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .runtime
+                .clone()
+                .filter(|_| state.cutoff.is_some() && !state.closed)
+        };
+        if let Some(runtime) = runtime {
+            let _guard = runtime.enter();
+            endpoint.retire(RequestDeadline::at(Instant::now()));
+        }
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
