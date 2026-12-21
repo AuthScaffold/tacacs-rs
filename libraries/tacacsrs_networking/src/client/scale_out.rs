@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::ExchangeDeadline;
 use crate::connection::MultiplexedConnection;
-use crate::scheduler::TurnScheduler;
+use crate::scheduler::{ScaleOutCapacity, TurnScheduler};
 use crate::single_connect::{SIBLING_STARTUP_WINDOW, SharedConnectionCache, SingleConnectionState};
 use crate::transport::Transport;
 use crate::transport_observation::SetupProgress;
@@ -13,34 +13,30 @@ use super::maintenance::{PoolSetupGuard, PoolTaskKind, PoolTasks, ensure_pruner}
 use super::TacacsClient;
 
 impl TacacsClient {
-    pub(super) fn maybe_spawn_scale_out(&self) {
+    /// Returns the time to rescan if only the peer-limit cooldown prevents expansion.
+    pub(super) fn maybe_spawn_scale_out(&self) -> Option<tokio::time::Instant> {
         if self.lifecycle.ensure_open().is_err() || self.shared_connection.live_pooled_count() == 0
         {
-            return;
+            return None;
         }
-        if !self.endpoint.socket_budget().has_scale_out_headroom() {
-            return;
+        let socket_budget = self.endpoint.socket_budget();
+        match socket_budget.scale_out_capacity() {
+            ScaleOutCapacity::Cooldown(until) => return Some(until),
+            ScaleOutCapacity::Busy => return None,
+            ScaleOutCapacity::Available => {}
         }
 
-        let Some(dial_guard) =
-            PoolSetupGuard::try_acquire(&self.pool_tasks, &self.turn_scheduler, false)
-        else {
-            return;
-        };
+        let dial_guard =
+            PoolSetupGuard::try_acquire(&self.pool_tasks, &self.turn_scheduler, false)?;
 
         if self.lifecycle.ensure_open().is_err() || self.shared_connection.live_pooled_count() == 0
         {
-            return;
+            return None;
         }
         let expected_generation = self.shared_connection.generation();
-        let Some(slot_permit) = self.turn_scheduler.try_acquire_scale_out_slot() else {
-            return;
-        };
-        let Some(origin) = self.shared_connection.begin_sibling_transport() else {
-            return;
-        };
+        let slot_permit = self.turn_scheduler.try_acquire_scale_out_slot()?;
+        let origin = self.shared_connection.begin_sibling_transport()?;
         let sibling_dial_guard = self.shared_connection.begin_sibling_dial(&origin);
-        let socket_budget = self.endpoint.socket_budget();
 
         let endpoint = self.endpoint.for_dial();
         let lifecycle = Arc::clone(&self.lifecycle);
@@ -132,6 +128,7 @@ impl TacacsClient {
             }
             Ok(())
         });
+        None
     }
 }
 

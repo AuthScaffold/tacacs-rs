@@ -54,7 +54,7 @@ mod socket_budget;
 mod weighted_round_robin;
 mod weights;
 pub use socket_budget::PhysicalSocketBudget;
-pub(crate) use socket_budget::{ConnectionSlotPermit, DispatchDemands, SocketDemand};
+pub(crate) use socket_budget::{ConnectionSlotPermit, DispatchDemands, ScaleOutCapacity, SocketDemand};
 pub use weighted_round_robin::SmoothWrr;
 pub use weights::{DEFAULT_OPERATION_WEIGHTS, OperationWeights, SharedOperationWeights};
 

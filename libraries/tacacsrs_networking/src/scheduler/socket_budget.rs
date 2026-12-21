@@ -78,6 +78,12 @@ pub(crate) struct SocketBudgetSnapshot {
     pub(crate) in_use: usize,
 }
 
+pub(crate) enum ScaleOutCapacity {
+    Available,
+    Busy,
+    Cooldown(Instant),
+}
+
 impl PhysicalSocketBudget {
     /// Creates a pooled socket budget, clamping the limit to the supported `1..=256` range.
     #[must_use]
@@ -165,10 +171,18 @@ impl PhysicalSocketBudget {
         state.clamp(in_use, Instant::now())
     }
 
-    pub(crate) fn has_scale_out_headroom(&self) -> bool {
+    pub(crate) fn scale_out_capacity(&self) -> ScaleOutCapacity {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.refresh_clamp(Instant::now());
-        state.demand.is_empty() && state.connections_in_use < state.dynamic_max
+        if !state.demand.is_empty() || state.connections_in_use >= state.configured_max {
+            ScaleOutCapacity::Busy
+        } else if state.connections_in_use >= state.dynamic_max {
+            state
+                .clamp_until
+                .map_or(ScaleOutCapacity::Busy, ScaleOutCapacity::Cooldown)
+        } else {
+            ScaleOutCapacity::Available
+        }
     }
 
     #[cfg(test)]

@@ -19,6 +19,7 @@
 //! - `PoolTasks` (`TacacsClient::pool_tasks`) is a strict leaf lock: never acquire
 //!   `TransportEpoch`, `TurnScheduler`, `ClientLifecycle`, or `ServerCounters` while holding it.
 
+use std::future::Future;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -81,8 +82,19 @@ enum SessionChoice {
     Dedicated,
     Negotiating,
     Shared(ClientSession),
-    Busy,
+    Busy(Option<tokio::time::Instant>),
     Setup,
+}
+
+async fn wait_for_capacity(
+    changed: impl Future<Output = ()>,
+    retry_at: Option<tokio::time::Instant>,
+) {
+    if let Some(until) = retry_at {
+        let _ = tokio::time::timeout_at(until, changed).await;
+    } else {
+        changed.await;
+    }
 }
 
 enum SetupChoice {
@@ -293,20 +305,28 @@ impl TacacsClient {
                 .is_turn(ticket.operation(), ticket.id())?,
             None => true,
         };
+        let mut retry_at = None;
         if eligible {
-            let (choice, should_scale_out) = match self.acquire_pooled(ticket).await {
+            match self.acquire_pooled(ticket).await {
                 PooledAcquire::Acquired {
                     session,
                     should_scale_out,
-                } => (SessionChoice::Shared(ClientSession::shared(session)), should_scale_out),
-                PooledAcquire::Busy { should_scale_out } => (SessionChoice::Busy, should_scale_out),
-                PooledAcquire::Empty => (SessionChoice::Setup, false),
-            };
-            if should_scale_out {
-                self.maybe_spawn_scale_out();
-            }
-            if ticket.is_none() || matches!(choice, SessionChoice::Shared(_)) {
-                return Ok(choice);
+                } => {
+                    if should_scale_out {
+                        self.maybe_spawn_scale_out();
+                    }
+                    return Ok(SessionChoice::Shared(ClientSession::shared(session)));
+                }
+                PooledAcquire::Busy { should_scale_out } => {
+                    if should_scale_out {
+                        retry_at = self.maybe_spawn_scale_out();
+                    }
+                    if ticket.is_none() {
+                        return Ok(SessionChoice::Busy(retry_at));
+                    }
+                }
+                PooledAcquire::Empty if ticket.is_none() => return Ok(SessionChoice::Setup),
+                PooledAcquire::Empty => {}
             }
         }
         // A direct turn waits here only while there is still a live pool.
@@ -314,7 +334,7 @@ impl TacacsClient {
         if self.single_connection_state() == SingleConnectionState::Supported
             && self.shared_connection.live_pooled_count() > 0
         {
-            Ok(SessionChoice::Busy)
+            Ok(SessionChoice::Busy(retry_at))
         } else {
             Ok(SessionChoice::Setup)
         }
@@ -404,7 +424,9 @@ impl TacacsClient {
                 session.observe(observation)?;
                 Ok(DispatchCapacity::Granted(DispatchGrant::Shared(session)))
             }
-            SessionChoice::Busy => Ok(DispatchCapacity::Busy(CapacityWait::new(changed))),
+            SessionChoice::Busy(retry_at) => {
+                Ok(DispatchCapacity::Busy(CapacityWait::new(wait_for_capacity(changed, retry_at))))
+            }
             SessionChoice::Setup => self.try_dispatch_setup(changed),
         }
     }
@@ -515,15 +537,14 @@ impl TacacsClient {
                         return Ok(ClientSession::dedicated(session));
                     }
                     SessionChoice::Shared(session) => return Ok(session),
-                    SessionChoice::Busy => {
+                    SessionChoice::Busy(retry_at) => {
                         admission.enter_or_resume(&mut session_wait_guard, deadline)?;
+                        let wait = wait_for_capacity(&mut notified, retry_at);
                         match deadline {
-                            Some(deadline) => {
-                                deadline.run(&mut notified).await.map_err(|elapsed| {
-                                    PacketNotSent::from_source(elapsed.fault_code(), elapsed)
-                                })?
-                            }
-                            None => notified.await,
+                            Some(deadline) => deadline.run(wait).await.map_err(|elapsed| {
+                                PacketNotSent::from_source(elapsed.fault_code(), elapsed)
+                            })?,
+                            None => wait.await,
                         }
                         continue;
                     }
