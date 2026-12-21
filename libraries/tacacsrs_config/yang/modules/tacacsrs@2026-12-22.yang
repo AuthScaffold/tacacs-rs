@@ -25,21 +25,21 @@ module tacacsrs {
   description
     "Project-owned TACACS+ configuration extensions for tacacs-rs.";
 
+  revision 2026-12-22 {
+    description
+      "Replaces static per-operation max-in-flight-requests limits with
+       work-conserving operation scheduler weights (4:2:1 defaults) and
+       raises default max-queued-requests to 256. Adds per-server
+       max-connections, max-in-flight-per-connection, connection-selection,
+       and congestion-control settings, along with wire-in-flight,
+       orphaned-in-flight, connection-pool, and reconnect-failure diagnostics.";
+  }
+
   revision 2026-12-21 {
     description
       "Defines idle timeouts for local connections, separates downstream
        frame completion from idle waiting, and applies the authentication
        request timeout independently to each turn.";
-  }
-
-  revision 2026-12-11 {
-    description
-      "Replaces static per-operation max-in-flight-requests limits with
-       work-conserving operation scheduler weights (4:2:1 defaults) and
-       raises default max-queued-requests to 256. Adds per-server
-       max-connections, max-in-flight-per-connection, and congestion-control
-       settings, along with physical wire-in-flight, orphaned-in-flight,
-       connection-pool, and reconnect-failure operational diagnostics.";
   }
 
   revision 2026-12-10 {
