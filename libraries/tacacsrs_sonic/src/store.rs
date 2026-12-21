@@ -43,6 +43,8 @@ pub const TACPLUS_SERVER_TLS_TABLE: &str = "TACPLUS_SERVER_TLS";
 /// CONFIG_DB key prefix for central-agent services and policy.
 pub const TACPLUS_AGENT_TABLE: &str = "TACPLUS_AGENT";
 
+const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
 /// SONiC credential changes, independent of Redis observations.
 #[derive(Clone)]
 pub struct SonicCredentialChangeSource {
@@ -69,21 +71,72 @@ impl SonicCredentialChangeSource {
 #[async_trait]
 impl CredentialChangeSource for SonicCredentialChangeSource {
     async fn subscribe(&self) -> Result<CredentialChangeStream, CredentialChangeError> {
-        let roots = self.roots.clone();
         let debounce = self.debounce;
-        let changes = tokio::task::spawn_blocking(move || {
-            roots
-                .into_iter()
-                .map(|root| watch_credential_changes(root, debounce))
-                .collect::<anyhow::Result<Vec<_>>>()
-        })
-        .await
-        .map_err(|_| CredentialChangeError)?
-        .map_err(|_| CredentialChangeError)?;
-        let changes = futures_util::stream::select_all(changes);
+        let mut active = 0;
+        let mut streams = Vec::new();
+        for root in &self.roots {
+            let watcher = start_watch(root.clone(), debounce).await;
+            active += usize::from(watcher.is_some());
+            streams.push(root_changes(root.clone(), debounce, watcher));
+        }
+        if active == 0 {
+            return Err(CredentialChangeError);
+        }
+        // Unavailable makes the supervisor drop the entire subscription.
+        let changes = futures_util::stream::select_all(streams).filter_map(move |event| {
+            let event = match event {
+                CredentialChangeEvent::Unavailable => {
+                    active -= 1;
+                    (active == 0).then_some(event)
+                }
+                CredentialChangeEvent::Recovered => {
+                    active += 1;
+                    Some(event)
+                }
+                CredentialChangeEvent::Changed(_) => Some(event),
+            };
+            std::future::ready(event)
+        });
         let stream = tokio_stream::once(CredentialChangeEvent::Recovered).chain(changes);
         Ok(Box::pin(stream))
     }
+}
+
+async fn start_watch(root: PathBuf, debounce: Duration) -> Option<CredentialChangeStream> {
+    match tokio::task::spawn_blocking(move || watch_credential_changes(root, debounce)).await {
+        Ok(Ok(stream)) => Some(stream),
+        _ => {
+            tracing::warn!(
+                event = "credentials.watch.degraded",
+                code = tacacsrs_logging::FaultCode::CredentialResolutionFailed.as_str(),
+                "Failed to register a SONiC credential directory watch"
+            );
+            None
+        }
+    }
+}
+
+fn root_changes(
+    root: PathBuf,
+    debounce: Duration,
+    watcher: Option<CredentialChangeStream>,
+) -> CredentialChangeStream {
+    Box::pin(futures_util::stream::unfold((root, watcher), move |(root, watcher)| async move {
+        if let Some(mut stream) = watcher {
+            return match stream.next().await {
+                None | Some(CredentialChangeEvent::Unavailable) => {
+                    Some((CredentialChangeEvent::Unavailable, (root, None)))
+                }
+                Some(event) => Some((event, (root, Some(stream)))),
+            };
+        }
+        loop {
+            tokio::time::sleep(DEFAULT_RETRY_INTERVAL).await;
+            if let Some(stream) = start_watch(root.clone(), debounce).await {
+                return Some((CredentialChangeEvent::Recovered, (root, Some(stream))));
+            }
+        }
+    }))
 }
 
 /// Connection settings for the SONiC ConfigDB Redis instance.
@@ -112,7 +165,7 @@ impl Default for SonicConnection {
             url: DEFAULT_REDIS_URL.to_string(),
             db_index: 4,
             debounce: Duration::from_millis(250),
-            retry_interval: Duration::from_secs(5),
+            retry_interval: DEFAULT_RETRY_INTERVAL,
             reconcile_interval: Duration::from_secs(60),
             credential_roots: crate::SonicCredentialRoots::default(),
             credential_watch_root: Some(PathBuf::from(
@@ -177,8 +230,8 @@ impl SonicConnection {
 
 /// Reads the supported TACACS+ ConfigDB tables in one atomic Redis operation.
 ///
-/// One Lua script reads all rows with `TACPLUS*` prefixes. A concurrent
-/// ConfigDB update cannot create a mixed snapshot.
+/// One Lua script reads the agent settings and only the selected server
+/// tables. A concurrent ConfigDB update cannot create a mixed snapshot.
 ///
 /// # Errors
 ///
@@ -230,8 +283,8 @@ async fn refresh_device_metadata(conn: &mut MultiplexedConnection) {
     }
 }
 
-/// Reads the four TACACS+ tables in one atomic execution and returns
-/// `[global, agent rows, TCP rows, TLS rows]`.
+/// Returns `[global, agent rows, TCP rows, TLS rows]` in one atomic execution.
+/// Unselected tables have empty sections so their contents cannot reject a snapshot.
 const TACACS_SNAPSHOT_SCRIPT: &str = r"
 local function collect(prefix)
     local rows = {}
@@ -242,11 +295,12 @@ local function collect(prefix)
     end
     return rows
 end
+local mode = redis.call('HGET', ARGV[2] .. '|global', 'transport_mode')
 return {
     redis.call('HGETALL', ARGV[1] .. '|global'),
     collect(ARGV[2]),
-    collect(ARGV[3]),
-    collect(ARGV[4]),
+    (mode == 'tcp' or mode == 'both') and collect(ARGV[3]) or {},
+    (mode == 'tls' or mode == 'both') and collect(ARGV[4]) or {},
 }
 ";
 
@@ -385,7 +439,7 @@ fn credential_changes(root: PathBuf, debounce: Duration) -> anyhow::Result<Crede
             .watch(parent, RecursiveMode::NonRecursive)
             .context("watch SONiC credential parent")?;
     }
-    if root.exists() {
+    if root.try_exists()? {
         watcher
             .watch(&root, RecursiveMode::Recursive)
             .context("watch SONiC credential root")?;
@@ -422,8 +476,16 @@ fn credential_changes(root: PathBuf, debounce: Duration) -> anyhow::Result<Crede
                 scope = CredentialChangeScope::Unknown;
             }
             if refresh_root_watch.swap(false, Ordering::AcqRel) {
-                let _ = watcher.unwatch(&root);
-                if root.exists() && watcher.watch(&root, RecursiveMode::Recursive).is_err() {
+                let path = root.clone();
+                let refreshed = tokio::task::spawn_blocking(move || {
+                    let _ = watcher.unwatch(&path);
+                    if path.try_exists()? {
+                        watcher.watch(&path, RecursiveMode::Recursive)?;
+                    }
+                    Ok::<_, anyhow::Error>(watcher)
+                })
+                .await;
+                let Ok(Ok(updated)) = refreshed else {
                     tracing::warn!(
                         event = "credentials.watch.degraded",
                         code = tacacsrs_logging::FaultCode::CredentialResolutionFailed.as_str(),
@@ -431,7 +493,8 @@ fn credential_changes(root: PathBuf, debounce: Duration) -> anyhow::Result<Crede
                     );
                     let _ = signal_tx.send(CredentialChangeEvent::Unavailable).await;
                     break;
-                }
+                };
+                watcher = updated;
                 scope = CredentialChangeScope::Unknown;
             }
             if signal_tx
@@ -551,6 +614,39 @@ mod tests {
     use redis::Value;
 
     use super::*;
+
+    #[tokio::test]
+    async fn unavailable_directory_retries_without_interrupting_healthy_watch() {
+        let temp = tempfile::tempdir().unwrap();
+        let healthy = temp.path().join("profiles");
+        let missing = temp.path().join("vendor/credentials");
+        std::fs::create_dir(&healthy).unwrap();
+        let source = SonicCredentialChangeSource::new(healthy.clone(), Duration::from_millis(20))
+            .with_directories(std::slice::from_ref(&missing));
+        let mut changes = source.subscribe().await.unwrap();
+        assert!(matches!(changes.next().await, Some(CredentialChangeEvent::Recovered)));
+        std::fs::write(healthy.join("key.pem"), b"replacement").unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), changes.next())
+                .await
+                .unwrap(),
+            Some(CredentialChangeEvent::Changed(_))
+        ));
+        std::fs::create_dir_all(&missing).unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(8), changes.next())
+                .await
+                .unwrap(),
+            Some(CredentialChangeEvent::Recovered)
+        ));
+        std::fs::write(missing.join("key.pem"), b"replacement").unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), changes.next())
+                .await
+                .unwrap(),
+            Some(CredentialChangeEvent::Changed(_))
+        ));
+    }
 
     #[tokio::test]
     async fn dropping_idle_credential_stream_stops_its_watcher_worker() {

@@ -10,10 +10,10 @@ shared `ietf-system-tacacs-plus` YANG configuration consumed by the agent.
 
 ## What the bridge does
 
-1. Reads `TACPLUS|global`, `TACPLUS_SERVER|<addr>`, `TACPLUS_SERVER_TLS|<addr>` and `TACPLUS_AGENT|*` as one snapshot.
+1. Reads `TACPLUS|global`, `TACPLUS_AGENT|*` and the server tables selected by `transport_mode` as one atomic snapshot. Redis skips inactive tables entirely.
 2. Parses raw Redis hashes into private typed rows before producing any RFC
    configuration.
-3. Selects rows according to `transport_mode` and orders candidates by descending priority with a stable normalized name/endpoint tie-breaker.
+3. Orders TLS candidates before TCP candidates, then sorts each transport by descending priority with a stable normalized name/endpoint tie-breaker.
 4. Maps compatibility rows into [`tacacsrs_config::TacacsPlusServer`] values.
 5. Subscribes to Redis keyspace notifications (`__keyspace@4__:TACPLUS*`) and
    re-emits a [`tacacsrs_config::source::ConfigChange`] when relevant keys change.
@@ -106,10 +106,9 @@ Cancellation before start, during execution, or after completion cannot release 
 Errors and unwind also release their leases. Dropping a join handle alone is not completion.
 The provider cannot hard-cancel a started OS read. Permanently stuck registered work deliberately retains its preparation slot.
 
-`SonicCredentialChangeSource` watches the profile tree and additional credential directories independently of Redis configuration observation.
-Its returned stream owns the watcher worker. Dropping the stream cancels that worker, even while it waits without an event.
-File replacement triggers reconciliation across references because multiple servers can share a directory. The watcher ignores access-only events.
-Rescan events require complete reconciliation. Failed root-watch re-registration reports `Unavailable` and ends the stream so the agent can reconnect.
+`SonicCredentialChangeSource` watches each credential directory independently. If a watch fails while another remains active, the source logs the failure and retries that directory every five seconds. Recovery triggers reconciliation across references. If all watches fail, the agent retries the subscription. File replacement and rescan events also trigger reconciliation. The watcher ignores access-only events.
+
+Dropping the subscription cancels its workers. A blocking registration or re-registration already in progress can finish after cancellation, but cannot deliver events to the dropped stream.
 `watch_credential_changes` exposes the owned debounced stream directly and requires an active Tokio runtime.
 The agent re-resolves affected credentials and prepares an atomic runtime candidate from its retained canonical source.
 The watcher never patches bytes into an active runtime. This supports

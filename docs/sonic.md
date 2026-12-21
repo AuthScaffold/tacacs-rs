@@ -44,7 +44,7 @@ The agent does not depend directly on Redis. The `tacacsrs_config::source::Confi
               +------------------+                   +-----------------------+
 ```
 
-`tacacsrs_config::source::CliFileDatastore` handles file-based and CLI-based configuration. CLI-only input returns one snapshot. Watched YANG, certificate, and key files emit change events. `SonicConfigDb` reads `TACPLUS|global`, `TACPLUS_SERVER|*`, `TACPLUS_SERVER_TLS|*`, and `TACPLUS_AGENT|*`. When available, it reads `DEVICE_METADATA|localhost` (`hostname`, `hwsku`, `type`, `deployment_id`, `subtype`) to enrich structured JSON log events with switch inventory metadata. It emits change events when a watched key changes, subject to the configured debounce window.
+`tacacsrs_config::source::CliFileDatastore` handles file-based and CLI-based configuration. CLI-only input returns one snapshot. Watched YANG, certificate, and key files emit change events. `SonicConfigDb` reads `TACPLUS|global`, `TACPLUS_AGENT|*` and the server tables selected by `transport_mode` in one atomic Redis operation. When available, it reads `DEVICE_METADATA|localhost` (`hostname`, `hwsku`, `type`, `deployment_id`, `subtype`) to enrich structured JSON log events with switch inventory metadata. It emits change events when a watched key changes, subject to the configured debounce window.
 
 ### ConfigDB schema mapping
 
@@ -129,6 +129,44 @@ The omitted TLS port now defaults to 300, as specified by RFC 9887 and the pinne
 
 `TACPLUS_AGENT|global` replaces the former forwarder table. The proxy defaults to enabled and requires a loopback `local_listen_address`; `local_listen_port` defaults to `49`. Set `proxy_credential_source` to `none` (default) or `global` to use the `TACPLUS|global` passkey. The Client API defaults to `/run/tacacs/tacacs.sock` with `unix_socket_mode` set to `0660`. Other-user permissions are rejected.
 
+### Runtime policy in CONFIG_DB
+
+The agent reads the complete `tacacsrs:runtime-policy` resource from `TACPLUS_AGENT`. Use underscores in Redis field names and retain the hyphens in enumeration values. All policy fields are optional. Removing a field restores its YANG default on the next accepted snapshot. Removing an operation row restores all defaults for that operation.
+
+The following fields belong to `TACPLUS_AGENT|global`. They apply alongside the required `transport_mode` and listener settings.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `client_api_failover_strategy`, `tacacs_proxy_failover_strategy` | `ordered-safe-retry` | Select `ordered-safe-retry` or `deferred-failover` independently for each interface. |
+| `failover_recovery_interval_seconds` | 30 | Delay before a failed route becomes eligible for a recovery trial. |
+| `upstream_connection_idle_timeout_seconds` | 60 | Retention time for unused upstream connections. Zero evicts them immediately. |
+| `connect_preflight` | `disabled` | Set `accounting-watchdog` to probe accounting-capable clients when opening a connection. |
+| `max_upstream_packets_per_second` | 512 | Aggregate admission rate across operations. |
+| `max_packet_body_length` | 65536 | Maximum packet body in bytes for incoming proxy frames and upstream replies. |
+| `max_proxy_sessions_per_connection` | 64 | Concurrent sessions on one proxy connection, up to 65535. |
+| `proxy_frame_read_timeout_seconds` | 15 | Time allowed to read a proxy frame. |
+| `source_stale_timeout_seconds` | 300 | Maximum time to retain stale configuration. |
+| `credential_stale_timeout_seconds` | 300 | Maximum time to retain stale credentials. |
+| `credential_refresh_interval_seconds` | 60 | Scheduled interval between credential checks. |
+| `shutdown_timeout_seconds` | 30 | Graceful shutdown budget. Allow additional time in the systemd stop timeout. |
+
+Use `TACPLUS_AGENT|authentication`, `TACPLUS_AGENT|authorization` and `TACPLUS_AGENT|accounting` for independent operation limits. The defaults below follow that order. Each `max_body_length` must fit within `max_packet_body_length`, including when the operation uses its default.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `request_timeout_seconds` | 30 | Active request budget including admission and retries. |
+| `prompt_idle_timeout_seconds` | 120 | Authentication only. Maximum wait for a response to a challenge. |
+| `max_body_length` | 4096 / 16384 / 16384 | Maximum encoded request body in bytes. |
+| `max_in_flight_requests` | 64 | Maximum active requests. |
+| `max_queued_requests` | 64 | Additional waiting requests. Zero requires immediate admission. |
+| `max_packets_per_second` | 128 / 256 / 512 | Admission rate for this operation. |
+
+`TACPLUS_AGENT|candidate_preparation` limits preparation of a new configuration. `timeout_seconds` defaults to 30 seconds, `max_resolution_requests` to 256 credential resolution attempts and `max_retained_material_bytes` to 67108864 bytes of retained material.
+
+Numeric policy fields accept positive unsigned 32-bit integers unless the table specifies a smaller bound or permits zero. The agent validates all rows together. An invalid update leaves the previously accepted policy in effect. For example, to allow authorization request bodies up to 32768 bytes with the default packet limit, set `max_body_length` on `TACPLUS_AGENT|authorization`. Other operations retain their existing limits.
+
+SONiC mode rejects `--runtime-policy` and unknown agent rows or fields. Process settings such as `--worker-threads` remain startup options outside YANG. There is no `TACPLUS_AGENT|process` row. See [runtime policy](agent.md#runtime-policy) for details about admission and retry behavior.
+
 ## Running on SONiC
 
 ### Enable Redis keyspace notifications
@@ -211,10 +249,10 @@ A change to the proxy endpoint moves the listener at runtime. The proxy binds th
 When a TACPLUS-prefixed key changes in CONFIG_DB, the runtime:
 
 1. Coalesces additional changes that arrive within a short debounce window.
-2. Tries to read and validate all four supported tables up to three times.
+2. Tries to read and validate the global settings, agent settings and selected server tables up to three times.
 3. If validation fails, emits `CandidateRejected` and keeps the active server set.
-4. If the server configuration changed, emits `Changed`.
-5. Maps `TACPLUS_AGENT|global` to the `tacacsrs:local-services` resource of the change.
+4. Emits `Changed` when the server configuration, local services or runtime policy changes.
+5. Includes the `tacacsrs:local-services` and `tacacsrs:runtime-policy` resources from the same snapshot.
 6. Filters proxy self-loops against the new local services, and atomically applies a valid changed server set.
 7. Publishes the new local services after the server set. The proxy listener binds the new endpoint before it stops the old endpoint. If the two endpoints use the same port, the listener stops the old endpoint first.
 
@@ -230,7 +268,7 @@ After listener startup, invalid server candidates leave the previous known-good 
 
 ## Secret handling
 
-The bridge currently reads `passkey` directly from CONFIG_DB. The `ConfigDatastore` trait does not constrain how secrets are fetched. A future implementation can compose a secret-resolution backend, for example HashiCorp Vault, Azure Key Vault, or encrypted ConfigDB fields. It can wrap `SonicConfigDb` and rewrite the per-server `shared-secret` before returning the snapshot from `load`.
+The agent cannot resolve encrypted SONiC passkeys. If the selected passkey has `key_encrypt=true`, the agent rejects the configuration. A TCP server uses the flag from the row that supplies its passkey. A per-server passkey overrides the global passkey, and `proxy_credential_source=global` always selects the global passkey. TLS upstreams never use either passkey.
 
 ## Operational commands
 
@@ -436,7 +474,7 @@ If `tcpdump` shows traffic leaving an external interface with a Docker bridge so
 
 ### CONFIG_DB requirements
 
-The `--sonic` mode reads `TACPLUS|global`, `TACPLUS_SERVER|*`, `TACPLUS_SERVER_TLS|*`, and `TACPLUS_AGENT|global` from CONFIG_DB. The forwarder row gives the TACACS+ proxy endpoint. At least one server row must be present for upstream TACACS+ traffic. For the schema mapping and Redis notification details, see [ConfigDB integration](#configdb-integration).
+In `--sonic` mode, `TACPLUS_AGENT|global` supplies the proxy endpoint and selects which server tables the agent reads from CONFIG_DB. At least one selected server row must be present for upstream TACACS+ traffic. For the schema mapping and Redis notification details, see [ConfigDB integration](#configdb-integration).
 
 The process starts while Redis is unavailable and retries the initial load. A missing `TACPLUS_AGENT|global` row rejects the candidate. See [Startup and supervision](#startup-and-supervision) for the distinction between listener startup and upstream readiness.
 

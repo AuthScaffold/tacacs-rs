@@ -7,10 +7,11 @@ macro_rules! registered_sources {
             file => ("config", |command: clap::Command| command),
             sonic => ("sonic", |command: clap::Command| command
                 .arg(clap::Arg::new("sonic").long("sonic").action(clap::ArgAction::SetTrue)
-                    .help("Get TACACS+ and local forwarder configuration from SONiC ConfigDB")
+                    .help("Get TACACS+, local services and runtime policy from SONiC ConfigDB")
                     .conflicts_with_all([
                         "inline-upstream",
                         "local_services",
+                        "runtime_policy",
                         "proxy_endpoint",
                         "proxy_shared_secret",
                         "proxy_credential_source",

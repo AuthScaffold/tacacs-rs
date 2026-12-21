@@ -570,6 +570,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redis_reads_only_selected_server_tables() {
+        let Ok(url) = std::env::var("TACACSRS_SONIC_TEST_REDIS_URL") else {
+            return;
+        };
+        let settings = test_settings(url, Duration::from_millis(20));
+        let mut connection = settings.connect().await.unwrap();
+        for (mode, inactive, expected) in [
+            ("tls", "TACPLUS_SERVER", "192.0.2.20"),
+            ("tcp", "TACPLUS_SERVER_TLS", "192.0.2.10"),
+        ] {
+            seed_redis(&mut connection).await;
+            set_field(&mut connection, "TACPLUS_AGENT|global", "transport_mode", mode).await;
+            let key = format!("{inactive}|192.0.2.30");
+            connection
+                .set::<_, _, ()>(&key, "not a hash")
+                .await
+                .unwrap();
+            let mapped = try_reload(&settings).await.unwrap();
+            assert_eq!(mapped.config.server.len(), 1);
+            assert_eq!(mapped.config.server[0].address, expected);
+            connection.del::<_, ()>(&key).await.unwrap();
+            connection
+                .hset::<_, _, _, ()>(&key, "priority", &[0xff_u8][..])
+                .await
+                .unwrap();
+            assert!(try_reload(&settings).await.is_ok());
+            set_field(&mut connection, "TACPLUS_AGENT|global", "transport_mode", "both").await;
+            assert!(read_tacacs_tables(&mut connection).await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn redis_missing_agent_rejects_then_recovers_with_transport_and_policy_changes() {
         let Ok(url) = std::env::var("TACACSRS_SONIC_TEST_REDIS_URL") else {
             return;
@@ -620,6 +652,25 @@ mod tests {
                 .credential_refresh_interval_seconds,
             8
         );
+        set_field(&mut connection, "TACPLUS_AGENT|authorization", "max_body_length", "32768").await;
+        let limits = changed(next_event(&mut events, "authorization limits").await);
+        assert!(limits.delta.is_empty());
+        assert_eq!(
+            limits
+                .runtime_policy
+                .unwrap()
+                .authorization
+                .as_ref()
+                .unwrap()
+                .max_body_length,
+            32768
+        );
+        connection
+            .del::<_, ()>("TACPLUS_AGENT|authorization")
+            .await
+            .unwrap();
+        let reset = changed(next_event(&mut events, "restore authorization defaults").await);
+        assert!(reset.runtime_policy.unwrap().authorization.is_none());
         set_field(
             &mut connection,
             "TACPLUS_AGENT|certificate_revocation",

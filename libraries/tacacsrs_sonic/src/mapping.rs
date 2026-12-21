@@ -39,7 +39,8 @@ use anyhow::{bail, ensure, Context};
 
 use tacacsrs_config::local_services::{LocalServicesPatch, prepare_local_services};
 use tacacsrs_config::tacacsrs::{
-    CertificateRevocation, Enforcement, LocalServices, ProxyCredentialSource, RuntimePolicy,
+    CertificateRevocation, ConnectPreflight, Enforcement, FailoverStrategy, LocalServices,
+    ProxyCredentialSource, RuntimePolicy,
 };
 use tacacsrs_config::{
     PskDheKeSupportedGroup, TacacsPlus, TacacsPlusServerBuilder, TacacsPlusServerType,
@@ -152,6 +153,32 @@ macro_rules! number_fields {
     };
 }
 
+macro_rules! policy_row {
+    ($policy:ident, $row:ident, $container:ident, $($field:ident),+ $(,)?) => {{
+        reject_unknown_fields(
+            concat!("TACPLUS_AGENT|", stringify!($container)),
+            $row,
+            &[$(stringify!($field)),+],
+        )?;
+        let limits = $policy.$container.get_or_insert_default();
+        number_fields!($row, limits, $($field),+);
+    }};
+}
+
+macro_rules! operation_row {
+    ($policy:ident, $row:ident, $operation:ident $(, $extra:ident)?) => {
+        policy_row!(
+            $policy, $row, $operation,
+            request_timeout_seconds,
+            max_body_length,
+            max_in_flight_requests,
+            max_queued_requests,
+            max_packets_per_second,
+            $($extra,)?
+        )
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TransportMode {
     Tcp,
@@ -194,6 +221,14 @@ impl AgentSettings {
                 "source_stale_timeout_seconds",
                 "shutdown_timeout_seconds",
                 "failover_recovery_interval_seconds",
+                "upstream_connection_idle_timeout_seconds",
+                "max_upstream_packets_per_second",
+                "max_packet_body_length",
+                "max_proxy_sessions_per_connection",
+                "proxy_frame_read_timeout_seconds",
+                "client_api_failover_strategy",
+                "tacacs_proxy_failover_strategy",
+                "connect_preflight",
             ],
         )?;
         let mode = match required_non_empty_field(AGENT_GLOBAL, hash, "transport_mode")? {
@@ -211,22 +246,44 @@ impl AgentSettings {
             credential_stale_timeout_seconds,
             source_stale_timeout_seconds,
             shutdown_timeout_seconds,
-            failover_recovery_interval_seconds
+            failover_recovery_interval_seconds,
+            upstream_connection_idle_timeout_seconds,
+            max_upstream_packets_per_second,
+            max_packet_body_length,
+            max_proxy_sessions_per_connection,
+            proxy_frame_read_timeout_seconds,
         );
+        for (field, strategy) in [
+            ("client_api_failover_strategy", &mut policy.client_api_failover_strategy),
+            ("tacacs_proxy_failover_strategy", &mut policy.tacacs_proxy_failover_strategy),
+        ] {
+            if let Some(value) = hash.get(field) {
+                *strategy = FailoverStrategy::from_rfc7951_str(value)
+                    .with_context(|| format!("invalid {AGENT_GLOBAL}.{field}"))?;
+            }
+        }
+        if let Some(value) = hash.get("connect_preflight") {
+            policy.connect_preflight = ConnectPreflight::from_rfc7951_str(value)
+                .context("invalid TACPLUS_AGENT|global.connect_preflight")?;
+        }
         let mut revocation = None;
         for (name, row) in rows {
             match name.as_str() {
                 "global" => {}
                 "certificate_revocation" => revocation = Some(parse_revocation(row)?),
+                "candidate_preparation" => policy_row!(
+                    policy,
+                    row,
+                    candidate_preparation,
+                    timeout_seconds,
+                    max_resolution_requests,
+                    max_retained_material_bytes,
+                ),
                 "authentication" => {
-                    reject_unknown_fields(
-                        "TACPLUS_AGENT|authentication",
-                        row,
-                        &["max_in_flight_requests", "max_queued_requests"],
-                    )?;
-                    let auth = policy.authentication.get_or_insert_default();
-                    number_fields!(row, auth, max_in_flight_requests, max_queued_requests);
+                    operation_row!(policy, row, authentication, prompt_idle_timeout_seconds)
                 }
+                "authorization" => operation_row!(policy, row, authorization),
+                "accounting" => operation_row!(policy, row, accounting),
                 _ => bail!("unsupported TACPLUS_AGENT row"),
             }
         }
@@ -361,12 +418,11 @@ fn agent_services(hash: &SonicHash, global: &SonicGlobal) -> anyhow::Result<Loca
             None | Some("none") => {}
             Some("global") => {
                 let passkey = global
-                    .passkey
-                    .as_ref()
+                    .selected_passkey()?
                     .context("proxy_credential_source global requires TACPLUS|global.passkey")?;
                 services.proxy_credential_source = ProxyCredentialSource::Inline;
                 services.proxy_shared_secret =
-                    Some(tacacsrs_secrets::SecretString::new(passkey.clone()));
+                    Some(tacacsrs_secrets::SecretString::new(passkey.to_owned()));
             }
             _ => bail!("proxy_credential_source must be none or global"),
         }
@@ -695,7 +751,7 @@ impl ParsedSonicTables {
 
         if agent.mode != TransportMode::Tls {
             for (address, fields) in &tables.servers {
-                let row = SonicServerRow::from_hash(address, fields)?;
+                let row = SonicServerRow::from_hash(address, fields, &global)?;
                 candidates.push(SonicCandidateRow::Compatibility(row));
             }
         }
@@ -739,12 +795,20 @@ impl ParsedSonicTables {
 struct SonicGlobal {
     timeout: Option<u16>,
     passkey: Option<String>,
+    key_encrypt: Option<String>,
     src_intf: Option<String>,
     egress_intf: Option<String>,
     binding_policy: Option<tacacsrs_config::tacacsrs::BindingPolicy>,
 }
 
 impl SonicGlobal {
+    fn selected_passkey(&self) -> anyhow::Result<Option<&str>> {
+        if self.passkey.is_some() {
+            require_plain_passkey("TACPLUS|global", self.key_encrypt.as_ref())?;
+        }
+        Ok(self.passkey.as_deref())
+    }
+
     fn from_hash(hash: &SonicHash) -> anyhow::Result<Self> {
         let mut g = Self::default();
         for (key, value) in hash {
@@ -752,6 +816,7 @@ impl SonicGlobal {
                 "timeout" => {
                     g.timeout = Some(parse_timeout(value).context("TACPLUS|global.timeout")?);
                 }
+                "key_encrypt" => g.key_encrypt = Some(value.clone()),
                 "passkey" => {
                     if !value.is_empty() {
                         g.passkey = Some(value.clone());
@@ -796,6 +861,14 @@ impl SonicGlobal {
     }
 }
 
+fn require_plain_passkey(row: &str, flag: Option<&String>) -> anyhow::Result<()> {
+    ensure!(
+        !parse_optional_bool(row, "key_encrypt", flag, false)?,
+        "{row} requires encrypted passkey resolution, which is not supported"
+    );
+    Ok(())
+}
+
 /// Strongly-typed view of one `TACPLUS_SERVER|<addr>` row.
 #[derive(Debug, Clone)]
 struct SonicServerRow {
@@ -811,7 +884,7 @@ struct SonicServerRow {
 }
 
 impl SonicServerRow {
-    fn from_hash(address: &str, hash: &SonicHash) -> anyhow::Result<Self> {
+    fn from_hash(address: &str, hash: &SonicHash, global: &SonicGlobal) -> anyhow::Result<Self> {
         let mut row = Self {
             address: address.to_string(),
             normalized_host: normalize_host(address),
@@ -843,8 +916,10 @@ impl SonicServerRow {
                             .with_context(|| format!("TACPLUS_SERVER|{address}.timeout"))?,
                     );
                 }
+                "key_encrypt" => {}
                 "passkey" => {
                     if !value.is_empty() {
+                        require_plain_passkey("TACPLUS_SERVER", hash.get("key_encrypt"))?;
                         row.passkey = Some(value.clone());
                     }
                 }
@@ -878,6 +953,9 @@ impl SonicServerRow {
             }
         }
 
+        if row.passkey.is_none() {
+            row.passkey = global.selected_passkey()?.map(str::to_owned);
+        }
         Ok(row)
     }
 
@@ -895,7 +973,7 @@ impl SonicServerRow {
         )
         .with_timeout(timeout);
 
-        if let Some(passkey) = self.passkey.clone().or_else(|| global.passkey.clone()) {
+        if let Some(passkey) = self.passkey.clone() {
             builder = builder.with_shared_secret(passkey);
         }
 
@@ -1497,6 +1575,97 @@ mod tests {
     }
 
     #[test]
+    fn agent_policy_matches_canonical_yang_with_partial_rows_and_defaults() {
+        let mut snapshot = tables();
+        assert_eq!(map_snapshot(&snapshot).unwrap().policy, RuntimePolicy::default());
+        snapshot.agent.get_mut("global").unwrap().extend(h(&[
+            ("client_api_failover_strategy", "deferred-failover"),
+            ("tacacs_proxy_failover_strategy", "ordered-safe-retry"),
+            ("connect_preflight", "accounting-watchdog"),
+            ("upstream_connection_idle_timeout_seconds", "0"),
+            ("max_upstream_packets_per_second", "200"),
+            ("max_packet_body_length", "131072"),
+            ("max_proxy_sessions_per_connection", "80"),
+            ("proxy_frame_read_timeout_seconds", "10"),
+        ]));
+        snapshot.agent.insert(
+            "candidate_preparation".into(),
+            h(&[
+                ("timeout_seconds", "8"),
+                ("max_resolution_requests", "32"),
+                ("max_retained_material_bytes", "1048576"),
+            ]),
+        );
+        snapshot.agent.insert(
+            "authentication".into(),
+            h(&[
+                ("prompt_idle_timeout_seconds", "90"),
+                ("request_timeout_seconds", "12"),
+                ("max_queued_requests", "0"),
+            ]),
+        );
+        snapshot
+            .agent
+            .insert("authorization".into(), h(&[("max_body_length", "131072")]));
+        snapshot.agent.insert(
+            "accounting".into(),
+            h(&[
+                ("max_in_flight_requests", "34"),
+                ("max_packets_per_second", "100"),
+            ]),
+        );
+        let expected = tacacsrs_config::policy::parse_runtime_policy(
+            br#"{
+            "tacacsrs:runtime-policy": {
+                "client-api-failover-strategy": "deferred-failover",
+                "tacacs-proxy-failover-strategy": "ordered-safe-retry",
+                "connect-preflight": "accounting-watchdog",
+                "upstream-connection-idle-timeout-seconds": 0,
+                "max-upstream-packets-per-second": 200,
+                "max-packet-body-length": 131072,
+                "max-proxy-sessions-per-connection": 80,
+                "proxy-frame-read-timeout-seconds": 10,
+                "candidate-preparation": {
+                    "timeout-seconds": 8, "max-resolution-requests": 32,
+                    "max-retained-material-bytes": 1048576
+                },
+                "authentication": {
+                    "prompt-idle-timeout-seconds": 90, "request-timeout-seconds": 12,
+                    "max-queued-requests": 0
+                },
+                "authorization": {"max-body-length": 131072},
+                "accounting": {"max-in-flight-requests": 34, "max-packets-per-second": 100}
+            }
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(map_snapshot(&snapshot).unwrap().policy, expected);
+    }
+
+    #[test]
+    fn policy_rejects_invalid_limits_and_fields_outside_their_container() {
+        for (row, field, value) in [
+            ("global", "max_proxy_sessions_per_connection", "65536"),
+            ("global", "max_packet_body_length", "4096"),
+            ("global", "connect_preflight", "true"),
+            ("global", "tacacs_proxy_failover_strategy", "retry"),
+            ("authentication", "prompt_idle_timeout_seconds", "0"),
+            ("authorization", "prompt_idle_timeout_seconds", "30"),
+            ("accounting", "max_body_length", "65537"),
+            ("candidate_preparation", "max_resolution_requests", "0"),
+            ("process", "worker_threads", "1"),
+        ] {
+            let mut snapshot = tables();
+            snapshot
+                .agent
+                .entry(row.into())
+                .or_default()
+                .insert(field.into(), value.into());
+            assert!(map_snapshot(&snapshot).is_err(), "accepted {row}.{field}");
+        }
+    }
+
+    #[test]
     fn local_services_and_runtime_policy_are_independent_of_host_selection() {
         let mut snapshot = tables();
         snapshot.agent.insert(
@@ -1526,6 +1695,49 @@ mod tests {
             .get_mut("global")
             .unwrap()
             .insert("client_api_enabled".into(), "false".into());
+        assert!(map_snapshot(&snapshot).is_err());
+    }
+
+    #[test]
+    fn passkey_encryption_follows_the_selected_row() {
+        let mut snapshot = tables();
+        snapshot.global.insert("key_encrypt".into(), "true".into());
+        let error = map_sonic_tables_to_tacacs_plus(&snapshot).unwrap_err();
+        assert!(error.to_string().contains("encrypted passkey"));
+        assert!(!format!("{error:#}").contains("default-secret"));
+
+        snapshot.servers.remove("192.0.2.10");
+        assert!(map_snapshot(&snapshot).is_ok());
+        snapshot
+            .servers
+            .get_mut("192.0.2.20")
+            .unwrap()
+            .insert("key_encrypt".into(), "true".into());
+        snapshot.global.insert("key_encrypt".into(), "false".into());
+        assert!(map_snapshot(&snapshot).is_err());
+        snapshot
+            .servers
+            .get_mut("192.0.2.20")
+            .unwrap()
+            .remove("passkey");
+        assert!(map_snapshot(&snapshot).is_ok());
+    }
+
+    #[test]
+    fn encrypted_global_passkey_only_affects_tls_mode_when_selected_by_proxy() {
+        let mut snapshot = tables();
+        snapshot.global.insert("key_encrypt".into(), "true".into());
+        snapshot
+            .agent
+            .get_mut("global")
+            .unwrap()
+            .insert("transport_mode".into(), "tls".into());
+        assert!(map_snapshot(&snapshot).is_ok());
+        snapshot
+            .agent
+            .get_mut("global")
+            .unwrap()
+            .insert("proxy_credential_source".into(), "global".into());
         assert!(map_snapshot(&snapshot).is_err());
     }
 

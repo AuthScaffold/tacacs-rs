@@ -79,7 +79,7 @@ Watchdog records count in the accounting statistics of each server. A strict ser
 
 The independent `PolicySupervisor` submits canonical policy through `apply_policy_candidate`. Configuration supervision runs in the agent. Host integration, statistics export, and profile services run as separately named hosted services. Agentd retains process controls, signal handling, and component selection. The [agent embedding guide](../../libraries/tacacsrs_agent/README.md#embedding) documents the runtime contract.
 
-Outside KubeSONiC mode, use `--runtime-policy <FILE>` to load live failover strategies and request limits. The daemon keeps the last-known-good policy after an invalid update. KubeSONiC uses the startup `TACACSD_POLICY_` inputs instead.
+Inline and file modes accept `--runtime-policy <FILE>` for live failover strategies and request limits. SONiC reads [runtime policy in CONFIG_DB](../../docs/sonic.md#runtime-policy-in-config-db). The daemon keeps the last-known-good policy after an invalid update. KubeSONiC uses the startup `TACACSD_POLICY_` inputs instead.
 
 Set `shutdown-timeout-seconds` in that canonical policy resource to bound graceful service cleanup. Its default is 30 seconds; zero is invalid.
 The daemon captures the applied value once when cleanup begins. Later policy updates do not renew the deadline.

@@ -37,7 +37,7 @@ mod tests {
     use crate::cli::Cli;
 
     #[test]
-    fn sonic_rejects_inline_upstream_and_forwarder_cli_flags_at_parse_time() {
+    fn sonic_rejects_cli_flags_for_configdb_settings_at_parse_time() {
         for flags in [
             vec!["--use-tls"],
             vec!["--shared-secret", "secret"],
@@ -62,6 +62,7 @@ mod tests {
             vec!["--proxy-endpoint", "127.0.0.1:49"],
             vec!["--proxy-credential-source", "unobfuscated"],
             vec!["--local-services", "listeners.json"],
+            vec!["--runtime-policy", "policy.json"],
         ] {
             assert!(
                 Cli::try_parse_from(["agentd", "--sonic"].into_iter().chain(flags.clone()))
