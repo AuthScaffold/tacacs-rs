@@ -54,7 +54,7 @@ impl TacacsClient {
                 .connection_timeout()
                 .and_then(|t| crate::RequestDeadline::after(t).ok())
                 .map(ExchangeDeadline::for_server);
-            let setup = Arc::new(SetupProgress::sibling(origin.clone(), setup_deadline));
+            let setup = Arc::new(SetupProgress::started(origin.clone(), setup_deadline, None));
             let result = lifecycle
                 .establish(endpoint.clone(), setup, Some(slot_permit))
                 .await;

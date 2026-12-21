@@ -107,31 +107,9 @@ impl ClientLifecycle {
                 let setup_started = tokio::time::Instant::now();
                 let mut stats = ConnectionAttempt::new(endpoint.counters())
                     .with_setup_origin(setup.origin().cloned());
-                let result = {
-                    use std::future::Future;
-
-                    let transport =
-                        crate::establish::establish_transport(&endpoint, &mut stats, deadline);
-                    tokio::pin!(transport);
-                    let expires = async {
-                        match deadline {
-                            Some(deadline) => tokio::time::sleep_until(deadline.expires_at()).await,
-                            None => std::future::pending().await,
-                        }
-                    };
-                    tokio::select! {
-                        biased;
-                        () = setup.wait_for_expiry() => Err(DeadlineElapsed::server().into()),
-                        result = std::future::poll_fn(|cx| setup.poll(is_open, || transport.as_mut().poll(cx))) => result,
-                        () = expires => {
-                            let elapsed = setup
-                                .exchange_deadline()
-                                .map_or_else(DeadlineElapsed::caller, crate::ExchangeDeadline::elapsed);
-                            setup.cancel(is_open());
-                            Err(elapsed.into())
-                        }
-                    }
-                };
+                let transport =
+                    crate::establish::establish_transport(&endpoint, &mut stats, deadline);
+                let result = setup.drive(is_open, transport).await;
                 let result = match result {
                     Ok(transport) => {
                         let transport = stats.complete_transport(transport);
