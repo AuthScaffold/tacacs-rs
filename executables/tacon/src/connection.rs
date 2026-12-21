@@ -139,7 +139,7 @@ mod tests {
     fn mtls_server() -> TacacsPlusServer {
         let sample = |name: &str| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../lde/containers/config/certificates")
+                .join("../../tests/fixtures/certificates")
                 .join(name)
                 .to_string_lossy()
                 .into_owned()

@@ -28,3 +28,4 @@ staging/
 *.cdx.json
 *.cdx.xml
 __pycache__/
+.venv*/

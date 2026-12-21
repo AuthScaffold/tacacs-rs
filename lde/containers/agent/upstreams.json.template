@@ -1,0 +1,64 @@
+{
+  "ietf-system-tacacs-plus:tacacs-plus": {
+    "tacacsrs:certificate-revocation": {
+      "enforcement": "hard-fail",
+      "allowed-distribution-point": ["http://10.0.2.2:8080/crl/ca.crl"],
+      "prefetch-distribution-point": ["http://10.0.2.2:8080/crl/ca.crl"],
+      "allow-private-addresses": true,
+      "cache-directory": "/var/cache/tacacsrs/crl"
+    },
+    "server": [
+      {
+        "name": "lde-tls-1",
+        "server-type": "authentication authorization accounting",
+        "address": "10.0.2.2",
+        "port": 5449,
+        "domain-name": "MyServer",
+        "sni-enabled": true,
+        "single-connection": true,
+        "timeout": 5,
+        "server-authentication": {
+          "ca-certs": {
+            "inline-definition": {
+              "certificate": [{"name": "lde-ca", "cert-data": "__CA_CERTIFICATE_DER_BASE64__"}]
+            }
+          }
+        }
+      },
+      {
+        "name": "lde-tls-2",
+        "server-type": "authentication authorization accounting",
+        "address": "10.0.2.2",
+        "port": 6449,
+        "domain-name": "MyServer",
+        "sni-enabled": true,
+        "single-connection": true,
+        "timeout": 5,
+        "server-authentication": {
+          "ca-certs": {
+            "inline-definition": {
+              "certificate": [{"name": "lde-ca", "cert-data": "__CA_CERTIFICATE_DER_BASE64__"}]
+            }
+          }
+        }
+      },
+      {
+        "name": "lde-tls-3",
+        "server-type": "authentication authorization accounting",
+        "address": "10.0.2.2",
+        "port": 7449,
+        "domain-name": "MyServer",
+        "sni-enabled": true,
+        "single-connection": true,
+        "timeout": 5,
+        "server-authentication": {
+          "ca-certs": {
+            "inline-definition": {
+              "certificate": [{"name": "lde-ca", "cert-data": "__CA_CERTIFICATE_DER_BASE64__"}]
+            }
+          }
+        }
+      }
+    ]
+  }
+}

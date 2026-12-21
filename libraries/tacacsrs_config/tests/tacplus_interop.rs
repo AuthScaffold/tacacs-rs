@@ -31,7 +31,7 @@ const FIXTURE_PSK: &[u8] = &[
 ];
 
 fn certificates() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../lde/containers/config/certificates")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/certificates")
 }
 
 fn server(variable: &str, default_port: u16) -> Result<TacacsPlusServerBuilder> {

@@ -1,14 +1,117 @@
 services:
-  tacplus:
-    build: https://github.com/christian-becker/tac_plus-ng.git#main
+  pki:
+    build: ./pki
+    restart: unless-stopped
+    environment:
+      CRL_DISTRIBUTION_URL: ${CRL_DISTRIBUTION_URL:-http://10.0.2.2:8080/crl/ca.crl}
+    volumes:
+      - pki-state:/pki
+      - certificates-1:/certificates/1
+      - certificates-2:/certificates/2
+      - certificates-3:/certificates/3
+      - crl-public:/public
+    healthcheck:
+      test: ["CMD", "sh", "/opt/lde/pki.sh", "check"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+  crl:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    depends_on:
+      pki:
+        condition: service_healthy
+    ports:
+      - '8080:80'
+    volumes:
+      - crl-public:/usr/share/nginx/html:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/crl/ca.crl"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  tacplus: &tacplus
+    build: ./tacplus
     image: 'tac_plus:ubuntu'
     restart: unless-stopped
+    depends_on:
+      pki:
+        condition: service_healthy
     command: ["/usr/local/sbin/tac_plus-ng", "/usr/local/etc/tac_plus.cfg"]
     environment:
       - TZ=Australia/Brisbane
-    ports:
-      - '4949:4949'
-      - '4449:4449'
-      - '4450:4450'
     volumes:
-      - ./config:/usr/local/etc/
+      - ./config/tac_plus.cfg:/usr/local/etc/tac_plus.cfg:ro
+      - certificates-1:/usr/local/etc/certificates:ro
+
+  tacplus-2:
+    <<: *tacplus
+    volumes:
+      - ./config/tac_plus.cfg:/usr/local/etc/tac_plus.cfg:ro
+      - certificates-2:/usr/local/etc/certificates:ro
+
+  tacplus-3:
+    <<: *tacplus
+    volumes:
+      - ./config/tac_plus.cfg:/usr/local/etc/tac_plus.cfg:ro
+      - certificates-3:/usr/local/etc/certificates:ro
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.13.0
+    restart: unless-stopped
+    command: ["-host=0.0.0.0", "-config=/config/proxies.json"]
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      tacplus:
+        condition: service_started
+      tacplus-2:
+        condition: service_started
+      tacplus-3:
+        condition: service_started
+    ports:
+      - "127.0.0.1:8474:8474"
+      - "5449:5449"
+      - "6449:6449"
+      - "7449:7449"
+    volumes:
+      - ./chaos/proxies.json:/config/proxies.json:ro
+    healthcheck:
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+
+  chaos:
+    image: python:3.13-alpine
+    restart: "on-failure:3"
+    init: true
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    stop_grace_period: 45s
+    depends_on:
+      toxiproxy:
+        condition: service_healthy
+    environment:
+      CHAOS_MODE: ${CHAOS_MODE:-lite}
+      CHAOS_SEED: ${CHAOS_SEED:-}
+      CHAOS_CYCLES: ${CHAOS_CYCLES:-0}
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    command: ["python", "/chaos/chaos.py"]
+    volumes:
+      - ./chaos:/chaos:ro
+      - crl-public:/trust:ro
+
+volumes:
+  pki-state:
+  certificates-1:
+  certificates-2:
+  certificates-3:
+  crl-public:

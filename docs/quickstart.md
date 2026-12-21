@@ -53,7 +53,7 @@ Start the server with one of the following options in a separate terminal. Both 
 The development container installs `tac_plus-ng` and sets `TACPLUS_SERVER_BINARY` and `TACPLUS_LIBRARY_DIR`. The checked-in configuration expects its certificates under `/usr/local/etc/certificates`, so copy the configuration and point it at the repository certificates first. The server needs the certificates for its TLS listeners on ports `4449` and `4450`, which this tutorial does not use.
 
 ```bash
-sed "s#/usr/local/etc/certificates#$PWD/lde/containers/config/certificates#" \
+sed "s#/usr/local/etc/certificates#$PWD/tests/fixtures/certificates#" \
     lde/containers/config/tac_plus.cfg > "$QS/tac_plus.cfg"
 "$TACPLUS_SERVER_BINARY" -P "$QS/tac_plus.cfg"
 LD_LIBRARY_PATH="$TACPLUS_LIBRARY_DIR" \
