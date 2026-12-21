@@ -1,5 +1,7 @@
 """Emit the project configuration reference from pyang's expanded schema."""
 
+import re
+
 from pyang import plugin
 
 
@@ -8,13 +10,20 @@ def pyang_plugin_init():
 
 
 def description(node):
-    return " ".join(node.search_one("description").arg.split())
+    text = node.search_one("description").arg.strip()
+    text = "\n\n".join(" ".join(p.split()) for p in re.split(r"\n\s*\n", text))
+    reference = node.search_one("reference")
+    if reference and re.fullmatch(r"[\w.-]+:[\w.-]+(/[\w.-]+)+", reference.arg):
+        name = reference.arg.rsplit("/", 1)[1]
+        link = f"{{yang}}`{name} <{reference.arg}>`"
+        text = re.sub(rf"(?<![\w-]){re.escape(name)}(?![\w-])", link, text)
+    return text
 
 
 def properties(node):
     for keyword in ("default", "units", "mandatory", "ordered-by", "must", "when"):
         for stmt in node.search(keyword):
-            yield f"{keyword.capitalize()}: `{' '.join(stmt.arg.split())}`"
+            yield f"**{keyword.capitalize()}:** `{' '.join(stmt.arg.split())}`"
 
 
 def emit_node(node, path, fd):
@@ -22,31 +31,40 @@ def emit_node(node, path, fd):
     if node.keyword == "container":
         level = "###" if "/" in path else "##"
         print(f"{level} {node.arg.replace('-', ' ').capitalize()}\n", file=fd)
+        print(f"```{{yang}} {path}\n:no-typesetting:\n```\n", file=fd)
+        print(description(node), file=fd)
+        constraints = list(properties(node))
+        if constraints:
+            print("\n**Schema constraints**\n", file=fd)
+            for constraint in constraints:
+                print(f"- {constraint}", file=fd)
+
+        # Keep each container's leaves together before opening subsections.
+        for child in sorted(node.i_children, key=lambda item: item.keyword == "container"):
+            emit_node(child, f"{path}/{child.arg}", fd)
+        return
 
     print(f"```{{yang}} {path}\n", file=fd)
-    details = [node.keyword.capitalize()]
+    details = ["Leaf list"] if node.keyword == "leaf-list" else []
     typ = node.search_one("type")
     if typ:
-        details.append(f"Type: `{typ.arg}`")
+        details.append(f"**Type:** `{typ.arg}`")
         while True:
             for keyword in ("range", "length", "pattern"):
                 for stmt in typ.search(keyword):
-                    details.append(f"{keyword.capitalize()}: `{stmt.arg}`")
+                    details.append(f"**{keyword.capitalize()}:** `{stmt.arg}`")
             if not typ.i_typedef:
                 break
             typ = typ.i_typedef.search_one("type")
     details.extend(properties(node))
     print(" | ".join(details), file=fd)
     print(f"\n{description(node)}", file=fd)
-    if typ:
+    if typ and typ.search("enum"):
+        print(file=fd)
         for enum in typ.search("enum"):
-            print(f"- `{enum.arg}`: {description(enum)}", file=fd)
+            text = description(enum).replace("\n\n", "\n\n  ")
+            print(f"- `{enum.arg}`: {text}", file=fd)
     print("```", file=fd)
-
-    if node.keyword == "container":
-        # Keep each container's leaves together before opening subsections.
-        for child in sorted(node.i_children, key=lambda item: item.keyword == "container"):
-            emit_node(child, f"{path}/{child.arg}", fd)
 
 
 class YangReference(plugin.PyangPlugin):

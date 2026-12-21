@@ -24,16 +24,21 @@ class YangReferenceTests(unittest.TestCase):
                             type uint32 { range "1..max"; }
                             default 16;
                             units bytes;
-                            description "Body limit.";
+                            description "Body limit cannot exceed packet-size.";
+                            reference "example:policy/packet-size";
                         }
                     }
                     container policy {
-                        description "Policy.";
+                        description "Policy for
+                                     local requests.
+
+                                     A second paragraph.";
                         container login {
                             description "Login.";
                             uses limits { refine size { default 4; } }
                         }
                         container commands { description "Commands."; uses limits; }
+                        leaf packet-size { type uint32; description "Packet limit."; }
                         leaf selection { type strategy; description "Selection."; }
                     }
                 }
@@ -45,7 +50,11 @@ class YangReferenceTests(unittest.TestCase):
 
         entries = output.getvalue().split("```{yang} ")[1:]
         nodes = dict(entry.split("\n", 1) for entry in entries)
-        self.assertIn("Default: `4`", nodes["example:policy/login/size"])
-        self.assertIn("Default: `16`", nodes["example:policy/commands/size"])
-        self.assertIn("Range: `1..max`", nodes["example:policy/login/size"])
+        self.assertIn("```\n\nPolicy for local requests.\n\nA second paragraph.", nodes["example:policy"])
+        self.assertIn("**Default:** `4`", nodes["example:policy/login/size"])
+        self.assertIn("**Default:** `16`", nodes["example:policy/commands/size"])
+        self.assertIn("**Range:** `1..max`", nodes["example:policy/login/size"])
+        for operation in ("login", "commands"):
+            self.assertIn("cannot exceed {yang}`packet-size <example:policy/packet-size>`.",
+                          nodes[f"example:policy/{operation}/size"])
         self.assertIn("`first`: Use first.", nodes["example:policy/selection"])
