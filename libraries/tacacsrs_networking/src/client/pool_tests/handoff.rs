@@ -434,6 +434,37 @@ async fn destination_reclaims_idle_primary_after_live_session_drains() {
 }
 
 #[tokio::test]
+async fn cancelling_last_demand_wakes_expansion_after_an_idle_member_retired() {
+    let options = crate::PoolOptions::new(2, 1, crate::CongestionControl::Fixed).unwrap();
+    let (first, server) =
+        warm_client_with_options(ConnectOptions::default().with_pool_options(options)).await;
+    let primary = first.shared_connection.current().await.unwrap();
+    let _held = primary.create_session().unwrap();
+    let second = TacacsClient::from_prepared(first.endpoint.clone());
+    second
+        .execute(&operation().exchange().unwrap())
+        .await
+        .unwrap();
+    let idle = second.shared_connection.current().await.unwrap();
+    let third = TacacsClient::from_prepared(first.endpoint.clone());
+    let mut expansion = Box::pin(first.create_session());
+    assert!(futures::poll!(&mut expansion).is_pending());
+    let mut demand = Box::pin(third.create_session());
+    assert!(futures::poll!(&mut demand).is_pending());
+    tokio::time::timeout(Duration::from_secs(2), idle.wait_driver_exited())
+        .await
+        .unwrap();
+    assert!(futures::poll!(&mut expansion).is_pending());
+    assert_eq!(first.endpoint.socket_budget().connections_in_use(), 1);
+    drop(demand);
+    let _session = tokio::time::timeout(Duration::from_secs(2), expansion)
+        .await
+        .expect("cancelling the last setup did not wake expansion")
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn scale_out_does_not_overtake_waiting_setup() {
     let (first, server) = warm_client_with_options(ConnectOptions::default().with_pool_options(
         crate::PoolOptions::new(1, 56, crate::CongestionControl::Fixed).unwrap(),

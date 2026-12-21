@@ -450,12 +450,22 @@ impl Drop for SocketDemand {
             return;
         }
         let next = state.demand.front().cloned();
+        // A waiter may have seen the permit return while this demand still
+        // blocked expansion. It must now retry or arm its cooldown timer.
+        let expansion = if next.is_none() && state.connections_in_use < state.configured_max {
+            state.live_schedulers()
+        } else {
+            Vec::new()
+        };
         drop(state);
         handoff.resume();
         handoff.retiring = Weak::new();
         drop(handoff);
         if let Some(next) = next {
             self.budget.wake_demand(&next);
+        }
+        for scheduler in expansion {
+            scheduler.wake_selected_waiter();
         }
     }
 }
