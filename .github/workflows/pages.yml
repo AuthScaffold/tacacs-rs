@@ -5,6 +5,7 @@ on:
     branches: ["main"]
     paths:
       - "docs/**"
+      - "libraries/tacacsrs_config/yang/reference.md"
       - ".github/workflows/pages.yml"
   schedule:
     # Weekly external link check. Broken external links do not block pull requests.

@@ -125,47 +125,43 @@ The following fields control the TLS connection. Use `psk_*` options only with E
 
 The client accepts a connection only when the negotiated PSK key exchange matches `psk_key_exchange`. A `psk-only` row rejects a peer-selected DHE exchange, even if the native TLS handshake succeeds. Both modes reject certificate-authenticated fallback before sending TACACS+ data. The ClientHello can still advertise both modes, so a PSK-only peer must select no-DHE exchange.
 
-The omitted TLS port now defaults to 300, as specified by RFC 9887 and the pinned YANG module. This replaces the previous SONiC TLS default of 449. An explicit `tcp_port` remains unchanged. Compatibility server rows and the local forwarder still default to legacy TCP port 49.
+The omitted TLS port now defaults to 300, as specified by RFC 9887 and the pinned YANG module. This replaces the previous SONiC TLS default of 449. An explicit `tcp_port` remains unchanged. Compatibility server rows and the local proxy still default to TCP port 49.
 
-`TACPLUS_AGENT|global` replaces the former forwarder table. The proxy defaults to enabled and requires a loopback `local_listen_address`; `local_listen_port` defaults to `49`. Set `proxy_credential_source` to `none` (default) or `global` to use the `TACPLUS|global` passkey. The Client API defaults to `/run/tacacs/tacacs.sock` with `unix_socket_mode` set to `0660`. Other-user permissions are rejected.
+`TACPLUS_AGENT|global` maps listener settings to {yang}`tacacsrs:local-services`. SONiC enables the proxy by default and requires a loopback `local_listen_address`. The `local_listen_port` defaults to `49`. Together these fields supply the {yang}`proxy endpoint <tacacsrs:local-services/tacacs-proxy-endpoint>`. Set `proxy_credential_source` to `none` (default) or `global` to use the `TACPLUS|global` passkey. The Client API defaults to `/run/tacacs/tacacs.sock` with {yang}`unix_socket_mode <tacacsrs:local-services/unix-socket-mode>` set to `0660`. Other-user permissions are rejected.
 
-`connection_idle_timeout_seconds` controls how long an unused local connection stays open (default 300 seconds). An authentication session waiting for user input remains active. Use `upstream_connection_idle_timeout_seconds` separately to control how long the agent keeps unused connections to TACACS+ servers.
+{yang}`connection_idle_timeout_seconds <tacacsrs:local-services/connection-idle-timeout-seconds>` controls how long an unused local connection stays open. An authentication session waiting for user input remains active. Use {yang}`upstream_connection_idle_timeout_seconds <tacacsrs:runtime-policy/upstream-connection-idle-timeout-seconds>` separately for connections to TACACS+ servers.
+
+`TACPLUS_AGENT|certificate_revocation` maps to {yang}`tacacsrs:certificate-revocation`. For mTLS, configure at least one {yang}`allowed_distribution_point <tacacsrs:certificate-revocation/allowed-distribution-point>`. SONiC defaults {yang}`enforcement <tacacsrs:certificate-revocation/enforcement>` to `hard-fail` and rejects `disabled`.
 
 ### Runtime policy in CONFIG_DB
 
-The agent reads the complete `tacacsrs:runtime-policy` resource from `TACPLUS_AGENT`. Use underscores in Redis field names and retain the hyphens in enumeration values. All policy fields are optional. Removing a field restores its YANG default on the next accepted snapshot. Removing an operation row restores all defaults for that operation.
+The agent reads the complete {yang}`tacacsrs:runtime-policy` resource from `TACPLUS_AGENT`. Use underscores in Redis field names and retain the hyphens in enumeration values. All policy fields are optional. Removing a field restores its YANG default on the next accepted snapshot. Removing an operation row restores all defaults for that operation.
 
 The following fields belong to `TACPLUS_AGENT|global`. They apply alongside the required `transport_mode` and listener settings.
 
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `client_api_failover_strategy`, `tacacs_proxy_failover_strategy` | `ordered-safe-retry` | Select `ordered-safe-retry` or `deferred-failover` independently for each interface. |
-| `failover_recovery_interval_seconds` | 30 | Delay before a failed route becomes eligible for a recovery trial. |
-| `upstream_connection_idle_timeout_seconds` | 60 | Retention time for unused upstream connections. Zero evicts them immediately. |
-| `connect_preflight` | `disabled` | Set `accounting-watchdog` to probe accounting-capable clients when opening a connection. |
-| `max_upstream_packets_per_second` | 512 | Aggregate admission rate across operations. |
-| `max_packet_body_length` | 65536 | Maximum packet body in bytes for incoming proxy frames and upstream replies. |
-| `max_proxy_sessions_per_connection` | 64 | Concurrent sessions on one proxy connection, up to 65535. |
-| `proxy_frame_read_timeout_seconds` | 15 | Time to complete a proxy frame after the first byte arrives. |
-| `source_stale_timeout_seconds` | 300 | Maximum time to retain stale configuration. |
-| `credential_stale_timeout_seconds` | 300 | Maximum time to retain stale credentials. |
-| `credential_refresh_interval_seconds` | 60 | Scheduled interval between credential checks. |
-| `shutdown_timeout_seconds` | 30 | Graceful shutdown budget. Allow additional time in the systemd stop timeout. |
+| Setting | Redis fields and YANG definitions |
+| --- | --- |
+| Failover | {yang}`client_api_failover_strategy <tacacsrs:runtime-policy/client-api-failover-strategy>`, {yang}`tacacs_proxy_failover_strategy <tacacsrs:runtime-policy/tacacs-proxy-failover-strategy>`, {yang}`failover_recovery_interval_seconds <tacacsrs:runtime-policy/failover-recovery-interval-seconds>` |
+| Upstream connections | {yang}`upstream_connection_idle_timeout_seconds <tacacsrs:runtime-policy/upstream-connection-idle-timeout-seconds>`, {yang}`connect_preflight <tacacsrs:runtime-policy/connect-preflight>` |
+| Rate and packet limits | {yang}`max_upstream_packets_per_second <tacacsrs:runtime-policy/max-upstream-packets-per-second>`, {yang}`max_packet_body_length <tacacsrs:runtime-policy/max-packet-body-length>` |
+| Proxy sessions | {yang}`max_proxy_sessions_per_connection <tacacsrs:runtime-policy/max-proxy-sessions-per-connection>`, {yang}`proxy_frame_read_timeout_seconds <tacacsrs:runtime-policy/proxy-frame-read-timeout-seconds>` |
+| Configuration and credential freshness | {yang}`source_stale_timeout_seconds <tacacsrs:runtime-policy/source-stale-timeout-seconds>`, {yang}`credential_stale_timeout_seconds <tacacsrs:runtime-policy/credential-stale-timeout-seconds>`, {yang}`credential_refresh_interval_seconds <tacacsrs:runtime-policy/credential-refresh-interval-seconds>` |
+| Graceful shutdown | {yang}`shutdown_timeout_seconds <tacacsrs:runtime-policy/shutdown-timeout-seconds>` |
 
-Use `TACPLUS_AGENT|authentication`, `TACPLUS_AGENT|authorization` and `TACPLUS_AGENT|accounting` for independent operation limits. The defaults below follow that order. Each `max_body_length` must fit within `max_packet_body_length`, including when the operation uses its default.
+Use `TACPLUS_AGENT|authentication`, `TACPLUS_AGENT|authorization` and `TACPLUS_AGENT|accounting` for independent operation limits. Follow the link for the relevant operation to check its default. Each `max_body_length` must fit within `max_packet_body_length`, including when the operation uses its default.
 
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `request_timeout_seconds` | 30 | Time per request, including admission and retries. Each authentication START or CONTINUE starts a fresh timeout through reply delivery. |
-| `prompt_idle_timeout_seconds` | 120 | Authentication only. Maximum wait for a response to a challenge. |
-| `max_body_length` | 4096 / 16384 / 16384 | Maximum encoded request body in bytes. |
-| `max_in_flight_requests` | 64 | Maximum active requests. |
-| `max_queued_requests` | 64 | Additional waiting requests. Zero requires immediate admission. |
-| `max_packets_per_second` | 128 / 256 / 512 | Admission rate for this operation. |
+| Redis field | Authentication | Authorization | Accounting |
+| --- | --- | --- | --- |
+| `request_timeout_seconds` | {yang}`Timeout per turn <tacacsrs:runtime-policy/authentication/request-timeout-seconds>` | {yang}`Timeout <tacacsrs:runtime-policy/authorization/request-timeout-seconds>` | {yang}`Timeout <tacacsrs:runtime-policy/accounting/request-timeout-seconds>` |
+| `prompt_idle_timeout_seconds` | {yang}`Prompt timeout <tacacsrs:runtime-policy/authentication/prompt-idle-timeout-seconds>` | Not applicable | Not applicable |
+| `max_body_length` | {yang}`Body size <tacacsrs:runtime-policy/authentication/max-body-length>` | {yang}`Body size <tacacsrs:runtime-policy/authorization/max-body-length>` | {yang}`Body size <tacacsrs:runtime-policy/accounting/max-body-length>` |
+| `max_in_flight_requests` | {yang}`Concurrency <tacacsrs:runtime-policy/authentication/max-in-flight-requests>` | {yang}`Concurrency <tacacsrs:runtime-policy/authorization/max-in-flight-requests>` | {yang}`Concurrency <tacacsrs:runtime-policy/accounting/max-in-flight-requests>` |
+| `max_queued_requests` | {yang}`Queue size <tacacsrs:runtime-policy/authentication/max-queued-requests>` | {yang}`Queue size <tacacsrs:runtime-policy/authorization/max-queued-requests>` | {yang}`Queue size <tacacsrs:runtime-policy/accounting/max-queued-requests>` |
+| `max_packets_per_second` | {yang}`Rate <tacacsrs:runtime-policy/authentication/max-packets-per-second>` | {yang}`Rate <tacacsrs:runtime-policy/authorization/max-packets-per-second>` | {yang}`Rate <tacacsrs:runtime-policy/accounting/max-packets-per-second>` |
 
-`TACPLUS_AGENT|candidate_preparation` limits preparation of a new configuration. `timeout_seconds` defaults to 30 seconds, `max_resolution_requests` to 256 credential resolution attempts and `max_retained_material_bytes` to 67108864 bytes of retained material.
+`TACPLUS_AGENT|candidate_preparation` limits preparation of a new configuration through {yang}`timeout_seconds <tacacsrs:runtime-policy/candidate-preparation/timeout-seconds>`, {yang}`max_resolution_requests <tacacsrs:runtime-policy/candidate-preparation/max-resolution-requests>` and {yang}`max_retained_material_bytes <tacacsrs:runtime-policy/candidate-preparation/max-retained-material-bytes>`.
 
-Numeric policy fields accept positive unsigned 32-bit integers unless the table specifies a smaller bound or permits zero. The agent validates all rows together. An invalid update leaves the previously accepted policy in effect. For example, to allow authorization request bodies up to 32768 bytes with the default packet limit, set `max_body_length` on `TACPLUS_AGENT|authorization`. Other operations retain their existing limits.
+The agent validates all rows together. An invalid update leaves the previously accepted policy in effect. For example, to allow authorization request bodies up to 32768 bytes with the default packet limit, set `max_body_length` on `TACPLUS_AGENT|authorization`. Other operations retain their existing limits.
 
 SONiC mode rejects `--runtime-policy` and unknown agent rows or fields. Process settings such as `--worker-threads` remain startup options outside YANG. There is no `TACPLUS_AGENT|process` row. See [runtime policy](agent.md#runtime-policy) for details about admission and retry behavior.
 
@@ -181,7 +177,7 @@ redis-cli -n 4 CONFIG SET notify-keyspace-events KEA
 
 `KEA` enables `K`eyspace events, `E`vent expiration, and `A`ll command classes. The bridge subscribes to `__keyspace@4__:TACPLUS*`.
 
-### Configure the local forwarder
+### Configure the SONiC agent
 
 On a test switch with the `aaa-east` profile provisioned, configure the allowed CRL distribution points and TLS server before selecting TLS. Substitute the actual server address, DNS identity and distribution points. These Redis commands assume empty rows. Keep `use_agent=false` while verifying the service so that a host integration implementing the HLD continues to route existing clients directly.
 
@@ -242,7 +238,7 @@ The agent resolves and validates all selected servers before publishing a config
 
 When Redis and every referenced credential become available, the same process applies the first complete snapshot and becomes ready. Subscription failures and ended streams trigger a fresh load before resubscription. Invalid ConfigDB or credential candidates leave the previous known-good runtime configuration active and mark health degraded. The reload-safe provider reopens the root for each candidate. This lets a credential mount that appears after startup, or an explicitly replaced provider root, recover without a process restart.
 
-The daemon validates forwarder changes against the same complete ConfigDB snapshot as live upstream changes. Server and credential updates continue to apply.
+The daemon validates local listener settings, upstream servers and credentials together in one ConfigDB snapshot.
 
 A change to the proxy endpoint moves the listener at runtime. The proxy binds the new endpoint first, and then stops the old endpoint and drains its connections. If the two endpoints use the same port, the proxy stops the old endpoint first. To disable the proxy, set `tacacs_proxy_enabled=false` and omit the proxy address, port and credential source.
 
@@ -262,7 +258,7 @@ Loop validation checks every DNS answer when the upstream port matches the proxy
 
 The agent supplements this publication-time snapshot with a live connection guard. The guard checks each resolved destination before TCP connect and the resulting socket before TLS or TACACS+ traffic. It uses actual listener ports, refreshed interface addresses, and connected socket addresses. DNS changes after publication cannot bypass the connection check. Unbound or closed TCP proxies block new upstream connections. Listener shutdown and task cancellation retire the guard registration.
 
-A forwarder-only change does not replace the server set. It changes only the local services. After a rejected reload, the datastore waits for the next ConfigDB notification.
+If only the local listener settings change, the agent updates the local services without replacing the server set.
 
 If the new endpoint cannot bind, the old endpoint continues to serve. The listener tries the bind again after 1 s, and doubles the delay up to 30 s.
 
@@ -389,9 +385,9 @@ This command loads `tacacsrs/tacacsrs-agentd:dev` into local Docker. TACACS-RS d
 
 The container needs access to the SONiC Redis socket and to the same outbound network path that the host uses to reach upstream TACACS+ servers. On SONiC, the built-in service containers commonly use Docker host networking, and that is the recommended mode for this agent.
 
-### Configure the local forwarder
+### Configure the container's proxy listener
 
-Before you start the container, add the required proxy listener row to CONFIG_DB:
+Before you start the container, configure the proxy endpoint in `TACPLUS_AGENT|global` in CONFIG_DB:
 
 ```bash
 redis-cli -n 4 HSET 'TACPLUS_AGENT|global' \
@@ -420,7 +416,7 @@ The flags mean:
 | `--network host` | Share the SONiC host network namespace. Outbound TACACS+ connections use the host route table instead of Docker bridge NAT. |
 | `-v /var/run/redis/redis.sock:/var/run/redis/redis.sock` | Let the agent read SONiC CONFIG_DB through the Redis Unix domain socket. |
 | `-p 127.0.0.1:49:49` | Harmless with host networking, but ignored by Docker because there is no separate container network namespace to publish from. |
-| `--sonic` | Load TACACS+ server and local forwarder configuration from SONiC CONFIG_DB, database `4`. |
+| `--sonic` | Load TACACS+ server and agent settings from SONiC CONFIG_DB, database `4`. |
 | `--host-integration none` | Disable systemd notification inside the container. |
 | `TACPLUS_AGENT|global` | Supplies the loopback proxy endpoint. The proxy binds after the daemon reads this row. |
 | `-v /run/tacacs:/run/tacacs` | Expose the Client API UDS and standard gRPC health service to host consumers and exec probes. |
@@ -442,7 +438,7 @@ docker run --rm --network host \
 
 With `--network host`, the container shares the host network namespace. Exposure is controlled by the address that `tacacsrs-agentd` binds and by SONiC firewall policy.
 
-The forwarder row in the example configures a loopback-only proxy endpoint:
+Check the loopback address and port in `TACPLUS_AGENT|global`:
 
 ```bash
 redis-cli -n 4 HGETALL 'TACPLUS_AGENT|global'

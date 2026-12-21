@@ -10,7 +10,7 @@ The following table summarizes where each group of settings lives, how you chang
 | --- | --- | --- | --- |
 | Upstream servers and shared credential bundles | `ietf-system-tacacs-plus:tacacs-plus` (`server`, `client-credentials`, `server-credentials`) | `--server-addr` and the inline upstream flags, a `--config` YANG JSON file, or ConfigDB rows in SONiC and KubeSONiC mode | The daemon reloads a `--config` file and ConfigDB rows while it runs. Inline flag values need a restart. |
 | Certificate revocation | `tacacsrs:certificate-revocation` inside `tacacs-plus` | The `--config` file, or `TACACSD_REVOCATION_` variables in KubeSONiC mode | The daemon reloads the `--config` file. KubeSONiC environment changes need a restart. |
-| Local listeners | `tacacsrs:local-services` under `ietf-system:system` | Listener flags, a `--local-services` file, the SONiC `TACPLUS_AGENT\|global` row, or `TACACSD_SERVICES_` variables | Restart. The SONiC forwarder row is the exception: the daemon moves the proxy listener at runtime. |
+| Local listeners | `tacacsrs:local-services` under `ietf-system:system` | Listener flags, a `--local-services` file, the SONiC `TACPLUS_AGENT\|global` row, or `TACACSD_SERVICES_` variables | SONiC applies listener changes at runtime. Other sources require a restart. |
 | Runtime policy | `tacacsrs:runtime-policy` under `ietf-system:system` | A `--runtime-policy` file, SONiC `TACPLUS_AGENT` rows, or KubeSONiC `TACACSD_POLICY_` variables | File and SONiC updates apply at runtime. KubeSONiC environment changes need a restart. |
 | Process bootstrap | Command-line flags or environment, not YANG | `--worker-threads`, `-v`, `--host-integration`, `--statistics-file`, and `--upstream-watchdog-interval-seconds`, or the `TACACSD_PROCESS_` and `TACACSD_LOG_` variables in KubeSONiC mode | Restart. |
 
@@ -263,7 +263,7 @@ The container has these leaves:
 
 | Leaf | Default | Meaning |
 | --- | --- | --- |
-| `enforcement` | `disabled` | The policy: `disabled`, `hard-fail`, `soft-fail`, or `warn-only`. |
+| {yang}`enforcement <tacacsrs:certificate-revocation/enforcement>` | `disabled` | The policy: `disabled`, `hard-fail`, `soft-fail`, or `warn-only`. |
 | `soft-fail-grace-seconds` | `86400` | Time after the `nextUpdate` of a CRL during which `soft-fail` still accepts that CRL. The range is 1 to 2592000. |
 | `allowed-distribution-point` | none | Ordered URL patterns for CRLs that the agent can fetch. At least one pattern is required when `enforcement` is not `disabled`. |
 | `prefetch-distribution-point` | none | Exact CRL URLs that the agent fetches at startup and keeps fresh. Each URL must match an allowed pattern. |
@@ -492,7 +492,7 @@ Each operation container (`authentication`, `authorization`, and `accounting`) s
 | --- | --- | --- |
 | `request-timeout-seconds` | `30` | Time allowed per request, including admission, connection setup and retries. For interactive authentication, each `START` or `CONTINUE` gets a fresh timeout through delivery of its reply. |
 | `prompt-idle-timeout-seconds` | `120` (authentication only) | Maximum idle wait for one downstream `CONTINUE` packet after a server challenge reply, without consuming `request-timeout-seconds`. |
-| `max-body-length` | `4096` for authentication, `16384` for authorization and accounting | Largest request body. The value must not exceed `max-packet-body-length`. |
+| `max-body-length` | `4096` for {yang}`authentication <tacacsrs:runtime-policy/authentication/max-body-length>`, `16384` for {yang}`authorization <tacacsrs:runtime-policy/authorization/max-body-length>` and {yang}`accounting <tacacsrs:runtime-policy/accounting/max-body-length>` | Largest request body. The value must not exceed {yang}`max-packet-body-length <tacacsrs:runtime-policy/max-packet-body-length>`. |
 | `max-in-flight-requests` | `64` | Requests that wait for an upstream server reply at one time. A multi-packet proxy session releases its slot while it waits for the client's `CONTINUE` input, and acquires a slot again for the next upstream round trip. |
 | `max-queued-requests` | `64` | Additional pending admission reservations for this operation, independent of the in-flight limit. Zero permits only immediate admission to an active slot. |
 | `max-packets-per-second` | `128` for authentication, `256` for authorization, `512` for accounting | Steady upstream packet rate for the operation. |
