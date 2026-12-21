@@ -2,8 +2,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
-use tacacsrs_config::TacacsPlus;
-use tacacsrs_config::source::ConfigDatastore;
+use tacacsrs_config::source::{ConfigChange, ConfigDatastore};
 use tacacsrs_sonic::{SonicConfigDb, SonicConnection};
 
 const LOCAL_REDIS_URL: &str = "redis://127.0.0.1:6379";
@@ -41,7 +40,7 @@ async fn main() -> anyhow::Result<()> {
         credential_watch_root: None,
         ..SonicConnection::default()
     };
-    let datastore = SonicConfigDb::new(settings);
+    let datastore = SonicConfigDb::with_listener_patch(settings, Default::default());
 
     println!("datastore: {}", datastore.label());
     println!("redis_connection: configured");
@@ -56,13 +55,13 @@ async fn main() -> anyhow::Result<()> {
     else {
         anyhow::bail!("SONiC ConfigDB initial snapshot was rejected");
     };
-    print_snapshot("initial", &initial.config);
+    print_snapshot("initial", &initial);
 
     if cli.max_events == Some(0) {
         return Ok(());
     }
 
-    println!("watching for TACPLUS keyspace notifications");
+    println!("watching for TACPLUS, TACPLUS_AGENT and server keyspace notifications");
     let mut observed = 0usize;
     while let Some(event) = changes.next().await? {
         observed += 1;
@@ -74,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
                 println!("  removed_servers: {:?}", change.delta.removed_servers);
                 println!("  modified_servers: {:?}", change.delta.modified_servers);
                 println!("  root_metadata_changed: {}", change.delta.root_metadata_changed);
-                print_snapshot("current", &change.config);
+                print_snapshot("current", &change);
             }
             tacacsrs_config::source::ConfigChangeEvent::CandidateRejected => {
                 println!("  result: candidate_rejected");
@@ -92,7 +91,21 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn print_snapshot(label: &str, config: &TacacsPlus) {
+fn print_snapshot(label: &str, change: &ConfigChange) {
+    let config = &change.config;
+    if let Some(services) = &change.local_services {
+        println!("client_api_enabled: {}", services.client_api_enabled);
+        println!("tacacs_proxy_enabled: {}", services.tacacs_proxy_enabled);
+    }
+    if let Some(policy) = &change.runtime_policy {
+        println!(
+            "credential_refresh_interval_seconds: {}",
+            policy.credential_refresh_interval_seconds
+        );
+    }
+    if let Some(revocation) = &config.certificate_revocation {
+        println!("certificate_revocation: {:?}", revocation.enforcement);
+    }
     println!("{label}_server_count: {}", config.server.len());
     for server in &config.server {
         println!("  server: {}", server.name);

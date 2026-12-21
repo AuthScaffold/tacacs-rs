@@ -10,20 +10,18 @@ pub mod mapping;
 mod provider;
 mod source;
 pub mod store;
+mod tls;
 
 pub use component::SonicSource;
 pub use datastore::SonicConfigDb;
-pub use mapping::{
-    SonicForwarderSettings, SonicHash, SonicTacacsTables, map_sonic_tables_to_tacacs_plus,
-    sonic_server_name,
-};
+pub use mapping::{SonicHash, SonicTacacsTables, map_sonic_tables_to_tacacs_plus, sonic_server_name};
 pub use provider::{
     SonicCredentialInitializationError, SonicCredentialPolicy, SonicCredentialResolver,
     SonicCredentialRoots,
 };
 pub use source::credentials;
 pub use store::{
-    DEFAULT_REDIS_URL, SonicConnection, TACPLUS_FORWARDER_TABLE, TACPLUS_GLOBAL_TABLE,
+    DEFAULT_REDIS_URL, SonicConnection, TACPLUS_AGENT_TABLE, TACPLUS_GLOBAL_TABLE,
     SonicCredentialChangeSource, TACPLUS_SERVER_TABLE, TACPLUS_SERVER_TLS_TABLE,
     read_tacacs_tables, watch_credential_changes,
 };

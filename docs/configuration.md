@@ -10,8 +10,8 @@ The following table summarizes where each group of settings lives, how you chang
 | --- | --- | --- | --- |
 | Upstream servers and shared credential bundles | `ietf-system-tacacs-plus:tacacs-plus` (`server`, `client-credentials`, `server-credentials`) | `--server-addr` and the inline upstream flags, a `--config` YANG JSON file, or ConfigDB rows in SONiC and KubeSONiC mode | The daemon reloads a `--config` file and ConfigDB rows while it runs. Inline flag values need a restart. |
 | Certificate revocation | `tacacsrs:certificate-revocation` inside `tacacs-plus` | The `--config` file, or `TACACSD_REVOCATION_` variables in KubeSONiC mode | The daemon reloads the `--config` file. KubeSONiC environment changes need a restart. |
-| Local listeners | `tacacsrs:local-services` under `ietf-system:system` | Listener flags, a `--local-services` file, the SONiC `TACPLUS_FORWARDER\|global` row, or `TACACSD_SERVICES_` variables | Restart. The SONiC forwarder row is the exception: the daemon moves the proxy listener at runtime. |
-| Runtime policy | `tacacsrs:runtime-policy` under `ietf-system:system` | A `--runtime-policy` file, or `TACACSD_POLICY_` variables in KubeSONiC mode | The daemon watches the policy file and applies each valid update. KubeSONiC environment changes need a restart. |
+| Local listeners | `tacacsrs:local-services` under `ietf-system:system` | Listener flags, a `--local-services` file, the SONiC `TACPLUS_AGENT\|global` row, or `TACACSD_SERVICES_` variables | Restart. The SONiC forwarder row is the exception: the daemon moves the proxy listener at runtime. |
+| Runtime policy | `tacacsrs:runtime-policy` under `ietf-system:system` | A `--runtime-policy` file, SONiC `TACPLUS_AGENT` rows, or KubeSONiC `TACACSD_POLICY_` variables | File and SONiC updates apply at runtime. KubeSONiC environment changes need a restart. |
 | Process bootstrap | Command-line flags or environment, not YANG | `--worker-threads`, `-v`, `--host-integration`, `--statistics-file`, and `--upstream-watchdog-interval-seconds`, or the `TACACSD_PROCESS_` and `TACACSD_LOG_` variables in KubeSONiC mode | Restart. |
 
 The agent options are listed in [command-line options](agent.md#command-line-options). The listener resource is described in [canonical listener resource](agent.md#canonical-listener-resource), and the policy resource in [runtime policy](agent.md#runtime-policy).
@@ -82,7 +82,7 @@ In `--server-addr` mode, the daemon builds the snapshot from the flags and valid
 
 In `--config` mode, the datastore watches the YANG JSON file. After each relevant file event, the datastore reads and validates the whole file again. A valid result becomes a new candidate, and an invalid result produces `CandidateRejected` while the previous snapshot stays active. The file follows the [basic JSON shape](#basic-json-shape).
 
-In `--sonic` mode, the SONiC datastore maps ConfigDB rows into the YANG model and observes Redis keyspace notifications. The `TACPLUS_FORWARDER|global` row also supplies the proxy endpoint of the local services. `--listen-endpoint` and `--socket-mode` remain available and patch the SONiC local services. See [SONiC](sonic.md) for the schema mapping, startup, and [hot reload behavior](sonic.md#hot-reload-behavior).
+In `--sonic` mode, the SONiC datastore maps ConfigDB rows into the YANG model and observes Redis keyspace notifications. The `TACPLUS_AGENT|global` row also supplies the proxy endpoint of the local services. `--listen-endpoint` and `--socket-mode` remain available and patch the SONiC local services. See [SONiC](sonic.md) for the schema mapping, startup, and [hot reload behavior](sonic.md#hot-reload-behavior).
 
 In `--kubesonic` mode, ConfigDB server rows and mounted credential files are live inputs, and environment values are startup inputs. See [KubeSONiC](kubesonic.md) for the `TACACSD_` variables.
 
@@ -90,7 +90,7 @@ In `--kubesonic` mode, ConfigDB server rows and mounted credential files are liv
 
 Outside SONiC and KubeSONiC mode, the listener flags (`--listen-endpoint`, `--proxy-endpoint`, `--service-mode`, `--socket-mode`, `--proxy-credential-source`, and `--proxy-shared-secret`) patch the default `tacacsrs:local-services` resource. Alternatively, `--local-services <FILE>` loads a complete resource from a file, and the command line rejects the listener flags when you use it. The daemon reads either input once at startup. See [canonical listener resource](agent.md#canonical-listener-resource).
 
-`--runtime-policy <FILE>` is available in the `--server-addr`, `--config`, and `--sonic` modes. The policy is a separate resource with its own observation: the daemon watches the file and applies each valid update atomically. An invalid update leaves the last known-good policy active and marks runtime health as degraded. Without the flag, the daemon uses the generated YANG defaults. See [runtime policy](agent.md#runtime-policy).
+In `--server-addr` and `--config` modes, `--runtime-policy <FILE>` selects a watched policy file. Without the flag, these modes use the generated YANG defaults. In `--sonic` mode, configure [runtime policy in CONFIG_DB](sonic.md#runtime-policy-in-config-db) alongside the server rows. An invalid update leaves the last known-good policy active and marks runtime health as degraded. See [runtime policy](agent.md#runtime-policy).
 
 ### How tacon loads configuration
 
@@ -447,7 +447,7 @@ A run mode supplies its resolver through a `CredentialProvider` from [`tacacsrs-
 | Run mode | Credential provider | Source of material |
 | --- | --- | --- |
 | `--server-addr`, `--config` | None | Inline values and shared bundles only. A central reference fails preparation. |
-| `--sonic` | SONiC resolver | `shared-secret` comes inline from the ConfigDB `passkey` field. EPSK keys come from files under `/etc/sonic/tacacs/credentials/epsk/<id>`, named by `psk_secret_ref`. See [SONiC schema mapping](sonic.md#configdb-schema-mapping) and [secret handling](sonic.md#secret-handling). |
+| `--sonic` | SONiC resolver | `passkey` supplies the TCP shared secret. mTLS uses `tls_profile_id` or explicit PEM paths under approved directories. `psk_secret_ref` selects `/etc/sonic/ssl-certs/<id>/psk.bin`. See [SONiC TLS credentials](sonic.md#tls-credentials-and-transport-selection). |
 | `--kubesonic` | Mounted credential files | The client certificate, client key, and CA trust come from files that `TACACSD_TLS_` variables name. The provider watches the file contents. See [KubeSONiC](kubesonic.md). |
 | `tacon` | None | Inline values and shared bundles only. |
 
@@ -570,7 +570,7 @@ The following table summarizes which inputs the agent reloads while it runs. Inp
 | `--config` YANG JSON file | Live. The datastore watches the file and validates each new version. |
 | `--server-addr` flag values | Startup input. The agent watches the `--client-certificate` and `--client-key` files. |
 | SONiC and KubeSONiC server rows | Live through Redis keyspace notifications. See [SONiC hot reload behavior](sonic.md#hot-reload-behavior). |
-| SONiC `TACPLUS_FORWARDER\|global` row | Live. The runtime moves the proxy listener to the new endpoint. |
+| SONiC `TACPLUS_AGENT\|global` row | Live. The runtime moves the proxy listener to the new endpoint. |
 | `--runtime-policy` file | Live. |
 | Provider-backed credentials | Live through provider notifications and scheduled refresh. See [provider refresh](#provider-refresh). |
 | `--local-services` file and listener flags | Startup input. |

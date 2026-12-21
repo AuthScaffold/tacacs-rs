@@ -230,7 +230,7 @@ The check applies only to CA-authenticated certificate TLS servers. Exact pinned
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--connect-timeout-seconds <SECS>` | `5` | Timeout for upstream TACACS+ connections when `--server-addr` is used. It bounds the TCP connect and the TLS or PSK handshake together. |
-| `--runtime-policy <FILE>` | none | Optional live JSON policy for failover and request limits |
+| `--runtime-policy <FILE>` | none | Optional live JSON policy for failover and request limits in `--server-addr` and `--config` modes. SONiC uses [CONFIG_DB policy rows](sonic.md#runtime-policy-in-config-db). |
 | `--upstream-watchdog-interval-seconds <SECS>` | none (disabled) | Interval between upstream watchdog probes. See [Host Integration](#host-integration). |
 
 ### Operational statistics

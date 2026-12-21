@@ -10,12 +10,10 @@ shared `ietf-system-tacacs-plus` YANG configuration consumed by the agent.
 
 ## What the bridge does
 
-1. Reads `TACPLUS|global`, compatibility `TACPLUS_SERVER|<addr>`, version-1
-   `TACPLUS_SERVER_TLS|<addr>`, and `TACPLUS_FORWARDER|global` as one snapshot.
+1. Reads `TACPLUS|global`, `TACPLUS_AGENT|*` and the server tables selected by `transport_mode` as one atomic snapshot. Redis skips inactive tables entirely.
 2. Parses raw Redis hashes into private typed rows before producing any RFC
    configuration.
-3. Preserves all source rows, rejects cross-table ambiguity, and orders mixed
-   candidates by descending priority plus a stable normalized name/endpoint tie-breaker.
+3. Orders TLS candidates before TCP candidates, then sorts each transport by descending priority with a stable normalized name/endpoint tie-breaker.
 4. Maps compatibility rows into [`tacacsrs_config::TacacsPlusServer`] values.
 5. Subscribes to Redis keyspace notifications (`__keyspace@4__:TACPLUS*`) and
    re-emits a [`tacacsrs_config::source::ConfigChange`] when relevant keys change.
@@ -26,7 +24,7 @@ I/O.
 
 ## Service registration
 
-`SonicSource::register` adds the SONiC `SourceBundle` to a `ServiceCollection` for [`HostApplicationBuilder`](../tacacsrs_agent/README.md#host-application-builder) without reading ConfigDB at startup. The bundle contains the ConfigDB datastore, the SONiC credential provider, and the bootstrap SONiC local services without a proxy endpoint. The client API and health endpoints serve immediately, while each ConfigDB snapshot supplies the local services from `TACPLUS_FORWARDER|global`. The proxy listener reports `Pending` until the datastore reads a valid forwarder row, moves to new endpoints when the row changes, and stops if the row is removed. An invalid forwarder row rejects the candidate while keeping the active listeners running. `SonicSource::with_listener_patch` applies host listener overrides to the SONiC local services; both local services must remain enabled, and if the patch sets a proxy endpoint, the forwarder row must match it.
+`SonicSource::register` adds the SONiC `SourceBundle` to a `ServiceCollection` for [`HostApplicationBuilder`](../tacacsrs_agent/README.md#host-application-builder) without reading ConfigDB at startup. The bundle contains the datastore, credential provider and bootstrap local services. The Client API and health endpoints start while the proxy waits for a valid `TACPLUS_AGENT|global` row. Missing or invalid settings reject the candidate.
 
 ## Observation Ownership
 
@@ -40,13 +38,12 @@ Dropping the observation cancels the pump and drops the pending Redis operation.
 `ConfigDatastore` requires an explicit observation implementation. Its former `subscribe()` method and default observation adapter are removed.
 One-shot `load()` remains available for non-observing callers.
 
-## Forwarder Ownership
+## Listener settings
 
-`SonicForwarderSettings::local_services` normalizes the validated forwarder row into generated `LocalServices`, and `SonicForwarderSettings::local_services_with` applies a host `LocalServicesPatch`. `SonicConfigDb::with_listener_patch` attaches the patched local services of the forwarder row to each change; without a forwarder row, the proxy remains enabled and waits without an endpoint. The SONiC profile enables both services, selects `local-proxy-row` credentials by default, and rejects inline proxy shared secrets. Generated YANG defaults supply the client API path and socket permissions unless the host patch overrides them. The optional ConfigDB listener port defaults to 49 as a SONiC input rule, while the canonical resource records the explicit endpoint.
+`TACPLUS_AGENT|global` supplies the listener settings. The proxy requires a loopback address when enabled. Its port defaults to 49. Select `proxy_credential_source=global` to inherit `TACPLUS|global.passkey`; the default `none` accepts unobfuscated traffic.
 
 Mapping no longer deletes local compatibility rows or rejects TLS self-targets.
 Canonical snapshots retain those rows and their credentials. The daemon's shared runtime filter performs both decisions before publication.
-This preserves the local row needed for downstream credential preparation without adding it to the applied upstream set.
 Distinct loopback addresses remain distinct hosts. IPv4-mapped addresses normalize to their IPv4 equivalents, but hostnames do not imply a particular IP address.
 
 The daemon checks resolved destinations against the bound listener configuration and current local interfaces.
@@ -55,18 +52,9 @@ The agent also applies a connection-time guard using the actual bound proxy addr
 Every resolved destination is checked before TCP connect. The connected socket is checked again before TLS or TACACS+ I/O.
 These runtime checks supplement publication-time validation without changing the canonical SONiC snapshot.
 
-## Version-1 TLS boundary
+## TLS credentials
 
-The mapper isolates the new TLS table from legacy compatibility rows. Version 1
-accepts only TLS 1.3 EPSK fields reviewed by the central-agent HLD. The mapper
-rejects certificate and mTLS references, cipher-suite overrides,
-certificate-verification overrides, TLS-row `passkey`, and unknown fields
-instead of ignoring them.
-
-Validated TLS rows map to RFC 9950 central-keystore EPSK references. The
-generated model retains the opaque object ID, external identity, hash, SNI,
-connection policy, and exchange groups. It contains no inline or resolved key
-bytes. This mapper does not read credential files.
+Each TLS row selects an mTLS profile, explicit mTLS files or an EPSK profile. The mapper builds central keystore and truststore references without opening files. Mixed layouts, verification overrides and inline keys reject the snapshot. Certificate authentication also requires `TACPLUS_AGENT|certificate_revocation`. See [TLS credentials and transport selection](../../docs/sonic.md#tls-credentials-and-transport-selection) for the field names and file layout.
 
 ## Compatibility isolation
 
@@ -105,20 +93,11 @@ See [local TCP binding](../../docs/configuration.md#local-tcp-binding) for fallb
 
 ## Credential provider
 
-`SonicCredentialResolver` implements the provider-neutral
-`CredentialResolver` contract for version-1 EPSKs. Production resolves opaque
-IDs beneath `/etc/sonic/tacacs/credentials/epsk`. Callers inject the target
-`aaaagent` group ID through `SonicCredentialPolicy::production`.
+`SonicCredentialResolver` reads SSL profiles below `/etc/sonic/ssl-certs`. A profile supplies `ca-bundle.pem`, `cert.pem` and `key.pem` for mTLS or `psk.bin` for EPSK. `SonicCredentialRoots::allow_directory` extends the host allowlist for explicit mTLS files only.
 
 `credentials` creates the resolver and the optional change source from a `SonicConnection`.
 
-The Linux provider pre-opens a root-owned `0750` directory without following a
-symlink. It opens each grammar-validated one-segment ID relative to that
-descriptor with `O_NOFOLLOW`, `O_NONBLOCK`, and `O_CLOEXEC`. Before returning a
-zeroizing `SecretBytes`, it requires a regular file with one link, exact
-`root:<aaaagent-gid>` ownership, mode `0640`, and a bounded length from 16
-through 4096 bytes. Metadata identity, size, and timestamps must remain stable
-across the read. Errors expose only typed request context.
+The Linux provider opens each component relative to a directory descriptor without following symlinks. Production requires `root:ssl-certs` ownership, `0750` credential directories and `0640` regular files with one link. EPSKs contain 16 through 4096 raw bytes. PEM inputs are limited to 4 MiB per file. The resolver parses both parts of a combined identity from the same buffer and propagates the certificate chain's validity interval. Metadata must remain stable across each read. Errors expose only typed request context.
 
 Each resolution receives the caller's registered `WorkScope`.
 The provider registers a lease before `spawn_blocking` and moves it inside the actual closure.
@@ -127,15 +106,9 @@ Cancellation before start, during execution, or after completion cannot release 
 Errors and unwind also release their leases. Dropping a join handle alone is not completion.
 The provider cannot hard-cancel a started OS read. Permanently stuck registered work deliberately retains its preparation slot.
 
-Version 1 rejects certificate-with-key and trust-bag requests as unsupported.
-The reserved ACMS root defaults to `/etc/sonic/credentials`, but no ACMS path,
-symlink, or certificate parsing behavior is implemented until the deferred
-schema and stable-link contract is reviewed.
+`SonicCredentialChangeSource` watches each credential directory independently. If a watch fails while another remains active, the source logs the failure and retries that directory every five seconds. Recovery triggers reconciliation across references. If all watches fail, the agent retries the subscription. File replacement and rescan events also trigger reconciliation. The watcher ignores access-only events.
 
-`SonicCredentialChangeSource` watches the EPSK root and its parent independently of Redis configuration observation.
-Its returned stream owns the watcher worker. Dropping the stream cancels that worker, even while it waits without an event.
-Only reviewed opaque object names and root events trigger the watcher. It ignores temporary names and access-only events.
-Rescan events require complete reconciliation. Failed root-watch re-registration reports `Unavailable` and ends the stream so the agent can reconnect.
+Dropping the subscription cancels its workers. A blocking registration or re-registration already in progress can finish after cancellation, but cannot deliver events to the dropped stream.
 `watch_credential_changes` exposes the owned debounced stream directly and requires an active Tokio runtime.
 The agent re-resolves affected credentials and prepares an atomic runtime candidate from its retained canonical source.
 The watcher never patches bytes into an active runtime. This supports

@@ -13,21 +13,19 @@ Wants=database.service network-online.target
 # readiness health name show the wait for configuration.
 Type=notify
 NotifyAccess=all
-ExecStart=/usr/sbin/tacacsrs-agentd \
-    --sonic \
-    --listen-endpoint /run/tacacs/tacacs.sock \
-    --socket-mode 666 \
-    --host-integration systemd \
-    -vv
+ExecStart=/usr/sbin/tacacsrs-agentd --sonic --host-integration systemd -vv
+StandardError=journal
+SupplementaryGroups=ssl-certs
 
 # Recreate the Unix domain socket after a restart. Remove it after a stop.
 Restart=on-failure
 RestartSec=2s
 RuntimeDirectory=tacacs
 RuntimeDirectoryMode=0755
+CacheDirectory=tacacs
 LimitNOFILE=4096
 TimeoutStartSec=90s
-TimeoutStopSec=15s
+TimeoutStopSec=45s
 
 # Hot reload requires Redis keyspace notifications.
 # The agent retries subscription setup after an error.
@@ -40,7 +38,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/run/tacacs /var/run/redis
+ReadWritePaths=/run/tacacs -/var/run/redis
 
 [Install]
 WantedBy=multi-user.target

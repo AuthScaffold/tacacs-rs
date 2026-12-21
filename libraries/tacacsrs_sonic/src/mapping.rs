@@ -9,6 +9,9 @@
 //! SONiC stores each ConfigDB row as a Redis hash keyed by `<TABLE>|<key>`:
 //!
 //! ```text
+//! TACPLUS_AGENT|global                              transport_mode "both"
+//!                                                   local_listen_address "127.0.0.1"
+//!
 //! TACPLUS|global                                    auth_type "pap"
 //!                                                   timeout   "5"
 //!                                                   passkey   "optional-shared-secret"
@@ -29,14 +32,22 @@
 //! recognizes in addition to the upstream SONiC schema.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 
-use anyhow::{bail, Context};
+use anyhow::{bail, ensure, Context};
+
+use tacacsrs_config::local_services::{LocalServicesPatch, prepare_local_services};
+use tacacsrs_config::tacacsrs::{
+    CertificateRevocation, ConnectPreflight, Enforcement, FailoverStrategy, LocalServices,
+    ProxyCredentialSource, RuntimePolicy,
+};
 use tacacsrs_config::{
-    EpskSupportedHash, PskDheKeSupportedGroup, TacacsPlus, TacacsPlusBuilder,
-    TacacsPlusServerBuilder, TacacsPlusServerType, Tls13Epsk, TlsClientClientIdentity,
+    PskDheKeSupportedGroup, TacacsPlus, TacacsPlusServerBuilder, TacacsPlusServerType,
     ValidationOptions, ValidationRelaxation,
 };
+
+use crate::tls::SonicTlsCredentials;
 
 pub use tacacsrs_config::builders::{DEFAULT_TACACS_TCP_PORT, DEFAULT_TACACS_TLS_PORT};
 
@@ -53,7 +64,7 @@ pub type SonicHash = BTreeMap<String, String>;
 
 /// Snapshot of SONiC TACACS+ tables from ConfigDB.
 ///
-/// Use [`SonicTacacsTables::new`] with global and per-server Redis hashes. Then
+/// Use [`SonicTacacsTables::with_extended_tables`] with the four Redis tables. Then
 /// use [`map_sonic_tables_to_tacacs_plus`] to create validated YANG
 /// configuration.
 #[derive(Clone, Default)]
@@ -65,8 +76,8 @@ pub struct SonicTacacsTables {
     pub servers: BTreeMap<String, SonicHash>,
     /// One entry per `TACPLUS_SERVER_TLS|<addr>` row.
     pub tls_servers: BTreeMap<String, SonicHash>,
-    /// Contents of `TACPLUS_FORWARDER|global`.
-    pub forwarder: SonicHash,
+    /// Rows of `TACPLUS_AGENT`, keyed by row name.
+    pub agent: BTreeMap<String, SonicHash>,
 }
 
 impl std::fmt::Debug for SonicTacacsTables {
@@ -76,36 +87,36 @@ impl std::fmt::Debug for SonicTacacsTables {
             .field("global_column_count", &self.global.len())
             .field("servers_row_count", &self.servers.len())
             .field("tls_servers_row_count", &self.tls_servers.len())
-            .field("forwarder_column_count", &self.forwarder.len())
+            .field("agent_row_count", &self.agent.len())
             .finish()
     }
 }
 
 impl SonicTacacsTables {
-    /// Constructs a snapshot from the global and per-server hashes.
+    /// Constructs a partial snapshot. Add `agent["global"]` before mapping.
     #[must_use]
     pub fn new(global: SonicHash, servers: BTreeMap<String, SonicHash>) -> Self {
         Self {
             global,
             servers,
             tls_servers: BTreeMap::new(),
-            forwarder: SonicHash::new(),
+            agent: BTreeMap::new(),
         }
     }
 
-    /// Constructs a complete snapshot with version 1 central-agent tables.
+    /// Constructs a complete snapshot including central-agent settings.
     #[must_use]
     pub fn with_extended_tables(
         global: SonicHash,
         servers: BTreeMap<String, SonicHash>,
         tls_servers: BTreeMap<String, SonicHash>,
-        forwarder: SonicHash,
+        agent: BTreeMap<String, SonicHash>,
     ) -> Self {
         Self {
             global,
             servers,
             tls_servers,
-            forwarder,
+            agent,
         }
     }
 
@@ -115,7 +126,7 @@ impl SonicTacacsTables {
         self.global.is_empty()
             && self.servers.is_empty()
             && self.tls_servers.is_empty()
-            && self.forwarder.is_empty()
+            && self.agent.is_empty()
     }
 }
 
@@ -131,172 +142,325 @@ struct EndpointIdentity {
     port: u16,
 }
 
-/// Validated bind-time local forwarder settings.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub struct SonicForwarderSettings {
-    listen_address: IpAddr,
-    listen_port: u16,
+const AGENT_GLOBAL: &str = "TACPLUS_AGENT|global";
+
+// ConfigDB uses the generated Rust field names but stores all numbers as strings.
+macro_rules! number_fields {
+    ($hash:expr, $target:ident, $($name:ident),+ $(,)?) => {
+        $(if let Some(value) = $hash.get(stringify!($name)) {
+            $target.$name = value.parse().context(concat!("invalid TACPLUS_AGENT field ", stringify!($name)))?;
+        })+
+    };
 }
 
-impl SonicForwarderSettings {
-    /// Parses `TACPLUS_FORWARDER|global`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an unknown field, a missing or non-loopback
-    /// address, or an invalid port.
-    pub fn from_hash(hash: &SonicHash) -> anyhow::Result<Option<Self>> {
-        if hash.is_empty() {
-            return Ok(None);
-        }
-
+macro_rules! policy_row {
+    ($policy:ident, $row:ident, $container:ident, $($field:ident),+ $(,)?) => {{
         reject_unknown_fields(
-            "TACPLUS_FORWARDER|global",
-            hash,
-            &["local_listen_address", "local_listen_port"],
+            concat!("TACPLUS_AGENT|", stringify!($container)),
+            $row,
+            &[$(stringify!($field)),+],
         )?;
-        let listen_address =
-            required_non_empty_field("TACPLUS_FORWARDER|global", hash, "local_listen_address")?;
-        let listen_address = listen_address
-            .parse::<IpAddr>()
-            .context("TACPLUS_FORWARDER|global.local_listen_address must be an IP address")?;
-        let listen_address = listen_address.to_canonical();
-        if !listen_address.is_loopback() {
-            bail!("TACPLUS_FORWARDER|global.local_listen_address must be loopback");
+        let limits = $policy.$container.get_or_insert_default();
+        number_fields!($row, limits, $($field),+);
+    }};
+}
+
+macro_rules! operation_row {
+    ($policy:ident, $row:ident, $operation:ident $(, $extra:ident)?) => {
+        policy_row!(
+            $policy, $row, $operation,
+            request_timeout_seconds,
+            max_body_length,
+            max_in_flight_requests,
+            max_queued_requests,
+            max_packets_per_second,
+            $($extra,)?
+        )
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransportMode {
+    Tcp,
+    Tls,
+    Both,
+}
+
+#[derive(Clone, Debug)]
+struct AgentSettings {
+    mode: TransportMode,
+    services: LocalServices,
+    policy: RuntimePolicy,
+    revocation: Option<CertificateRevocation>,
+}
+
+impl AgentSettings {
+    fn parse(rows: &BTreeMap<String, SonicHash>, global: &SonicGlobal) -> anyhow::Result<Self> {
+        let hash = rows
+            .get("global")
+            .context("TACPLUS_AGENT|global is required")?;
+        reject_unknown_fields(
+            AGENT_GLOBAL,
+            hash,
+            &[
+                "enabled",
+                "use_agent",
+                "transport_mode",
+                "tacacs_proxy_enabled",
+                "local_listen_address",
+                "local_listen_port",
+                "proxy_credential_source",
+                "client_api_enabled",
+                "client_api_endpoint",
+                "unix_socket_mode",
+                "max_connections",
+                "max_client_api_streams",
+                "connection_idle_timeout_seconds",
+                "credential_refresh_interval_seconds",
+                "credential_stale_timeout_seconds",
+                "source_stale_timeout_seconds",
+                "shutdown_timeout_seconds",
+                "failover_recovery_interval_seconds",
+                "upstream_connection_idle_timeout_seconds",
+                "max_upstream_packets_per_second",
+                "max_packet_body_length",
+                "max_proxy_sessions_per_connection",
+                "proxy_frame_read_timeout_seconds",
+                "client_api_failover_strategy",
+                "tacacs_proxy_failover_strategy",
+                "connect_preflight",
+            ],
+        )?;
+        let mode = match required_non_empty_field(AGENT_GLOBAL, hash, "transport_mode")? {
+            "tcp" => TransportMode::Tcp,
+            "tls" => TransportMode::Tls,
+            "both" => TransportMode::Both,
+            _ => bail!("TACPLUS_AGENT|global.transport_mode must be tcp, tls or both"),
+        };
+        let services = agent_services(hash, global)?;
+        let mut policy = RuntimePolicy::default();
+        number_fields!(
+            hash,
+            policy,
+            credential_refresh_interval_seconds,
+            credential_stale_timeout_seconds,
+            source_stale_timeout_seconds,
+            shutdown_timeout_seconds,
+            failover_recovery_interval_seconds,
+            upstream_connection_idle_timeout_seconds,
+            max_upstream_packets_per_second,
+            max_packet_body_length,
+            max_proxy_sessions_per_connection,
+            proxy_frame_read_timeout_seconds,
+        );
+        for (field, strategy) in [
+            ("client_api_failover_strategy", &mut policy.client_api_failover_strategy),
+            ("tacacs_proxy_failover_strategy", &mut policy.tacacs_proxy_failover_strategy),
+        ] {
+            if let Some(value) = hash.get(field) {
+                *strategy = FailoverStrategy::from_rfc7951_str(value)
+                    .with_context(|| format!("invalid {AGENT_GLOBAL}.{field}"))?;
+            }
         }
-        let listen_port = parse_optional_port(
-            "TACPLUS_FORWARDER|global",
+        if let Some(value) = hash.get("connect_preflight") {
+            policy.connect_preflight = ConnectPreflight::from_rfc7951_str(value)
+                .context("invalid TACPLUS_AGENT|global.connect_preflight")?;
+        }
+        let mut revocation = None;
+        for (name, row) in rows {
+            match name.as_str() {
+                "global" => {}
+                "certificate_revocation" => revocation = Some(parse_revocation(row)?),
+                "candidate_preparation" => policy_row!(
+                    policy,
+                    row,
+                    candidate_preparation,
+                    timeout_seconds,
+                    max_resolution_requests,
+                    max_retained_material_bytes,
+                ),
+                "authentication" => {
+                    operation_row!(policy, row, authentication, prompt_idle_timeout_seconds)
+                }
+                "authorization" => operation_row!(policy, row, authorization),
+                "accounting" => operation_row!(policy, row, accounting),
+                _ => bail!("unsupported TACPLUS_AGENT row"),
+            }
+        }
+        tacacsrs_config::policy::validate_runtime_policy(&policy)?;
+        Ok(Self {
+            mode,
+            services,
+            policy,
+            revocation,
+        })
+    }
+}
+
+fn distribution_points(row: &SonicHash, field: &str) -> anyhow::Result<Vec<String>> {
+    // SONiC encodes list-valued fields with a trailing '@' and comma separators.
+    match (row.get(field), row.get(&format!("{field}@"))) {
+        (Some(_), Some(_)) => bail!("duplicate {field} list"),
+        (None, None) => Ok(Vec::new()),
+        (Some(value), None) | (None, Some(value)) => value
+            .split(',')
+            .map(|item| {
+                ensure!((1..=2048).contains(&item.len()), "invalid {field} length");
+                Ok(item.to_owned())
+            })
+            .collect(),
+    }
+}
+
+fn parse_revocation(row: &SonicHash) -> anyhow::Result<CertificateRevocation> {
+    const NAME: &str = "TACPLUS_AGENT|certificate_revocation";
+    reject_unknown_fields(
+        NAME,
+        row,
+        &[
+            "enforcement",
+            "soft_fail_grace_seconds",
+            "allowed_distribution_point",
+            "allowed_distribution_point@",
+            "prefetch_distribution_point",
+            "prefetch_distribution_point@",
+            "allow_private_addresses",
+            "fetch_timeout_seconds",
+            "max_crl_bytes",
+            "cache_directory",
+        ],
+    )?;
+    let enforcement = match row.get("enforcement").map(String::as_str) {
+        None | Some("hard-fail") => Enforcement::HardFail,
+        Some("soft-fail") => Enforcement::SoftFail,
+        Some("warn-only") => Enforcement::WarnOnly,
+        _ => bail!("invalid certificate_revocation enforcement"),
+    };
+    if let Some(directory) = row.get("cache_directory") {
+        let path = Path::new(directory);
+        ensure!(
+            directory.len() <= 4096
+                && !directory.contains('\0')
+                && path.starts_with("/var/cache/tacacs")
+                && !path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir),
+            "certificate_revocation.cache_directory must be under /var/cache/tacacs"
+        );
+    }
+    let mut settings = CertificateRevocation {
+        enforcement,
+        allowed_distribution_point: distribution_points(row, "allowed_distribution_point")?,
+        prefetch_distribution_point: distribution_points(row, "prefetch_distribution_point")?,
+        allow_private_addresses: parse_optional_bool(
+            NAME,
+            "allow_private_addresses",
+            row.get("allow_private_addresses"),
+            true,
+        )?,
+        cache_directory: row.get("cache_directory").cloned(),
+        ..Default::default()
+    };
+    number_fields!(row, settings, soft_fail_grace_seconds, fetch_timeout_seconds, max_crl_bytes);
+    Ok(settings)
+}
+
+pub(crate) fn bootstrap_services(patch: &LocalServicesPatch) -> anyhow::Result<LocalServices> {
+    ensure!(
+        patch.services.is_none()
+            && patch.tacacs_proxy_endpoint.is_none()
+            && patch.proxy_credential_source.is_none()
+            && patch.proxy_shared_secret.is_none(),
+        "SONiC host overrides may select only the Client API socket and mode"
+    );
+    let services = patch.apply(LocalServices {
+        tacacs_proxy_enabled: true,
+        ..Default::default()
+    })?;
+    check_mode(services.unix_socket_mode)?;
+    Ok(services)
+}
+
+fn check_mode(mode: u16) -> anyhow::Result<()> {
+    ensure!(mode <= 0o777 && mode & 0o007 == 0, "unix_socket_mode must not grant access to others");
+    Ok(())
+}
+
+fn agent_services(hash: &SonicHash, global: &SonicGlobal) -> anyhow::Result<LocalServices> {
+    let mut services = LocalServices {
+        tacacs_proxy_enabled: parse_optional_bool(
+            AGENT_GLOBAL,
+            "tacacs_proxy_enabled",
+            hash.get("tacacs_proxy_enabled"),
+            true,
+        )?,
+        client_api_enabled: parse_optional_bool(
+            AGENT_GLOBAL,
+            "client_api_enabled",
+            hash.get("client_api_enabled"),
+            true,
+        )?,
+        ..Default::default()
+    };
+    if services.tacacs_proxy_enabled {
+        let address = required_non_empty_field(AGENT_GLOBAL, hash, "local_listen_address")?
+            .parse::<IpAddr>()
+            .context("local_listen_address must be an IP address")?
+            .to_canonical();
+        ensure!(address.is_loopback(), "local_listen_address must be loopback");
+        let port = parse_optional_port(
+            AGENT_GLOBAL,
             hash.get("local_listen_port"),
             DEFAULT_TACACS_TCP_PORT,
         )?;
-        Ok(Some(Self {
-            listen_address,
-            listen_port,
-        }))
-    }
-
-    /// Returns the configured loopback address.
-    #[must_use]
-    pub const fn listen_address(self) -> IpAddr {
-        self.listen_address
-    }
-
-    /// Returns the configured listener TCP port.
-    #[must_use]
-    pub const fn listen_port(self) -> u16 {
-        self.listen_port
-    }
-
-    /// Returns the complete local proxy endpoint.
-    #[must_use]
-    pub const fn socket_address(self) -> std::net::SocketAddr {
-        std::net::SocketAddr::new(self.listen_address, self.listen_port)
-    }
-
-    /// Normalizes the SONiC forwarder profile into canonical local-service controls.
-    ///
-    /// SONiC enables both services and selects credentials from its local proxy row.
-    /// The generated model supplies IPC path and Unix permission defaults.
-    #[must_use]
-    pub fn local_services(self) -> tacacsrs_config::tacacsrs::LocalServices {
-        tacacsrs_config::tacacsrs::LocalServices {
-            client_api_enabled: true,
-            tacacs_proxy_enabled: true,
-            tacacs_proxy_endpoint: Some(self.socket_address().to_string()),
-            proxy_credential_source:
-                tacacsrs_config::tacacsrs::ProxyCredentialSource::LocalProxyRow,
-            ..Default::default()
+        services.tacacs_proxy_endpoint = Some(SocketAddr::new(address, port).to_string());
+        match hash.get("proxy_credential_source").map(String::as_str) {
+            None | Some("none") => {}
+            Some("global") => {
+                let passkey = global
+                    .selected_passkey()?
+                    .context("proxy_credential_source global requires TACPLUS|global.passkey")?;
+                services.proxy_credential_source = ProxyCredentialSource::Inline;
+                services.proxy_shared_secret =
+                    Some(tacacsrs_secrets::SecretString::new(passkey.to_owned()));
+            }
+            _ => bail!("proxy_credential_source must be none or global"),
         }
+    } else {
+        ensure!(
+            ![
+                "local_listen_address",
+                "local_listen_port",
+                "proxy_credential_source"
+            ]
+            .iter()
+            .any(|key| hash.contains_key(*key)),
+            "Disabled TACACS+ proxy cannot have listener or credential settings"
+        );
     }
-
-    /// Applies host listener settings to the local services of this row.
-    ///
-    /// SONiC enables both local services and rejects inline proxy secrets. The
-    /// patch can override the client API path, the Unix socket mode, listener
-    /// limits, or switch `proxy_credential_source` to `unobfuscated`. If the
-    /// patch specifies a proxy endpoint, it must match the endpoint of this
-    /// row.
-    ///
-    /// # Errors
-    /// Returns an error when the patch disables a service, supplies an inline
-    /// proxy secret, specifies a conflicting proxy endpoint, or produces an
-    /// invalid configuration.
-    pub fn local_services_with(
-        self,
-        patch: &tacacsrs_config::local_services::LocalServicesPatch,
-    ) -> anyhow::Result<tacacsrs_config::tacacsrs::LocalServices> {
-        check_listener_patch(patch)?;
-        if let Some(endpoint) = &patch.tacacs_proxy_endpoint {
-            anyhow::ensure!(
-                endpoint.parse::<std::net::SocketAddr>().ok() == Some(self.socket_address()),
-                "The proxy endpoint conflicts with TACPLUS_FORWARDER|global"
-            );
-        }
-        patch.apply(self.local_services())
+    if let Some(endpoint) = hash.get("client_api_endpoint") {
+        ensure!(
+            Path::new(endpoint).starts_with("/run/tacacs")
+                && Path::new(endpoint) != Path::new("/run/tacacs"),
+            "client_api_endpoint must be under /run/tacacs"
+        );
+        services.client_api_endpoint.clone_from(endpoint);
     }
-}
-
-/// Checks the parts of a listener patch that do not depend on the forwarder
-/// row.
-///
-/// The check applies the patch to a representative forwarder row. A proxy
-/// endpoint in the patch must be a loopback socket address with a nonzero
-/// port, because every valid forwarder row has this form.
-pub(crate) fn check_listener_patch(
-    patch: &tacacsrs_config::local_services::LocalServicesPatch,
-) -> anyhow::Result<()> {
-    deferred_local_services(patch).map(|_| ())
-}
-
-/// Applies host listener settings to the SONiC local services before the
-/// forwarder row is known.
-///
-/// The result has no proxy endpoint, because the forwarder row supplies it
-/// later. The function also returns the proxy endpoint of the patch, if any.
-/// The forwarder row must agree with this endpoint.
-pub(crate) fn deferred_local_services(
-    patch: &tacacsrs_config::local_services::LocalServicesPatch,
-) -> anyhow::Result<(tacacsrs_config::tacacsrs::LocalServices, Option<std::net::SocketAddr>)> {
-    use tacacsrs_config::local_services::ServiceSelection;
-
-    anyhow::ensure!(
-        patch
-            .services
-            .is_none_or(|services| services == ServiceSelection::Both),
-        "SONiC central-agent mode requires both local services"
+    if let Some(mode) = hash.get("unix_socket_mode") {
+        ensure!(mode.bytes().all(|c| matches!(c, b'0'..=b'7')), "unix_socket_mode must be octal");
+        services.unix_socket_mode =
+            u16::from_str_radix(mode, 8).context("invalid unix_socket_mode")?;
+        check_mode(services.unix_socket_mode)?;
+    }
+    number_fields!(
+        hash,
+        services,
+        max_connections,
+        max_client_api_streams,
+        connection_idle_timeout_seconds
     );
-    anyhow::ensure!(
-        patch.proxy_shared_secret.is_none(),
-        "SONiC central-agent mode does not accept an inline proxy shared secret"
-    );
-    let expected = patch
-        .tacacs_proxy_endpoint
-        .as_deref()
-        .map(|endpoint| {
-            let endpoint = endpoint
-                .parse::<std::net::SocketAddr>()
-                .context("The SONiC proxy endpoint must be a socket address")?;
-            let address = endpoint.ip().to_canonical();
-            anyhow::ensure!(
-                address.is_loopback() && endpoint.port() != 0,
-                "The SONiC proxy endpoint must be a loopback address with a nonzero port"
-            );
-            Ok(std::net::SocketAddr::new(address, endpoint.port()))
-        })
-        .transpose()?;
-    let representative = SonicForwarderSettings {
-        listen_address: expected.map_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), |e| e.ip()),
-        listen_port: expected.map_or(DEFAULT_TACACS_TCP_PORT, |e| e.port()),
-    };
-    let mut services = patch.apply(representative.local_services())?;
-    services.tacacs_proxy_endpoint = None;
-    Ok((services, expected))
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-enum SonicPskKeyExchange {
-    PskDhe,
-    PskOnly,
+    prepare_local_services(&services)?;
+    Ok(services)
 }
 
 #[derive(Debug, Clone)]
@@ -309,10 +473,8 @@ struct SonicTlsServerRow {
     domain_name: Option<String>,
     sni_enabled: bool,
     single_connection: bool,
-    psk_identity: String,
-    psk_secret_ref: String,
-    psk_hash: EpskSupportedHash,
-    psk_dhe_groups: Vec<PskDheKeSupportedGroup>,
+    credentials: SonicTlsCredentials,
+    server_type: TacacsPlusServerType,
     binding: SonicBinding,
 }
 
@@ -404,6 +566,12 @@ impl SonicTlsServerRow {
             "psk_hash",
             "psk_key_exchange",
             "psk_key_exchange_groups",
+            "tls_profile_id",
+            "tls_ca_certificate",
+            "tls_client_certificate",
+            "tls_client_private_key",
+            "tls_client_pem",
+            "server_type",
             "src_ip",
             "src_intf",
             "vrf",
@@ -437,38 +605,6 @@ impl SonicTlsServerRow {
             hash.get("single_connection"),
             false,
         )?;
-        let psk_identity = required_non_empty_field(&row_name, hash, "psk_identity")?.to_owned();
-        let psk_secret_ref =
-            required_non_empty_field(&row_name, hash, "psk_secret_ref")?.to_owned();
-        validate_opaque_id(&psk_secret_ref)
-            .with_context(|| format!("{row_name}.psk_secret_ref is invalid"))?;
-        let psk_hash = match hash.get("psk_hash").map_or("sha-256", String::as_str) {
-            "sha-256" => EpskSupportedHash::Sha256,
-            "sha-384" => EpskSupportedHash::Sha384,
-            _ => bail!("{row_name}.psk_hash is unsupported"),
-        };
-        let psk_key_exchange = match hash
-            .get("psk_key_exchange")
-            .map_or("psk-dhe", String::as_str)
-        {
-            "psk-dhe" => SonicPskKeyExchange::PskDhe,
-            "psk-only" => SonicPskKeyExchange::PskOnly,
-            _ => bail!("{row_name}.psk_key_exchange is unsupported"),
-        };
-        let configured_groups = hash
-            .get("psk_key_exchange_groups")
-            .map_or_else(|| Ok(Vec::new()), |value| parse_psk_groups(&row_name, value))?;
-        if psk_key_exchange == SonicPskKeyExchange::PskOnly && !configured_groups.is_empty() {
-            bail!("{row_name}.psk-only cannot configure DHE groups");
-        }
-        let psk_dhe_groups = match psk_key_exchange {
-            SonicPskKeyExchange::PskOnly => Vec::new(),
-            SonicPskKeyExchange::PskDhe if configured_groups.is_empty() => {
-                tacacsrs_config::builders::DEFAULT_PSK_DHE_KE_GROUPS.to_vec()
-            }
-            SonicPskKeyExchange::PskDhe => configured_groups,
-        };
-
         Ok(Self {
             address: address.to_owned(),
             normalized_host: normalize_host(address),
@@ -478,10 +614,11 @@ impl SonicTlsServerRow {
             domain_name,
             sni_enabled,
             single_connection,
-            psk_identity,
-            psk_secret_ref,
-            psk_hash,
-            psk_dhe_groups,
+            credentials: SonicTlsCredentials::parse(&row_name, hash)?,
+            server_type: hash.get("server_type").map_or_else(
+                || Ok(TacacsPlusServerType::all()),
+                |value| parse_server_type(value),
+            )?,
             binding: SonicBinding::from_hash(hash)?,
         })
     }
@@ -496,7 +633,7 @@ impl SonicTlsServerRow {
     fn to_server(&self, global: &SonicGlobal) -> tacacsrs_config::TacacsPlusServer {
         let mut server = TacacsPlusServerBuilder::new(
             sonic_server_name(&self.address),
-            TacacsPlusServerType::all(),
+            self.server_type,
             self.address.clone(),
             self.tcp_port,
         )
@@ -506,64 +643,68 @@ impl SonicTlsServerRow {
         server.sni_enabled = Some(self.sni_enabled);
         server.single_connection = self.single_connection;
         self.binding.apply(&mut server, global);
-        server.client_identity = Some(TlsClientClientIdentity {
-            credentials_reference: None,
-            certificate: None,
-            tls13_epsk: Some(Tls13Epsk {
-                inline_definition: None,
-                central_keystore_reference: Some(self.psk_secret_ref.clone()),
-                external_identity: self.psk_identity.clone(),
-                hash: self.psk_hash,
-                context: None,
-                target_protocol: None,
-                target_kdf: None,
-                psk_dhe_ke_groups: self.psk_dhe_groups.clone(),
-            }),
-        });
+        self.credentials.apply(&mut server);
         server
     }
 }
 
 /// Translates a SONiC ConfigDB snapshot into the YANG `TacacsPlus` root.
 ///
-/// Each `TACPLUS_SERVER|<addr>` row becomes one
-/// [`tacacsrs_config::TacacsPlusServer`]. The function sorts servers by
-/// descending `priority` in SONiC's `1..64` range. It uses the address as a
-/// stable tiebreaker. Thus, index 0 is the preferred server.
+/// `TACPLUS_AGENT|global.transport_mode` selects the eligible tables. When
+/// both are eligible, TLS servers precede all TCP servers. Within each table
+/// servers sort by descending priority, then normalized address and port.
 ///
 /// A missing per-server field uses the related `TACPLUS|global` value. This
 /// behavior matches SONiC `pam_tacplus`.
-/// TLS rows map to RFC 9950 central-keystore EPSK references. The mapper never
+/// TLS rows map to certificate or EPSK references. The mapper never
 /// reads provider files or places resolved key bytes into generated values.
 ///
 /// # Errors
 ///
-/// Returns an error if a row has an invalid priority, port, or timeout. It also
-/// returns an error if the non-empty configuration fails validation.
+/// Returns an error for missing agent settings, invalid rows or invalid policy.
 pub fn map_sonic_tables_to_tacacs_plus(tables: &SonicTacacsTables) -> anyhow::Result<TacacsPlus> {
+    Ok(map_snapshot(tables)?.config)
+}
+
+pub(crate) struct MappedSnapshot {
+    pub(crate) config: TacacsPlus,
+    pub(crate) services: LocalServices,
+    pub(crate) policy: RuntimePolicy,
+}
+
+pub(crate) fn map_snapshot(tables: &SonicTacacsTables) -> anyhow::Result<MappedSnapshot> {
     let parsed = ParsedSonicTables::from_tables(tables)?;
-    if parsed.candidates.is_empty() {
-        return Ok(TacacsPlus::empty());
-    }
-
-    let mut builder = TacacsPlusBuilder::new();
-    for candidate in &parsed.candidates {
-        match candidate {
-            SonicCandidateRow::Compatibility(row) => {
-                builder = builder.with_server(row.to_server(&parsed.global));
-            }
-            SonicCandidateRow::Tls(row) => {
-                builder = builder.with_server(row.to_server(&parsed.global));
-            }
-        }
-    }
-
+    let mut config = TacacsPlus::empty();
+    config.certificate_revocation = parsed.agent.revocation;
+    config.server = parsed
+        .candidates
+        .iter()
+        .map(|row| match row {
+            SonicCandidateRow::Compatibility(row) => row.to_server(&parsed.global),
+            SonicCandidateRow::Tls(row) => row.to_server(&parsed.global),
+        })
+        .collect();
+    ensure!(
+        config.certificate_revocation.is_some()
+            || !config
+                .server
+                .iter()
+                .any(|server| server.server_authentication.is_some()),
+        "mTLS requires TACPLUS_AGENT|certificate_revocation.allowed_distribution_point"
+    );
     let validation_options = ValidationOptions::new()
         .with_relaxation(ValidationRelaxation::AllowPlainTcpWithoutSharedSecret);
-
-    builder
-        .build_with_options(&validation_options)
-        .context("SONiC ConfigDB rows produced an invalid TACACS+ configuration")
+    if config.server.is_empty() {
+        tacacsrs_config::revocation_settings(&config)?;
+    } else {
+        tacacsrs_config::validation::validate_config_with_options(&config, &validation_options)
+            .context("SONiC ConfigDB rows produced an invalid TACACS+ configuration")?;
+    }
+    Ok(MappedSnapshot {
+        config,
+        services: parsed.agent.services,
+        policy: parsed.agent.policy,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -598,23 +739,28 @@ impl SonicCandidateRow {
 #[derive(Debug, Clone)]
 struct ParsedSonicTables {
     global: SonicGlobal,
+    agent: AgentSettings,
     candidates: Vec<SonicCandidateRow>,
 }
 
 impl ParsedSonicTables {
     fn from_tables(tables: &SonicTacacsTables) -> anyhow::Result<Self> {
         let global = SonicGlobal::from_hash(&tables.global)?;
-        SonicForwarderSettings::from_hash(&tables.forwarder)?;
+        let agent = AgentSettings::parse(&tables.agent, &global)?;
         let mut candidates = Vec::with_capacity(tables.servers.len() + tables.tls_servers.len());
 
-        for (address, fields) in &tables.servers {
-            let row = SonicServerRow::from_hash(address, fields)?;
-            candidates.push(SonicCandidateRow::Compatibility(row));
+        if agent.mode != TransportMode::Tls {
+            for (address, fields) in &tables.servers {
+                let row = SonicServerRow::from_hash(address, fields, &global)?;
+                candidates.push(SonicCandidateRow::Compatibility(row));
+            }
         }
 
-        for (address, fields) in &tables.tls_servers {
-            let row = SonicTlsServerRow::from_hash(address, fields)?;
-            candidates.push(SonicCandidateRow::Tls(row));
+        if agent.mode != TransportMode::Tcp {
+            for (address, fields) in &tables.tls_servers {
+                let row = SonicTlsServerRow::from_hash(address, fields)?;
+                candidates.push(SonicCandidateRow::Tls(row));
+            }
         }
 
         let mut logical_names = BTreeSet::new();
@@ -629,14 +775,18 @@ impl ParsedSonicTables {
         }
 
         candidates.sort_by(|left, right| {
-            right
-                .priority()
-                .cmp(&left.priority())
+            matches!(right, SonicCandidateRow::Tls(_))
+                .cmp(&matches!(left, SonicCandidateRow::Tls(_)))
+                .then_with(|| right.priority().cmp(&left.priority()))
                 .then_with(|| left.normalized_host().cmp(right.normalized_host()))
                 .then_with(|| left.endpoint().port.cmp(&right.endpoint().port))
         });
 
-        Ok(Self { global, candidates })
+        Ok(Self {
+            global,
+            agent,
+            candidates,
+        })
     }
 }
 
@@ -645,12 +795,20 @@ impl ParsedSonicTables {
 struct SonicGlobal {
     timeout: Option<u16>,
     passkey: Option<String>,
+    key_encrypt: Option<String>,
     src_intf: Option<String>,
     egress_intf: Option<String>,
     binding_policy: Option<tacacsrs_config::tacacsrs::BindingPolicy>,
 }
 
 impl SonicGlobal {
+    fn selected_passkey(&self) -> anyhow::Result<Option<&str>> {
+        if self.passkey.is_some() {
+            require_plain_passkey("TACPLUS|global", self.key_encrypt.as_ref())?;
+        }
+        Ok(self.passkey.as_deref())
+    }
+
     fn from_hash(hash: &SonicHash) -> anyhow::Result<Self> {
         let mut g = Self::default();
         for (key, value) in hash {
@@ -658,6 +816,7 @@ impl SonicGlobal {
                 "timeout" => {
                     g.timeout = Some(parse_timeout(value).context("TACPLUS|global.timeout")?);
                 }
+                "key_encrypt" => g.key_encrypt = Some(value.clone()),
                 "passkey" => {
                     if !value.is_empty() {
                         g.passkey = Some(value.clone());
@@ -702,6 +861,14 @@ impl SonicGlobal {
     }
 }
 
+fn require_plain_passkey(row: &str, flag: Option<&String>) -> anyhow::Result<()> {
+    ensure!(
+        !parse_optional_bool(row, "key_encrypt", flag, false)?,
+        "{row} requires encrypted passkey resolution, which is not supported"
+    );
+    Ok(())
+}
+
 /// Strongly-typed view of one `TACPLUS_SERVER|<addr>` row.
 #[derive(Debug, Clone)]
 struct SonicServerRow {
@@ -717,7 +884,7 @@ struct SonicServerRow {
 }
 
 impl SonicServerRow {
-    fn from_hash(address: &str, hash: &SonicHash) -> anyhow::Result<Self> {
+    fn from_hash(address: &str, hash: &SonicHash, global: &SonicGlobal) -> anyhow::Result<Self> {
         let mut row = Self {
             address: address.to_string(),
             normalized_host: normalize_host(address),
@@ -749,8 +916,10 @@ impl SonicServerRow {
                             .with_context(|| format!("TACPLUS_SERVER|{address}.timeout"))?,
                     );
                 }
+                "key_encrypt" => {}
                 "passkey" => {
                     if !value.is_empty() {
+                        require_plain_passkey("TACPLUS_SERVER", hash.get("key_encrypt"))?;
                         row.passkey = Some(value.clone());
                     }
                 }
@@ -784,6 +953,9 @@ impl SonicServerRow {
             }
         }
 
+        if row.passkey.is_none() {
+            row.passkey = global.selected_passkey()?.map(str::to_owned);
+        }
         Ok(row)
     }
 
@@ -801,7 +973,7 @@ impl SonicServerRow {
         )
         .with_timeout(timeout);
 
-        if let Some(passkey) = self.passkey.clone().or_else(|| global.passkey.clone()) {
+        if let Some(passkey) = self.passkey.clone() {
             builder = builder.with_shared_secret(passkey);
         }
 
@@ -895,21 +1067,10 @@ fn parse_optional_bool(
     }
 }
 
-fn validate_opaque_id(value: &str) -> anyhow::Result<()> {
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        bail!("opaque object ID must not be empty");
-    };
-    if value.len() > 64
-        || !first.is_ascii_alphanumeric()
-        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-    {
-        bail!("opaque object ID must match the reviewed grammar");
-    }
-    Ok(())
-}
-
-fn parse_psk_groups(row: &str, value: &str) -> anyhow::Result<Vec<PskDheKeSupportedGroup>> {
+pub(crate) fn parse_psk_groups(
+    row: &str,
+    value: &str,
+) -> anyhow::Result<Vec<PskDheKeSupportedGroup>> {
     if value.is_empty() {
         bail!("{row}.psk_key_exchange_groups must not be empty");
     }
@@ -969,7 +1130,10 @@ fn parse_server_type(value: &str) -> anyhow::Result<TacacsPlusServerType> {
             continue;
         }
         match token.to_ascii_lowercase().as_str() {
-            "all" => return Ok(TacacsPlusServerType::all()),
+            "all" if value.trim().eq_ignore_ascii_case("all") => {
+                return Ok(TacacsPlusServerType::all());
+            }
+            "all" => bail!("server_type cannot combine all with other operations"),
             "authentication" | "auth" => bits |= TacacsPlusServerType::AUTHENTICATION,
             "authorization" | "author" => bits |= TacacsPlusServerType::AUTHORIZATION,
             "accounting" | "acct" => bits |= TacacsPlusServerType::ACCOUNTING,
@@ -985,6 +1149,7 @@ fn parse_server_type(value: &str) -> anyhow::Result<TacacsPlusServerType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tacacsrs_config::EpskSupportedHash;
     use tacacsrs_config::source::ConfigDelta;
 
     fn h(pairs: &[(&str, &str)]) -> SonicHash {
@@ -994,6 +1159,25 @@ mod tests {
             .collect()
     }
 
+    fn agent(address: &str) -> BTreeMap<String, SonicHash> {
+        BTreeMap::from([(
+            "global".to_owned(),
+            h(&[
+                ("transport_mode", "both"),
+                ("local_listen_address", address),
+            ]),
+        )])
+    }
+
+    fn tcp_tables(global: SonicHash, servers: BTreeMap<String, SonicHash>) -> SonicTacacsTables {
+        SonicTacacsTables::with_extended_tables(
+            global,
+            servers,
+            BTreeMap::new(),
+            agent("127.0.0.1"),
+        )
+    }
+
     fn tables() -> SonicTacacsTables {
         let mut servers = BTreeMap::new();
         servers.insert("192.0.2.10".to_string(), h(&[("priority", "1"), ("tcp_port", "49")]));
@@ -1001,7 +1185,7 @@ mod tests {
             "192.0.2.20".to_string(),
             h(&[("priority", "5"), ("passkey", "per-server-secret")]),
         );
-        SonicTacacsTables::new(h(&[("timeout", "7"), ("passkey", "default-secret")]), servers)
+        tcp_tables(h(&[("timeout", "7"), ("passkey", "default-secret")]), servers)
     }
 
     #[test]
@@ -1016,9 +1200,9 @@ mod tests {
             row.clone(),
             BTreeMap::from([("192.0.2.1".to_owned(), row.clone())]),
             BTreeMap::from([("tls.example.test".to_owned(), row.clone())]),
-            row,
+            BTreeMap::from([("global".to_owned(), row)]),
         );
-        assert!(format!("{tables:?}") == "SonicTacacsTables { global_column_count: 3, servers_row_count: 1, tls_servers_row_count: 1, forwarder_column_count: 3 }", "Debug metadata changed");
+        assert!(format!("{tables:?}") == "SonicTacacsTables { global_column_count: 3, servers_row_count: 1, tls_servers_row_count: 1, agent_row_count: 1 }", "Debug metadata changed");
         for output in [
             format!("{tables:?}"),
             format!("{tables:#?}"),
@@ -1031,7 +1215,7 @@ mod tests {
             assert!(output.contains("global"));
             assert!(output.contains("servers"));
             assert!(output.contains("tls_servers"));
-            assert!(output.contains("forwarder"));
+            assert!(output.contains("agent"));
         }
     }
 
@@ -1072,7 +1256,7 @@ mod tests {
     fn missing_passkey_and_no_global_default_maps_unobfuscated_plain_tcp() {
         let mut servers = BTreeMap::new();
         servers.insert("192.0.2.50".to_string(), h(&[("priority", "1")]));
-        let tables = SonicTacacsTables::new(SonicHash::new(), servers);
+        let tables = tcp_tables(SonicHash::new(), servers);
         let cfg = map_sonic_tables_to_tacacs_plus(&tables).expect("mapping succeeds");
         assert_eq!(cfg.server.len(), 1);
         assert_eq!(cfg.server[0].address, "192.0.2.50");
@@ -1081,7 +1265,7 @@ mod tests {
 
     #[test]
     fn empty_servers_table_maps_to_empty_config() {
-        let tables = SonicTacacsTables::default();
+        let tables = tcp_tables(SonicHash::new(), BTreeMap::new());
         let cfg = map_sonic_tables_to_tacacs_plus(&tables).expect("empty ConfigDB must map");
         assert!(cfg.server.is_empty());
     }
@@ -1090,7 +1274,7 @@ mod tests {
     fn invalid_priority_is_an_error() {
         let mut servers = BTreeMap::new();
         servers.insert("192.0.2.99".to_string(), h(&[("priority", "70"), ("passkey", "x")]));
-        let tables = SonicTacacsTables::new(SonicHash::new(), servers);
+        let tables = tcp_tables(SonicHash::new(), servers);
         let err = map_sonic_tables_to_tacacs_plus(&tables).unwrap_err();
         assert!(format!("{err:#}").contains("1..64"));
     }
@@ -1106,10 +1290,7 @@ mod tests {
                 ("operator_tag", "north-dc"),
             ]),
         );
-        let tables = SonicTacacsTables::new(
-            h(&[("auth_type", "pap"), ("ad_hoc_field", "ignored")]),
-            servers,
-        );
+        let tables = tcp_tables(h(&[("auth_type", "pap"), ("ad_hoc_field", "ignored")]), servers);
         let cfg = map_sonic_tables_to_tacacs_plus(&tables).expect("unknown fields are warnings");
         assert_eq!(cfg.server.len(), 1);
     }
@@ -1121,9 +1302,8 @@ mod tests {
             "tacacs.example.com".to_string(),
             h(&[("priority", "1"), ("domain_name", "tacacs.example.com")]),
         );
-        let error =
-            map_sonic_tables_to_tacacs_plus(&SonicTacacsTables::new(SonicHash::new(), servers))
-                .expect_err("compatibility TLS extensions must be rejected");
+        let error = map_sonic_tables_to_tacacs_plus(&tcp_tables(SonicHash::new(), servers))
+            .expect_err("compatibility TLS extensions must be rejected");
         assert!(error
             .to_string()
             .contains("unsupported TLS field 'domain_name'"));
@@ -1134,11 +1314,9 @@ mod tests {
         let mut servers = BTreeMap::new();
         servers.insert("192.0.2.10".to_string(), h(&[("priority", "1")]));
 
-        let error = map_sonic_tables_to_tacacs_plus(&SonicTacacsTables::new(
-            h(&[("use_tls", "true")]),
-            servers,
-        ))
-        .expect_err("global TLS extension must be rejected");
+        let error =
+            map_sonic_tables_to_tacacs_plus(&tcp_tables(h(&[("use_tls", "true")]), servers))
+                .expect_err("global TLS extension must be rejected");
         assert!(error
             .to_string()
             .contains("unsupported TLS field 'use_tls'"));
@@ -1165,7 +1343,7 @@ mod tests {
             SonicHash::new(),
             compatibility,
             tls,
-            h(&[("local_listen_address", "127.0.0.1")]),
+            agent("127.0.0.1"),
         ))
         .expect("typed snapshot");
         let order = parsed
@@ -1176,9 +1354,9 @@ mod tests {
         assert_eq!(
             order,
             [
-                (48, NormalizedHost::Ip("192.0.2.10".parse().expect("IPv4"))),
                 (32, NormalizedHost::Name("tls-a.example".to_owned())),
                 (32, NormalizedHost::Name("tls-b.example".to_owned())),
+                (48, NormalizedHost::Ip("192.0.2.10".parse().expect("IPv4"))),
                 (16, NormalizedHost::Ip("192.0.2.30".parse().expect("IPv4"))),
             ]
         );
@@ -1193,7 +1371,7 @@ mod tests {
             SonicHash::new(),
             compatibility,
             BTreeMap::new(),
-            h(&[("local_listen_address", "::1"), ("local_listen_port", "49")]),
+            agent("::1"),
         ))
         .expect("typed snapshot");
         assert_eq!(parsed.candidates.len(), 2);
@@ -1218,16 +1396,42 @@ mod tests {
                 SonicHash::new(),
                 compatibility,
                 BTreeMap::new(),
-                h(&[
-                    ("local_listen_address", "127.0.0.1"),
-                    ("local_listen_port", "49"),
-                ]),
+                agent("127.0.0.1"),
             ))
             .expect("loopback compatibility snapshot");
 
             assert_eq!(parsed.candidates.len(), 2, "address {address}");
             assert_eq!(parsed.candidates[0].endpoint().port, 49);
             assert_eq!(parsed.candidates[1].endpoint().port, 50);
+        }
+    }
+
+    #[test]
+    fn single_transport_ignores_inactive_duplicates_and_malformed_rows() {
+        for mode in ["tcp", "tls"] {
+            let mut snapshot = tables();
+            snapshot
+                .agent
+                .get_mut("global")
+                .unwrap()
+                .insert("transport_mode".into(), mode.into());
+            snapshot
+                .tls_servers
+                .insert("192.0.2.10".into(), tls_fields("48"));
+            let expected = if mode == "tcp" {
+                2
+            } else {
+                1
+            };
+            assert_eq!(map_snapshot(&snapshot).unwrap().config.server.len(), expected);
+
+            let inactive = if mode == "tcp" {
+                &mut snapshot.tls_servers
+            } else {
+                &mut snapshot.servers
+            };
+            inactive.insert("192.0.2.30".into(), h(&[("priority", "invalid")]));
+            assert_eq!(map_snapshot(&snapshot).unwrap().config.server.len(), expected);
         }
     }
 
@@ -1239,16 +1443,18 @@ mod tests {
             SonicHash::new(),
             BTreeMap::new(),
             tls,
-            h(&[
-                ("local_listen_address", "127.0.0.1"),
-                ("local_listen_port", "300"),
-            ]),
+            BTreeMap::from([(
+                "global".to_owned(),
+                h(&[
+                    ("transport_mode", "both"),
+                    ("local_listen_address", "127.0.0.1"),
+                    ("local_listen_port", "300"),
+                ]),
+            )]),
         ))
         .expect("runtime filtering owns TLS self-target rejection");
         assert_eq!(parsed.candidates.len(), 1);
-        assert!(
-            matches!(&parsed.candidates[0], SonicCandidateRow::Tls(row) if row.psk_secret_ref == "epsk-object")
-        );
+        assert!(matches!(&parsed.candidates[0], SonicCandidateRow::Tls(_)));
 
         let mut compatibility = BTreeMap::new();
         compatibility.insert("EXAMPLE.test.".to_owned(), h(&[("priority", "16")]));
@@ -1258,7 +1464,7 @@ mod tests {
             SonicHash::new(),
             compatibility,
             tls,
-            SonicHash::new(),
+            agent("127.0.0.1"),
         ))
         .expect_err("normalized duplicate names must fail");
         assert!(error
@@ -1276,14 +1482,14 @@ mod tests {
             SonicHash::new(),
             compatibility,
             tls,
-            SonicHash::new(),
+            agent("127.0.0.1"),
         ))
         .expect_err("normalized duplicate endpoints must fail");
         assert!(error.to_string().contains("duplicate normalized endpoint"));
     }
 
     #[test]
-    fn tls_and_forwarder_fields_are_strictly_validated_without_values_in_errors() {
+    fn tls_and_agent_fields_are_strictly_validated_without_values_in_errors() {
         let mut tls = BTreeMap::new();
         tls.insert(
             "192.0.2.20".to_owned(),
@@ -1297,7 +1503,7 @@ mod tests {
             SonicHash::new(),
             BTreeMap::new(),
             tls,
-            SonicHash::new(),
+            agent("127.0.0.1"),
         ))
         .expect_err("non-canonical TLS boolean must fail");
         let message = error.to_string();
@@ -1309,22 +1515,18 @@ mod tests {
             SonicHash::new(),
             BTreeMap::new(),
             BTreeMap::new(),
-            h(&[("local_listen_address", "192.0.2.30")]),
+            agent("192.0.2.30"),
         ))
         .expect_err("non-loopback listener must fail");
         assert!(error.to_string().contains("must be loopback"));
     }
 
     #[test]
-    fn forwarder_settings_apply_default_port_and_support_ipv6_loopback() {
-        let settings = SonicForwarderSettings::from_hash(&h(&[("local_listen_address", "::1")]))
-            .expect("valid forwarder")
-            .expect("configured forwarder");
-
-        assert_eq!(settings.listen_address(), "::1".parse::<IpAddr>().expect("IPv6"));
-        assert_eq!(settings.listen_port(), 49);
-        assert_eq!(settings.socket_address(), "[::1]:49".parse().expect("socket"));
-        let local = settings.local_services();
+    fn agent_settings_apply_default_port_and_support_ipv6_loopback() {
+        let local = agent_services(&agent("::1")["global"], &SonicGlobal::default()).unwrap();
+        assert_eq!(local.tacacs_proxy_endpoint.as_deref(), Some("[::1]:49"));
+        assert_eq!(local.unix_socket_mode, 0o660);
+        assert_eq!(local.client_api_endpoint, "/run/tacacs/tacacs.sock");
         let prepared = tacacsrs_config::local_services::prepare_local_services(&local).unwrap();
         assert!(prepared.client_api().is_some());
         assert!(prepared.tacacs_proxy().is_some());
@@ -1339,56 +1541,352 @@ mod tests {
     }
 
     #[test]
-    fn deleted_and_malformed_forwarder_rows_are_distinct() {
-        assert_eq!(
-            SonicForwarderSettings::from_hash(&SonicHash::new()).expect("deleted row"),
-            None
-        );
-
-        let error = SonicForwarderSettings::from_hash(&h(&[
-            ("local_listen_address", "127.0.0.1"),
+    fn invalid_agent_settings_are_rejected() {
+        assert!(map_snapshot(&SonicTacacsTables::default()).is_err());
+        let mut missing = tables();
+        missing
+            .agent
+            .get_mut("global")
+            .unwrap()
+            .remove("transport_mode");
+        assert!(map_snapshot(&missing).is_err());
+        for (key, value) in [
+            ("transport_mode", "automatic"),
             ("local_listen_port", "0"),
-        ]))
-        .expect_err("zero port must be rejected");
-        assert!(error.to_string().contains("1..65535"));
-    }
-
-    #[test]
-    fn forwarder_listener_patch_keeps_both_services_and_the_row_endpoint() {
-        use tacacsrs_config::local_services::{LocalServicesPatch, ServiceSelection};
-
-        let settings = SonicForwarderSettings::from_hash(&h(&[
-            ("local_listen_address", "127.0.0.1"),
-            ("local_listen_port", "49"),
-        ]))
-        .unwrap()
-        .unwrap();
-        let patched = settings
-            .local_services_with(&LocalServicesPatch {
-                client_api_endpoint: Some("/run/tacacs/custom.sock".to_owned()),
-                tacacs_proxy_endpoint: Some("127.0.0.1:49".to_owned()),
-                services: Some(ServiceSelection::Both),
-                ..LocalServicesPatch::default()
-            })
-            .unwrap();
-        assert_eq!(patched.client_api_endpoint, "/run/tacacs/custom.sock");
-        assert!(patched.client_api_enabled && patched.tacacs_proxy_enabled);
-        for patch in [
-            LocalServicesPatch {
-                services: Some(ServiceSelection::ClientApi),
-                ..LocalServicesPatch::default()
-            },
-            LocalServicesPatch {
-                tacacs_proxy_endpoint: Some("127.0.0.1:50".to_owned()),
-                ..LocalServicesPatch::default()
-            },
+            ("local_listen_address", "0.0.0.0"),
+            ("unix_socket_mode", "0664"),
+            ("client_api_endpoint", "/run/tacacs/../not-allowed"),
+            ("client_api_endpoint", "/run/tacacs-other/test.sock"),
+            ("credential_refresh_interval_seconds", "0"),
+            ("source_stale_timeout_seconds", "0"),
+            ("credential_stale_timeout_seconds", "0"),
+            ("tacacs_proxy_enabled", "false"),
+            ("proxy_credential_source", "inline"),
+            ("max_client_api_streams", "0"),
         ] {
-            assert!(settings.local_services_with(&patch).is_err(), "accepted {patch:?}");
+            let mut snapshot = tables();
+            snapshot
+                .agent
+                .get_mut("global")
+                .unwrap()
+                .insert(key.into(), value.into());
+            assert!(map_snapshot(&snapshot).is_err(), "accepted {key}");
         }
     }
 
     #[test]
-    fn listener_patch_check_rejects_invalid_values_without_a_forwarder_row() {
+    fn agent_policy_matches_canonical_yang_with_partial_rows_and_defaults() {
+        let mut snapshot = tables();
+        assert_eq!(map_snapshot(&snapshot).unwrap().policy, RuntimePolicy::default());
+        snapshot.agent.get_mut("global").unwrap().extend(h(&[
+            ("client_api_failover_strategy", "deferred-failover"),
+            ("tacacs_proxy_failover_strategy", "ordered-safe-retry"),
+            ("connect_preflight", "accounting-watchdog"),
+            ("upstream_connection_idle_timeout_seconds", "0"),
+            ("max_upstream_packets_per_second", "200"),
+            ("max_packet_body_length", "131072"),
+            ("max_proxy_sessions_per_connection", "80"),
+            ("proxy_frame_read_timeout_seconds", "10"),
+        ]));
+        snapshot.agent.insert(
+            "candidate_preparation".into(),
+            h(&[
+                ("timeout_seconds", "8"),
+                ("max_resolution_requests", "32"),
+                ("max_retained_material_bytes", "1048576"),
+            ]),
+        );
+        snapshot.agent.insert(
+            "authentication".into(),
+            h(&[
+                ("prompt_idle_timeout_seconds", "90"),
+                ("request_timeout_seconds", "12"),
+                ("max_queued_requests", "0"),
+            ]),
+        );
+        snapshot
+            .agent
+            .insert("authorization".into(), h(&[("max_body_length", "131072")]));
+        snapshot.agent.insert(
+            "accounting".into(),
+            h(&[
+                ("max_in_flight_requests", "34"),
+                ("max_packets_per_second", "100"),
+            ]),
+        );
+        let expected = tacacsrs_config::policy::parse_runtime_policy(
+            br#"{
+            "tacacsrs:runtime-policy": {
+                "client-api-failover-strategy": "deferred-failover",
+                "tacacs-proxy-failover-strategy": "ordered-safe-retry",
+                "connect-preflight": "accounting-watchdog",
+                "upstream-connection-idle-timeout-seconds": 0,
+                "max-upstream-packets-per-second": 200,
+                "max-packet-body-length": 131072,
+                "max-proxy-sessions-per-connection": 80,
+                "proxy-frame-read-timeout-seconds": 10,
+                "candidate-preparation": {
+                    "timeout-seconds": 8, "max-resolution-requests": 32,
+                    "max-retained-material-bytes": 1048576
+                },
+                "authentication": {
+                    "prompt-idle-timeout-seconds": 90, "request-timeout-seconds": 12,
+                    "max-queued-requests": 0
+                },
+                "authorization": {"max-body-length": 131072},
+                "accounting": {"max-in-flight-requests": 34, "max-packets-per-second": 100}
+            }
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(map_snapshot(&snapshot).unwrap().policy, expected);
+    }
+
+    #[test]
+    fn policy_rejects_invalid_limits_and_fields_outside_their_container() {
+        for (row, field, value) in [
+            ("global", "max_proxy_sessions_per_connection", "65536"),
+            ("global", "max_packet_body_length", "4096"),
+            ("global", "connect_preflight", "true"),
+            ("global", "tacacs_proxy_failover_strategy", "retry"),
+            ("authentication", "prompt_idle_timeout_seconds", "0"),
+            ("authorization", "prompt_idle_timeout_seconds", "30"),
+            ("accounting", "max_body_length", "65537"),
+            ("candidate_preparation", "max_resolution_requests", "0"),
+            ("process", "worker_threads", "1"),
+        ] {
+            let mut snapshot = tables();
+            snapshot
+                .agent
+                .entry(row.into())
+                .or_default()
+                .insert(field.into(), value.into());
+            assert!(map_snapshot(&snapshot).is_err(), "accepted {row}.{field}");
+        }
+    }
+
+    #[test]
+    fn local_services_and_runtime_policy_are_independent_of_host_selection() {
+        let mut snapshot = tables();
+        snapshot.agent.insert(
+            "global".into(),
+            h(&[
+                ("enabled", "false"),
+                ("use_agent", "false"),
+                ("transport_mode", "tls"),
+                ("tacacs_proxy_enabled", "false"),
+                ("client_api_endpoint", "/run/tacacs/local.sock"),
+                ("unix_socket_mode", "0600"),
+                ("connection_idle_timeout_seconds", "90"),
+                ("credential_refresh_interval_seconds", "12"),
+                ("credential_stale_timeout_seconds", "42"),
+                ("source_stale_timeout_seconds", "52"),
+            ]),
+        );
+        let mapped = map_snapshot(&snapshot).unwrap();
+        assert!(mapped.config.server.is_empty());
+        assert!(!mapped.services.tacacs_proxy_enabled);
+        assert_eq!(mapped.services.client_api_endpoint, "/run/tacacs/local.sock");
+        assert_eq!(mapped.services.unix_socket_mode, 0o600);
+        assert_eq!(mapped.services.connection_idle_timeout_seconds, 90);
+        assert_eq!(mapped.policy.credential_refresh_interval_seconds, 12);
+        assert_eq!(mapped.policy.credential_stale_timeout_seconds, 42);
+        assert_eq!(mapped.policy.source_stale_timeout_seconds, 52);
+        snapshot
+            .agent
+            .get_mut("global")
+            .unwrap()
+            .insert("client_api_enabled".into(), "false".into());
+        assert!(map_snapshot(&snapshot).is_err());
+    }
+
+    #[test]
+    fn passkey_encryption_follows_the_selected_row() {
+        let mut snapshot = tables();
+        snapshot.global.insert("key_encrypt".into(), "true".into());
+        let error = map_sonic_tables_to_tacacs_plus(&snapshot).unwrap_err();
+        assert!(error.to_string().contains("encrypted passkey"));
+        assert!(!format!("{error:#}").contains("default-secret"));
+
+        snapshot.servers.remove("192.0.2.10");
+        assert!(map_snapshot(&snapshot).is_ok());
+        snapshot
+            .servers
+            .get_mut("192.0.2.20")
+            .unwrap()
+            .insert("key_encrypt".into(), "true".into());
+        snapshot.global.insert("key_encrypt".into(), "false".into());
+        assert!(map_snapshot(&snapshot).is_err());
+        snapshot
+            .servers
+            .get_mut("192.0.2.20")
+            .unwrap()
+            .remove("passkey");
+        assert!(map_snapshot(&snapshot).is_ok());
+    }
+
+    #[test]
+    fn encrypted_global_passkey_only_affects_tls_mode_when_selected_by_proxy() {
+        let mut snapshot = tables();
+        snapshot.global.insert("key_encrypt".into(), "true".into());
+        snapshot
+            .agent
+            .get_mut("global")
+            .unwrap()
+            .insert("transport_mode".into(), "tls".into());
+        assert!(map_snapshot(&snapshot).is_ok());
+        snapshot
+            .agent
+            .get_mut("global")
+            .unwrap()
+            .insert("proxy_credential_source".into(), "global".into());
+        assert!(map_snapshot(&snapshot).is_err());
+    }
+
+    #[test]
+    fn global_proxy_credentials_do_not_require_a_tcp_upstream() {
+        let mut snapshot = tables();
+        snapshot.agent.insert(
+            "global".into(),
+            h(&[
+                ("transport_mode", "tls"),
+                ("client_api_enabled", "false"),
+                ("local_listen_address", "::ffff:127.0.0.1"),
+                ("proxy_credential_source", "global"),
+            ]),
+        );
+        let mapped = map_snapshot(&snapshot).unwrap();
+        assert!(mapped.config.server.is_empty());
+        assert_eq!(mapped.services.tacacs_proxy_endpoint.as_deref(), Some("127.0.0.1:49"));
+        assert!(!mapped.services.client_api_enabled);
+        assert!(!format!("{:?}", mapped.services).contains("default-secret"));
+        assert_eq!(mapped.services.proxy_shared_secret.unwrap().expose_secret(), "default-secret");
+        snapshot.global.remove("passkey");
+        assert!(map_snapshot(&snapshot).is_err());
+    }
+
+    #[test]
+    fn tls_profile_requires_allowed_crls_and_excludes_tcp_rollback_rows() {
+        let mut snapshot = tables();
+        snapshot.agent.insert(
+            "global".into(),
+            h(&[
+                ("enabled", "true"),
+                ("use_agent", "true"),
+                ("transport_mode", "tls"),
+                ("local_listen_address", "127.0.0.1"),
+                ("failover_recovery_interval_seconds", "30"),
+            ]),
+        );
+        snapshot.agent.insert(
+            "authentication".into(),
+            h(&[
+                ("max_in_flight_requests", "16"),
+                ("max_queued_requests", "32"),
+            ]),
+        );
+        snapshot.tls_servers.insert(
+            "192.0.2.30".into(),
+            h(&[
+                ("priority", "60"),
+                ("domain_name", "aaa.example.net"),
+                ("sni_enabled", "true"),
+                ("single_connection", "true"),
+                ("vrf", "mgmt"),
+                ("tls_profile_id", "aaa-east"),
+            ]),
+        );
+        assert!(map_snapshot(&snapshot).is_err());
+        snapshot.agent.insert(
+            "certificate_revocation".into(),
+            h(&[
+                (
+                    "allowed_distribution_point@",
+                    "http://pki.example.net/crl/*,http://other.example.net/crl/*",
+                ),
+                ("prefetch_distribution_point@", "http://pki.example.net/crl/test.crl"),
+            ]),
+        );
+        let mapped = map_snapshot(&snapshot).unwrap();
+        assert_eq!(mapped.config.server.len(), 1);
+        let server = &mapped.config.server[0];
+        assert_eq!(server.address, "192.0.2.30");
+        assert_eq!(server.port, 300);
+        assert_eq!(server.domain_name.as_deref(), Some("aaa.example.net"));
+        assert_eq!(server.sni_enabled, Some(true));
+        assert_eq!(server.vrf_instance.as_deref(), Some("mgmt"));
+        assert!(server.single_connection);
+        assert!(server
+            .client_identity
+            .as_ref()
+            .unwrap()
+            .certificate
+            .is_some());
+        assert!(server
+            .server_authentication
+            .as_ref()
+            .unwrap()
+            .ca_certs
+            .is_some());
+        let policy = mapped.config.certificate_revocation.as_ref().unwrap();
+        assert_eq!(policy.enforcement, Enforcement::HardFail);
+        assert_eq!(policy.allowed_distribution_point.len(), 2);
+        assert_eq!(mapped.policy.authentication.unwrap().max_queued_requests, 32);
+        for (field, value) in [
+            ("enforcement", "disabled"),
+            ("allowed_distribution_point@", ""),
+            ("prefetch_distribution_point@", "http://unlisted.example.net/test.crl"),
+            ("cache_directory", "/var/cache/tacacs/../elsewhere"),
+            ("max_crl_bytes", "512"),
+        ] {
+            let mut invalid = snapshot.clone();
+            invalid
+                .agent
+                .get_mut("certificate_revocation")
+                .unwrap()
+                .insert(field.into(), value.into());
+            assert!(map_snapshot(&invalid).is_err(), "accepted {field}");
+        }
+    }
+
+    #[test]
+    fn explicit_mtls_and_epsk_are_exclusive_even_in_mixed_transport_mode() {
+        let mut snapshot = tables();
+        snapshot.agent.insert(
+            "certificate_revocation".into(),
+            h(&[("allowed_distribution_point", "http://pki.example.net/crl/*")]),
+        );
+        for fields in [
+            h(&[
+                ("tls_ca_certificate", "/etc/sonic/ssl-certs/ca.pem"),
+                ("tls_client_pem", "/etc/sonic/ssl-certs/combined.pem"),
+            ]),
+            h(&[
+                ("tls_ca_certificate", "/etc/sonic/ssl-certs/ca.pem"),
+                ("tls_client_certificate", "/etc/sonic/ssl-certs/cert.pem"),
+                ("tls_client_private_key", "/etc/sonic/ssl-certs/key.pem"),
+            ]),
+        ] {
+            snapshot.tls_servers.insert("192.0.2.30".into(), fields);
+            let mapped = map_snapshot(&snapshot).unwrap();
+            assert!(mapped.config.server[0]
+                .client_identity
+                .as_ref()
+                .unwrap()
+                .certificate
+                .is_some());
+            snapshot
+                .tls_servers
+                .get_mut("192.0.2.30")
+                .unwrap()
+                .extend(tls_fields("64"));
+            let error = map_sonic_tables_to_tacacs_plus(&snapshot).unwrap_err();
+            assert!(!format!("{error:#}").contains("/etc/sonic/ssl-certs"));
+        }
+    }
+
+    #[test]
+    fn listener_patch_check_rejects_invalid_values_before_connecting() {
         use tacacsrs_config::local_services::LocalServicesPatch;
 
         for patch in [
@@ -1417,10 +1915,9 @@ mod tests {
                 ..LocalServicesPatch::default()
             },
         ] {
-            assert!(check_listener_patch(&patch).is_err(), "accepted {patch:?}");
+            assert!(bootstrap_services(&patch).is_err(), "accepted {patch:?}");
         }
-        check_listener_patch(&LocalServicesPatch {
-            tacacs_proxy_endpoint: Some("127.0.0.1:4949".to_owned()),
+        bootstrap_services(&LocalServicesPatch {
             unix_socket_mode: Some(0o660),
             ..LocalServicesPatch::default()
         })
@@ -1448,7 +1945,7 @@ mod tests {
                 SonicHash::new(),
                 BTreeMap::new(),
                 tls,
-                SonicHash::new(),
+                agent("127.0.0.1"),
             ))
             .expect_err("invalid TLS row must fail");
         }
@@ -1471,7 +1968,7 @@ mod tests {
                 SonicHash::new(),
                 BTreeMap::new(),
                 tls,
-                SonicHash::new(),
+                agent("127.0.0.1"),
             ))
             .expect_err("deferred certificate field must fail");
             let message = error.to_string();
@@ -1503,7 +2000,7 @@ mod tests {
             SonicHash::new(),
             BTreeMap::new(),
             tls,
-            SonicHash::new(),
+            agent("127.0.0.1"),
         ))
         .expect("central EPSK mapping");
 
@@ -1545,7 +2042,7 @@ mod tests {
                 SonicHash::new(),
                 BTreeMap::from([("192.0.2.10".to_owned(), h(&[("priority", "16")]))]),
                 BTreeMap::from([("192.0.2.20".to_owned(), fields)]),
-                SonicHash::new(),
+                agent("127.0.0.1"),
             );
             let canonical = map_sonic_tables_to_tacacs_plus(&tables).unwrap();
             assert_eq!(canonical.server[0].port, expected);
@@ -1570,7 +2067,7 @@ mod tests {
             SonicHash::new(),
             BTreeMap::new(),
             tls,
-            SonicHash::new(),
+            agent("127.0.0.1"),
         ))
         .expect("EPSK exchange mapping");
 
@@ -1600,7 +2097,7 @@ mod tests {
             SonicHash::new(),
             compatibility,
             tls,
-            SonicHash::new(),
+            agent("127.0.0.1"),
         ))
         .expect("mixed projection");
 
@@ -1623,7 +2120,7 @@ mod tests {
             "192.0.2.10".to_string(),
             h(&[("priority", "1"), ("passkey", "x"), ("src_ip", "10.0.0.1")]),
         );
-        let cfg = map_sonic_tables_to_tacacs_plus(&SonicTacacsTables::new(
+        let cfg = map_sonic_tables_to_tacacs_plus(&tcp_tables(
             h(&[("src_intf", "Management0")]),
             servers,
         ))
@@ -1652,7 +2149,7 @@ mod tests {
             h(&[("egress_intf", "data0"), ("binding_policy", "best-effort")]),
             compatibility,
             tls,
-            SonicHash::new(),
+            agent("127.0.0.1"),
         ))
         .unwrap();
         let tls = &config.server[0];
@@ -1698,10 +2195,10 @@ mod tests {
                         SonicHash::new(),
                         BTreeMap::new(),
                         rows,
-                        SonicHash::new(),
+                        agent("127.0.0.1"),
                     )
                 } else {
-                    SonicTacacsTables::new(SonicHash::new(), rows)
+                    tcp_tables(SonicHash::new(), rows)
                 };
                 let config = map_sonic_tables_to_tacacs_plus(&tables).unwrap();
                 assert_eq!(config.server[0].vrf_instance.as_deref(), expected);
@@ -1734,10 +2231,10 @@ mod tests {
                         SonicHash::new(),
                         BTreeMap::new(),
                         rows,
-                        SonicHash::new(),
+                        agent("127.0.0.1"),
                     )
                 } else {
-                    SonicTacacsTables::new(SonicHash::new(), rows)
+                    tcp_tables(SonicHash::new(), rows)
                 };
                 assert!(map_sonic_tables_to_tacacs_plus(&tables).is_err());
             }
@@ -1751,10 +2248,8 @@ mod tests {
             h(&[("binding_policy", "ignore")]),
             h(&[("src_ip", "not-an-ip")]),
         ] {
-            let tables = SonicTacacsTables::new(
-                SonicHash::new(),
-                BTreeMap::from([("192.0.2.49".to_owned(), fields)]),
-            );
+            let tables =
+                tcp_tables(SonicHash::new(), BTreeMap::from([("192.0.2.49".to_owned(), fields)]));
             assert!(map_sonic_tables_to_tacacs_plus(&tables).is_err());
         }
     }
@@ -1769,9 +2264,8 @@ mod tests {
         ] {
             servers.insert(addr.to_string(), h(&[("priority", prio), ("passkey", "x")]));
         }
-        let cfg =
-            map_sonic_tables_to_tacacs_plus(&SonicTacacsTables::new(SonicHash::new(), servers))
-                .expect("mapping succeeds");
+        let cfg = map_sonic_tables_to_tacacs_plus(&tcp_tables(SonicHash::new(), servers))
+            .expect("mapping succeeds");
         let order = cfg
             .server
             .iter()
@@ -1785,18 +2279,15 @@ mod tests {
         let mut previous_servers = BTreeMap::new();
         previous_servers
             .insert("192.0.2.20".to_string(), h(&[("priority", "5"), ("passkey", "x")]));
-        let previous = map_sonic_tables_to_tacacs_plus(&SonicTacacsTables::new(
-            SonicHash::new(),
-            previous_servers,
-        ))
-        .expect("previous mapping succeeds");
+        let previous =
+            map_sonic_tables_to_tacacs_plus(&tcp_tables(SonicHash::new(), previous_servers))
+                .expect("previous mapping succeeds");
 
         let mut new_servers = BTreeMap::new();
         new_servers.insert("192.0.2.10".to_string(), h(&[("priority", "10"), ("passkey", "x")]));
         new_servers.insert("192.0.2.20".to_string(), h(&[("priority", "5"), ("passkey", "x")]));
-        let new =
-            map_sonic_tables_to_tacacs_plus(&SonicTacacsTables::new(SonicHash::new(), new_servers))
-                .expect("new mapping succeeds");
+        let new = map_sonic_tables_to_tacacs_plus(&tcp_tables(SonicHash::new(), new_servers))
+            .expect("new mapping succeeds");
 
         let delta = ConfigDelta::diff(Some(&previous), &new);
         assert_eq!(delta.added_servers, vec!["sonic-server-192.0.2.10"]);

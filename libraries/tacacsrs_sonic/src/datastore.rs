@@ -7,20 +7,18 @@ use anyhow::Context;
 use async_trait::async_trait;
 use futures_util::{FutureExt, StreamExt};
 use tacacsrs_config::local_services::LocalServicesPatch;
-use tacacsrs_config::tacacsrs::LocalServices;
 use tacacsrs_config::{TacacsPlus, ValidationOptions, ValidationRelaxation};
 use tacacsrs_config::source::{
     ChangeNotificationMode, ConfigChangeEvent, ConfigDatastore, ConfigObservation,
     ObservationSchedule, ObservedSnapshot, SignalObservation, SourceBehavior,
 };
 
-use crate::{
-    SonicConnection, SonicForwarderSettings, map_sonic_tables_to_tacacs_plus, read_tacacs_tables,
-};
+use crate::mapping::{MappedSnapshot, bootstrap_services, map_snapshot};
+use crate::{SonicConnection, map_sonic_tables_to_tacacs_plus, read_tacacs_tables};
 
 /// SONiC ConfigDB-backed [`ConfigDatastore`] implementation.
 ///
-/// This datastore reads TACACS+ compatibility, TLS server, and forwarder tables
+/// This datastore reads TACACS+ compatibility, TLS server, and agent tables
 /// from CONFIG_DB. It emits a [`tacacsrs_config::source::ConfigChange`] after a
 /// debounced change to a `TACPLUS` key.
 ///
@@ -48,10 +46,8 @@ impl SonicConfigDb {
 
     /// Creates a datastore that owns the local services.
     ///
-    /// Each change contains the local services of the forwarder row, with
-    /// `patch` applied. Without a forwarder row, the proxy is enabled and
-    /// waits for its endpoint. If the patch sets a proxy endpoint, the
-    /// datastore rejects a forwarder row with a different endpoint.
+    /// Each change contains the local services of `TACPLUS_AGENT|global`, with
+    /// the host socket overrides in `patch` applied.
     #[must_use]
     pub fn with_listener_patch(settings: SonicConnection, patch: LocalServicesPatch) -> Self {
         Self {
@@ -102,19 +98,6 @@ impl ConfigDatastore for SonicConfigDb {
     }
 }
 
-/// Returns the local services of `forwarder` with `patch` applied.
-///
-/// Without a forwarder row, the proxy is enabled and has no endpoint.
-fn forwarder_local_services(
-    patch: &LocalServicesPatch,
-    forwarder: Option<SonicForwarderSettings>,
-) -> anyhow::Result<LocalServices> {
-    match forwarder {
-        Some(row) => row.local_services_with(patch),
-        None => Ok(crate::mapping::deferred_local_services(patch)?.0),
-    }
-}
-
 const fn observation_schedule(settings: &SonicConnection) -> ObservationSchedule {
     ObservationSchedule {
         debounce: settings.debounce,
@@ -140,7 +123,7 @@ impl SonicObservation {
             .await
             .context("open ConfigDB observation")?;
         pubsub
-            .psubscribe(settings.keyspace_pattern())
+            .psubscribe(settings.keyspace_patterns().as_slice())
             .await
             .context("subscribe to ConfigDB changes")?;
         let schedule = observation_schedule(&settings);
@@ -192,28 +175,24 @@ async fn load_observed_snapshot(
 }
 
 fn candidate_to_observed(
-    candidate: ReloadedCandidate,
+    candidate: MappedSnapshot,
     listener_patch: Option<&LocalServicesPatch>,
 ) -> anyhow::Result<ObservedSnapshot> {
     let local_services = listener_patch
-        .map(|patch| forwarder_local_services(patch, candidate.forwarder))
+        .map(|patch| {
+            bootstrap_services(patch)?;
+            patch.apply(candidate.services)
+        })
         .transpose()?
         .map(Arc::new);
     Ok(ObservedSnapshot {
         config: Arc::new(candidate.config),
         local_services,
-        runtime_policy: None,
+        runtime_policy: Some(Arc::new(candidate.policy)),
     })
 }
 
-/// Candidate loaded by the change subscriber after a reconnect.
-///
-struct ReloadedCandidate {
-    config: TacacsPlus,
-    forwarder: Option<SonicForwarderSettings>,
-}
-
-async fn reload_with_retry(settings: &SonicConnection) -> anyhow::Result<ReloadedCandidate> {
+async fn reload_with_retry(settings: &SonicConnection) -> anyhow::Result<MappedSnapshot> {
     const MAX_ATTEMPTS: usize = 3;
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 1..=MAX_ATTEMPTS {
@@ -239,12 +218,10 @@ async fn reload_with_retry(settings: &SonicConnection) -> anyhow::Result<Reloade
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("SONiC ConfigDB reload exhausted retries")))
 }
 
-async fn try_reload(settings: &SonicConnection) -> anyhow::Result<ReloadedCandidate> {
+async fn try_reload(settings: &SonicConnection) -> anyhow::Result<MappedSnapshot> {
     let mut conn = settings.connect().await?;
     let snapshot = read_tacacs_tables(&mut conn).await?;
-    let forwarder = SonicForwarderSettings::from_hash(&snapshot.forwarder)?;
-    let config = map_sonic_tables_to_tacacs_plus(&snapshot)?;
-    Ok(ReloadedCandidate { config, forwarder })
+    map_snapshot(&snapshot)
 }
 
 #[cfg(test)]
@@ -283,14 +260,15 @@ mod tests {
             .expect("enable keyspace notifications");
         connection
             .hset_multiple::<_, _, _, ()>(
-                "TACPLUS_FORWARDER|global",
+                "TACPLUS_AGENT|global",
                 &[
+                    ("transport_mode", "both"),
                     ("local_listen_address", "127.0.0.1"),
                     ("local_listen_port", "49"),
                 ],
             )
             .await
-            .expect("seed forwarder");
+            .expect("seed agent");
         connection
             .hset_multiple::<_, _, _, ()>(
                 "TACPLUS_SERVER|192.0.2.10",
@@ -323,16 +301,16 @@ mod tests {
             .expect("set Redis field");
     }
 
-    async fn assert_rejected_forwarder_recovery(
+    async fn assert_rejected_agent_recovery(
         connection: &mut redis::aio::MultiplexedConnection,
         events: &mut Box<dyn ConfigObservation>,
     ) {
-        set_field(connection, "TACPLUS_FORWARDER|global", "local_listen_port", "0").await;
+        set_field(connection, "TACPLUS_AGENT|global", "local_listen_port", "0").await;
         assert!(matches!(
             next_event(events, "rejected candidate").await,
             ConfigChangeEvent::CandidateRejected
         ));
-        set_field(connection, "TACPLUS_FORWARDER|global", "local_listen_port", "49").await;
+        set_field(connection, "TACPLUS_AGENT|global", "local_listen_port", "49").await;
         let ConfigChangeEvent::Changed(recovered) =
             next_event(events, "rejected candidate recovery").await
         else {
@@ -342,41 +320,12 @@ mod tests {
         assert_eq!(recovered.config.server.len(), 2);
     }
 
-    fn forwarder(port: u16) -> SonicForwarderSettings {
-        SonicForwarderSettings::from_hash(&crate::SonicHash::from([
-            ("local_listen_address".to_owned(), "127.0.0.1".to_owned()),
-            ("local_listen_port".to_owned(), port.to_string()),
-        ]))
-        .unwrap()
-        .unwrap()
-    }
-
-    fn proxy_endpoint(local_services: &LocalServices) -> Option<&str> {
-        local_services.tacacs_proxy_endpoint.as_deref()
-    }
-
     #[test]
-    fn forwarder_row_gives_the_proxy_endpoint_and_a_missing_row_waits() {
-        let patch = LocalServicesPatch::default();
-
-        let waiting = forwarder_local_services(&patch, None).unwrap();
+    fn bootstrap_serves_client_api_while_waiting_for_agent_snapshot() {
+        let waiting = bootstrap_services(&LocalServicesPatch::default()).unwrap();
+        assert!(waiting.client_api_enabled);
         assert!(waiting.tacacs_proxy_enabled);
-        assert_eq!(proxy_endpoint(&waiting), None);
-
-        let bound = forwarder_local_services(&patch, Some(forwarder(50))).unwrap();
-        assert_eq!(proxy_endpoint(&bound), Some("127.0.0.1:50"));
-    }
-
-    #[test]
-    fn a_patch_endpoint_rejects_a_conflicting_forwarder_row() {
-        let patch = LocalServicesPatch {
-            tacacs_proxy_endpoint: Some("127.0.0.1:49".to_owned()),
-            ..Default::default()
-        };
-
-        assert!(forwarder_local_services(&patch, Some(forwarder(50))).is_err());
-        let accepted = forwarder_local_services(&patch, Some(forwarder(49))).unwrap();
-        assert_eq!(proxy_endpoint(&accepted), Some("127.0.0.1:49"));
+        assert_eq!(waiting.tacacs_proxy_endpoint, None);
     }
 
     #[test]
@@ -612,16 +561,48 @@ mod tests {
     }
 
     fn changed_proxy_endpoint(change: &ConfigChange) -> Option<&str> {
-        proxy_endpoint(
-            change
-                .local_services
-                .as_deref()
-                .expect("local services expected"),
-        )
+        change
+            .local_services
+            .as_deref()
+            .expect("local services expected")
+            .tacacs_proxy_endpoint
+            .as_deref()
     }
 
     #[tokio::test]
-    async fn redis_missing_forwarder_waits_for_the_proxy_endpoint_until_the_row_arrives() {
+    async fn redis_reads_only_selected_server_tables() {
+        let Ok(url) = std::env::var("TACACSRS_SONIC_TEST_REDIS_URL") else {
+            return;
+        };
+        let settings = test_settings(url, Duration::from_millis(20));
+        let mut connection = settings.connect().await.unwrap();
+        for (mode, inactive, expected) in [
+            ("tls", "TACPLUS_SERVER", "192.0.2.20"),
+            ("tcp", "TACPLUS_SERVER_TLS", "192.0.2.10"),
+        ] {
+            seed_redis(&mut connection).await;
+            set_field(&mut connection, "TACPLUS_AGENT|global", "transport_mode", mode).await;
+            let key = format!("{inactive}|192.0.2.30");
+            connection
+                .set::<_, _, ()>(&key, "not a hash")
+                .await
+                .unwrap();
+            let mapped = try_reload(&settings).await.unwrap();
+            assert_eq!(mapped.config.server.len(), 1);
+            assert_eq!(mapped.config.server[0].address, expected);
+            connection.del::<_, ()>(&key).await.unwrap();
+            connection
+                .hset::<_, _, _, ()>(&key, "priority", &[0xff_u8][..])
+                .await
+                .unwrap();
+            assert!(try_reload(&settings).await.is_ok());
+            set_field(&mut connection, "TACPLUS_AGENT|global", "transport_mode", "both").await;
+            assert!(read_tacacs_tables(&mut connection).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn redis_missing_agent_rejects_then_recovers_with_transport_and_policy_changes() {
         let Ok(url) = std::env::var("TACACSRS_SONIC_TEST_REDIS_URL") else {
             return;
         };
@@ -629,35 +610,99 @@ mod tests {
         let mut connection = settings.connect().await.expect("connect test Redis");
         seed_redis(&mut connection).await;
         connection
-            .del::<_, ()>("TACPLUS_FORWARDER|global")
+            .del::<_, ()>("TACPLUS_AGENT|global")
             .await
-            .expect("delete forwarder");
+            .expect("delete agent");
 
         let datastore = SonicConfigDb::with_listener_patch(settings, LocalServicesPatch::default());
         let mut events = datastore.observe().await.expect("subscribe");
-        let baseline = changed(next_event(&mut events, "missing forwarder").await);
-        assert_eq!(baseline.config.server.len(), 2);
-        let waiting = baseline.local_services.as_deref().expect("local services");
-        assert!(waiting.tacacs_proxy_enabled);
-        assert_eq!(proxy_endpoint(waiting), None);
+        assert!(matches!(
+            next_event(&mut events, "missing agent").await,
+            ConfigChangeEvent::CandidateRejected
+        ));
 
         connection
             .hset_multiple::<_, _, _, ()>(
-                "TACPLUS_FORWARDER|global",
+                "TACPLUS_AGENT|global",
                 &[
+                    ("transport_mode", "tls"),
                     ("local_listen_address", "127.0.0.1"),
                     ("local_listen_port", "4949"),
                 ],
             )
             .await
-            .expect("add forwarder");
-        let bound = changed(next_event(&mut events, "forwarder arrives").await);
-        assert!(bound.delta.is_empty());
+            .expect("add agent");
+        let bound = changed(next_event(&mut events, "agent arrives").await);
+        assert_eq!(bound.config.server.len(), 1);
+        assert_eq!(bound.config.server[0].address, "192.0.2.20");
         assert_eq!(changed_proxy_endpoint(&bound), Some("127.0.0.1:4949"));
+        set_field(
+            &mut connection,
+            "TACPLUS_AGENT|global",
+            "credential_refresh_interval_seconds",
+            "8",
+        )
+        .await;
+        let refresh = changed(next_event(&mut events, "policy only").await);
+        assert!(refresh.delta.is_empty());
+        assert_eq!(
+            refresh
+                .runtime_policy
+                .unwrap()
+                .credential_refresh_interval_seconds,
+            8
+        );
+        set_field(&mut connection, "TACPLUS_AGENT|authorization", "max_body_length", "32768").await;
+        let limits = changed(next_event(&mut events, "authorization limits").await);
+        assert!(limits.delta.is_empty());
+        assert_eq!(
+            limits
+                .runtime_policy
+                .unwrap()
+                .authorization
+                .as_ref()
+                .unwrap()
+                .max_body_length,
+            32768
+        );
+        connection
+            .del::<_, ()>("TACPLUS_AGENT|authorization")
+            .await
+            .unwrap();
+        let reset = changed(next_event(&mut events, "restore authorization defaults").await);
+        assert!(reset.runtime_policy.unwrap().authorization.is_none());
+        set_field(
+            &mut connection,
+            "TACPLUS_AGENT|certificate_revocation",
+            "allowed_distribution_point@",
+            "http://pki.example.net/crl/*",
+        )
+        .await;
+        let revocation = changed(next_event(&mut events, "revocation policy only").await);
+        assert!(revocation.delta.root_metadata_changed);
+        assert_eq!(
+            revocation
+                .config
+                .certificate_revocation
+                .as_ref()
+                .unwrap()
+                .enforcement,
+            tacacsrs_config::tacacsrs::Enforcement::HardFail
+        );
+        connection
+            .del::<_, ()>("TACPLUS_SERVER_TLS|192.0.2.20")
+            .await
+            .unwrap();
+        let no_tls = changed(next_event(&mut events, "remove TLS peer").await);
+        assert!(no_tls.config.server.is_empty());
+        set_field(&mut connection, "TACPLUS_AGENT|global", "transport_mode", "tcp").await;
+        let tcp = changed(next_event(&mut events, "tcp only").await);
+        assert_eq!(tcp.config.server.len(), 1);
+        assert_eq!(tcp.config.server[0].address, "192.0.2.10");
     }
 
     #[tokio::test]
-    async fn redis_forwarder_changes_move_the_proxy_with_server_reload() {
+    async fn redis_agent_changes_move_the_proxy_with_server_reload() {
         let Ok(url) = std::env::var("TACACSRS_SONIC_TEST_REDIS_URL") else {
             return;
         };
@@ -681,7 +726,7 @@ mod tests {
         let baseline = changed(next_event(&mut events, "initial baseline change").await);
         assert_eq!(changed_proxy_endpoint(&baseline), Some("127.0.0.1:49"));
 
-        set_field(&mut connection, "TACPLUS_FORWARDER|global", "local_listen_port", "50").await;
+        set_field(&mut connection, "TACPLUS_AGENT|global", "local_listen_port", "50").await;
         set_field(&mut connection, "TACPLUS_SERVER|192.0.2.10", "timeout", "6").await;
         set_field(&mut connection, "TACPLUS_SERVER_TLS|192.0.2.20", "timeout", "7").await;
         let changed_event = changed(next_event(&mut events, "changed event").await);
@@ -701,27 +746,29 @@ mod tests {
             .contains(&sonic_server_name("192.0.2.20")));
 
         connection
-            .del::<_, ()>("TACPLUS_FORWARDER|global")
+            .del::<_, ()>("TACPLUS_AGENT|global")
             .await
-            .expect("delete forwarder");
-        let removed = changed(next_event(&mut events, "forwarder deletion").await);
-        assert!(removed.delta.is_empty());
-        assert_eq!(changed_proxy_endpoint(&removed), None);
+            .expect("delete agent");
+        assert!(matches!(
+            next_event(&mut events, "agent deletion").await,
+            ConfigChangeEvent::CandidateRejected
+        ));
 
         connection
             .hset_multiple::<_, _, _, ()>(
-                "TACPLUS_FORWARDER|global",
+                "TACPLUS_AGENT|global",
                 &[
+                    ("transport_mode", "both"),
                     ("local_listen_address", "127.0.0.1"),
                     ("local_listen_port", "49"),
                 ],
             )
             .await
-            .expect("restore forwarder");
-        let restored = changed(next_event(&mut events, "forwarder restore").await);
+            .expect("restore agent");
+        let restored = changed(next_event(&mut events, "agent restore").await);
         assert_eq!(changed_proxy_endpoint(&restored), Some("127.0.0.1:49"));
 
-        assert_rejected_forwarder_recovery(&mut connection, &mut events).await;
+        assert_rejected_agent_recovery(&mut connection, &mut events).await;
 
         connection
             .del::<_, ()>(&["TACPLUS_SERVER|192.0.2.10", "TACPLUS_SERVER_TLS|192.0.2.20"])

@@ -6,7 +6,7 @@ use super::SelectedProfile;
 use crate::cli::Cli;
 use crate::local_services;
 
-fn connection(cli: &Cli) -> SonicConnection {
+fn connection(cli: &Cli) -> anyhow::Result<SonicConnection> {
     let mut settings = SonicConnection::default();
     if let Some(url) = cli.matches.get_one::<String>("sonic_redis_url") {
         settings.url.clone_from(url);
@@ -14,12 +14,17 @@ fn connection(cli: &Cli) -> SonicConnection {
     if let Some(db) = cli.matches.get_one::<i64>("sonic_redis_db") {
         settings.db_index = *db;
     }
-    settings
+    if let Some(roots) = cli.matches.get_many::<std::path::PathBuf>("sonic_credential_root") {
+        for root in roots {
+            settings.credential_roots.allow_directory(root.clone())?;
+        }
+    }
+    Ok(settings)
 }
 
 pub(crate) fn parse(cli: Cli) -> anyhow::Result<SelectedProfile> {
     SelectedProfile::from_cli(cli, "sonic", |cli, builder| {
-        SonicSource::new(connection(cli))
+        SonicSource::new(connection(cli)?)
             .with_listener_patch(local_services::patch(cli)?)?
             .register(builder.services())
     })
@@ -32,7 +37,7 @@ mod tests {
     use crate::cli::Cli;
 
     #[test]
-    fn sonic_rejects_inline_upstream_and_forwarder_cli_flags_at_parse_time() {
+    fn sonic_rejects_cli_flags_for_configdb_settings_at_parse_time() {
         for flags in [
             vec!["--use-tls"],
             vec!["--shared-secret", "secret"],
@@ -57,6 +62,7 @@ mod tests {
             vec!["--proxy-endpoint", "127.0.0.1:49"],
             vec!["--proxy-credential-source", "unobfuscated"],
             vec!["--local-services", "listeners.json"],
+            vec!["--runtime-policy", "policy.json"],
         ] {
             assert!(
                 Cli::try_parse_from(["agentd", "--sonic"].into_iter().chain(flags.clone()))
