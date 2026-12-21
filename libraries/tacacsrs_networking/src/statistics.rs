@@ -89,17 +89,21 @@ impl ServerCounters {
     /// the server-wide counter mutex.
     #[must_use]
     pub fn snapshot(&self) -> StatisticsSnapshot {
-        let state = self
-            .0
+        let scopes = self
+            .3
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut snapshot = state.clone();
+        let mut snapshot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         snapshot.diagnostics.authentication.requests =
             self.4.authentication.load(Ordering::Relaxed);
         snapshot.diagnostics.authorization.requests = self.4.authorization.load(Ordering::Relaxed);
         snapshot.diagnostics.accounting.requests = self.4.accounting.load(Ordering::Relaxed);
-        self.sample_wire_state(&mut snapshot.diagnostics);
-        drop(state);
+        Self::sample_wire_state(&scopes, &mut snapshot.diagnostics);
+        drop(scopes);
         if let Some(budget) = self.2.as_ref().and_then(Weak::upgrade) {
             let budget = budget.snapshot();
             snapshot.diagnostics.shared_max_connections = u16::try_from(budget.shared_max).ok();

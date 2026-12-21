@@ -35,6 +35,7 @@ pub(super) enum RoutePhase {
     InFlight {
         ticket: u64,
         sent_at: Instant,
+        deadline: Option<crate::ExchangeDeadline>,
         in_flight_at_send: usize,
         delivered_at_send: u64,
         expected: ExpectedResponseHeader,
@@ -120,8 +121,9 @@ pub(super) enum MatchedReply {
         closed_session: bool,
         reply: ReplySender,
     },
-    Orphaned {
+    Late {
         sent_at: Instant,
+        timeout: Option<(ReplySender, crate::DeadlineElapsed)>,
     },
 }
 
@@ -269,6 +271,7 @@ impl RouteTable {
         self.start_request(session_id, |ticket, _| RoutePhase::InFlight {
             ticket,
             sent_at: Instant::now(),
+            deadline: None,
             in_flight_at_send: wire + 1,
             delivered_at_send,
             expected,
@@ -449,6 +452,7 @@ impl RouteTable {
                     route.phase = RoutePhase::InFlight {
                         ticket: ticket.sequence,
                         sent_at,
+                        deadline,
                         in_flight_at_send: self.wire_in_flight,
                         delivered_at_send,
                         expected,
@@ -487,6 +491,7 @@ impl RouteTable {
     pub(super) fn match_reply(
         &mut self,
         packet: &Packet,
+        received_at: Instant,
     ) -> Result<MatchedReply, PacketDispatchError> {
         let session_id = packet.header().session_id;
         let route = self
@@ -506,11 +511,22 @@ impl RouteTable {
         match std::mem::replace(&mut route.phase, RoutePhase::Idle) {
             RoutePhase::InFlight {
                 sent_at,
+                deadline,
                 in_flight_at_send,
                 delivered_at_send,
                 reply,
                 ..
             } => {
+                // The reader can match the reply before the overdue waiter polls its timer.
+                if let Some(expired) = deadline.filter(|d| received_at >= d.deadline().expires_at())
+                {
+                    self.routes.remove(&session_id);
+                    self.live_sessions -= 1;
+                    return Ok(MatchedReply::Late {
+                        sent_at,
+                        timeout: Some((reply, expired.elapsed())),
+                    });
+                }
                 let closed_session = route.session_closed;
                 if closed_session {
                     self.routes.remove(&session_id);
@@ -535,7 +551,10 @@ impl RouteTable {
                 self.routes.remove(&session_id);
                 self.orphaned_in_flight -= 1;
                 self.orphan_order.remove(&(orphaned_at, session_id));
-                Ok(MatchedReply::Orphaned { sent_at })
+                Ok(MatchedReply::Late {
+                    sent_at,
+                    timeout: None,
+                })
             }
             _ => unreachable!("only outstanding requests can match a reply"),
         }

@@ -78,8 +78,17 @@ fn backlog_cost_direct_turns() {
 }
 
 impl TurnScheduler {
-    async fn wait_for_socket(&self, changed: tokio::sync::futures::OwnedNotified) {
-        let wait = self.socket_wait(changed);
+    fn blocked_socket(&self) -> CapacityWait {
+        let changed = self.capacity_changed();
+        let handoff = self
+            .try_dispatch_socket()
+            .err()
+            .expect("socket must be busy");
+        self.socket_wait(changed, handoff)
+    }
+
+    async fn wait_for_socket(&self) {
+        let wait = self.blocked_socket();
         let mut demands = DispatchDemands::default();
         demands.refresh(wait.budget.iter());
         wait.signal.await;
@@ -117,7 +126,7 @@ async fn overlapping_routed_heads_cannot_take_two_grants_ahead_of_a_direct_owner
             drop(held.pop());
         }
         assert!(
-            routed.try_dispatch_socket().is_none(),
+            routed.try_dispatch_socket().is_err(),
             "the other routed head bypassed the direct claimant"
         );
         assert!(futures::poll!(&mut wake).is_ready());
@@ -127,7 +136,7 @@ async fn overlapping_routed_heads_cannot_take_two_grants_ahead_of_a_direct_owner
             .unwrap();
         drop(demand);
         drop(permit);
-        assert!(routed.try_dispatch_socket().is_some());
+        assert!(routed.try_dispatch_socket().is_ok());
     }
 }
 
@@ -156,20 +165,54 @@ async fn non_selected_cancellation_is_bounded_and_does_not_wake_a_successor() {
 }
 
 #[tokio::test]
+async fn feedback_handoff_direct_cancellation_after_routed_rescan() {
+    let budget = PhysicalSocketBudget::new(1);
+    let direct = TurnScheduler::with_budget(budget.clone(), Arc::default());
+    let routed = TurnScheduler::with_budget(budget, Arc::default());
+    let held = direct.try_dispatch_socket().unwrap();
+    let ticket = direct.enqueue(OperationKind::Accounting).unwrap();
+    let owner = ticket.request_socket();
+    let mut demands = DispatchDemands::default();
+
+    let mut first = routed.blocked_socket();
+    demands.refresh(first.budget.iter());
+    assert!(futures::poll!(&mut first.signal).is_pending());
+    drop(held);
+    assert!(futures::poll!(&mut first.signal).is_ready());
+    drop(first);
+
+    // The direct owner still leads the FIFO even though the socket is free.
+    let changed = routed.capacity_changed();
+    let handoff = routed
+        .try_dispatch_socket()
+        .err()
+        .expect("direct owner has priority");
+    drop(owner);
+    drop(ticket);
+    let mut retry = routed.socket_wait(changed, handoff);
+    demands.refresh(retry.budget.iter());
+    assert!(
+        futures::poll!(&mut retry.signal).is_ready(),
+        "the routed successor missed the direct owner's cancellation"
+    );
+    assert!(routed.try_dispatch_socket().is_ok());
+}
+
+#[tokio::test]
 async fn unrelated_rescan_preserves_global_socket_priority() {
     let budget = PhysicalSocketBudget::new(1);
     let global = TurnScheduler::with_budget(budget.clone(), Arc::default());
     let direct = TurnScheduler::with_budget(budget, Arc::default());
     let held = direct.try_dispatch_socket().unwrap();
     let mut demands = DispatchDemands::default();
-    let mut wait = global.socket_wait(global.capacity_changed());
+    let mut wait = global.blocked_socket();
     demands.refresh(wait.budget.iter());
     assert!(futures::poll!(&mut wait.signal).is_pending());
     let ticket = direct.enqueue(OperationKind::Accounting).unwrap();
     let _demand = ticket.request_socket();
     for _ in 0..8 {
         drop(wait);
-        wait = global.socket_wait(global.capacity_changed());
+        wait = global.blocked_socket();
         demands.refresh(wait.budget.iter());
         assert!(futures::poll!(&mut wait.signal).is_pending());
     }
@@ -214,10 +257,14 @@ async fn cancelling_one_global_waiter_preserves_the_other_socket_handoff() {
     let wait_for_grant = || async {
         loop {
             let changed = waiting.capacity_changed();
-            if let Some(permit) = waiting.try_dispatch_socket() {
-                return permit;
-            }
-            waiting.wait_for_socket(changed).await;
+            let handoff = match waiting.try_dispatch_socket() {
+                Ok(permit) => return permit,
+                Err(handoff) => handoff,
+            };
+            let wait = waiting.socket_wait(changed, handoff);
+            let mut demands = DispatchDemands::default();
+            demands.refresh(wait.budget.iter());
+            wait.signal.await;
         }
     };
     let mut authentication = Box::pin(wait_for_grant());
@@ -243,8 +290,8 @@ async fn idle_socket_wakes_surviving_heads_if_the_first_head_uses_another_route(
     let incumbent = TurnScheduler::with_budget(budget.clone(), Arc::default());
     let waiting = TurnScheduler::with_budget(budget, Arc::default());
     let _permit = incumbent.try_dispatch_socket().unwrap();
-    let mut first = Box::pin(waiting.wait_for_socket(waiting.capacity_changed()));
-    let mut second = Box::pin(waiting.wait_for_socket(waiting.capacity_changed()));
+    let mut first = Box::pin(waiting.wait_for_socket());
+    let mut second = Box::pin(waiting.wait_for_socket());
     assert!(futures::poll!(&mut first).is_pending());
     assert!(futures::poll!(&mut second).is_pending());
 
@@ -259,8 +306,8 @@ async fn a_returned_socket_is_claimable_before_other_global_waiters_repoll() {
     let a = TurnScheduler::with_budget(budget.clone(), Arc::default());
     let b = TurnScheduler::with_budget(budget.clone(), Arc::default());
     let held = a.try_dispatch_socket().unwrap();
-    let mut first = Box::pin(a.wait_for_socket(a.capacity_changed()));
-    let mut second = Box::pin(b.wait_for_socket(b.capacity_changed()));
+    let mut first = Box::pin(a.wait_for_socket());
+    let mut second = Box::pin(b.wait_for_socket());
     assert!(futures::poll!(&mut first).is_pending());
     assert!(futures::poll!(&mut second).is_pending());
     drop(held);
@@ -268,10 +315,10 @@ async fn a_returned_socket_is_claimable_before_other_global_waiters_repoll() {
     let granted = a
         .try_dispatch_socket()
         .expect("the other head cannot block the winner");
-    assert!(b.try_dispatch_socket().is_none());
+    assert!(b.try_dispatch_socket().is_err());
     second.await;
     drop(granted);
-    assert!(b.try_dispatch_socket().is_some());
+    assert!(b.try_dispatch_socket().is_ok());
 }
 
 #[test]

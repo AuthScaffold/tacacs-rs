@@ -41,7 +41,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tacacsrs_logging::FaultCode;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, futures::OwnedNotified};
 #[cfg(test)]
 use tokio::time::Instant;
 
@@ -316,16 +316,22 @@ impl TurnScheduler {
         state.queue.lanes.iter().any(|q| !q.is_empty())
     }
 
-    pub(crate) fn capacity_changed(&self) -> tokio::sync::futures::OwnedNotified {
+    pub(crate) fn capacity_changed(&self) -> OwnedNotified {
         Arc::clone(&self.capacity).notified_owned()
     }
 
-    pub(crate) fn try_dispatch_socket(&self) -> Option<ConnectionSlotPermit> {
-        self.budget.try_dispatch()
+    pub(crate) fn try_dispatch_socket(&self) -> Result<ConnectionSlotPermit, OwnedNotified> {
+        // A direct owner on another scheduler can cancel immediately after
+        // the FIFO check and wake only the budget's routed subscribers.
+        let handoff = self.budget.dispatch_changed();
+        self.budget.try_dispatch().ok_or(handoff)
     }
 
-    pub(crate) fn socket_wait(&self, changed: tokio::sync::futures::OwnedNotified) -> CapacityWait {
-        let handoff = self.budget.dispatch_changed();
+    pub(crate) fn socket_wait(
+        &self,
+        changed: OwnedNotified,
+        handoff: OwnedNotified,
+    ) -> CapacityWait {
         CapacityWait {
             budget: Some(Arc::clone(&self.budget)),
             signal: Box::pin(async move {

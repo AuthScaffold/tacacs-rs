@@ -73,25 +73,41 @@ struct WithdrawalResult {
 }
 
 /// A validated reply that the read loop hands to its waiting request.
-pub(crate) struct PreparedDispatch {
-    reply: Option<ReplySender>,
-    packet: Packet,
+pub(crate) enum PreparedDispatch {
+    Timely {
+        reply: ReplySender,
+        packet: Packet,
+    },
+    Late {
+        session_id: u32,
+        timeout: Option<(ReplySender, crate::DeadlineElapsed)>,
+    },
 }
 
 impl PreparedDispatch {
     /// Hands the packet to its waiting request without blocking.
     ///
     /// # Errors
-    /// Returns [`PacketDispatchError::SessionClosed`] when the request was already
-    /// orphaned or its caller stopped waiting before delivery.
+    /// Returns [`PacketDispatchError::SessionClosed`] if the reply arrived too late
+    /// or the caller stopped waiting before delivery.
     pub(crate) fn deliver(self) -> Result<(), PacketDispatchError> {
-        let session_id = self.packet.header().session_id;
-        let Some(reply) = self.reply else {
-            return Err(PacketDispatchError::SessionClosed(session_id));
-        };
-        reply
-            .send(Ok(self.packet))
-            .map_err(|_| PacketDispatchError::SessionClosed(session_id))
+        match self {
+            Self::Timely { reply, packet } => {
+                let session_id = packet.header().session_id;
+                reply
+                    .send(Ok(packet))
+                    .map_err(|_| PacketDispatchError::SessionClosed(session_id))
+            }
+            Self::Late {
+                session_id,
+                timeout,
+            } => {
+                if let Some((reply, elapsed)) = timeout {
+                    let _ = reply.send(Err(elapsed.into()));
+                }
+                Err(PacketDispatchError::SessionClosed(session_id))
+            }
+        }
     }
 }
 
@@ -1215,10 +1231,10 @@ impl SessionManager {
         let now = Instant::now();
         let should_signal_close;
         let mut recheck_destination = false;
-        let reply_tx = {
+        let dispatch = {
             let mut guard = self.lock_state();
             let state = &mut *guard;
-            let matched = state.table.match_reply(&packet)?;
+            let matched = state.table.match_reply(&packet, now)?;
             state.delivered_total = state.delivered_total.wrapping_add(1);
             state.last_reply_at = Some(now);
             let reply = match matched {
@@ -1254,14 +1270,17 @@ impl SessionManager {
                         self.close_notify.notify_waiters();
                     }
                     should_signal_close = closed_session && state.idle();
-                    Some(reply)
+                    PreparedDispatch::Timely { reply, packet }
                 }
-                MatchedReply::Orphaned { sent_at } => {
+                MatchedReply::Late { sent_at, timeout } => {
                     state
                         .congestion
                         .record_late_orphan_rtt(now.saturating_duration_since(sent_at));
                     should_signal_close = state.idle();
-                    None
+                    PreparedDispatch::Late {
+                        session_id: packet.header().session_id,
+                        timeout,
+                    }
                 }
             };
             self.publish_wire_state(state);
@@ -1285,10 +1304,7 @@ impl SessionManager {
             }
         }
 
-        Ok(PreparedDispatch {
-            reply: reply_tx,
-            packet,
-        })
+        Ok(dispatch)
     }
 
     #[cfg(test)]

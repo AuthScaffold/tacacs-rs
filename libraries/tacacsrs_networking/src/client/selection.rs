@@ -459,8 +459,10 @@ impl TacacsClient {
                     })));
                 }
                 match self.turn_scheduler.try_dispatch_socket() {
-                    Some(permit) => DispatchCapacity::Granted(DispatchGrant::Setup(owner, permit)),
-                    None => DispatchCapacity::Busy(self.turn_scheduler.socket_wait(changed)),
+                    Ok(permit) => DispatchCapacity::Granted(DispatchGrant::Setup(owner, permit)),
+                    Err(handoff) => {
+                        DispatchCapacity::Busy(self.turn_scheduler.socket_wait(changed, handoff))
+                    }
                 }
             }
         })

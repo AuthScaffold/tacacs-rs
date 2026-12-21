@@ -1,4 +1,78 @@
+use tacacsrs_protocol::accounting::reply::AccountingReply;
+use tacacsrs_protocol::body::TacacsBodyTrait;
+use tacacsrs_protocol::enumerations::TacacsAccountingStatus;
+
 use super::*;
+
+fn success_reply(id: u32) -> Packet {
+    let body = AccountingReply {
+        status: TacacsAccountingStatus::TacPlusAcctStatusSuccess,
+        server_msg: String::new(),
+        data: String::new(),
+    }
+    .to_bytes()
+    .unwrap();
+    let mut header = accounting_packet(id, 2).header().clone();
+    header.length = u32::try_from(body.len()).unwrap();
+    Packet::new(header, body).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn feedback_late_reply_times_out_even_when_waiter_has_not_repolled() {
+    for server in [false, true] {
+        let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
+        let session = manager.create_session().unwrap();
+        let id = session.session_id();
+        let expiry = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+        let deadline = if server {
+            crate::ExchangeDeadline::for_server(expiry)
+        } else {
+            expiry.into()
+        };
+        let counters = crate::ServerCounters::default();
+        let mut conversation = crate::ClientConversation::new(
+            crate::session::ClientSession::shared(session).with_counters(counters.clone()),
+        );
+        let mut exchange =
+            Box::pin(conversation.round_trip_until(accounting_packet(id, 1), deadline));
+        assert!(futures::poll!(&mut exchange).is_pending());
+        let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
+            panic!("expected a writer claim");
+        };
+        drop(write);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let delivery = manager
+            .prepare_dispatch(success_reply(id))
+            .unwrap()
+            .deliver();
+        let error = exchange.await.unwrap_err();
+        assert!(!error.is::<PacketNotSent>());
+        assert_eq!(error.downcast_ref::<crate::DeadlineElapsed>(), Some(&deadline.elapsed()));
+        assert_eq!(counters.snapshot().diagnostics.receive_timeouts, u64::from(server));
+        assert!(matches!(delivery, Err(PacketDispatchError::SessionClosed(s)) if s == id));
+        assert_eq!(manager.wire_in_flight(), 0);
+        assert_eq!(manager.orphaned_in_flight(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn feedback_late_delivery_preserves_a_timely_reader_match() {
+    let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
+    let session = manager.create_session().unwrap();
+    let id = session.session_id();
+    let deadline = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+    let mut exchange =
+        Box::pin(session.round_trip_until(accounting_packet(id, 1), Some(deadline.into())));
+    assert!(futures::poll!(&mut exchange).is_pending());
+    let OutboundPoll::Ready(_, write) = manager.poll_next_outbound() else {
+        panic!("expected a writer claim");
+    };
+    drop(write);
+    let dispatch = manager.prepare_dispatch(success_reply(id)).unwrap();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    dispatch.deliver().unwrap();
+    assert_eq!(exchange.await.unwrap().header().session_id, id);
+}
 
 #[tokio::test(start_paused = true)]
 async fn drained_unsent_ticket_remains_withdrawable_before_close_notification() {

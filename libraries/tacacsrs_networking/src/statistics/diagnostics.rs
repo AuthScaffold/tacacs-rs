@@ -1,8 +1,8 @@
 //! Read-only connection and operation telemetry. No packet contents are retained.
 //!
 //! Wire updates lock only their connection's gauge record. Snapshot, registration,
-//! and disconnect paths lock server counters, then the scope registry, then a
-//! connection's gauges. A gauge writer never acquires the server lock. Snapshot
+//! and disconnect paths lock the scope registry before server counters. Snapshots
+//! release the counter lock before reading connection gauges. Snapshot
 //! aggregation samples each connection once; disconnect removes its scope and
 //! fences late updates before releasing the server lock.
 
@@ -215,11 +215,13 @@ impl ConnectionWireState {
 }
 
 impl ServerCounters {
-    pub(super) fn sample_wire_state(&self, diagnostics: &mut DiagnosticsSnapshot) {
-        let scopes = self.3.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(super) fn sample_wire_state(
+        scopes: &[Arc<ConnectionScope>],
+        diagnostics: &mut DiagnosticsSnapshot,
+    ) {
         diagnostics.expected_replies = 0;
         diagnostics.orphaned_in_flight = 0;
-        for scope in scopes.iter() {
+        for scope in scopes {
             let wire = scope.wire.lock().unwrap_or_else(PoisonError::into_inner);
             diagnostics.expected_replies =
                 diagnostics.expected_replies.saturating_add(wire.in_flight);
@@ -259,6 +261,7 @@ impl ServerCounters {
     }
 
     pub(crate) fn for_connection(&self, peer: Option<SocketAddr>, tls: Option<TlsDetails>) -> Self {
+        let mut scopes = self.3.lock().unwrap_or_else(PoisonError::into_inner);
         let mut snapshot = self
             .0
             .lock()
@@ -281,7 +284,6 @@ impl ServerCounters {
         } else {
             diagnostics.connections_omitted += 1;
         }
-        let mut scopes = self.3.lock().unwrap_or_else(PoisonError::into_inner);
         let scope = Arc::new(ConnectionScope {
             details,
             registry_index: AtomicUsize::new(scopes.len()),
@@ -317,11 +319,11 @@ impl ServerCounters {
             DisconnectReason::Other
         });
         let reason = DisconnectReason::from_code(scope.reason.load(Ordering::Acquire));
+        let mut scopes = self.3.lock().unwrap_or_else(PoisonError::into_inner);
         let mut snapshot = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut scopes = self.3.lock().unwrap_or_else(PoisonError::into_inner);
         let mut wire = scope.wire.lock().unwrap_or_else(PoisonError::into_inner);
         if wire.disconnected {
             return;
@@ -792,6 +794,35 @@ mod tests {
             Vec::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn feedback_snapshot_packet_counters_progress_while_sampling_wire_state() {
+        use crate::statistics::CounterEvent;
+        use std::time::{Duration, Instant};
+
+        let counters = ServerCounters::default();
+        let connection = counters.for_connection(None, None);
+        let wire = connection.1.as_ref().unwrap().wire.lock().unwrap();
+        let reader = counters.clone();
+        let snapshot = std::thread::spawn(move || reader.snapshot());
+        let limit = Instant::now() + Duration::from_secs(2);
+        while counters.3.try_lock().is_ok() {
+            assert!(Instant::now() < limit);
+            std::thread::yield_now();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = counters.clone();
+        let packets = std::thread::spawn(move || {
+            writer.record(CounterEvent::MessageSent);
+            writer.record(CounterEvent::MessageReceived);
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(wire);
+        snapshot.join().unwrap();
+        packets.join().unwrap();
+        assert_eq!(result, Ok(()));
     }
 
     #[test]
