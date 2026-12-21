@@ -1528,7 +1528,7 @@ class RustEmitter:
         if not text:
             return
         for line in _doc_lines(text, max_lines):
-            self.fd.write(f"{indent}/// {line}\n")
+            self.fd.write(f"{indent}/// {line}\n" if line else f"{indent}///\n")
 
     def _emit_choice_constants(self, st: Struct):
         w = self.fd.write

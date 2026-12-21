@@ -821,7 +821,7 @@ mod tests {
         assert!(!before_config.is_startup_serving());
         assert!(!before_config.is_readiness_serving());
 
-        // Once servers arrive, client API readiness serves even while the forwarder row is absent.
+        // The client API becomes ready even if the proxy is still waiting for an endpoint.
         publisher.publish_runtime(RuntimeGeneration::new(1), 1, Some(true), true, || None);
         let serving = publisher.snapshot();
         assert_eq!(serving.lifecycle(), RuntimeLifecycle::Serving);

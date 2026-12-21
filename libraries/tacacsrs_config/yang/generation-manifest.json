@@ -10,10 +10,11 @@
     "pyang": "2.7.1"
   },
   "artifacts": {
+    "reference.md": "41471edaa2f7ee3681ffacf2734f85d2eb205d3c0b642155ae8d74379650e4bd",
     "feature-flags.ini": "b26b330ef0da9d2de3ca4194ada15d5ed200f5774a4123c230d389ec8193f320",
     "secret-fields.toml": "223ac5374a618666581a11bf8bc2c15acec7ef41b0b64b5ee97b80adb11b9fb0",
     "expanded-tree.txt": "30ae76df15a37e5b9a6f921e7ce9cefcb6bb7d173c1174915df0114c54f9c58e",
-    "../src/generated.rs": "a60c86bf5ad085ea1fcfa98652b9205b372e694fcf8f4fa42dd6322f79218bb5",
-    "modules/tacacsrs@2026-12-21.yang": "ce94c82d3a61e9e052400357f9fb99748d771e01f9d308ecf4e2e84299b4518e"
+    "../src/generated.rs": "8eff88b495d4189c0e35b01546a3c2164f4b54797766b96d74a17f121593a138",
+    "modules/tacacsrs@2026-12-21.yang": "86233f0ff5b6e301756ea6b2ae5c5bcfb31347100749827005b97c3815f41ed3"
   }
 }

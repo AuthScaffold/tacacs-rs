@@ -6,7 +6,7 @@ For full deployment and failover guidance, see the [agent daemon chapter](../../
 
 ## KubeSONiC containers
 
-Use `tacacsrs-agentd --kubesonic` for the environment-only KubeSONiC profile. It reads existing server rows without requiring SONiC forwarder or TLS tables. All supported runtime controls use grouped `TACACSD_` variables. Server and credential updates use native supervision without child-process restarts.
+Use `tacacsrs-agentd --kubesonic` for the environment-only KubeSONiC profile. It reads existing `TACPLUS_SERVER` rows without requiring `TACPLUS_AGENT` or `TACPLUS_SERVER_TLS`. All supported runtime controls use grouped `TACACSD_` variables. Server and credential updates use native supervision without child-process restarts.
 
 The profile defaults to both local services, mounted kubelet identity, explicit mounted CA trust, and disabled loopback registration. See the [KubeSONiC guide](../../libraries/tacacsrs_kubesonic/README.md) for the full input inventory, clear-list policy, registration ownership, and migration rules.
 
@@ -103,7 +103,7 @@ Without that instrumentation cfg, a `console` build reports that profiling is di
 
 ## Runtime Service Modes
 
-In inline and YANG file modes, use `--service-mode client-api`, `--service-mode tacacs-proxy`, or `--service-mode both` to choose which local runtime services the daemon hosts. If you omit `--service-mode`, the daemon runs `client-api` by default and runs `both` when you supply `--proxy-endpoint`. Proxy modes require `--proxy-endpoint` or a `--local-services` file. SONiC mode rejects `--service-mode`, `--proxy-endpoint`, and `--proxy-credential-source` because SONiC ConfigDB controls both local services and the forwarder endpoint.
+In inline and YANG file modes, use `--service-mode client-api`, `--service-mode tacacs-proxy`, or `--service-mode both` to choose which local runtime services the daemon hosts. If you omit `--service-mode`, the daemon runs `client-api` by default and runs `both` when you supply `--proxy-endpoint`. Proxy modes require `--proxy-endpoint` or a `--local-services` file. SONiC mode rejects `--service-mode`, `--proxy-endpoint`, and `--proxy-credential-source` because `TACPLUS_AGENT|global` in ConfigDB controls the local services and proxy endpoint.
 
 When the raw TACACS+ proxy listens on a TCP endpoint, do not configure that same endpoint as an upstream TACACS+ server. That configuration sends client traffic back into the proxy and can create a packet storm. To prevent this loop, the daemon removes non-TLS upstream entries whose address and port parse or resolve to the local TCP proxy endpoint, including loopback IPv4, loopback IPv6, and hostnames such as `localhost`. If a TLS upstream entry resolves to the local proxy endpoint, the daemon rejects the configuration candidate.
 

@@ -71,6 +71,7 @@ agent
 scheduler
 tacon
 yang
+yang-reference
 sonic
 kubesonic
 legacy-clients

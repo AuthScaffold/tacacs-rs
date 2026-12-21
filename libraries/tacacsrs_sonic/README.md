@@ -33,7 +33,7 @@ The returned session owns a notification pump and its pending snapshot future.
 The pump coalesces invalidations through a bounded watch channel and never waits for a slow snapshot consumer.
 There is no separate reload worker. Cancelling `next()` retains the pending read and concurrent invalidations.
 
-Dropping the observation cancels the pump and drops the pending Redis operation. Loss of the Pub/Sub connection returns an observation error, and the agent opens a new session before it reads a recovery baseline. Rejected snapshots or downstream candidate rejections retain the previous accepted snapshot, retry after `SonicConnection::retry_interval` (default 5 seconds), and reconcile periodically every `SonicConnection::reconcile_interval` (default 60 seconds). The first valid snapshot after a rejection emits a recovery change even when its TACACS+ delta is empty, and a change to the forwarder local services also emits a change when the TACACS+ delta is empty. The native tests verify idle cleanup, pending-read cleanup, cancellation, disconnect recovery, and removal of the final server.
+Dropping the observation cancels the pump and drops the pending Redis operation. Loss of the Pub/Sub connection returns an observation error, and the agent opens a new session before it reads a recovery baseline. Rejected snapshots or downstream candidate rejections retain the previous accepted snapshot, retry after `SonicConnection::retry_interval` (default 5 seconds), and reconcile periodically every `SonicConnection::reconcile_interval` (default 60 seconds). The first valid snapshot after a rejection and changes to local services both emit a change even when the TACACS+ delta is empty. The native tests verify idle cleanup, pending-read cleanup, cancellation, disconnect recovery, and removal of the final server.
 
 `ConfigDatastore` requires an explicit observation implementation. Its former `subscribe()` method and default observation adapter are removed.
 One-shot `load()` remains available for non-observing callers.
@@ -75,7 +75,7 @@ and `sni_enabled` fields in those tables. TLS configuration belongs only in
 | `server_type`                            | `server-type` bitset, defaults to `all`|
 
 Unknown compatibility keys remain tolerated for existing SONiC deployments,
-but the mapper never logs their values. TLS and forwarder tables are strict
+but the mapper never logs their values. `TACPLUS_SERVER_TLS` and `TACPLUS_AGENT` reject unknown fields
 because unknown fields there can change security behavior.
 
 Both server tables accept `vrf`, `vrf_name`, `src_ip`, `src_intf`, `egress_intf`, and `binding_policy`.

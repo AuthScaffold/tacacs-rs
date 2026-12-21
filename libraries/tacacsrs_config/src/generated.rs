@@ -505,10 +505,10 @@ pub mod tacacs_plus {
         /// best described as 'obfuscation' and not 'encryption'
         /// as it does not provide any meaningful integrity,
         /// privacy, or replay protection.
-        /// 
+        ///
         /// The use of obfuscation is deprecated in favor
         /// of TLS.
-        /// 
+        ///
         /// This choice is provided in the model to accommodate
         /// installed base.
         #[serde(rename = "shared-secret")]
@@ -635,14 +635,25 @@ pub mod tacacs_plus {
         #[serde(default)]
         #[serde(skip_serializing_if = "Vec::is_empty")]
         pub server: Vec<TacacsPlusServer>,
-        /// Global CRL revocation policy for certificate TLS servers.
-        /// The agent reads CRL distribution points from each server
-        /// certificate path, fetches allowed CRLs, and caches them.
-        /// Revocation is checked only when a connection is established.
-        /// An established connection is not closed when a CRL expires,
-        /// when a refresh fails, or when a refreshed CRL lists the server.
-        /// The host must supply a revocation verifier when enforcement
-        /// is not disabled.
+        /// An issuing authority can revoke a certificate before its validity
+        /// period ends. When revocation checking is enabled, the agent checks
+        /// the server's certificate path against certificate revocation lists
+        /// (CRLs) during the TLS handshake. The same policy applies to all
+        /// certificate-based upstreams. An external pre-shared key connection
+        /// has no server certificate to check.
+        ///
+        /// The allowed distribution points limit where the agent can fetch
+        /// CRLs. Prefetching a specific allowed URL can populate the cache
+        /// before the first handshake. An allowed URL alone provides no
+        /// evidence about a certificate: the agent still needs a validated
+        /// CRL from the appropriate issuer.
+        ///
+        /// Enforcement determines how the agent handles missing or stale
+        /// evidence. For example, soft-fail can use a previously validated
+        /// CRL during its grace period, but cannot help a new installation
+        /// that has never obtained that CRL. The host must provide a verifier
+        /// when enforcement is enabled. A CRL refresh or expiry does not
+        /// terminate an established connection.
         #[serde(rename = "tacacsrs:certificate-revocation")]
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -677,7 +688,7 @@ pub mod keystore {
         /// Identifies the private key's format.  Implementations SHOULD
         /// ensure that the incoming private key value is encoded in the
         /// specified format.
-        /// 
+        ///
         /// For encrypted keys, the value is the decrypted key's
         /// format (i.e., the 'encrypted-value-format' conveys the
         /// encrypted key's format).
@@ -744,7 +755,7 @@ pub mod keystore {
         /// Identifies the symmetric key's format.  Implementations
         /// SHOULD ensure that the incoming symmetric key value is
         /// encoded in the specified format.
-        /// 
+        ///
         /// For encrypted keys, the value is the decrypted key's
         /// format (i.e., the 'encrypted-value-format' conveys the
         /// encrypted key's format).
@@ -784,7 +795,7 @@ pub mod crypto_types {
     pub enum PublicKeyFormat {
         /// Indicates that the public key value is a Secure Shell (SSH)
         /// public key, as specified in RFC 4253, Section 6.6, i.e.:
-        /// 
+        ///
         /// string    certificate or public key format
         /// identifier
         /// byte[n]   key/certificate data.
@@ -952,7 +963,7 @@ pub mod crypto_types {
         /// Indicates that the key is encoded as a raw octet string.
         /// The length of the octet string MUST be appropriate for
         /// the associated algorithm's block size.
-        /// 
+        ///
         /// The identity of the associated algorithm is outside the
         /// scope of this specification.  This is also true when
         /// the octet string has been encrypted.
@@ -1736,14 +1747,25 @@ pub mod tacacsrs {
     fn default_certificate_revocation_fetch_timeout_seconds() -> u16 { 5 }
     fn default_certificate_revocation_max_crl_bytes() -> u32 { 16777216 }
 
-    /// Global CRL revocation policy for certificate TLS servers.
-    /// The agent reads CRL distribution points from each server
-    /// certificate path, fetches allowed CRLs, and caches them.
-    /// Revocation is checked only when a connection is established.
-    /// An established connection is not closed when a CRL expires,
-    /// when a refresh fails, or when a refreshed CRL lists the server.
-    /// The host must supply a revocation verifier when enforcement
-    /// is not disabled.
+    /// An issuing authority can revoke a certificate before its validity
+    /// period ends. When revocation checking is enabled, the agent checks
+    /// the server's certificate path against certificate revocation lists
+    /// (CRLs) during the TLS handshake. The same policy applies to all
+    /// certificate-based upstreams. An external pre-shared key connection
+    /// has no server certificate to check.
+    ///
+    /// The allowed distribution points limit where the agent can fetch
+    /// CRLs. Prefetching a specific allowed URL can populate the cache
+    /// before the first handshake. An allowed URL alone provides no
+    /// evidence about a certificate: the agent still needs a validated
+    /// CRL from the appropriate issuer.
+    ///
+    /// Enforcement determines how the agent handles missing or stale
+    /// evidence. For example, soft-fail can use a previously validated
+    /// CRL during its grace period, but cannot help a new installation
+    /// that has never obtained that CRL. The host must provide a verifier
+    /// when enforcement is enabled. A CRL refresh or expiry does not
+    /// terminate an established connection.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct CertificateRevocation {
@@ -1819,7 +1841,22 @@ pub mod tacacsrs {
     fn default_local_services_unix_socket_mode() -> u16 { 432 }
     fn default_local_services_proxy_credential_source() -> ProxyCredentialSource { ProxyCredentialSource::Unobfuscated }
 
-    /// Local listener configuration. The agent applies changes at runtime.
+    /// Local applications can submit requests through the Client API
+    /// over a Unix domain socket. Applications that already speak
+    /// TACACS+ can instead connect to the proxy over TCP or a Unix
+    /// domain socket. Enable at least one interface. If both use Unix
+    /// sockets, each needs its own path.
+    ///
+    /// A single connection can carry several requests, so a connection
+    /// limit alone does not bound the number of active operations.
+    /// The Client API limits concurrent streams, and the proxy limits
+    /// concurrent sessions through the runtime policy. Requests from
+    /// both interfaces share the admission limits for their operation.
+    ///
+    /// Configure the proxy's downstream credentials to match its local
+    /// clients. The agent establishes a separate connection to the
+    /// selected upstream using that server's transport and credentials.
+    /// Enabling TLS upstream does not change the local protocol.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct LocalServices {
@@ -1898,8 +1935,19 @@ pub mod tacacsrs {
     fn default_candidate_preparation_max_resolution_requests() -> u32 { 256 }
     fn default_candidate_preparation_max_retained_material_bytes() -> u32 { 67108864 }
 
-    /// Limits one configuration preparation through publication commit.
-    /// These limits do not bound process memory or native allocator internals.
+    /// Before replacing the active configuration, the agent prepares
+    /// a candidate. It resolves credential references and assembles
+    /// the material needed to connect to the proposed servers. The
+    /// preparation deadline includes time spent waiting for a
+    /// preparation slot and runs through publication of the candidate.
+    ///
+    /// The request and byte limits bound different kinds of work.
+    /// Many references to small keys can exhaust the resolution
+    /// budget, while a few large certificate chains can exhaust the
+    /// retained material budget. The byte limit accounts for decoded
+    /// payloads and additional retained copies. It does not cap total
+    /// process memory. If preparation exceeds a limit, the agent
+    /// rejects the candidate as a whole.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct CandidatePreparation {
@@ -1934,7 +1982,23 @@ pub mod tacacsrs {
     fn default_authentication_max_packets_per_second() -> u32 { 128 }
     fn default_authentication_prompt_idle_timeout_seconds() -> u32 { 120 }
 
-    /// Shared authentication admission and scheduling limits.
+    /// Authentication establishes whether a user can prove the
+    /// claimed identity. A TACACS+ server can return a final result
+    /// immediately or ask the client for more information. A login
+    /// can therefore span several request and reply exchanges.
+    ///
+    /// The proxy releases upstream capacity before delivering a
+    /// challenge to the client and waiting for user input.
+    /// The prompt idle timeout bounds this wait. When the client
+    /// responds, the continuation starts a new turn with a fresh
+    /// timeout. It must obtain admission again and returns to the
+    /// server handling the conversation.
+    ///
+    /// For example, if the server asks for a password after four
+    /// seconds, the client has up to 120 seconds to respond under
+    /// the default policy. The proxy then has another 30 seconds
+    /// to process the response and deliver the next reply, subject
+    /// to any shorter server timeout or credential expiry.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct Authentication {
@@ -1951,22 +2015,21 @@ pub mod tacacsrs {
         #[serde(default = "default_authentication_request_timeout_seconds")]
         pub request_timeout_seconds: u32,
         /// Maximum encoded TACACS+ request body length for one operation.
-        /// Must not exceed max-packet-body-length.
+        /// This limit cannot exceed the global max-packet-body-length.
         #[serde(rename = "max-body-length")]
         #[serde(default = "default_authentication_max_body_length")]
         pub max_body_length: u32,
-        /// Work-conserving weighted fair scheduling share when multiple
-        /// operations contend for new-session wire slots on an upstream server.
-        /// When other operations are idle, an active operation can use all
-        /// available new-session wire slots.
+        /// Relative share of dispatch turns when several operations have
+        /// eligible requests. An operation can use spare turns when the
+        /// others are idle. This weight does not reserve socket capacity.
         #[serde(default = "default_authentication_weight")]
         pub weight: u16,
         /// Maximum pending requests waiting for upstream wire dispatch for
         /// one operation, shared by client API and proxy callers.
         /// Zero permits no waiting. Ingress and rate admission overload are local.
         /// If an admitted request cannot wait for upstream capacity, it can
-        /// try an untried eligible server before transmission. The request
-        /// cannot enter another waiting queue on later attempts.
+        /// try an untried eligible server before transmission. New requests
+        /// and retries share this waiting limit.
         /// Authentication CONTINUE packets share the normal authentication
         /// queue and retain their original session. Valid ABORT packets bypass admission.
         /// Reducing this limit retains existing waiters and rejects new waiters
@@ -1981,7 +2044,8 @@ pub mod tacacsrs {
         pub max_packets_per_second: u32,
         /// Maximum idle wait for one downstream authentication CONTINUE
         /// packet after a server challenge reply.
-        /// Wait time at a prompt does not consume request-timeout-seconds.
+        /// When the proxy receives the continuation, it starts a fresh
+        /// turn using request-timeout-seconds.
         /// Reload does not change the prompt timeout of an existing session.
         #[serde(rename = "prompt-idle-timeout-seconds")]
         #[serde(default = "default_authentication_prompt_idle_timeout_seconds")]
@@ -2007,7 +2071,19 @@ pub mod tacacsrs {
     fn default_authorization_max_queued_requests() -> u32 { 256 }
     fn default_authorization_max_packets_per_second() -> u32 { 256 }
 
-    /// Shared authorization admission and scheduling limits.
+    /// Authorization determines whether a user may perform a requested
+    /// action and which attributes apply. For example, a shell can
+    /// request authorization before executing a command. The request
+    /// includes the command and its arguments, so its encoded size
+    /// can vary considerably between commands from the same user.
+    ///
+    /// The body limit applies to the complete encoded request,
+    /// including the fixed fields and the argument length list.
+    /// Raising this limit allows a larger total request within the
+    /// packet limit, but does not increase the TACACS+ limit of
+    /// 255 bytes for an individual argument. A server denial is an
+    /// authorization decision and does not trigger a retry on
+    /// another server.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct Authorization {
@@ -2019,22 +2095,21 @@ pub mod tacacsrs {
         #[serde(default = "default_authorization_request_timeout_seconds")]
         pub request_timeout_seconds: u32,
         /// Maximum encoded TACACS+ request body length for one operation.
-        /// Must not exceed max-packet-body-length.
+        /// This limit cannot exceed the global max-packet-body-length.
         #[serde(rename = "max-body-length")]
         #[serde(default = "default_authorization_max_body_length")]
         pub max_body_length: u32,
-        /// Work-conserving weighted fair scheduling share when multiple
-        /// operations contend for new-session wire slots on an upstream server.
-        /// When other operations are idle, an active operation can use all
-        /// available new-session wire slots.
+        /// Relative share of dispatch turns when several operations have
+        /// eligible requests. An operation can use spare turns when the
+        /// others are idle. This weight does not reserve socket capacity.
         #[serde(default = "default_authorization_weight")]
         pub weight: u16,
         /// Maximum pending requests waiting for upstream wire dispatch for
         /// one operation, shared by client API and proxy callers.
         /// Zero permits no waiting. Ingress and rate admission overload are local.
         /// If an admitted request cannot wait for upstream capacity, it can
-        /// try an untried eligible server before transmission. The request
-        /// cannot enter another waiting queue on later attempts.
+        /// try an untried eligible server before transmission. New requests
+        /// and retries share this waiting limit.
         /// Authentication CONTINUE packets share the normal authentication
         /// queue and retain their original session. Valid ABORT packets bypass admission.
         /// Reducing this limit retains existing waiters and rejects new waiters
@@ -2067,7 +2142,25 @@ pub mod tacacsrs {
     fn default_accounting_max_queued_requests() -> u32 { 256 }
     fn default_accounting_max_packets_per_second() -> u32 { 512 }
 
-    /// Shared accounting admission and scheduling limits.
+    /// Accounting records describe activity on a device, such as the
+    /// start or end of a session or the execution of a command.
+    /// The agent forwards each record to an upstream server that
+    /// supports accounting. An accounting acknowledgement reports
+    /// the result of submitting the record. Permission to perform
+    /// the action is a separate authorization decision.
+    ///
+    /// Several sessions can produce records at the same time.
+    /// If the eligible servers are busy, records can wait in the
+    /// accounting queue until capacity becomes available or their
+    /// request deadlines expire. When the queue
+    /// is full, the agent rejects further records locally. Increasing
+    /// the queue limit does not provide durable storage or guarantee
+    /// delivery.
+    ///
+    /// Accounting has its own waiting limit. It shares socket
+    /// capacity and the aggregate upstream packet rate with other
+    /// operations, so a burst of accounting records can still delay
+    /// a login or a command check.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct Accounting {
@@ -2079,22 +2172,21 @@ pub mod tacacsrs {
         #[serde(default = "default_accounting_request_timeout_seconds")]
         pub request_timeout_seconds: u32,
         /// Maximum encoded TACACS+ request body length for one operation.
-        /// Must not exceed max-packet-body-length.
+        /// This limit cannot exceed the global max-packet-body-length.
         #[serde(rename = "max-body-length")]
         #[serde(default = "default_accounting_max_body_length")]
         pub max_body_length: u32,
-        /// Work-conserving weighted fair scheduling share when multiple
-        /// operations contend for new-session wire slots on an upstream server.
-        /// When other operations are idle, an active operation can use all
-        /// available new-session wire slots.
+        /// Relative share of dispatch turns when several operations have
+        /// eligible requests. An operation can use spare turns when the
+        /// others are idle. This weight does not reserve socket capacity.
         #[serde(default = "default_accounting_weight")]
         pub weight: u16,
         /// Maximum pending requests waiting for upstream wire dispatch for
         /// one operation, shared by client API and proxy callers.
         /// Zero permits no waiting. Ingress and rate admission overload are local.
         /// If an admitted request cannot wait for upstream capacity, it can
-        /// try an untried eligible server before transmission. The request
-        /// cannot enter another waiting queue on later attempts.
+        /// try an untried eligible server before transmission. New requests
+        /// and retries share this waiting limit.
         /// Authentication CONTINUE packets share the normal authentication
         /// queue and retain their original session. Valid ABORT packets bypass admission.
         /// Reducing this limit retains existing waiters and rejects new waiters
@@ -2135,12 +2227,39 @@ pub mod tacacsrs {
     fn default_runtime_policy_tacacs_proxy_failover_strategy() -> FailoverStrategy { FailoverStrategy::OrderedSafeRetry }
     fn default_runtime_policy_connect_preflight() -> ConnectPreflight { ConnectPreflight::Disabled }
 
-    /// Failover and admission controls for local client API and proxy services.
+    /// Runtime policy governs how the agent handles requests from
+    /// local clients and applies changes to its upstream configuration.
+    /// Authentication, authorization and accounting each have their own
+    /// waiting limit, dispatch weight and packet rate. The Client
+    /// API and the TACACS+ proxy share those resources.
+    ///
+    /// The scheduler checks the operation and aggregate rate limits
+    /// together. The first successful grant charges both allowances.
+    /// A safe retry needs a new turn but retains its original charge
+    /// and deadline. Increasing queue capacity can absorb a short burst,
+    /// but it cannot increase the sustained rate or extend the deadline.
+    ///
+    /// The packet body limit also constrains the three operation limits.
+    /// For example, lowering the packet limit to 8192 bytes requires
+    /// reducing the authorization and accounting body limits in the
+    /// same configuration if they still use their 16384-byte defaults.
+    /// The agent validates the resulting policy before applying it.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     pub struct RuntimePolicy {
-        /// Limits one configuration preparation through publication commit.
-        /// These limits do not bound process memory or native allocator internals.
+        /// Before replacing the active configuration, the agent prepares
+        /// a candidate. It resolves credential references and assembles
+        /// the material needed to connect to the proposed servers. The
+        /// preparation deadline includes time spent waiting for a
+        /// preparation slot and runs through publication of the candidate.
+        ///
+        /// The request and byte limits bound different kinds of work.
+        /// Many references to small keys can exhaust the resolution
+        /// budget, while a few large certificate chains can exhaust the
+        /// retained material budget. The byte limit accounts for decoded
+        /// payloads and additional retained copies. It does not cap total
+        /// process memory. If preparation exceeds a limit, the agent
+        /// rejects the candidate as a whole.
         #[serde(rename = "candidate-preparation")]
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -2219,15 +2338,61 @@ pub mod tacacsrs {
         #[serde(rename = "connect-preflight")]
         #[serde(default = "default_runtime_policy_connect_preflight")]
         pub connect_preflight: ConnectPreflight,
-        /// Shared authentication admission and scheduling limits.
+        /// Authentication establishes whether a user can prove the
+        /// claimed identity. A TACACS+ server can return a final result
+        /// immediately or ask the client for more information. A login
+        /// can therefore span several request and reply exchanges.
+        ///
+        /// The proxy releases upstream capacity before delivering a
+        /// challenge to the client and waiting for user input.
+        /// The prompt idle timeout bounds this wait. When the client
+        /// responds, the continuation starts a new turn with a fresh
+        /// timeout. It must obtain admission again and returns to the
+        /// server handling the conversation.
+        ///
+        /// For example, if the server asks for a password after four
+        /// seconds, the client has up to 120 seconds to respond under
+        /// the default policy. The proxy then has another 30 seconds
+        /// to process the response and deliver the next reply, subject
+        /// to any shorter server timeout or credential expiry.
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
         pub authentication: Option<Authentication>,
-        /// Shared authorization admission and scheduling limits.
+        /// Authorization determines whether a user may perform a requested
+        /// action and which attributes apply. For example, a shell can
+        /// request authorization before executing a command. The request
+        /// includes the command and its arguments, so its encoded size
+        /// can vary considerably between commands from the same user.
+        ///
+        /// The body limit applies to the complete encoded request,
+        /// including the fixed fields and the argument length list.
+        /// Raising this limit allows a larger total request within the
+        /// packet limit, but does not increase the TACACS+ limit of
+        /// 255 bytes for an individual argument. A server denial is an
+        /// authorization decision and does not trigger a retry on
+        /// another server.
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
         pub authorization: Option<Authorization>,
-        /// Shared accounting admission and scheduling limits.
+        /// Accounting records describe activity on a device, such as the
+        /// start or end of a session or the execution of a command.
+        /// The agent forwards each record to an upstream server that
+        /// supports accounting. An accounting acknowledgement reports
+        /// the result of submitting the record. Permission to perform
+        /// the action is a separate authorization decision.
+        ///
+        /// Several sessions can produce records at the same time.
+        /// If the eligible servers are busy, records can wait in the
+        /// accounting queue until capacity becomes available or their
+        /// request deadlines expire. When the queue
+        /// is full, the agent rejects further records locally. Increasing
+        /// the queue limit does not provide durable storage or guarantee
+        /// delivery.
+        ///
+        /// Accounting has its own waiting limit. It shares socket
+        /// capacity and the aggregate upstream packet rate with other
+        /// operations, so a burst of accounting records can still delay
+        /// a login or a command check.
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
         pub accounting: Option<Accounting>,

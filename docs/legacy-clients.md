@@ -49,7 +49,7 @@ Keep these in the legacy client configuration:
 The downstream client hop has its own TACACS+ obfuscation policy and does not follow the selected upstream server:
 
 - Outside SONiC mode, keep the legacy client `secret=` value aligned with `tacacsrs-agentd --proxy-shared-secret`.
-- In SONiC mode, configure the local loopback proxy row with the legacy client secret. The daemon filters that self-targeting row from the upstream set and uses its resolved `passkey` for downstream obfuscation.
+- In SONiC mode, set `proxy_credential_source` to `global` in `TACPLUS_AGENT|global` and configure the legacy client to use the `passkey` from `TACPLUS|global`. The default `none` leaves downstream packets unobfuscated.
 - If neither source provides a downstream secret, make sure that the legacy client can send TACACS+ packets with the unencrypted flag.
 - Upstream servers can use different classic shared secrets or TLS credentials. Failover does not change the local client secret.
 

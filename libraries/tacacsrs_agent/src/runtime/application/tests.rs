@@ -857,7 +857,7 @@ async fn a_local_proxy_row_proxy_applies_servers_while_it_waits_for_an_endpoint(
 
 #[tokio::test]
 #[cfg_attr(miri, ignore)] // Miri does not support TCP listeners.
-async fn client_api_serves_upstreams_and_reports_listening_while_proxy_waits_for_forwarder() {
+async fn client_api_serves_upstreams_and_reports_listening_while_proxy_waits_for_endpoint() {
     use tacacsrs_config::tacacsrs::ProxyCredentialSource;
     use tacacsrs_networking::{PacketReadResult, PacketReader, PacketWriter};
     use tacacsrs_protocol::accounting::reply::AccountingReply;
@@ -919,11 +919,11 @@ async fn client_api_serves_upstreams_and_reports_listening_while_proxy_waits_for
             changes.wait_for(|snapshot| snapshot.is_listening()),
         )
         .await
-        .expect("bound client API must report listening while proxy waits for forwarder")
+        .expect("bound client API must report listening while proxy waits for its endpoint")
         .unwrap();
         assert!(!health.snapshot().is_readiness_serving());
 
-        // Publish upstream servers with no forwarder row: readiness serves and Client API works.
+        // Publish upstream servers before the source supplies a proxy endpoint.
         let upstream = Arc::new(
             TacacsPlusBuilder::new()
                 .with_server_builder(
@@ -953,7 +953,7 @@ async fn client_api_serves_upstreams_and_reports_listening_while_proxy_waits_for
             changes.wait_for(|snapshot| snapshot.is_readiness_serving()),
         )
         .await
-        .expect("client API must become ready without a forwarder row")
+        .expect("client API must become ready without a proxy endpoint")
         .unwrap();
 
         let response = handle
@@ -972,7 +972,7 @@ async fn client_api_serves_upstreams_and_reports_listening_while_proxy_waits_for
                 args: vec!["cmd=show".to_owned()],
             })
             .await
-            .expect("client API upstream request must succeed without a forwarder row");
+            .expect("client API upstream request must succeed without a proxy endpoint");
         assert_eq!(
             response.status,
             tacacsrs_protocol::operations::AccountingResponseStatus::Success

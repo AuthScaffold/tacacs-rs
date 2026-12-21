@@ -85,7 +85,7 @@ Exactly one configuration source selector (`--server-addr`, `--config`, `--sonic
 |------|-------------|
 | `--server-addr <ADDR>` | TACACS+ server address (repeatable, ordered by preference). The first entry is the preferred server. |
 | `--config <FILE>` | Load upstream server definitions from a YANG JSON configuration file |
-| `--sonic` | Load TACACS+ upstream servers and local forwarder configuration from SONiC ConfigDB |
+| `--sonic` | Load TACACS+ upstream servers and agent settings from SONiC ConfigDB |
 | `--sonic-redis-url <URL>` | Override the SONiC ConfigDB Redis URL (requires `--sonic`; default `unix:///var/run/redis/redis.sock?db=4`) |
 | `--sonic-redis-db <INDEX>` | Override the SONiC ConfigDB database index (requires `--sonic`; default `4`) |
 | `--kubesonic` | Load KubeSONiC ConfigDB server rows and `TACACSD_` environment inputs (exclusive; cannot be combined with other CLI flags) |
@@ -94,12 +94,12 @@ Exactly one configuration source selector (`--server-addr`, `--config`, `--sonic
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--local-services <FILE>` | none | Startup YANG listener resource, exclusive with listener flags and SONiC mode |
+| `--local-services <FILE>` | none | Startup {yang}`listener resource <tacacsrs:local-services>`, exclusive with listener flags and SONiC mode |
 | `--listen-endpoint <ENDPOINT>` | `/run/tacacs/tacacs.sock` | Absolute Unix domain socket path |
 | `--proxy-endpoint <ENDPOINT>` | *(disabled)* | Absolute Unix socket path or numeric IP socket address |
 | `--service-mode <MODE>` | `client-api`, or `both` when `--proxy-endpoint` is set | Runtime services to host: `client-api`, `tacacs-proxy`, or `both` |
 | `--socket-mode <MODE>` | `660` | File permission mode for the Unix domain socket (octal) |
-| `--proxy-credential-source <SOURCE>` | `unobfuscated`, `inline` with a CLI secret, or `local-proxy-row` in SONiC mode | Canonical downstream credential source |
+| `--proxy-credential-source <SOURCE>` | `unobfuscated`, `inline` with a CLI secret, or `local-proxy-row` | Downstream credential source in inline and file modes |
 | `--proxy-shared-secret <SECRET>` | none | Nonempty inline downstream secret. Requires a proxy endpoint and conflicts with SONiC mode. |
 | `--worker-threads <COUNT>` | `1` | Tokio worker threads. TACACS+ requests are small and I/O bound, so extra workers mainly add cross-thread task migration. |
 | `--host-integration <MODE>` | `auto` | Host adapter: `auto`, `none`, or strict `systemd` |
@@ -137,7 +137,9 @@ Example resource for `--local-services`:
 }
 ```
 
-The default document is `{"tacacsrs:local-services":{}}`. It enables only the client API with permissions `0660`. YANG JSON encodes permission bits as a decimal number from 0 through 511. The CLI `--socket-mode` input remains octal. The resource file loads once at startup. A change to the file has no effect until the daemon starts again. A source that supplies local services at runtime, such as SONiC ConfigDB, can change the listeners without a restart. It cannot be combined with listener flags, `--proxy-credential-source`, or `--sonic`. In SONiC mode, the forwarder row supplies the proxy endpoint after startup. The proxy listener reports `Pending` until the first valid row arrives.
+The default document is `{"tacacsrs:local-services":{}}`. It enables only the client API with permissions `0660`. YANG JSON encodes permission bits as a decimal number from 0 through 511. The CLI `--socket-mode` input remains octal. The resource file loads once at startup. A change to the file has no effect until the daemon starts again. You cannot combine the resource file with listener flags, `--proxy-credential-source`, or `--sonic`.
+
+In SONiC mode, `TACPLUS_AGENT|global` supplies the proxy endpoint. The proxy listener reports `Pending` until the daemon accepts the first valid snapshot. Subsequent ConfigDB updates can change the listeners without a restart.
 
 Each listener serves at most `max-connections` connections, with a generated default of 512. Further connections wait in the operating system's bounded listen backlog. The client API permits at most `max-client-api-streams` concurrent HTTP/2 streams on each connection, with a generated default of 64. Both limits accept integers from 1 through 65535. Client API protobuf request and response envelopes are limited to 128 KiB, including framing overhead relative to the TACACS+ body limit.
 
@@ -325,7 +327,7 @@ The optional periodic upstream watchdog acts as an in-process client and submits
 
 ## Runtime policy
 
-The optional policy file contains a `tacacsrs:runtime-policy` YANG resource with no credentials. The daemon watches the file and atomically applies each valid update. An invalid update leaves the last-known-good policy active and marks runtime health as degraded.
+The optional policy file contains a {yang}`tacacsrs:runtime-policy` YANG resource with no credentials. The daemon watches the file and atomically applies each valid update. An invalid update leaves the last-known-good policy active and marks runtime health as degraded.
 
 An omitted field uses its generated YANG default. This example enables same-request failover for both local services:
 
@@ -662,7 +664,9 @@ Before publication, the shared loop filter checks upstreams on the proxy's confi
 
 Downstream TACACS+ obfuscation is independent of the selected upstream transport. In SONiC mode, the daemon filters rows that target its loopback proxy.
 
-SONiC mode always uses `local-proxy-row` from ConfigDB and rejects `--proxy-credential-source` and `--proxy-shared-secret` on the command line; the matching loopback row's mapped `passkey` supplies downstream material. Outside SONiC mode, downstream proxy traffic defaults to `unobfuscated`, `--proxy-shared-secret` selects `inline` policy unless an explicit `--proxy-credential-source` conflicts with it, and `--proxy-credential-source unobfuscated` keeps plaintext downstream traffic explicit.
+In SONiC mode, set `proxy_credential_source` in `TACPLUS_AGENT|global` to `global` to use the `passkey` from `TACPLUS|global` for downstream obfuscation. The default, `none`, accepts unobfuscated packets. SONiC mode rejects `--proxy-credential-source` and `--proxy-shared-secret`.
+
+In inline and file modes, downstream proxy traffic defaults to `unobfuscated`. `--proxy-shared-secret` selects `inline` unless an explicit `--proxy-credential-source` conflicts with it.
 
 When a downstream shared secret is configured, clients must obfuscate every packet body and clear `TAC_PLUS_UNENCRYPTED_FLAG`, including authentication continuations. A cleartext header closes that client connection before the proxy reads or forwards its body, without sending an error reply. Under the explicit `unobfuscated` policy, clients must set `TAC_PLUS_UNENCRYPTED_FLAG` on every packet; a header that omits the flag or sets nonstandard reserved bits closes only that client connection before body reads. Other client connections and the listener remain available. Accepted requests receive replies matching the configured downstream mode, and forwarded requests normalize upstream flags independently of the downstream hop.
 
