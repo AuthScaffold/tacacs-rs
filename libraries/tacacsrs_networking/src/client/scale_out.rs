@@ -1,20 +1,16 @@
 //! Sibling connection setup, publication, and detection of early server resets.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::ExchangeDeadline;
 use crate::connection::MultiplexedConnection;
 use crate::scheduler::TurnScheduler;
-use crate::single_connect::{SharedConnectionCache, SingleConnectionState};
+use crate::single_connect::{SIBLING_STARTUP_WINDOW, SharedConnectionCache, SingleConnectionState};
 use crate::transport::Transport;
 use crate::transport_observation::SetupProgress;
 
 use super::maintenance::{PoolSetupGuard, PoolTaskKind, PoolTasks, ensure_pruner};
 use super::TacacsClient;
-
-/// A server at its connection limit can reset a new socket before its first reply.
-const EARLY_RESET_WINDOW: Duration = Duration::from_secs(2);
 
 impl TacacsClient {
     pub(super) fn maybe_spawn_scale_out(&self) {
@@ -151,7 +147,11 @@ async fn watch_early_reset(
         return;
     };
     tokio::select! {
-        () = tokio::time::sleep(EARLY_RESET_WINDOW) => {}
+        () = tokio::time::sleep(SIBLING_STARTUP_WINDOW.saturating_sub(conn.age())) => {
+            if conn.single_connection_state() == SingleConnectionState::Negotiating {
+                scheduler.wake_selected_waiter();
+            }
+        }
         () = conn.wait_driver_exited() => {}
     }
     if conn.driver_finished() && conn.abrupt_close() && conn.last_reply_at().is_none() {

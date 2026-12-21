@@ -1,5 +1,39 @@
 use super::*;
 
+#[tokio::test]
+async fn stalled_sibling_negotiation_wakes_expansion_without_another_reply() {
+    let options = crate::PoolOptions::new(3, 1, crate::CongestionControl::Fixed).unwrap();
+    let (client, server) =
+        warm_client_with_options(ConnectOptions::default().with_pool_options(options)).await;
+    let primary = client.shared_connection.current().await.unwrap();
+    let _busy = primary.create_session().unwrap();
+    tokio::time::pause();
+    client.maybe_spawn_scale_out();
+    wait_for_pool(&client, 2).await;
+
+    // Hold the sibling's first session before it can receive a negotiation reply.
+    let _discovery = client.create_session().await.unwrap();
+    let mut waiting = Box::pin(client.create_session());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let mut routed = Box::pin(client.turn_scheduler.capacity_changed());
+    tokio::time::advance(Duration::from_millis(1_999)).await;
+    tokio::task::yield_now().await;
+    assert!(futures::poll!(&mut routed).is_pending());
+    assert_eq!(client.endpoint.socket_budget().connections_in_use(), 2);
+
+    tokio::time::advance(Duration::from_millis(2)).await;
+    tokio::task::yield_now().await;
+    assert!(futures::poll!(&mut routed).is_ready(), "veto expiry did not signal capacity");
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!(client.endpoint.socket_budget().connections_in_use(), 3);
+    tokio::time::resume();
+    let _third = tokio::time::timeout(Duration::from_secs(3), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn expired_clamp_is_not_resurrected_by_later_failure() {
     let (client, server) = warm_client().await;

@@ -42,3 +42,7 @@ pub(crate) use cache::{PooledAcquire, ReplacementDialGuard, SharedConnectionCach
 pub(crate) use promotion::FirstReplyPublication;
 pub(crate) use state::{NegotiationState, SingleConnectionState};
 pub(crate) use tracker::SingleConnectFlag;
+
+/// A new sibling temporarily blocks further expansion while it negotiates.
+/// Its early-reset watcher wakes capacity waiters when this interval ends.
+pub(crate) const SIBLING_STARTUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);

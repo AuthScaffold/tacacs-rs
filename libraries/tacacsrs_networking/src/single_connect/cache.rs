@@ -29,9 +29,6 @@ use ranking::{Candidate, Selector};
 /// incumbent socket is correlated with plain-TCP accept-new / evict-old connection caps.
 const POST_PUBLISH_ABRUPT_EVICTION_WINDOW: Duration = Duration::from_millis(500);
 
-/// Maximum duration (`2s`) an uncompleted sibling negotiation can veto further scale-out.
-const MAX_NEGOTIATION_SCALE_OUT_VETO: Duration = Duration::from_secs(2);
-
 /// RAII guard tracking an in-progress replacement dial/negotiation so dying draining sockets
 /// in `retiring` never poison the active pool epoch while replacement setup is running.
 pub(crate) struct ReplacementDialGuard(Weak<SharedConnectionCache>);
@@ -460,7 +457,7 @@ impl SharedConnectionCache {
                 continue;
             }
             if conn.single_connection_state() == SingleConnectionState::Negotiating {
-                negotiating |= conn.age() < MAX_NEGOTIATION_SCALE_OUT_VETO;
+                negotiating |= conn.age() < super::SIBLING_STARTUP_WINDOW;
                 viable += 1;
                 continue;
             }
