@@ -16,9 +16,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tacacsrs_protocol::operations::OperationOutcome;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use super::session::SessionPacket;
 use crate::upstream::ingress::IngressRequest;
+
+pub(super) struct Continuation {
+    pub(super) packet: SessionPacket,
+    pub(super) received_at: Instant,
+}
 
 /// Creates the read-loop and session halves of one session's client turn.
 pub(super) fn client_turn() -> (ClientTurnSender, ClientTurnReceiver) {
@@ -50,7 +56,7 @@ enum TurnState {
     /// The session is not waiting for the client.
     Closed,
     /// The session is waiting for exactly one client packet.
-    Open(oneshot::Sender<SessionPacket>),
+    Open(oneshot::Sender<Continuation>),
     /// The session stopped waiting and is cleaning up.
     SessionEnded,
     /// The read loop stopped, so no further packet can arrive.
@@ -123,7 +129,11 @@ impl ClientTurnSender {
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         match std::mem::replace(&mut shared.state, TurnState::Closed) {
             TurnState::Open(turn) => {
-                if turn.send(packet).is_err() {
+                let continuation = Continuation {
+                    packet,
+                    received_at: Instant::now(),
+                };
+                if turn.send(continuation).is_err() {
                     shared.state = TurnState::SessionEnded;
                     return Err(TurnError::SessionEnded);
                 }
@@ -155,7 +165,7 @@ impl Drop for ClientTurnSender {
 /// Session half that opens a client turn and waits for its packet.
 pub(super) struct ClientTurnReceiver {
     shared: Arc<Mutex<SharedTurn>>,
-    opened: Option<oneshot::Receiver<SessionPacket>>,
+    opened: Option<oneshot::Receiver<Continuation>>,
 }
 
 impl ClientTurnReceiver {
@@ -193,7 +203,7 @@ impl ClientTurnReceiver {
     /// Waits for the packet of the open turn.
     ///
     /// Returns `None` if no turn is open or the read loop stopped.
-    pub(super) async fn next(&mut self) -> Option<SessionPacket> {
+    pub(super) async fn next(&mut self) -> Option<Continuation> {
         self.opened.take()?.await.ok()
     }
 
@@ -323,7 +333,7 @@ impl Drop for ClientTurnReceiver {
 /// Opens the client turn for a prompt that was fully written.
 pub(super) struct ClientTurnOpener {
     shared: Arc<Mutex<SharedTurn>>,
-    sender: oneshot::Sender<SessionPacket>,
+    sender: oneshot::Sender<Continuation>,
 }
 
 impl ClientTurnOpener {

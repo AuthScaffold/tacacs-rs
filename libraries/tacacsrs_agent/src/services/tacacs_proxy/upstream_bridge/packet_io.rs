@@ -40,6 +40,7 @@ pub(super) struct DownstreamReader<Stream> {
     stream: BufReader<Stream>,
     decoder: FrameDecoder,
     timeout: Duration,
+    idle_timeout: Duration,
     deadline: Option<Instant>,
 }
 
@@ -50,12 +51,14 @@ where
     pub(super) fn new(
         stream: Stream,
         timeout: Duration,
+        idle_timeout: Duration,
         obfuscation_key: Option<SecretBytes>,
     ) -> Self {
         Self {
             stream: BufReader::new(stream),
             decoder: FrameDecoder::for_client_requests(FramePolicy::strict(obfuscation_key)),
             timeout,
+            idle_timeout,
             deadline: None,
         }
     }
@@ -66,14 +69,11 @@ where
     /// A close inside a packet returns [`ProxyConnectionError::Downstream`] so
     /// the caller closes only this client connection.
     ///
-    /// Set `sessions_in_flight` when the connection has sessions that still
-    /// wait for a reply. A client that waits for a reply is not idle, so the
-    /// deadline starts only when the next frame starts to arrive. When no
-    /// session is in flight, the deadline also limits idle time between
-    /// packets.
+    /// Idle time starts between frames after all sessions and local writes finish.
+    /// A partial frame retains its own deadline across session completions.
     pub(super) async fn next_packet(
         &mut self,
-        sessions_in_flight: bool,
+        connection_active: bool,
         max_body_length: impl Fn() -> NonZeroU32,
     ) -> Result<Option<DownstreamPacket>, ProxyConnectionError> {
         if let Some(result) = self.poll_read_frame_once(&max_body_length) {
@@ -83,11 +83,17 @@ where
                 .map_err(ProxyConnectionError::Downstream);
         }
 
-        if sessions_in_flight && self.decoder.is_at_frame_boundary() {
-            self.deadline = None;
-            self.stream
-                .fill_buf()
-                .await
+        if self.decoder.is_at_frame_boundary() {
+            let first_byte = self.stream.fill_buf();
+            let result = if connection_active {
+                first_byte.await
+            } else {
+                tokio::time::timeout(self.idle_timeout, first_byte)
+                    .await
+                    .context("Downstream TACACS+ connection idle timeout")
+                    .map_err(ProxyConnectionError::Downstream)?
+            };
+            result
                 .context("Failed to read TACACS+ proxy header")
                 .map_err(ProxyConnectionError::Downstream)?;
             if let Some(result) = self.poll_read_frame_once(&max_body_length) {
@@ -174,11 +180,31 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn first_byte_replaces_idle_deadline_with_full_frame_timeout() {
+        let (mut peer, stream) = tokio::io::duplex(64);
+        let mut reader =
+            DownstreamReader::new(stream, Duration::from_secs(2), Duration::from_secs(10), None);
+        let started = Instant::now();
+        let send = async {
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            peer.write_all(&[0xc0]).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(reader.next_packet(false, || NonZeroU32::MIN), send);
+        assert!(matches!(result, Err(ProxyConnectionError::Downstream(_))));
+        assert_eq!(started.elapsed(), Duration::from_secs(11));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn invalid_client_sequence_is_rejected_without_reading_the_body() {
         for obfuscated in [false, true] {
             let (mut peer, stream) = tokio::io::duplex(64);
             let key = obfuscated.then(|| SecretBytes::new(b"test key".to_vec()));
-            let mut reader = DownstreamReader::new(stream, Duration::from_secs(10), key);
+            let mut reader = DownstreamReader::new(
+                stream,
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                key,
+            );
             let flags = if obfuscated {
                 TacacsFlags::empty()
             } else {

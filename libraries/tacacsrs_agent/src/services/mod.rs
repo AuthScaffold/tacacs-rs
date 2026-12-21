@@ -12,7 +12,7 @@ pub(crate) mod tacacs_proxy;
 pub(crate) struct ListenerOptions {
     socket_mode: u32,
     pub(crate) max_connections: usize,
-    pub(crate) connection_lifetime: std::time::Duration,
+    pub(crate) connection_idle_timeout: std::time::Duration,
 }
 
 impl ListenerOptions {
@@ -20,7 +20,7 @@ impl ListenerOptions {
         Self {
             socket_mode: prepared.unix_socket_mode(),
             max_connections: prepared.max_connections(),
-            connection_lifetime: prepared.connection_lifetime(),
+            connection_idle_timeout: prepared.connection_idle_timeout(),
         }
     }
 

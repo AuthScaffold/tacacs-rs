@@ -191,7 +191,7 @@ impl ListenerInstances for ClientApiInstances {
             socket_mode: settings.socket_mode,
             max_connections: settings.max_connections,
             max_client_api_streams: settings.max_client_api_streams,
-            connection_lifetime: settings.connection_lifetime,
+            connection_idle_timeout: settings.connection_idle_timeout,
         };
         async move {
             let (receiver, forwarder) = readiness_bridge(&health);

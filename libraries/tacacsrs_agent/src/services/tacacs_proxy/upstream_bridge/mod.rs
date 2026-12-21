@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 #[cfg(test)]
@@ -90,6 +90,7 @@ where
         &self,
         stream: Stream,
         peer_label: String,
+        idle_timeout: Duration,
     ) -> anyhow::Result<()>
     where
         Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -101,6 +102,7 @@ where
         match proxy_multiplexed_connection(
             stream,
             transport.read_timeout(),
+            idle_timeout,
             downstream_obfuscation_key(transport.downstream_obfuscation())?,
             Arc::new(UpstreamConversationProvider::new(router)),
         )
@@ -133,6 +135,7 @@ fn downstream_obfuscation_key(
 async fn proxy_multiplexed_connection<Stream, Provider>(
     stream: Stream,
     timeout: Duration,
+    idle_timeout: Duration,
     obfuscation_key: Option<SecretBytes>,
     provider: Arc<Provider>,
 ) -> Result<(), ProxyConnectionError>
@@ -141,7 +144,8 @@ where
     Provider: ProxyConversationProvider,
 {
     let (reader, writer) = tokio::io::split(stream);
-    let mut downstream = DownstreamReader::new(reader, timeout, obfuscation_key.clone());
+    let mut downstream =
+        DownstreamReader::new(reader, timeout, idle_timeout, obfuscation_key.clone());
     let (reply_sender, reply_receiver) =
         mpsc::channel(crate::config::default_in_flight_request_limit());
     let writer_task = run_downstream_writer(writer, obfuscation_key, reply_receiver);
@@ -150,14 +154,19 @@ where
     let mut mode = DownstreamConnectionMode::Negotiating;
     let mut session_turns = HashMap::<u32, ClientTurnSender>::new();
     let mut session_tasks = JoinSet::new();
+    // The writer is FIFO, so completion of the newest local reply covers all earlier ones.
+    let mut pending_local_write = None;
 
     let mut result = loop {
-        let sessions_in_flight = !session_tasks.is_empty();
+        let connection_active = !session_tasks.is_empty() || pending_local_write.is_some();
         tokio::select! {
             biased;
             writer_result = &mut writer_task => {
                 writer_finished = true;
                 break writer_result;
+            }
+            _ = futures_util::future::OptionFuture::from(pending_local_write.as_mut()), if pending_local_write.is_some() => {
+                pending_local_write = None;
             }
             session_result = session_tasks.join_next(), if !session_tasks.is_empty() => {
                 let Some(session_result) = session_result else { continue };
@@ -191,7 +200,7 @@ where
                     }
                 }
             }
-            packet_result = downstream.next_packet(sessions_in_flight, || provider.max_packet_body_length()) => {
+            packet_result = downstream.next_packet(connection_active, || provider.max_packet_body_length()) => {
                 let received = match packet_result {
                     Ok(Some(packet)) => packet,
                     Ok(None) => {
@@ -252,6 +261,7 @@ where
                         };
                         if let Err(error) = queue_local_error_reply(
                             &reply_sender,
+                            &mut pending_local_write,
                             &oversized.header,
                             obfuscation,
                             "TACACS+ request body exceeds the configured maximum",
@@ -324,6 +334,7 @@ where
                     };
                     if let Err(error) = queue_local_error_reply(
                         &reply_sender,
+                        &mut pending_local_write,
                         packet.packet.header(),
                         packet.reply_obfuscation,
                         "The TACACS+ proxy connection reached its concurrent session limit",
@@ -348,6 +359,7 @@ where
                             .unwrap_or_else(|_| provider.deadline(&routing));
                         if let Err(error) = queue_local_error_reply(
                             &reply_sender,
+                            &mut pending_local_write,
                             packet.packet.header(),
                             packet.reply_obfuscation,
                             GENERIC_ADMISSION_ERROR,
@@ -368,7 +380,6 @@ where
                 let reply_sender = reply_sender.clone();
                 session_tasks.spawn(async move {
                     let result = run_proxy_session(
-                        session_id,
                         timeout,
                         provider.as_ref(),
                         routing,
@@ -394,6 +405,7 @@ where
 
 fn queue_local_error_reply(
     reply_sender: &mpsc::Sender<SessionReply>,
+    pending: &mut Option<oneshot::Receiver<()>>,
     header: &tacacsrs_protocol::header::Header,
     obfuscation: packet_io::DownstreamObfuscation,
     message: &str,
@@ -414,14 +426,19 @@ fn queue_local_error_reply(
         flags.insert(tacacsrs_protocol::enumerations::TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG);
         reply = reply.with_flags(flags);
     }
+    let (done, completion) = oneshot::channel();
     reply_sender
-        .try_send(SessionReply::new(reply, obfuscation, deadline).with_untracked_error(ingress))
+        .try_send(
+            SessionReply::new(reply, obfuscation, deadline).with_untracked_error(ingress, done),
+        )
         .map_err(|rejected| {
             rejected.into_inner().fail_rejected();
             ProxyConnectionError::Downstream(anyhow::anyhow!(
                 "The downstream TACACS+ reply queue is full"
             ))
-        })
+        })?;
+    *pending = Some(completion);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -437,7 +454,7 @@ where
 {
     let writer = PacketWriter::new(obfuscation_key.clone());
     let (reader, mut write_half) = tokio::io::split(stream);
-    let mut downstream = DownstreamReader::new(reader, timeout, obfuscation_key);
+    let mut downstream = DownstreamReader::new(reader, timeout, timeout, obfuscation_key);
     let result = proxy_connection_loop(
         &mut downstream,
         &mut write_half,
@@ -1149,6 +1166,52 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn idle_timeout_starts_after_the_last_local_reply_finishes() {
+        let mut provider = FakeConversationProvider::new(vec![]);
+        provider.admission = tacacsrs_networking::admission::AdmissionPool::new(1, 0);
+        let _occupied = provider
+            .admission
+            .acquire(tacacsrs_networking::RequestDeadline::after(Duration::from_secs(30)).unwrap())
+            .await
+            .unwrap();
+        // Neither error reply fits in the socket until the client starts reading.
+        let (mut peer, stream) = tokio::io::duplex(16);
+        let proxy = tokio::spawn(proxy_multiplexed_connection(
+            stream,
+            Duration::from_secs(10),
+            Duration::from_secs(1),
+            None,
+            Arc::new(provider),
+        ));
+        for id in 1..=2 {
+            write_packet(
+                &mut peer,
+                &test_packet_with_sequence(
+                    TacacsType::TacPlusAccounting,
+                    id,
+                    1,
+                    TacacsFlags::TAC_PLUS_SINGLE_CONNECT_FLAG,
+                    vec![1],
+                ),
+            )
+            .await;
+        }
+        for id in 1..=2 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let reply = read_packet(&mut peer).await;
+            assert_eq!(reply.header().session_id, id);
+            assert_eq!(
+                AccountingReply::from_packet(&reply).unwrap().status,
+                TacacsAccountingStatus::TacPlusAcctStatusError
+            );
+        }
+        let finished = tokio::time::Instant::now();
+        assert!(matches!(proxy.await.unwrap(), Err(ProxyConnectionError::Downstream(_))));
+        assert_eq!(finished.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn session_flood_is_rejected_before_task_admission_and_cancel_releases_reservations() {
         let mut provider = FakeConversationProvider::new(vec![
             FakeProxySession::new(100, vec![]).with_reply_delay(Duration::from_secs(20))
@@ -1158,6 +1221,7 @@ mod tests {
         let (mut peer, stream) = tokio::io::duplex(4096);
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             stream,
+            Duration::from_secs(30),
             Duration::from_secs(30),
             None,
             provider.clone(),
@@ -1204,6 +1268,7 @@ mod tests {
         let (mut peer, stream) = tokio::io::duplex(4096);
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             stream,
+            Duration::from_secs(30),
             Duration::from_secs(30),
             None,
             provider,
@@ -1269,7 +1334,6 @@ mod tests {
         let (_turn, turn_receiver) = client_turn();
         let (replies, delivered) = mpsc::channel(1);
         let session = run_proxy_session(
-            1,
             Duration::from_secs(30),
             &provider,
             routing,
@@ -1392,7 +1456,6 @@ mod tests {
         let (writer, mut peer) = tokio::io::duplex(1);
         queue_accounting(2);
         let session = run_proxy_session(
-            1,
             Duration::from_secs(5),
             &provider,
             routing,
@@ -1443,6 +1506,7 @@ mod tests {
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             stream,
             Duration::from_secs(5),
+            Duration::from_secs(5),
             None,
             Arc::new(provider),
         ));
@@ -1469,8 +1533,14 @@ mod tests {
         assert_eq!(row.in_flight, 0);
     }
 
-    #[tokio::test]
-    async fn prompt_accepts_an_immediate_continuation_in_each_obfuscation_mode() {
+    #[tokio::test(start_paused = true)]
+    async fn prompt_accepts_immediate_and_delayed_continuations_in_each_obfuscation_mode() {
+        for delay in [Duration::ZERO, Duration::from_secs(10)] {
+            check_prompt_continuation(delay).await;
+        }
+    }
+
+    async fn check_prompt_continuation(delay: Duration) {
         for key in [None, Some(SecretBytes::new(b"proxy test key".to_vec()))] {
             let (mut peer, stream) = tokio::io::duplex(256);
             let provider = FakeConversationProvider::new(vec![FakeProxySession::new(
@@ -1492,6 +1562,7 @@ mod tests {
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 stream,
                 Duration::from_secs(5),
+                Duration::from_secs(1),
                 key.clone(),
                 Arc::new(provider),
             ));
@@ -1499,6 +1570,9 @@ mod tests {
                 (1, TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass),
                 (3, TacacsAuthenticationStatus::TacPlusAuthenStatusPass),
             ] {
+                if seq_no == 3 && !delay.is_zero() {
+                    tokio::time::advance(delay).await;
+                }
                 let mut request = test_packet_with_sequence(
                     TacacsType::TacPlusAuthentication,
                     1,
@@ -1566,6 +1640,7 @@ mod tests {
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 stream,
                 Duration::from_secs(10),
+                Duration::from_secs(10),
                 None,
                 provider.clone(),
             ));
@@ -1593,7 +1668,7 @@ mod tests {
             assert_eq!(
                 upstream.read(&mut [0; 1]).await.unwrap(),
                 0,
-                "waiting for a continuation must consume the captured budget"
+                "waiting for a continuation must respect the captured prompt idle timeout"
             );
             assert!(!proxy.is_finished(), "one expired session must not close the connection");
             drop(downstream);
@@ -1649,6 +1724,7 @@ mod tests {
             let (mut client, downstream) = tokio::io::duplex(4096);
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 downstream,
+                Duration::from_secs(5),
                 Duration::from_secs(5),
                 None,
                 provider,
@@ -1778,6 +1854,7 @@ mod tests {
                 let proxy = tokio::spawn(proxy_multiplexed_connection(
                     downstream,
                     Duration::from_secs(5),
+                    Duration::from_secs(5),
                     None,
                     provider.clone(),
                 ));
@@ -1838,6 +1915,7 @@ mod tests {
                 let (mut next_client, downstream) = tokio::io::duplex(4096);
                 let next_proxy = tokio::spawn(proxy_multiplexed_connection(
                     downstream,
+                    Duration::from_secs(5),
                     Duration::from_secs(5),
                     None,
                     provider,
@@ -1955,6 +2033,7 @@ mod tests {
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
             Duration::from_secs(1),
+            Duration::from_secs(1),
             None,
             Arc::clone(&provider),
         ));
@@ -2005,6 +2084,7 @@ mod tests {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(2),
             Duration::from_secs(1),
             None,
             Arc::clone(&provider),
@@ -2023,11 +2103,11 @@ mod tests {
         let reply = read_packet(&mut client_stream).await;
         assert_eq!(reply.header().session_id, 0x1111_2222);
 
-        // With no session in flight, the read timeout limits idle time again.
+        // The idle interval starts after the last session completes.
         let started = tokio::time::Instant::now();
         let result = proxy_task.await.unwrap();
         assert!(matches!(result, Err(ProxyConnectionError::Downstream(_))));
-        assert!(started.elapsed() <= Duration::from_secs(1));
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2041,6 +2121,7 @@ mod tests {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(1),
             Duration::from_secs(1),
             None,
             Arc::clone(&provider),
@@ -2106,6 +2187,7 @@ mod tests {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(5),
             Duration::from_secs(5),
             None,
             Arc::clone(&provider),
@@ -2188,6 +2270,7 @@ mod tests {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(1),
             Duration::from_secs(1),
             None,
             Arc::clone(&provider),
@@ -2280,6 +2363,7 @@ mod tests {
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
             Duration::from_secs(1),
+            Duration::from_secs(1),
             None,
             Arc::clone(&provider),
         ));
@@ -2334,6 +2418,7 @@ mod tests {
             let (mut peer, stream) = tokio::io::duplex(256);
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 stream,
+                Duration::from_secs(5),
                 Duration::from_secs(5),
                 None,
                 Arc::clone(&provider),
@@ -2437,7 +2522,11 @@ mod tests {
                     );
                 };
                 let (result, (), ()) = tokio::join!(
-                    bridge.handle_connection(stream, "isolated-test".into()),
+                    bridge.handle_connection(
+                        stream,
+                        "isolated-test".into(),
+                        Duration::from_secs(300)
+                    ),
                     upstream,
                     caller,
                 );
@@ -2465,6 +2554,7 @@ mod tests {
         let (mut client, stream) = tokio::io::duplex(1024);
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             stream,
+            Duration::from_secs(60),
             Duration::from_secs(60),
             None,
             Arc::clone(&provider),
@@ -2522,6 +2612,7 @@ mod tests {
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 stream,
                 Duration::from_secs(60),
+                Duration::from_secs(60),
                 None,
                 Arc::clone(&provider),
             ));
@@ -2569,6 +2660,7 @@ mod tests {
         let (mut client, stream) = tokio::io::duplex(48);
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             stream,
+            Duration::from_secs(5),
             Duration::from_secs(5),
             None,
             Arc::clone(&provider),
@@ -2624,7 +2716,6 @@ mod tests {
                 let reply_tx = reply_tx.clone();
                 async move {
                     run_proxy_session(
-                        1,
                         Duration::from_secs(5),
                         provider.as_ref(),
                         routing,
@@ -2728,6 +2819,7 @@ mod tests {
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
             Duration::from_secs(1),
+            Duration::from_secs(1),
             None,
             Arc::clone(&provider),
         ));
@@ -2794,6 +2886,7 @@ mod tests {
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 proxy_stream,
                 Duration::from_secs(5),
+                Duration::from_secs(5),
                 None,
                 Arc::clone(&provider),
             ));
@@ -2836,6 +2929,7 @@ mod tests {
                 let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
                 let proxy = tokio::spawn(proxy_multiplexed_connection(
                     proxy_stream,
+                    Duration::from_secs(5),
                     Duration::from_secs(5),
                     key.clone(),
                     Arc::clone(&provider),
@@ -2902,6 +2996,7 @@ mod tests {
             let (mut peer, stream) = tokio::io::duplex(4096);
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 stream,
+                Duration::from_secs(180),
                 Duration::from_secs(180),
                 None,
                 Arc::clone(&provider),
@@ -2982,6 +3077,7 @@ mod tests {
                 let proxy = tokio::spawn(proxy_multiplexed_connection(
                     stream,
                     Duration::from_secs(60),
+                    Duration::from_secs(60),
                     None,
                     Arc::clone(&provider),
                 ));
@@ -3046,6 +3142,7 @@ mod tests {
             let proxy_task = tokio::spawn(proxy_multiplexed_connection(
                 proxy_stream,
                 Duration::from_secs(1),
+                Duration::from_secs(1),
                 None,
                 Arc::clone(&provider),
             ));
@@ -3098,6 +3195,7 @@ mod tests {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(1),
             Duration::from_secs(1),
             None,
             Arc::clone(&provider),
@@ -3152,6 +3250,7 @@ mod tests {
             let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
             let proxy_task = tokio::spawn(proxy_multiplexed_connection(
                 proxy_stream,
+                Duration::from_secs(1),
                 Duration::from_secs(1),
                 None,
                 Arc::clone(&provider),
@@ -3295,6 +3394,7 @@ mod tests {
                 Duration::from_secs(1),
                 proxy_multiplexed_connection(
                     proxy_stream,
+                    Duration::from_secs(30),
                     Duration::from_secs(30),
                     Some(SecretBytes::new(b"proxy-secret".to_vec())),
                     Arc::clone(&provider),
@@ -3511,6 +3611,7 @@ mod tests {
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
             Duration::from_secs(30),
+            Duration::from_secs(30),
             None,
             Arc::clone(&provider),
         ));
@@ -3553,6 +3654,7 @@ mod tests {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(30),
             Duration::from_secs(30),
             None,
             provider,
@@ -3614,6 +3716,7 @@ mod tests {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(256 * 1024);
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(30),
             Duration::from_secs(30),
             None,
             Arc::clone(&provider),
@@ -3873,6 +3976,7 @@ mod tests {
             stalled_tasks.push(tokio::spawn(proxy_multiplexed_connection(
                 proxy_stream,
                 Duration::from_secs(30),
+                Duration::from_secs(30),
                 None,
                 Arc::clone(&provider),
             )));
@@ -3902,6 +4006,7 @@ mod tests {
         let (login65_proxy, mut login65_client) = tokio::io::duplex(2048);
         let login65_task = tokio::spawn(proxy_multiplexed_connection(
             login65_proxy,
+            Duration::from_secs(30),
             Duration::from_secs(30),
             None,
             Arc::clone(&provider),
@@ -3939,6 +4044,7 @@ mod tests {
         let (acct_proxy, mut acct_client) = tokio::io::duplex(2048);
         let acct_task = tokio::spawn(proxy_multiplexed_connection(
             acct_proxy,
+            Duration::from_secs(30),
             Duration::from_secs(30),
             None,
             Arc::clone(&provider),
@@ -4045,6 +4151,7 @@ mod tests {
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
             Duration::from_secs(30),
+            Duration::from_secs(30),
             None,
             provider,
         ));
@@ -4116,6 +4223,7 @@ mod tests {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(180),
             Duration::from_secs(180),
             None,
             provider,
@@ -4220,6 +4328,7 @@ mod tests {
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
             Duration::from_secs(30),
+            Duration::from_secs(30),
             None,
             provider,
         ));
@@ -4277,6 +4386,7 @@ mod tests {
                 proxy_multiplexed_connection(
                     proxy_stream,
                     Duration::from_secs(30),
+                    Duration::from_secs(30),
                     None,
                     Arc::clone(&provider),
                 ),
@@ -4308,6 +4418,7 @@ mod tests {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(30),
             Duration::from_secs(30),
             None,
             Arc::clone(&provider),
@@ -4512,6 +4623,7 @@ mod tests {
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 proxy_stream,
                 Duration::from_secs(5),
+                Duration::from_secs(5),
                 None,
                 Arc::clone(&provider),
             ));
@@ -4546,6 +4658,7 @@ mod tests {
         let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
         let proxy = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
+            Duration::from_secs(5),
             Duration::from_secs(5),
             None,
             Arc::clone(&provider),
@@ -4658,6 +4771,7 @@ mod tests {
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 proxy_stream,
                 Duration::from_secs(5),
+                Duration::from_secs(5),
                 None,
                 Arc::clone(&provider),
             ));
@@ -4710,9 +4824,9 @@ mod tests {
             .await;
             let _prompt = read_packet(&mut client_stream).await;
 
-            // Wait 500 ms at GETPASS (450 ms + 500 ms = 950 ms > 800 ms active budget),
-            // proving prompt idle wait pauses ExecutionBudget instead of consuming it.
+            // The initial turn and prompt wait together exceed the request timeout.
             tokio::time::sleep(Duration::from_millis(500)).await;
+            let started = tokio::time::Instant::now();
             write_packet(
                 &mut client_stream,
                 &test_packet_with_sequence(
@@ -4726,8 +4840,9 @@ mod tests {
             .await;
             let _continued = read_packet(&mut backup_peer).await;
 
-            // Caller's ~350 ms remaining budget expires before backup's 800 ms server budget.
+            // The pinned server gets a full turn even after the initial retry.
             let expired = read_packet(&mut client_stream).await;
+            assert!(started.elapsed() >= Duration::from_millis(800));
             assert_eq!(expired.header().session_id, 1);
             assert!(tacacsrs_protocol::proxy_session::is_validated_error_reply(&expired).unwrap());
             proxy.await.unwrap().unwrap();
@@ -4787,10 +4902,11 @@ mod tests {
 
             let bridge = UpstreamBridge::new(Arc::clone(&manager));
             let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
-            let bridge_task =
-                tokio::spawn(
-                    async move { bridge.handle_connection(proxy_stream, "peer".into()).await },
-                );
+            let bridge_task = tokio::spawn(async move {
+                bridge
+                    .handle_connection(proxy_stream, "peer".into(), Duration::from_secs(300))
+                    .await
+            });
 
             let start_bytes = test_packet_with_sequence(
                 TacacsType::TacPlusAuthentication,
@@ -4870,6 +4986,7 @@ mod tests {
             let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 proxy_stream,
+                Duration::from_secs(5),
                 Duration::from_secs(5),
                 None,
                 Arc::clone(&provider),
@@ -4985,6 +5102,7 @@ mod tests {
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
             Duration::from_secs(60),
+            Duration::from_secs(60),
             None,
             Arc::clone(&provider),
         ));
@@ -5016,6 +5134,7 @@ mod tests {
         let (proxy_stream2, mut client_stream2) = tokio::io::duplex(4096);
         let proxy_task2 = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream2,
+            Duration::from_secs(300),
             Duration::from_secs(300),
             None,
             Arc::clone(&provider),
@@ -5077,6 +5196,7 @@ mod tests {
             let (proxy_stream, mut client_stream) = tokio::io::duplex(4096);
             let proxy = tokio::spawn(proxy_multiplexed_connection(
                 proxy_stream,
+                Duration::from_secs(5),
                 Duration::from_secs(5),
                 None,
                 Arc::clone(&provider),
@@ -5201,6 +5321,7 @@ mod tests {
         let proxy_task = tokio::spawn(proxy_multiplexed_connection(
             proxy_stream,
             Duration::from_secs(30),
+            Duration::from_secs(30),
             None,
             Arc::clone(&provider),
         ));
@@ -5268,8 +5389,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn delayed_proxy_session_poll_preserves_captured_deadline_and_deducts_delay_before_prompt(
-    ) {
+    async fn scheduling_delay_counts_against_the_dispatched_turn_only() {
         use std::collections::HashMap;
         use crate::EnabledServices;
         use crate::config::RequestLimits;
@@ -5429,7 +5549,6 @@ mod tests {
         let (out_tx1, mut out_rx1) = tokio::sync::mpsc::channel(4);
         let immediate = tokio::time::Instant::now();
         run_proxy_session(
-            1,
             Duration::from_secs(5),
             provider.as_ref(),
             expired_routing,
@@ -5457,8 +5576,7 @@ mod tests {
             "expired captured turn must not open an upstream session when polled late"
         );
 
-        // 2. If scheduling delays first poll by 600ms (< 1000ms), that 600ms is deducted from the
-        // 1000ms budget before pausing at GETPASS, leaving only 400ms for CONTINUE.
+        // Scheduling delay counts against START, but CONTINUE gets a fresh second.
         let delayed_routing = provider.capture_request(OperationKind::Authentication);
         let delayed_reservation = provider.reserve(&delayed_routing, 5).unwrap();
         tokio::time::advance(Duration::from_millis(600)).await;
@@ -5471,7 +5589,6 @@ mod tests {
             let provider = Arc::clone(&provider);
             async move {
                 run_proxy_session(
-                    2,
                     Duration::from_secs(5),
                     provider.as_ref(),
                     delayed_routing,
@@ -5499,7 +5616,7 @@ mod tests {
             Some(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass as u8)
         );
         tokio::task::yield_now().await;
-        // Pause 2s at prompt (does not consume ExecutionBudget).
+        // Prompt idle time can exceed the duration of one turn.
         tokio::time::advance(Duration::from_secs(2)).await;
         let cont_started = tokio::time::Instant::now();
         turn2
@@ -5515,11 +5632,13 @@ mod tests {
                 advertise_single_connect: false,
             })
             .unwrap();
+        // Move the clock before the woken session gets to dequeue CONTINUE.
+        tokio::time::advance(Duration::from_millis(400)).await;
         let timeout_reply = read_packet(&mut peer).await;
         assert_eq!(
             cont_started.elapsed(),
-            Duration::from_millis(400),
-            "600ms pre-poll delay must be deducted from 1000ms budget before pausing at prompt"
+            Duration::from_secs(1),
+            "CONTINUE must expire one timeout after dispatch"
         );
         assert!(tacacsrs_protocol::proxy_session::is_validated_error_reply(&timeout_reply).unwrap());
         session_task.await.unwrap().unwrap();

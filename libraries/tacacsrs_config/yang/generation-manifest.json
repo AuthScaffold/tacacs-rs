@@ -12,8 +12,8 @@
   "artifacts": {
     "feature-flags.ini": "b26b330ef0da9d2de3ca4194ada15d5ed200f5774a4123c230d389ec8193f320",
     "secret-fields.toml": "223ac5374a618666581a11bf8bc2c15acec7ef41b0b64b5ee97b80adb11b9fb0",
-    "expanded-tree.txt": "82f9aaa898e2c71fb9ba5cbe474c7d76ba98c1099f9bf0268a1b894d0c018ff8",
-    "../src/generated.rs": "578925697a50a06b0cc73bc8cd8ac2eeb216cb0200cdf3304d7a4bfe9ad3a8a7",
-    "modules/tacacsrs@2026-12-10.yang": "7034bb6e692b0f621dad0ae32589f8078f58471a6b6eeb7cda8cc6559ac71f01"
+    "expanded-tree.txt": "1b2939e87ba659afbd23201c10a18b25503038e71315c8c4edc6624f5fcc991a",
+    "../src/generated.rs": "202c1fd955c768fd89acb8b448b3c4db67b4fa4ddf02579bb97f1d5f1c68a3a3",
+    "modules/tacacsrs@2026-12-21.yang": "9d2339e5c52906c2e66fc190c08ad6d11527f037d0400f6bd89d41795b0fdb92"
   }
 }

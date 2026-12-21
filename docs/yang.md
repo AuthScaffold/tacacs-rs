@@ -28,7 +28,7 @@ The following table lists the modules that define the configuration and the role
 | `ietf-system` | IETF, RFC 7317 | Provides the `/sys:system` container that both TACACS+ modules augment. |
 | `ietf-tls-client`, `ietf-tls-common` | IETF | Define the TLS client identity and server authentication groupings that the TACACS+ server entry uses. TLS 1.3 EPSK client identity is enabled. Raw public key identity is disabled. |
 | `ietf-crypto-types`, `ietf-keystore`, `ietf-truststore` | IETF | Define key and certificate formats and the central keystore and truststore references. Cleartext private and symmetric keys, inline definitions, and central references are enabled. Encrypted keys, hidden keys, and certificate signing request generation are disabled. |
-| `tacacsrs` | Project, namespace `urn:authscaffold:tacacs-rs:yang:tacacsrs`, prefix `trs`, revision 2026-12-10 | Augments the IETF model with the features of this project. |
+| `tacacsrs` | Project, namespace `urn:authscaffold:tacacs-rs:yang:tacacsrs`, prefix `trs`, revision 2026-12-21 | Augments the IETF model with the features of this project. |
 
 The `tacacsrs` module records its history in revision statements. Each revision added one group of features:
 
@@ -42,6 +42,7 @@ The `tacacsrs` module records its history in revision statements. Each revision 
 | 2026-11-20 | Global CRL revocation checking for certificate TLS servers, replacing per-server CRL and OCSP evidence. |
 | 2026-11-25 | Renames the per-operation concurrency limit to `max-in-flight-requests`, raises the default `max-connections` to 512, and adds the packet body length, proxy sessions per connection, and upstream packet rate limits. |
 | 2026-12-10 | Adds independent per-operation `max-queued-requests` (defaulting to 64, with zero disabling queueing for new requests) and manager-lifetime `local-ingress` operational statistics. |
+| 2026-12-21 | Defines `connection-idle-timeout-seconds`, separates frame completion from idle waiting, and gives each authentication turn its own request timeout. |
 
 ### Tree overview
 
