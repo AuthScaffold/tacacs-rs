@@ -76,7 +76,9 @@ python3 ../../runner/rates.py --trace ../../profiles/workloads/one-second-peak.c
 docker compose down --volumes --timeout 2
 ```
 
-The runner compares `adaptive`, `fixed` and `least-outstanding` on identical schedules with fresh agents. `--mode least-outstanding fixed adaptive` reverses the order. `--window 16`, `32` or `56` selects the hard per-connection limit including continuation credits. `--raised` raises both aggregate and per-operation rate limits while preserving the default queue lengths. Use this flag to distinguish upstream capacity limits from local admission delays. After changing the server environment, rerun `docker compose up` before measuring.
+The runner starts a fresh agent for each mode on the same schedule. Use `--mode latency-preferred+passive least-outstanding+passive` to compare pool ranking at a fixed window policy. Either selection can be paired with `active-probing`, `passive` or `fixed`. The default lab aliases preserve earlier schedules: `adaptive` selects `latency-preferred+active-probing`, `fixed` selects `latency-preferred+fixed`, and `least-outstanding` selects `least-outstanding+passive`. The aliases are runner arguments only.
+
+`--window 16`, `32` or `56` selects the hard per-connection limit including continuation credits. `--raised` raises both aggregate and per-operation rate limits while preserving the default queue lengths. Use this flag to distinguish upstream capacity limits from local admission delays. After changing the server environment, rerun `docker compose up` before measuring.
 
 `--region-rtt two-local` models two local VIPs followed by a remote VIP. The first two paths each add 1 ms per direction and the third adds 45 ± 8 ms per direction. These are synthetic delays. The runner records the selected profile in the manifest. Compare the third region's session count separately from traffic that moved between local VIPs.
 

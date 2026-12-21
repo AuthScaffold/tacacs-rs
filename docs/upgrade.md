@@ -32,8 +32,16 @@ Older policies used one per-operation concurrency limit to constrain active work
 1. Save the previous server definitions, policy, and executable versions together. Record the current request mix, completion rate, latency, and connection count so you can compare the same workload after the change.
 2. Remove `max-in-flight-requests` from each operation container. For KubeSONiC, remove the corresponding `TACACSD_POLICY_<OP>_MAX_IN_FLIGHT_REQUESTS` variables, where `<OP>` is `AUTHENTICATION`, `AUTHORIZATION`, or `ACCOUNTING`.
 3. Select a `weight` and `max-queued-requests` for each operation. The default weights are `4:2:1` in the order above. The default waiting limit is now 256 per operation, shared by normal requests and retries. Set an explicit limit if the deployment relies on a smaller waiting room. KubeSONiC uses the `WEIGHT` and `MAX_QUEUED_REQUESTS` suffixes.
-4. Check the upstream server settings separately. `tacacsrs:max-connections` defaults to four pooled sockets, `tacacsrs:max-in-flight-per-connection` to 56 unanswered packets per socket, and `tacacsrs:congestion-control` to `adaptive`. Check for other entries sharing the same destination cap. In KubeSONiC, use [the upstream environment settings](kubesonic.md).
-5. Exercise both a burst and a failed server on a test host. Verify the applied values, queue drain, use of the backup, and recovery of the preferred route using [scheduler diagnostics](scheduling/operations.md#reading-the-diagnostics). Backup traffic alone no longer indicates a failed primary.
+4. Check the upstream server settings separately. `tacacsrs:max-connections` defaults to four pooled sockets and `tacacsrs:max-in-flight-per-connection` to 56 unanswered packets per socket. Check for other entries sharing the same destination cap. In KubeSONiC, use [the upstream environment settings](kubesonic.md).
+5. If you used a development build with combined presets, replace explicit presets before loading the configuration. The table shows the equivalent ranking and window policies. Omitted settings retain the default behavior.
+
+| Former `tacacsrs:congestion-control` | `tacacsrs:connection-selection` | `tacacsrs:congestion-control` |
+| --- | --- | --- |
+| `adaptive` | `latency-preferred` | `active-probing` |
+| `least-outstanding` | `least-outstanding` | `passive` |
+| `fixed` | `latency-preferred` | `fixed` |
+
+Before rollout, exercise both a burst and a failed server on a test host. Verify the applied values, queue drain, use of the backup, and recovery of the preferred route using [scheduler diagnostics](scheduling/operations.md#reading-the-diagnostics). Backup traffic alone no longer indicates a failed primary.
 
 Update monitoring before switching production traffic. A logical client request can produce multiple upstream attempts, and an abandoned packet can remain outstanding after its caller exits. Compare counter deltas only within a common epoch. If you roll back, restore the matching policy and server schema as well as the binaries.
 

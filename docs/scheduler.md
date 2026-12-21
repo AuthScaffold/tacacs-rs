@@ -79,19 +79,21 @@ The *congestion window* sets the outstanding count at which the writer stops sen
 
 ## Connection selection and window sizing
 
-Each server's `tacacsrs:congestion-control` setting answers two questions. The pool needs to know which connection should receive the next session. Each connection needs to know how many requests it can leave unanswered. The first decision compares sockets at one instant. The second uses the history of a single socket, which may reach a different backend from its siblings.
+Each server has two independent settings. `tacacsrs:connection-selection` tells the pool which eligible connection should receive the next session. `tacacsrs:congestion-control` tells each socket how many requests it can leave unanswered. The first decision compares sockets at one instant. The second uses the history of a single socket, which may reach a different backend from its siblings.
 
-| Configured mode | How the pool ranks connections | How each socket sets its ordinary window |
+| Setting | Value | Behavior |
 | --- | --- | --- |
-| `adaptive` (default) | Latency and packing headroom | Compares reply timing with a low-load baseline and can briefly restrict new traffic to refresh it |
-| `fixed` | The same latency and packing policy | Keeps the configured ordinary ceiling |
-| `least-outstanding` | Smallest committed load, with round-robin ties | Uses observed delivery and delay to adjust capacity without periodic drains |
+| Connection selection | `latency-preferred` (default) | Favors faster sockets with packing headroom |
+| Connection selection | `least-outstanding` | Chooses the smallest committed load and rotates ties |
+| Congestion control | `active-probing` (default) | Compares reply timing with a low-load baseline and can briefly restrict new traffic to refresh it |
+| Congestion control | `passive` | Uses observed delivery and delay without forcing low-load intervals |
+| Congestion control | `fixed` | Keeps the configured ordinary ceiling |
 
 Suppose connections A1 and A2 have committed loads of 12 and 4. A1 has the shorter round-trip time and both sockets are below their packing thresholds. The latency policy can prefer A1 while the least-outstanding policy prefers A2. If A2's window falls to four, neither policy can reserve another ordinary request there until a credit returns or the window grows. The window limits the choices available to the selector. The selector cannot grant extra credits.
 
-The [pool presets](../libraries/tacacsrs_networking/src/pool.rs) pair the two policies. The [selector](../libraries/tacacsrs_networking/src/single_connect/cache/ranking.rs) orders snapshots without owning the sockets. The pool rechecks the chosen connection and advances the tie-break cursor only after a successful reservation. The [window controller](../libraries/tacacsrs_networking/src/congestion.rs) receives timing and completion counts when the reader matches a reply on that socket. It cannot open a socket, select a different server or reorder the global queues.
+The [pool options](../libraries/tacacsrs_networking/src/pool.rs) allow all six combinations. The [selector](../libraries/tacacsrs_networking/src/single_connect/cache/ranking.rs) orders snapshots without owning the sockets. The pool rechecks the chosen connection and advances the tie-break cursor only after a successful reservation. The [window controller](../libraries/tacacsrs_networking/src/congestion.rs) receives timing and completion counts when the reader matches a reply on that socket. It cannot open a socket, select a different server or reorder the global queues.
 
-This separation also affects how to interpret an experiment. Comparing `adaptive` with `fixed` holds the ranking policy constant. Comparing either with `least-outstanding` changes both policies, so the measured difference cannot be attributed to ranking alone. The [performance case study](scheduling/performance.md) compares the resulting traffic distributions and waiting times.
+To isolate ranking, compare `latency-preferred` with `least-outstanding` while keeping the same window policy. To isolate window sizing, keep the same ranking and vary congestion control. The [performance case study](scheduling/performance.md) compares the resulting traffic distributions and waiting times.
 
 ## Capacity spillover during a burst
 

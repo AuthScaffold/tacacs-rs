@@ -11,6 +11,7 @@ from statistics import mean, median
 
 import chaos
 from agent import agent_process, running, snapshot
+from policies import POLICIES, PRESETS
 
 
 def workload(depth, repetitions):
@@ -85,8 +86,7 @@ def main():
     delay.add_argument("--no-stream-delay", action="store_true",
                        help="Keep WAN profiles but leave backend delay to the upstream emulator")
     parser.add_argument("--raised", action="store_true")
-    parser.add_argument("--mode", choices=("adaptive", "fixed", "least-outstanding"), nargs="+",
-                        default=["adaptive", "fixed", "least-outstanding"])
+    parser.add_argument("--mode", choices=POLICIES, nargs="+", default=list(PRESETS))
     args = parser.parse_args()
     client = chaos.Client("http://toxiproxy:8474")
     client.validate()

@@ -1,5 +1,7 @@
 # Where requests wait under load
 
+The [policy comparison](#separating-ranking-window-control-and-tcp-buffering) varies connection ranking and window control independently. The earlier trials use three historical preset names. In the current configuration, `adaptive` means `latency-preferred` with `active-probing`, `fixed` means `latency-preferred` with `fixed`, and `least-outstanding` means `least-outstanding` with `passive`. The lab accepts these shorthand names for replay. Use the [two independent settings](../scheduler.md#connection-selection-and-window-sizing) in server configuration.
+
 An agent can have an empty admission queue while requests take hundreds of milliseconds to finish. A packet leaves that queue when the scheduler finds capacity for it. The packet may still have to cross a network, wait for the server to read from its socket, occupy a processing slot, and travel back as a reply. The time a caller measures includes all of those stages.
 
 In a controlled replay of 1,024 requests per second, the agent reported zero queued requests at every sample. All three scheduling modes completed every request. Yet the median response time in the first set of trials was 153 ms with `fixed`, 52 ms with `adaptive`, and 67 ms with `least-outstanding`. The useful measurement was how much work the agent had already committed to each connection.
@@ -70,7 +72,7 @@ Keeping that implementation and reducing only the hard limit from 56 to 16 chang
 
 In a later investigation we repeated the eight-slot workload with the same arrival schedule and different sequences of server processing times. The emulator normally chooses a sequence by connection number, which also advances on load-balancer health checks. Repeating the arrival schedule alone therefore does not reproduce the first few service times. For these trials we fixed the service seed on every connection. This deliberately correlates the peers and makes the experiment a sensitivity test rather than an estimate of production latency.
 
-The table shows two runs per seed and implementation. The original implementation here is `482902ad`. The revised implementation uses the [startup and delivery checks](congestion.md#passive-sizing-for-least-outstanding) and `TCP_NODELAY` on least-outstanding pooled connections. Each run offered 22,528 requests at 1,024/s. All 270,336 requests succeeded, and backend counts reconciled in every run.
+The table shows two runs per seed and implementation. The original implementation here is `482902ad`. The revised implementation uses the [startup and delivery checks](congestion.md#passive-window-sizing) and `TCP_NODELAY` on least-outstanding pooled connections. Each run offered 22,528 requests at 1,024/s. All 270,336 requests succeeded, and backend counts reconciled in every run.
 
 | Service seed | First service time | Original p99 (ms) | Revised p99 (ms) | Original median window at VIP 1 | Revised median window at VIP 1 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -86,7 +88,7 @@ To repeat the sensitivity test, follow the [arrival replay setup](../../lde/labs
 
 ### Limiting growth after a fast group of replies
 
-The startup correction reduced sensitivity to a slow first reply, but a half-full window could still grow by 25% after a fast group of replies. A slower group could then leave more work waiting at the server. We repeated the eight-slot experiment with `331de2a4` as the baseline and the [revised passive growth rule](congestion.md#passive-sizing-for-least-outstanding). Both versions used the same limit of 56, the same arrival schedule and a fresh agent per run. Each row ran in the order baseline, revised, revised, baseline to reduce the influence of changes in host load.
+The startup correction reduced sensitivity to a slow first reply, but a half-full window could still grow by 25% after a fast group of replies. A slower group could then leave more work waiting at the server. We repeated the eight-slot experiment with `331de2a4` as the baseline and the [revised passive growth rule](congestion.md#passive-window-sizing). Both versions used the same limit of 56, the same arrival schedule and a fresh agent per run. Each row ran in the order baseline, revised, revised, baseline to reduce the influence of changes in host load.
 
 | Service seed | Baseline p99 (ms) | Revised p99 (ms) | Baseline median window at VIP 1 | Revised median window at VIP 1 |
 | ---: | ---: | ---: | ---: | ---: |
@@ -131,6 +133,45 @@ The control used three independent agents offering 133, 129 and 84 requests/s. A
 | `least-outstanding` | 7,612 / 7,612 | 9.08 ms | 16.15 ms | 5 |
 
 No server paused reads for lack of processing capacity. The spread between p99 values was about half a millisecond in this single trial per mode. There was little upstream queueing for a smaller window to remove. On such a path, an unnecessarily low limit can instead prevent the client from keeping enough requests in transit.
+
+## Separating ranking, window control and TCP buffering
+
+The early presets changed more than one variable at a time. To isolate their effects, we crossed two rankings with three window policies and tested each pair with `TCP_NODELAY` off and on. Enabling this socket option lets TCP send small writes without waiting for an earlier acknowledgment. The comparison used a temporary switch in the release build. The production client enables the option for single-connect endpoints using `passive` with either ranking. There is no operator flag.
+
+The [84 trial records](../_static/scheduling/policy-trials.csv) include arrival delay, response percentiles, completion rate, regional distribution, CPU time and packet counts. A single-worker agent sent traffic through two local regional paths and one remote fallback. Each region allowed three sockets with a hard limit of 56. A fresh agent ran each trial. Within each profile the driver replayed a byte-identical arrival schedule, and the agent reported both expected policies for every server. We shuffled the six pairs for each service seed and alternated which transport setting ran first.
+
+### Sustained load
+
+The driver scheduled 1,024 requests/s for 22 seconds against eight processing slots per socket with 5–45 ms service times. The rate limits were raised to isolate upstream capacity. Each cell shows the median of three runs with service seeds 9, 13 and 1. Each pair of numbers is **off / on** for `TCP_NODELAY`.
+
+| Selection | Window | p99 (ms) | Agent CPU (µs/success) | Transmitted packets/success |
+| --- | --- | ---: | ---: | ---: |
+| `latency-preferred` | `active-probing` | 132.3 / 127.1 | 377 / 434 | 0.78 / 1.16 |
+| `latency-preferred` | `passive` | 88.2 / 73.0 | 372 / 457 | 0.81 / 1.15 |
+| `latency-preferred` | `fixed` | 192.1 / 193.1 | 394 / 481 | 0.79 / 1.15 |
+| `least-outstanding` | `active-probing` | 127.4 / 127.5 | 372 / 455 | 0.82 / 1.15 |
+| `least-outstanding` | `passive` | 104.6 / 76.0 | 396 / 456 | 0.82 / 1.14 |
+| `least-outstanding` | `fixed` | 191.5 / 189.8 | 384 / 431 | 0.82 / 1.14 |
+
+All 811,008 requests succeeded. Median completion rates over seconds 4 through 21 were about 1,024/s in every cell. At this offered rate the window policy explained more of the difference in p99 than the ranking. With `TCP_NODELAY` enabled, switching from active probing to passive control reduced median p99 by about 52–54 ms under either ranking. Changing only the ranking under passive control moved the median by about 3 ms. These observations apply to the simulated peers, which shared the same processing distribution.
+
+With passive control, disabling TCP coalescing improved p99 in five of six matched comparisons. The cost was measurable: across the 18 sustained trials per transport setting, median agent CPU rose from 382 to 450 µs per success and transmitted packets rose from 0.81 to 1.15 per success. Active probing and fixed windows showed smaller, inconsistent p99 changes. This is why the client applies `TCP_NODELAY` to passive control rather than to every pooled socket.
+
+CPU time is the change in the agent process's user and system ticks divided by successful requests. Packet counts come from the meter container's `eth0` counters over the replay, including setup and acknowledgments. They exclude the loopback client and can reflect virtual network offloading. They do not measure physical wire frames or bytes. The temporary counters and transport switch were removed after the experiment.
+
+### Burst and spare-capacity controls
+
+With normal admission rates, the burst profile grouped arrivals at 100 ms boundaries and raised demand from 133/s to 366/s for one second between two five-second periods at 133/s. All 20,352 requests succeeded. With passive control, p99 fell from 113.2 to 85.5 ms for latency ranking and from 128.8 to 85.5 ms for least outstanding when `TCP_NODELAY` was enabled. Each combination ran only once with service seed 1.
+
+The spare-capacity profile retained the 1,024/s schedule and raised rate limits, but used 1,000 processing slots per socket and 1 ms service time with 1 ms jitter. The shared host introduced substantial variability. In trials 61 and 66, the driver's p99 submission delay reached 368.5 and 53.4 ms respectively. The agent rejected 187 and 32 authorization requests because the queue was full. Trial 49 completed every request but recorded a p99 of 542.2 ms. We retained these trials and cannot attribute the outliers to either policy. Across all 84 trials, 1,642,149 of 1,642,368 requests succeeded and all backend reply totals reconciled.
+
+To compare the six production combinations, follow the [lab setup](../../lde/labs/README.md#replay-device-arrival-rates) with the desired processing and delay settings and run the following command. The production transport setting follows the window policy, so this command cannot independently reproduce the experimental on/off comparison.
+
+```sh
+python3 ../../runner/rates.py --rates 1024 --seconds 22 --raised --region-rtt two-local \
+  --mode latency-preferred+passive least-outstanding+active-probing latency-preferred+fixed \
+         least-outstanding+passive latency-preferred+active-probing least-outstanding+fixed
+```
 
 ## Reproducing the comparison
 

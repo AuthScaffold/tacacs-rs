@@ -55,7 +55,7 @@ The [analysis of a specific `tac_plus-ng` revision](../design/upstream-routing.m
 
 ## Window adjustment from groups of replies
 
-The adaptive window, called `cwnd` in the code, limits **new-session packets on one socket**. The window starts at the ordinary ceiling, which defaults to 48 after reserving continuation headroom. Its normal minimum is four or the ordinary ceiling if smaller. When the ceiling is four or less, there is no ordinary adjustment range.
+The `active-probing` window limits **new-session packets on one socket**. The window starts at the ordinary ceiling, which defaults to 48 after reserving continuation headroom. Its normal minimum is four or the ordinary ceiling if smaller. When the ceiling is four or less, there is no ordinary adjustment range.
 
 The controller evaluates groups of replies called *cohorts*. A cohort normally contains as many replies as the current window, with a minimum of four samples and a maximum of 64. Grouping reduces the influence of a single slow exchange. It also allows the controller to distinguish a lightly used connection with short response times from one that sustains those response times while most of its credits are occupied. The second observation provides stronger evidence that the connection could benefit from a larger window. Figure 2 shows how the controller combines utilization and delay, and where it temporarily suspends ordinary adjustment to refresh the baseline.
 
@@ -121,11 +121,11 @@ The probe seeks two samples dispatched at an occupancy of two or less. Each samp
 
 An existing reservation survives window shrinkage. If two packets are outstanding and a third session has already been reserved when the window falls to two, the third remains active and the writer holds its packet. A new caller must respect the smaller window. The reservation does not become a second queued request or a reason to replay the packet on another server.
 
-## Passive sizing for least-outstanding
+## Passive window sizing
 
 Balancing outstanding work across sockets cannot prevent a queue from forming when every socket has more credits than the server has processing slots. For example, three sockets with 48 ordinary credits each can commit 144 requests. If the server processes eight per socket, only 24 can run at once. A further 120 may already be waiting beyond the agent's control.
 
-`least-outstanding` starts each socket at 16 ordinary credits or its configured ordinary ceiling, whichever is smaller. It does not drain the socket for periodic measurements. A busy connection can therefore go for a long time without another low-load sample after single-connect negotiation. If that first reply happens to take 50 ms on a path that normally takes 25 ms, the controller can mistake another 25 ms of waiting for normal service time.
+`passive` starts each socket at 16 ordinary credits or its configured ordinary ceiling, whichever is smaller. It does not drain the socket for periodic measurements. A busy connection can therefore go for a long time without another low-load sample after single-connect negotiation. If that first reply happens to take 50 ms on a path that normally takes 25 ms, the controller can mistake another 25 ms of waiting for normal service time.
 
 To limit that effect, the controller samples the next exchanges sent while at most half the starting window is occupied, up to eight outstanding requests. If the first cohort is busy, contains at least four such samples, and shows out-of-order completion among them, the controller uses their mean as its reference, capped at the mean RTT of the whole cohort. For an ordered stream it retains the low-load estimate because even the first few requests may be waiting behind one another. The same learning period follows an idle reset. Pooled connections in this mode also enable `TCP_NODELAY` so the client can send small requests without waiting for an acknowledgment of an earlier write.
 
@@ -141,6 +141,6 @@ Once one or more consecutive reductions have cut the window by at least 20%, the
 
 The [performance case study](performance.md) compares all three modes on the same arrival schedule. It shows how to distinguish work waiting at the agent from work already committed to a connection.
 
-`fixed` keeps the ordinary window at its ceiling and ranks sockets by latency. `adaptive` retains latency ranking and periodically samples low-load RTT under sustained demand. `least-outstanding` uses [committed load and round-robin tie-breaking](connections.md#connection-ranking-behind-a-load-balancer). All three retain credit accounting, headroom for continuations, the pool limit and the agent's rate controls.
+`fixed` keeps the ordinary window at its ceiling. `active-probing` can briefly limit occupancy under sustained demand, while `passive` relies on normal traffic. All three work with either [connection ranking](connections.md#connection-ranking-behind-a-load-balancer) and retain credit accounting, headroom for continuations, the pool limit and the agent's rate controls.
 
 The relevant comparison holds the workload, connection limit, hard window, and token rates constant while varying the control mode. A reduction in outstanding packets accompanied by shorter exchange times and unchanged throughput is consistent with the removal of queueing delay. If throughput also falls, the smaller window may have left capacity unused. The [operations guide](operations.md#controlled-comparisons-of-scheduling-policy) describes how to evaluate these outcomes alongside abandoned requests and connection churn. The numerical thresholds in the [controller implementation and tests](../../libraries/tacacsrs_networking/src/congestion.rs) are implementation choices rather than additional configuration settings.

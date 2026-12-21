@@ -10,12 +10,14 @@ from pathlib import Path
 from urllib.request import urlopen
 
 import chaos
+from policies import POLICIES
 
 ROOT = "ietf-system-tacacs-plus:tacacs-plus"
 CRL = "http://crl/crl/ca.crl"
 
 
 def configure(mode, device=0, window=56):
+    selection, control = POLICIES[mode]
     with urlopen("http://crl/ca.crt", timeout=5) as response:
         der = ssl.PEM_cert_to_DER_cert(response.read().decode())
     cert = {"name": "lab", "cert-data": base64.b64encode(der).decode()}
@@ -25,7 +27,8 @@ def configure(mode, device=0, window=56):
         "domain-name": "MyServer", "sni-enabled": True, "timeout": 5,
         "single-connection": True, "tacacsrs:max-connections": 3,
         "tacacsrs:max-in-flight-per-connection": window,
-        "tacacsrs:congestion-control": mode,
+        "tacacsrs:connection-selection": selection,
+        "tacacsrs:congestion-control": control,
         "server-authentication": {"ca-certs": {"inline-definition": {"certificate": [cert]}}},
     } for name, port in zip(chaos.VIP_PROXIES, (5449, 6449, 7449), strict=True)]
     revocation = {

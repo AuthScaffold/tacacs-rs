@@ -92,7 +92,8 @@ These variables control how the datastore reads ConfigDB and how each mapped ser
 | `TACACSD_UPSTREAM_SINGLE_CONNECTION` | Persistent single-connection mode for each server | `true` | `true` or `false` |
 | `TACACSD_UPSTREAM_MAX_CONNECTIONS` | Maximum concurrent pooled connections per server | `4` | `1` to `256` |
 | `TACACSD_UPSTREAM_MAX_IN_FLIGHT_PER_CONNECTION` | Hard unanswered wire packet limit per connection | `56` | `1` to `255` |
-| `TACACSD_UPSTREAM_CONGESTION_CONTROL` | Window and connection selection policy | `adaptive` | `adaptive`, `fixed` or `least-outstanding` |
+| `TACACSD_UPSTREAM_CONNECTION_SELECTION` | Pool ranking | `latency-preferred` | `latency-preferred` or `least-outstanding` |
+| `TACACSD_UPSTREAM_CONGESTION_CONTROL` | Per-socket window | `active-probing` | `active-probing`, `passive` or `fixed` |
 | `TACACSD_TLS_SERVER_NAME` | Shared DNS name for server certificate verification and Server Name Indication (SNI) | Absent | DNS name without a port or wildcard |
 
 If the upstream certificates identify the service by a DNS name while ConfigDB supplies IP addresses, set `TACACSD_TLS_SERVER_NAME` to that DNS name. The profile copies the name into the canonical `domain-name` leaf and enables SNI for every discovered server. ConfigDB still controls the connection addresses, ports, and priority order. Each server must present a certificate with a DNS subject alternative name that covers the name. A change to the setting needs a process restart. Without the setting, the profile verifies each server against its address and sends no SNI.

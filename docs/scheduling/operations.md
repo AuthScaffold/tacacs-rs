@@ -20,7 +20,8 @@ When tracing a limit back to the configuration, start with the object that owns 
 | Prompt wait | `authentication/prompt-idle-timeout-seconds` | 120 s | Each downstream challenge |
 | Pooled sockets | `tacacsrs:max-connections` | 4 | Lowest cap for a shared destination and routing context |
 | Unanswered requests | `tacacsrs:max-in-flight-per-connection` | 56 | Each pooled socket, including orphans |
-| Window control | `tacacsrs:congestion-control` | `adaptive` | Each pooled socket |
+| Connection ranking | `tacacsrs:connection-selection` | `latency-preferred` | Each pool |
+| Window control | `tacacsrs:congestion-control` | `active-probing` | Each pooled socket |
 | Downstream sessions | `max-proxy-sessions-per-connection` | 64 | Each downstream proxy connection |
 | Frame completion | `proxy-frame-read-timeout-seconds` | 15 s | One downstream frame or an idle connection without active sessions |
 | Frame allocation | `max-packet-body-length` | 65,536 bytes | Downstream requests and upstream replies |
@@ -50,6 +51,7 @@ For a connection-level comparison, the following fields belong **inside an exist
   "single-connection": true,
   "tacacsrs:max-connections": 4,
   "tacacsrs:max-in-flight-per-connection": 56,
+  "tacacsrs:connection-selection": "least-outstanding",
   "tacacsrs:congestion-control": "fixed"
 }
 ```
@@ -120,7 +122,7 @@ The `passed`, `denied`, `errors`, and `invalid-replies` counters describe outcom
 | `configured-max-connections`, `shared-max-connections` | This entry's cap and the cap shared by matching destinations |
 | `scale-out-max-connections` | Current ceiling for additional sockets, which can be below existing usage |
 | `pooled-connections-in-use` | Permits held across owners, including setup and draining generations |
-| `configured-max-in-flight-per-connection`, `configured-congestion-control` | Applied hard limit and controller mode |
+| `configured-connection-selection`, `configured-congestion-control`, `configured-max-in-flight-per-connection` | Applied ranking, window policy and hard limit |
 | `last-disconnect-reason`, `send-timeouts`, `receive-timeouts`, `resets` | Evidence about how the transport stopped making progress |
 | `connection-policy`, `routing` | Connection generation, remaining delays, retirement reason, operation preference, and recovery state |
 
@@ -179,6 +181,6 @@ The same queue growth calls for a different investigation if repeated samples sh
 
 The purpose of a controlled comparison is to determine whether a proposed change improves completion of the intended workload within its deadlines. A larger waiting queue, for example, may reduce immediate rejections while increasing the number of clients that expire before dispatch. If the comparison counts only rejections, it will favor the larger queue even when fewer clients receive a useful answer. Record the offered load, successful completions per second, end-to-end latency percentiles, queue growth, timeouts, orphans, and connection churn. Retain the previous configuration for rollback.
 
-Change one control at a time. To test the window, compare fixed and adaptive mode at the same hard limit, connection cap, rates, and request mix. To test additional connections, hold the window constant and check whether the pool actually opens and uses them. A higher send rate with flat successful throughput and longer waits is evidence against the increase.
+Change one control at a time. To test the window, compare `fixed`, `active-probing` and `passive` with the same ranking, hard limit, connection cap, rates and request mix. To test additional connections, hold the window constant and check whether the pool actually opens and uses them. A higher send rate with flat successful throughput and longer waits is evidence against the increase.
 
 Repeat the experiment with delayed replies, a failed connection, a held prompt, and a configuration reload. Check that gauges return to their expected idle levels and that the preferred route can recover. The [verification article](verification.md) describes reproducible local scenarios and their limits. For deployment-specific logging and error categories, see [errors and debug](../errors.md).

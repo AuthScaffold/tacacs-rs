@@ -12,6 +12,7 @@ import random
 import subprocess
 import time
 
+from policies import POLICIES, PRESETS
 from reporting import backend_totals, comparison, report
 
 
@@ -100,8 +101,7 @@ def parse_workload():
     parser.add_argument("--region-rtt", choices=("multi-region", "two-local", "flat"),
                         default="multi-region")
     parser.add_argument("--window", type=int, choices=(16, 32, 56), default=56)
-    modes = ["adaptive", "fixed", "least-outstanding"]
-    parser.add_argument("--mode", nargs="+", choices=modes, default=modes)
+    parser.add_argument("--mode", nargs="+", choices=POLICIES, default=list(PRESETS))
     parser.add_argument("--raised", action="store_true")
     args = parser.parse_args()
     if args.trace:
