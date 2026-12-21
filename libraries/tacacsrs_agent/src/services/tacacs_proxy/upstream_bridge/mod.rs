@@ -409,7 +409,7 @@ where
                         continue;
                     }
                 };
-                let (turn_sender, turn_receiver) = client_turn();
+                let (turn_sender, turn_receiver) = client_turn(provider.prompt_idle_timeout(&routing));
                 let provider = Arc::clone(&provider);
                 let reply_sender = reply_sender.clone();
                 let task = session_tasks.spawn(async move {

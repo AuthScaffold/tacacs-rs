@@ -3,6 +3,76 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
+async fn prompt_timeout_uses_delivery_and_arrival_times_when_the_session_is_descheduled() {
+    for timely in [false, true] {
+        let reply = |status| {
+            test_packet(TacacsType::TacPlusAuthentication, 10, authentication_reply_body(status))
+        };
+        let upstream = FakeProxySession::new(
+            10,
+            vec![
+                reply(TacacsAuthenticationStatus::TacPlusAuthenStatusGetpass),
+                reply(TacacsAuthenticationStatus::TacPlusAuthenStatusPass),
+            ],
+        );
+        let received = upstream.received_packets_handle();
+        let provider = FakeConversationProvider::new(vec![upstream]);
+        let routing = provider.capture_request(OperationKind::Authentication);
+        let idle = provider.prompt_idle_timeout(&routing);
+        let reservation = provider.reserve(&routing, 1).unwrap();
+        let (sender, receiver) = client_turn(idle);
+        let (replies, mut queue) = mpsc::channel(2);
+        let request = |seq| SessionPacket {
+            packet: test_packet_with_sequence(
+                TacacsType::TacPlusAuthentication,
+                1,
+                seq,
+                TacacsFlags::empty(),
+                vec![0; 5],
+            ),
+            reply_obfuscation: packet_io::DownstreamObfuscation::Unobfuscated,
+            advertise_single_connect: false,
+        };
+        let mut session = Box::pin(run_proxy_session(
+            Duration::from_secs(5),
+            &provider,
+            routing,
+            reservation,
+            request(1),
+            SessionChannel::new(receiver, replies),
+        ));
+        assert!(futures_util::poll!(&mut session).is_pending());
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(queue.recv().await.unwrap()).await.unwrap();
+        drop(tx);
+        run_downstream_writer(tokio::io::sink(), None, rx)
+            .await
+            .unwrap();
+        // The writer opened the turn, but the session has not polled its receipt.
+        tokio::time::advance(idle - Duration::from_secs(1)).await;
+        if timely {
+            sender.deliver(request(3)).unwrap();
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        if !timely {
+            assert_eq!(sender.deliver(request(3)), Err(TurnError::SessionEnded));
+        }
+        let (result, writer) =
+            tokio::join!(session, run_downstream_writer(tokio::io::sink(), None, queue));
+        result.unwrap();
+        writer.unwrap();
+        assert_eq!(
+            received.lock().await.len(),
+            if timely {
+                2
+            } else {
+                1
+            }
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn idle_timeout_starts_after_the_last_local_reply_finishes() {
     let mut provider = FakeConversationProvider::new(vec![]);
     provider.admission = FakeAdmission::new(1, 0);
@@ -137,7 +207,7 @@ async fn final_reply_releases_admission_but_keeps_ingress_until_physical_deliver
     provider.admission = FakeAdmission::new(1, 1);
     let routing = provider.capture_request(OperationKind::Accounting);
     let reservation = provider.reserve(&routing, 1).unwrap();
-    let (_turn, turn_receiver) = client_turn();
+    let (_turn, turn_receiver) = client_turn(provider.prompt_idle_timeout(&routing));
     let (replies, delivered) = mpsc::channel(1);
     let session = run_proxy_session(
         Duration::from_secs(30),
@@ -225,7 +295,7 @@ async fn queued_prompt_expiry_sends_one_error_and_preserves_the_writer() {
     let budget = ExecutionBudget::new(Duration::from_secs(1), None);
     let routing = (plan, budget, budget.start_turn());
     let reservation = provider.reserve(&routing, 1).unwrap();
-    let (turn, turn_receiver) = client_turn();
+    let (turn, turn_receiver) = client_turn(provider.prompt_idle_timeout(&routing));
     let (replies, queue) = mpsc::channel(4);
     let request = |seq_no| SessionPacket {
         packet: test_packet_with_sequence(
@@ -421,7 +491,7 @@ async fn continuation_error_delivery_expiry_triggers_fallback_error_and_records_
         );
         let provider =
             Arc::new(FakeConversationProvider::new(vec![FakeProxySession::new(10, vec![prompt])]));
-        let (turn_sender, turn_receiver) = client_turn();
+        let (turn_sender, turn_receiver) = client_turn(Duration::from_secs(120));
         let (reply_tx, mut reply_rx) = mpsc::channel(4);
         let routing = provider.capture_request(OperationKind::Authentication);
         let reservation = provider.reserve(&routing, 0).unwrap();

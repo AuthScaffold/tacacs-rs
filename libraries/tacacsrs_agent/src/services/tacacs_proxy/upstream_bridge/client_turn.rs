@@ -13,6 +13,7 @@
 //! turn is open, the read loop closes the client connection.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tacacsrs_protocol::operations::OperationOutcome;
 use tokio::sync::oneshot;
@@ -27,7 +28,7 @@ pub(super) struct Continuation {
 }
 
 /// Creates the read-loop and session halves of one session's client turn.
-pub(super) fn client_turn() -> (ClientTurnSender, ClientTurnReceiver) {
+pub(super) fn client_turn(idle_timeout: Duration) -> (ClientTurnSender, ClientTurnReceiver) {
     let shared = Arc::new(Mutex::new(SharedTurn {
         state: TurnState::Closed,
         ingress: None,
@@ -41,6 +42,7 @@ pub(super) fn client_turn() -> (ClientTurnSender, ClientTurnReceiver) {
         ClientTurnReceiver {
             shared,
             opened: None,
+            idle_timeout,
         },
     )
 }
@@ -56,7 +58,11 @@ enum TurnState {
     /// The session is not waiting for the client.
     Closed,
     /// The session is waiting for exactly one client packet.
-    Open(oneshot::Sender<Continuation>, Option<u8>),
+    Open {
+        sender: oneshot::Sender<Continuation>,
+        expected: Option<u8>,
+        expires: Instant,
+    },
     /// The session stopped waiting and is cleaning up.
     SessionEnded,
     /// The read loop stopped, so no further packet can arrive.
@@ -94,13 +100,17 @@ impl ClientTurnSender {
     ) -> Result<(Option<IngressRequest>, bool), TurnError> {
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         match &shared.state {
-            TurnState::Open(turn, expected) if !turn.is_closed() => {
+            TurnState::Open {
+                sender,
+                expected,
+                expires,
+            } if !sender.is_closed() && Instant::now() < *expires => {
                 let matches = *expected == Some(sequence);
                 shared.state = TurnState::SessionEnded;
                 Ok((shared.ingress.take(), matches))
             }
             TurnState::Closed => Err(TurnError::OutOfTurn),
-            TurnState::Open(..) | TurnState::SessionEnded | TurnState::ReadLoopStopped => {
+            TurnState::Open { .. } | TurnState::SessionEnded | TurnState::ReadLoopStopped => {
                 Err(TurnError::SessionEnded)
             }
         }
@@ -114,9 +124,11 @@ impl ClientTurnSender {
             .unwrap_or_else(PoisonError::into_inner)
             .state
         {
-            TurnState::Open(turn, _) if !turn.is_closed() => Ok(()),
+            TurnState::Open {
+                sender, expires, ..
+            } if !sender.is_closed() && Instant::now() < *expires => Ok(()),
             TurnState::Closed => Err(TurnError::OutOfTurn),
-            TurnState::Open(..) | TurnState::SessionEnded | TurnState::ReadLoopStopped => {
+            TurnState::Open { .. } | TurnState::SessionEnded | TurnState::ReadLoopStopped => {
                 Err(TurnError::SessionEnded)
             }
         }
@@ -132,12 +144,18 @@ impl ClientTurnSender {
     pub(super) fn deliver(&self, packet: SessionPacket) -> Result<(), TurnError> {
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         match std::mem::replace(&mut shared.state, TurnState::Closed) {
-            TurnState::Open(turn, _) => {
-                let continuation = Continuation {
-                    packet,
-                    received_at: Instant::now(),
-                };
-                if turn.send(continuation).is_err() {
+            TurnState::Open {
+                sender, expires, ..
+            } => {
+                let received_at = Instant::now();
+                if received_at >= expires
+                    || sender
+                        .send(Continuation {
+                            packet,
+                            received_at,
+                        })
+                        .is_err()
+                {
                     shared.state = TurnState::SessionEnded;
                     return Err(TurnError::SessionEnded);
                 }
@@ -170,6 +188,7 @@ impl Drop for ClientTurnSender {
 pub(super) struct ClientTurnReceiver {
     shared: Arc<Mutex<SharedTurn>>,
     opened: Option<oneshot::Receiver<Continuation>>,
+    pub(super) idle_timeout: Duration,
 }
 
 impl ClientTurnReceiver {
@@ -202,6 +221,7 @@ impl ClientTurnReceiver {
             shared: Arc::clone(&self.shared),
             sender,
             expected: prompt_sequence.checked_add(1).filter(|seq| *seq < u8::MAX),
+            idle_timeout: self.idle_timeout,
         }
     }
 
@@ -209,7 +229,31 @@ impl ClientTurnReceiver {
     ///
     /// Returns `None` if no turn is open or the read loop stopped.
     pub(super) async fn next(&mut self) -> Option<Continuation> {
-        self.opened.take()?.await.ok()
+        let receiver = self.opened.take()?;
+        let expires = match self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .state
+        {
+            TurnState::Open { expires, .. } => Some(expires),
+            _ => None,
+        };
+        // A timely answer may already have closed the turn before this task resumes.
+        let Some(expires) = expires else {
+            return receiver.await.ok();
+        };
+        match tokio::time::timeout_at(expires, receiver).await {
+            Ok(packet) => packet.ok(),
+            Err(_) => {
+                self.end();
+                tracing::debug!(
+                    timeout_ms = u64::try_from(self.idle_timeout.as_millis()).unwrap_or(u64::MAX),
+                    "Ended idle TACACS+ proxy authentication session waiting for client input"
+                );
+                None
+            }
+        }
     }
 
     pub(super) fn end(&mut self) {
@@ -340,6 +384,7 @@ pub(super) struct ClientTurnOpener {
     shared: Arc<Mutex<SharedTurn>>,
     sender: oneshot::Sender<Continuation>,
     expected: Option<u8>,
+    idle_timeout: Duration,
 }
 
 impl ClientTurnOpener {
@@ -356,7 +401,11 @@ impl ClientTurnOpener {
     pub(super) fn open(self) {
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(shared.state, TurnState::Closed) {
-            shared.state = TurnState::Open(self.sender, self.expected);
+            shared.state = TurnState::Open {
+                sender: self.sender,
+                expected: self.expected,
+                expires: Instant::now() + self.idle_timeout,
+            };
         }
     }
 }
@@ -390,7 +439,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_turn_accepts_exactly_one_packet() {
-        let (sender, mut receiver) = client_turn();
+        let (sender, mut receiver) = client_turn(Duration::from_secs(1));
         assert_eq!(sender.check_open(), Err(TurnError::OutOfTurn));
         assert_eq!(sender.deliver(packet()), Err(TurnError::OutOfTurn));
         let prompt = receiver.prepare(2);
@@ -406,7 +455,7 @@ mod tests {
 
     #[tokio::test]
     async fn abandoned_turn_reports_ended_session() {
-        let (sender, mut receiver) = client_turn();
+        let (sender, mut receiver) = client_turn(Duration::from_secs(1));
         let prompt = receiver.prepare(2);
         drop(receiver);
         prompt.open();
@@ -416,7 +465,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_read_loop_wakes_waiting_session() {
-        let (sender, mut receiver) = client_turn();
+        let (sender, mut receiver) = client_turn(Duration::from_secs(1));
         receiver.prepare(2).open();
         drop(sender);
         assert!(receiver.next().await.is_none());

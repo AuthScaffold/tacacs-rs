@@ -453,7 +453,7 @@ async fn scheduling_delay_counts_against_the_dispatched_turn_only() {
     let expired_routing = provider.capture_request(OperationKind::Authentication);
     let expired_reservation = provider.reserve(&expired_routing, 5).unwrap();
     tokio::time::advance(Duration::from_millis(1100)).await;
-    let (_turn1, turn_receiver1) = client_turn();
+    let (_turn1, turn_receiver1) = client_turn(provider.prompt_idle_timeout(&expired_routing));
     let (out_tx1, mut out_rx1) = tokio::sync::mpsc::channel(4);
     let immediate = tokio::time::Instant::now();
     run_proxy_session(
@@ -489,7 +489,7 @@ async fn scheduling_delay_counts_against_the_dispatched_turn_only() {
     let delayed_reservation = provider.reserve(&delayed_routing, 5).unwrap();
     tokio::time::advance(Duration::from_millis(600)).await;
 
-    let (turn2, turn_receiver2) = client_turn();
+    let (turn2, turn_receiver2) = client_turn(provider.prompt_idle_timeout(&delayed_routing));
     let (out_tx2, out_rx2) = tokio::sync::mpsc::channel(4);
     let (writer, mut peer) = tokio::io::duplex(256);
     let writer = tokio::spawn(run_downstream_writer(writer, None, out_rx2));

@@ -2,7 +2,7 @@
 //!
 //! [`ProxySessionState`] owns RFC 8907 packet validation and sequence
 //! transitions without heap allocation. Each packet gets one caller deadline.
-//! [`PromptIdleWindow`] bounds the wait for input between turns.
+//! [`ClientTurnReceiver`] bounds the wait for input between turns.
 
 use std::time::Duration;
 
@@ -59,8 +59,7 @@ impl PreparedReply {
     }
 }
 
-/// Bounds downstream idle wait at an authentication prompt and tracks when the
-/// upstream server's own prompt-idle timer could have started.
+/// Tracks when the upstream server's own prompt-idle timer could have started.
 #[derive(Clone, Copy)]
 struct PromptIdleWindow {
     timeout: Duration,
@@ -72,21 +71,6 @@ impl PromptIdleWindow {
         Self {
             timeout,
             turn_sent_at,
-        }
-    }
-
-    /// Bounds the wait for the client's next `CONTINUE` independently of either turn.
-    async fn recv_continue(&self, turn: &mut ClientTurnReceiver) -> Option<Continuation> {
-        match tokio::time::timeout(self.timeout, turn.next()).await {
-            Ok(packet) => packet,
-            Err(_) => {
-                turn.end();
-                tracing::debug!(
-                    timeout_ms = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
-                    "Ended idle TACACS+ proxy authentication session waiting for client input"
-                );
-                None
-            }
         }
     }
 
@@ -695,8 +679,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
             mut upstream,
             sent_at,
         } => {
-            let idle_window =
-                PromptIdleWindow::new(provider.prompt_idle_timeout(&routing), sent_at);
+            let idle_window = PromptIdleWindow::new(channel.turn.idle_timeout, sent_at);
             let mut cleanup_deadline =
                 ExchangeDeadline::earliest(deadline, upstream.server_deadline(deadline));
             let result = run_pinned_proxy_session(
@@ -739,7 +722,7 @@ where
         let Some(Continuation {
             packet: request,
             received_at,
-        }) = idle_window.recv_continue(&mut channel.turn).await
+        }) = channel.turn.next().await
         else {
             // No upstream attempt is active while the client sits at a prompt.
             *cleanup_deadline = budget.start_turn().into();

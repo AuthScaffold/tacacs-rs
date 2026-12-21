@@ -108,11 +108,11 @@ impl AdmissionRegistry {
         operation: OperationKind,
         deadline: RequestDeadline,
     ) -> Result<AdmissionPermit, AdmissionError> {
+        let wait_timeout = deadline.remaining();
         let reservation = self.reserve(operation, deadline)?;
         let permit = self.admit_reserved(reservation, deadline).await?;
         // A continuation already owns its session. Its turn needs no route lookup.
         let queue = self.scheduler.queue(operation);
-        let wait_timeout = deadline.remaining();
         permit
             .scope_wire_activation(async {
                 self.scheduler
@@ -423,6 +423,26 @@ mod tests {
             Err(AdmissionError::Full)
         ));
         waiting.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn continuation_timeout_reports_the_whole_queue_and_pacing_wait() {
+        let registry = AdmissionRegistry::new(&policy_with_authentication_queue(1024, 2, 1));
+        let op = OperationKind::Authentication;
+        let budget = Duration::from_secs(2);
+        drop(registry.acquire(op, budget).await.unwrap());
+        let deadline = RequestDeadline::after(budget).unwrap();
+        let login = registry.reserve(op, deadline).unwrap();
+        let mut continuation = Box::pin(registry.admit_continuation(op, deadline));
+        assert!(futures_util::poll!(&mut continuation).is_pending());
+        tokio::time::advance(Duration::from_millis(500)).await;
+        drop(login);
+        assert!(futures_util::poll!(&mut continuation).is_pending());
+        tokio::time::advance(budget).await;
+        let Err(AdmissionError::CapacityTimeout { wait_timeout }) = continuation.await else {
+            panic!("expected the continuation's deadline to expire during pacing");
+        };
+        assert_eq!(wait_timeout, budget);
     }
 
     #[tokio::test(start_paused = true)]
