@@ -76,12 +76,11 @@ impl<Connector: EndpointConnector> RequestRouting<Connector> {
         self.lease.reserve(body_length)
     }
 
-    pub(crate) async fn admit_reserved_at(
+    pub(crate) async fn admit_reserved(
         &self,
         reservation: tacacsrs_networking::admission::QueueTicket,
-        deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<AdmissionPermit, AdmissionError> {
-        self.lease.admit_reserved_at(reservation, deadline).await
+        self.lease.admit_reserved(reservation).await
     }
 
     pub(crate) fn budget(&self) -> tacacsrs_networking::ExecutionBudget {

@@ -176,7 +176,7 @@ async fn proxy_continuation_deadline_survives_reload_and_releases_capacity() {
         proxy.await.unwrap().unwrap();
         let next = provider.capture_request(OperationKind::Authentication);
         provider
-            .admit(&next, provider.reserve(&next, 1).unwrap(), provider.deadline(&next))
+            .admit(&next, provider.reserve(&next, 1).unwrap())
             .await
             .unwrap();
         assert_eq!(
@@ -366,12 +366,8 @@ async fn scheduling_delay_counts_against_the_dispatched_turn_only() {
             &self,
             request: &Self::Request,
             reservation: Self::Reservation,
-            deadline: tacacsrs_networking::RequestDeadline,
         ) -> Result<Option<AdmissionPermit>, AdmissionError> {
-            request
-                .admit_reserved_at(reservation, deadline)
-                .await
-                .map(Some)
+            request.admit_reserved(reservation).await.map(Some)
         }
 
         async fn admit_continuation(

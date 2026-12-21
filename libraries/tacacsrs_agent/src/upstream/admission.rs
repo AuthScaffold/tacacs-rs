@@ -100,23 +100,19 @@ impl AdmissionRegistry {
     ) -> Result<AdmissionPermit, AdmissionError> {
         let deadline = RequestDeadline::after(wait_timeout)
             .map_err(|_| AdmissionError::CapacityTimeout { wait_timeout })?;
-        self.admit_continuation(operation, deadline, wait_timeout)
-            .await
+        self.admit_continuation(operation, deadline).await
     }
 
     pub(crate) async fn admit_continuation(
         &self,
         operation: OperationKind,
         deadline: RequestDeadline,
-        wait_timeout: Duration,
     ) -> Result<AdmissionPermit, AdmissionError> {
-        let deadline = deadline.capped(wait_timeout);
         let reservation = self.reserve(operation, deadline)?;
-        let permit = self
-            .admit_reserved(reservation, deadline, wait_timeout)
-            .await?;
+        let permit = self.admit_reserved(reservation, deadline).await?;
         // A continuation already owns its session. Its turn needs no route lookup.
         let queue = self.scheduler.queue(operation);
+        let wait_timeout = deadline.remaining();
         permit
             .scope_wire_activation(async {
                 self.scheduler
@@ -148,15 +144,14 @@ impl AdmissionRegistry {
         &self,
         ticket: QueueTicket,
         deadline: RequestDeadline,
-        wait_timeout: Duration,
     ) -> Result<AdmissionPermit, AdmissionError> {
-        let wait_deadline = deadline.capped(wait_timeout);
+        let wait_timeout = deadline.remaining();
         ticket
-            .wait_for_front(wait_deadline)
+            .wait_for_front(deadline)
             .await
             .map_err(|error| map_wait_error(error, wait_timeout))?;
         ticket
-            .into_dispatch_permit(wait_deadline)
+            .into_dispatch_permit(deadline)
             .map_err(|error| map_wait_error(error, wait_timeout))
     }
 
@@ -333,7 +328,7 @@ mod tests {
         let op = OperationKind::Authentication;
         let deadline = RequestDeadline::after(Duration::from_millis(50)).unwrap();
         let permit = registry
-            .admit_reserved(registry.reserve(op, deadline).unwrap(), deadline, deadline.remaining())
+            .admit_reserved(registry.reserve(op, deadline).unwrap(), deadline)
             .await
             .unwrap();
         assert!(permit.enter_wire_wait(deadline).is_err());
@@ -348,9 +343,7 @@ mod tests {
             Err(AdmissionError::RateLimited)
         ));
         assert!(matches!(
-            registry
-                .admit_continuation(op, deadline, deadline.remaining())
-                .await,
+            registry.admit_continuation(op, deadline).await,
             Err(AdmissionError::RateLimited)
         ));
         let row = serde_json::to_value(registry.statistics()[op.index()]).unwrap();
@@ -425,11 +418,7 @@ mod tests {
         let cont_deadline = RequestDeadline::after(Duration::from_secs(5)).unwrap();
         assert!(matches!(
             registry
-                .admit_continuation(
-                    OperationKind::Authentication,
-                    cont_deadline,
-                    cont_deadline.remaining()
-                )
+                .admit_continuation(OperationKind::Authentication, cont_deadline)
                 .await,
             Err(AdmissionError::Full)
         ));
@@ -442,7 +431,7 @@ mod tests {
         let op = OperationKind::Authentication;
         let deadline = RequestDeadline::after(Duration::from_secs(5)).unwrap();
         let login = registry.reserve(op, deadline).unwrap();
-        let continuation = registry.admit_continuation(op, deadline, deadline.remaining());
+        let continuation = registry.admit_continuation(op, deadline);
         tokio::pin!(continuation);
         tokio::select! {
             biased;
@@ -520,10 +509,7 @@ mod tests {
             registry.reserve_queued(OperationKind::Authentication, deadline()),
             Err(AdmissionError::Full)
         ));
-        let second_permit = registry
-            .admit_reserved(second, deadline(), Duration::from_secs(10))
-            .await
-            .unwrap();
+        let second_permit = registry.admit_reserved(second, deadline()).await.unwrap();
         assert_eq!(registry.statistics()[0].queued, 1);
         second_permit.mark_wire_active();
         assert_eq!(registry.statistics()[0].queued, 0);
@@ -732,7 +718,7 @@ mod tests {
 
         let short = RequestDeadline::after(Duration::from_millis(100)).unwrap();
         let Err(error) = registry
-            .admit_continuation(OperationKind::Authentication, short, Duration::from_millis(100))
+            .admit_continuation(OperationKind::Authentication, short)
             .await
         else {
             panic!("continuation exceeded its rate allowance")

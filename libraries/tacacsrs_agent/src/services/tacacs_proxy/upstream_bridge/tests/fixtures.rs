@@ -314,13 +314,11 @@ impl FakeAdmission {
     async fn wait_until(
         &self,
         reservation: FakeReservation,
-        deadline: RequestDeadline,
     ) -> Result<OwnedSemaphorePermit, AdmissionError> {
         let timeout = || AdmissionError::CapacityTimeout {
             wait_timeout: Duration::from_secs(30),
         };
-        let deadline =
-            RequestDeadline::at(deadline.expires_at().min(reservation.deadline.expires_at()));
+        let deadline = reservation.deadline;
         deadline.check().map_err(|_| timeout())?;
         match reservation.slot {
             FakeSlot::Active(permit) => Ok(permit),
@@ -343,7 +341,7 @@ impl FakeAdmission {
         &self,
         deadline: RequestDeadline,
     ) -> Result<OwnedSemaphorePermit, AdmissionError> {
-        self.wait_until(self.reserve(deadline)?, deadline).await
+        self.wait_until(self.reserve(deadline)?).await
     }
 }
 
@@ -484,15 +482,11 @@ impl ProxyConversationProvider for FakeConversationProvider {
         &self,
         _request: &Self::Request,
         reservation: Self::Reservation,
-        deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<Option<Self::Permit>, AdmissionError> {
         if let Some(wait_timeout) = self.forced_admission_timeout {
             return Err(AdmissionError::CapacityTimeout { wait_timeout });
         }
-        self.admission
-            .wait_until(reservation, deadline)
-            .await
-            .map(Some)
+        self.admission.wait_until(reservation).await.map(Some)
     }
 
     async fn admit_continuation(
@@ -502,7 +496,7 @@ impl ProxyConversationProvider for FakeConversationProvider {
         deadline: tacacsrs_networking::RequestDeadline,
     ) -> Result<Option<Self::Permit>, AdmissionError> {
         let reservation = self.admission.reserve(deadline)?;
-        self.admit(request, reservation, deadline).await
+        self.admit(request, reservation).await
     }
 
     fn failover_plan(&self, request: &Self::Request) -> FailoverPlan {

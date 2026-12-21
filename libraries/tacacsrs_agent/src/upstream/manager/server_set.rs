@@ -107,10 +107,9 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         self.operation
     }
 
-    pub(crate) fn reserve_at(
+    pub(crate) fn reserve(
         &self,
         body_length: usize,
-        deadline: RequestDeadline,
     ) -> Result<tacacsrs_networking::admission::QueueTicket, AdmissionError> {
         self.validate_body_length(body_length)?;
         let runtime = &self.runtime;
@@ -121,26 +120,16 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         if !self.request.has_untried() {
             return Err(AdmissionError::Unavailable { operation });
         }
-        runtime.admission.reserve(operation, deadline)
+        runtime.admission.reserve(operation, self.deadline)
     }
 
-    pub(crate) fn reserve(
-        &self,
-        body_length: usize,
-    ) -> Result<tacacsrs_networking::admission::QueueTicket, AdmissionError> {
-        self.reserve_at(body_length, self.deadline())
-    }
-
-    pub(crate) async fn admit_reserved_at(
+    pub(crate) async fn admit_reserved(
         &self,
         reservation: tacacsrs_networking::admission::QueueTicket,
-        deadline: RequestDeadline,
     ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
-        let runtime = &self.runtime;
-        let wait_timeout = deadline.remaining();
-        runtime
+        self.runtime
             .admission
-            .admit_reserved(reservation, deadline, wait_timeout)
+            .admit_reserved(reservation, self.deadline)
             .await
     }
 
@@ -148,16 +137,7 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         &self,
         body_length: usize,
     ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
-        self.admit_at(body_length, self.deadline()).await
-    }
-
-    pub(crate) async fn admit_at(
-        &self,
-        body_length: usize,
-        deadline: RequestDeadline,
-    ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
-        let reservation = self.reserve_at(body_length, deadline)?;
-        self.admit_reserved_at(reservation, deadline).await
+        self.admit_reserved(self.reserve(body_length)?).await
     }
 
     pub(crate) async fn admit_continuation_at(
@@ -166,12 +146,9 @@ impl<Connector: EndpointConnector> RoutingLease<Connector> {
         deadline: RequestDeadline,
     ) -> Result<crate::upstream::AdmissionPermit, AdmissionError> {
         self.validate_body_length(body_length)?;
-        let runtime = &self.runtime;
-        let operation = self.operation;
-        let wait_timeout = deadline.remaining();
-        runtime
+        self.runtime
             .admission
-            .admit_continuation(operation, deadline, wait_timeout)
+            .admit_continuation(self.operation, deadline)
             .await
     }
 

@@ -604,7 +604,7 @@ async fn run_captured_proxy_session<Provider: ProxyConversationProvider>(
         }
     };
 
-    let admission_permit = match provider.admit(&routing, reservation, deadline).await {
+    let admission_permit = match provider.admit(&routing, reservation).await {
         Ok(permit) => permit,
         Err(error) => {
             provider.record_local_rejection(

@@ -197,12 +197,8 @@ async fn stalled_ascii_prompts_release_permits_and_continuations_are_rate_limite
             &self,
             request: &Self::Request,
             reservation: Self::Reservation,
-            deadline: tacacsrs_networking::RequestDeadline,
         ) -> Result<Option<AdmissionPermit>, AdmissionError> {
-            request
-                .admit_reserved_at(reservation, deadline)
-                .await
-                .map(Some)
+            request.admit_reserved(reservation).await.map(Some)
         }
 
         async fn admit_continuation(

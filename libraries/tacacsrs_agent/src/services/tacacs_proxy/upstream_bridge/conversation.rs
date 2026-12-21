@@ -103,7 +103,6 @@ pub(super) trait ProxyConversationProvider: Send + Sync + 'static {
         &self,
         request: &Self::Request,
         reservation: Self::Reservation,
-        deadline: RequestDeadline,
     ) -> Result<Option<Self::Permit>, AdmissionError>;
     async fn scope_wire_activation<Output, Fut>(
         &self,
@@ -345,12 +344,8 @@ where
         &self,
         request: &Self::Request,
         reservation: Self::Reservation,
-        deadline: RequestDeadline,
     ) -> Result<Option<Self::Permit>, AdmissionError> {
-        request
-            .admit_reserved_at(reservation, deadline)
-            .await
-            .map(Some)
+        request.admit_reserved(reservation).await.map(Some)
     }
 
     async fn scope_wire_activation<Output, Fut>(
