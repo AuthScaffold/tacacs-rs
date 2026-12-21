@@ -1923,9 +1923,12 @@ async fn concurrent_burst_with_zero_max_queued_requests_rejects_wire_contention_
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (release_tx, release_rx) = tokio::sync::watch::channel(true);
+    let received = Arc::new(tokio::sync::Notify::new());
+    let server_received = Arc::clone(&received);
     let server_task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let rx_gate = release_rx.clone();
+            let received = Arc::clone(&server_received);
             tokio::spawn(async move {
                 let (mut r, mut w) = stream.into_split();
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Packet>();
@@ -1948,6 +1951,9 @@ async fn concurrent_burst_with_zero_max_queued_requests_rejects_wire_contention_
                 while let PacketReadResult::Success(req) = reader.read_packet(&mut r).await {
                     let sc = first;
                     first = false;
+                    if !sc {
+                        received.notify_one();
+                    }
                     let tx = tx.clone();
                     let mut rx_gate = rx_gate.clone();
                     tokio::spawn(async move {
@@ -2020,10 +2026,18 @@ async fn concurrent_burst_with_zero_max_queued_requests_rejects_wire_contention_
         .unwrap();
     release_tx.send(false).unwrap();
 
-    // Launch 24 simultaneous requests with `max_queued_requests = 0`!
-    let barrier = Arc::new(tokio::sync::Barrier::new(24));
+    // With zero waiting places, contention for the dispatch turn itself can
+    // reject a request. Occupy two credits first, then race for the last one.
     let mut tasks = tokio::task::JoinSet::new();
-    for _ in 0..24 {
+    for _ in 0..2 {
+        let bridge = Arc::clone(&bridge);
+        tasks.spawn(async move { bridge.execute_accounting_request(accounting()).await });
+        tokio::time::timeout(Duration::from_secs(5), received.notified())
+            .await
+            .expect("the upstream did not receive the reserved request");
+    }
+    let barrier = Arc::new(tokio::sync::Barrier::new(22));
+    for _ in 0..22 {
         let bridge = Arc::clone(&bridge);
         let barrier = Arc::clone(&barrier);
         tasks.spawn(async move {
@@ -2060,6 +2074,9 @@ async fn concurrent_burst_with_zero_max_queued_requests_rejects_wire_contention_
             }
         }
     }
+    tokio::time::timeout(Duration::from_secs(5), received.notified())
+        .await
+        .expect("the upstream did not receive the winning request");
     assert_eq!(manager.statistics().local_ingress.unwrap().admission[2].queued, 0);
     assert_eq!(manager.statistics().local_ingress.unwrap().admission[2].active, 3);
 
