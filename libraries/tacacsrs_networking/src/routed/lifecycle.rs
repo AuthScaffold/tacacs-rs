@@ -549,6 +549,31 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         })));
     }
 
+    fn finish_retirement(self: &Arc<Self>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (Some(cutoff), Some(runtime)) = (state.cutoff, state.runtime.clone()) else {
+            return;
+        };
+        if state.closed || cutoff.check().is_err() {
+            return;
+        }
+        // No catalog can bind here again. Start draining now, but leave time
+        // for a clean writer shutdown without extending the original cutoff.
+        if let Some(timer) = state.retirement.take() {
+            timer.abort();
+        }
+        let owner = Arc::downgrade(self);
+        state.retirement = Some(Arc::new(DriverTask::spawn_on(&runtime, async move {
+            if let Some(owner) = owner.upgrade() {
+                owner.join_connections(cutoff).await?;
+            }
+            Ok(())
+        })));
+    }
+
     pub(super) async fn close_and_join(&self, deadline: RequestDeadline) -> anyhow::Result<()> {
         let result = self.join_connections(deadline).await;
         let retirement = self
@@ -581,7 +606,12 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        !state.retired_routes.is_empty() && !state.closed
+        !state.retired_routes.is_empty()
+            && (!state.closed
+                || state
+                    .retirement
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished()))
     }
 
     fn finished(&self) -> bool {
@@ -665,22 +695,7 @@ impl<Connector: EndpointConnector> RoutingRuntime<Connector> {
     }
 
     pub(super) fn discard_idle(&self, endpoint: &Arc<EndpointLifecycle<Connector>>) {
-        // The last pool reference is gone. No retained route can use the rest
-        // of the grace period, and Drop can run outside the original runtime.
-        let runtime = {
-            let state = endpoint
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state
-                .runtime
-                .clone()
-                .filter(|_| state.cutoff.is_some() && !state.closed)
-        };
-        if let Some(runtime) = runtime {
-            let _guard = runtime.enter();
-            endpoint.retire(RequestDeadline::at(Instant::now()));
-        }
+        endpoint.finish_retirement();
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

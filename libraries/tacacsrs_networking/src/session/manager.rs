@@ -597,7 +597,14 @@ impl SessionManager {
     }
 
     pub(crate) fn has_parked_prompt(&self) -> bool {
-        self.lock_state().table.parked_prompts != 0
+        let parked = self.lock_state().table.parked_prompts != 0;
+        // Orphan rotation stops new sessions but does not force a prompt to
+        // close. A closed owner, in contrast, has its own bounded teardown.
+        parked
+            && self
+                .turn_scheduler
+                .as_ref()
+                .is_none_or(|owner| !owner.is_closed())
     }
 
     /// Retires a spillover connection for scale-in ONLY when zero live session handles

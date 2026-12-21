@@ -226,7 +226,7 @@ impl PhysicalSocketBudget {
         }
     }
 
-    pub(super) fn dispatch_changed(&self) -> tokio::sync::futures::OwnedNotified {
+    pub(crate) fn dispatch_changed(&self) -> tokio::sync::futures::OwnedNotified {
         self.dispatch_demand.clone().notified_owned()
     }
 
@@ -247,7 +247,7 @@ impl PhysicalSocketBudget {
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|member| {
-                member.can_create_sessions()
+                !member.driver_finished()
                     && member.has_parked_prompt()
                     && member
                         .pooled_permit()

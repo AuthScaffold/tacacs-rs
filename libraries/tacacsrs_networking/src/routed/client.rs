@@ -644,6 +644,25 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                     }
                     Ok(Acquisition::Unavailable) => request.exclude(&[index]),
                     Ok(Acquisition::Busy(changed)) => {
+                        // A cold factory can itself be waiting for a socket
+                        // during WATCHDOG preflight. It owns its own demand.
+                        let changed = if operation == OperationKind::Authentication
+                            && slot.endpoint.prepared().single_connection()
+                        {
+                            let budget = slot.endpoint.prepared().socket_budget();
+                            let handoff = budget.dispatch_changed();
+                            if budget.pinned_by_prompts() {
+                                continue;
+                            }
+                            CapacityWait::new(async move {
+                                tokio::select! {
+                                    () = changed.signal => {},
+                                    () = handoff => {},
+                                }
+                            })
+                        } else {
+                            changed
+                        };
                         capacity.push(ScanWaits::watch_capacity(
                             changed,
                             Arc::clone(&self.catalog.endpoints[index]),

@@ -398,6 +398,13 @@ impl TurnScheduler {
         self.budget.register_member(connection);
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed
+    }
+
     #[cfg(test)]
     pub(crate) fn broadcasts(&self) -> usize {
         self.broadcasts.load(std::sync::atomic::Ordering::Relaxed)

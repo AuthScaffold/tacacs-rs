@@ -4,6 +4,15 @@ use super::*;
 
 #[tokio::test]
 async fn gemini_authentication_does_not_wait_for_its_own_pinned_prompt() {
+    incompatible_authentication_pools(false).await;
+}
+
+#[tokio::test]
+async fn preflight_cannot_block_a_pinned_continuation() {
+    incompatible_authentication_pools(true).await;
+}
+
+async fn incompatible_authentication_pools(preflight: bool) {
     use crate::runtime::{ProxyLoopGuard, RuntimeHealthPublisher};
     use crate::upstream::NetworkUpstreamConnector;
     use crate::EnabledServices;
@@ -16,9 +25,18 @@ async fn gemini_authentication_does_not_wait_for_its_own_pinned_prompt() {
         let mut alternate = primary.clone();
         alternate.name = "incompatible".into();
         alternate.timeout += 1;
+        let mut connector =
+            NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default());
+        if preflight {
+            primary.server_type = tacacsrs_config::TacacsPlusServerType::AUTHENTICATION;
+            let policy = RuntimePolicy::default()
+                .with_connect_preflight(tacacsrs_networking::ConnectPreflight::AccountingWatchdog);
+            connector = connector
+                .with_runtime_policy(crate::runtime::ConfigPublisher::new(Arc::new(policy)).view());
+        }
         let manager = Arc::new(UpstreamManager::new(
             vec![primary, alternate],
-            NetworkUpstreamConnector::new(ProxyLoopGuard::new(None), Default::default()).erased(),
+            connector.erased(),
             Duration::from_secs(30),
             RuntimeHealthPublisher::new(EnabledServices::TACACS_PROXY),
         ));

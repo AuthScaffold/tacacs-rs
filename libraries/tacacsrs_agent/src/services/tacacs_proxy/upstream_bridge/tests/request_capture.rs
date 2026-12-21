@@ -202,6 +202,14 @@ async fn feedback_rollover_start_progresses_while_old_prompt_holds_the_only_sock
     .unwrap();
     let _guard = tracing::subscriber::set_default(subscriber);
     rollover_with_prompt(false).await;
+    let closes = capture
+        .records()
+        .into_iter()
+        .filter(|record| record["event"] == "upstream.connection.closed")
+        .map(|record| record["code"].clone())
+        .collect::<Vec<_>>();
+    assert!(closes.iter().any(|code| code == "CONN_RETIRED"), "{closes:?}");
+    assert!(!closes.iter().any(|code| code == "CONN_FORCE_ABORTED"), "{closes:?}");
     assert_eq!(
         capture
             .records()

@@ -170,7 +170,7 @@ impl<Connection: ?Sized> EndpointState<Connection> {
     ) -> bool {
         if self
             .last_retirement
-            .is_some_and(|record| record.generation == generation && record.reason == reason)
+            .is_some_and(|record| record.generation == generation)
         {
             return false;
         }
@@ -653,7 +653,8 @@ impl<Connector: EndpointConnector> TransportPool<Connector> {
         reschedule: bool,
     ) {
         let mut state = self.state();
-        if state.connection.is_none() || active || state.bindings != 0 {
+        if state.connection.is_none() || active || state.bindings != 0 || !self.lifecycle.reusable()
+        {
             state.cancel_idle();
             self.lifecycle.cancel_eviction();
             return;
@@ -682,6 +683,7 @@ impl<Connector: EndpointConnector> TransportPool<Connector> {
                     || state.eviction_epoch != epoch
                     || pool.generation() != generation
                     || state.bindings != 0
+                    || !pool.lifecycle.reusable()
                     || active
                 {
                     return None;

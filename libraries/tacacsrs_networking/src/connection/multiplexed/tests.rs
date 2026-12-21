@@ -33,6 +33,70 @@ async fn wait_for_driver(connection: &MultiplexedConnection) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn rotated_socket_still_pins_a_prompt_after_a_late_orphan_reply() {
+    use crate::scheduler::TurnScheduler;
+    use crate::transport::{BoxedTransport, managed::TransportControl, mock::MockTransport};
+
+    let budget = crate::PhysicalSocketBudget::new(1);
+    let scheduler = TurnScheduler::with_budget(budget.clone(), Arc::default());
+    let manager = Arc::new(crate::session::SessionManager::new_pooled(
+        SingleConnectionState::Supported,
+        None,
+        None,
+        crate::PoolOptions::new(1, 5, crate::CongestionControl::Fixed).unwrap(),
+        Duration::from_secs(5),
+        Some(scheduler.clone()),
+    ));
+    let connection = Arc::new(MultiplexedConnection::with_manager(
+        manager.clone(),
+        None,
+        None,
+        crate::PacketBodyLimit::default(),
+        None,
+        false,
+        None,
+    ));
+    let prompt = connection.create_session().unwrap();
+    let id = prompt.session_id();
+    let (_, _rx) = manager
+        .enqueue_round_trip(id, authentication_packet(id, 1, TacacsFlags::empty(), &[1]))
+        .unwrap();
+    assert!(matches!(manager.poll_next_outbound(), crate::session::OutboundPoll::Ready(..)));
+    manager
+        .send_message_to_session(authentication_packet(
+            id,
+            2,
+            TacacsFlags::empty(),
+            &[5, 0, 0, 0, 0, 0],
+        ))
+        .unwrap();
+    let mut orphan = 0;
+    for _ in 0..4 {
+        let session = connection.create_session().unwrap();
+        orphan = session.session_id();
+        let (_, _reply) = manager.enqueue_round_trip(orphan, request(orphan)).unwrap();
+        assert!(matches!(manager.poll_next_outbound(), crate::session::OutboundPoll::Ready(..)));
+        drop(session);
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(connection.retire_for_orphan_rotation(false));
+    assert!(matches!(
+        manager.send_message_to_session(reply(orphan)),
+        Err(PacketDispatchError::SessionClosed(_))
+    ));
+    let (transport, _control) = TransportControl::wrap(
+        BoxedTransport::new(MockTransport::new()),
+        Arc::default(),
+        Some(scheduler.claim_test_permit().unwrap()),
+    );
+    connection.run(transport);
+    scheduler.register_member(&connection);
+    assert!(budget.pinned_by_prompts());
+    drop(prompt);
+    assert!(!budget.pinned_by_prompts());
+}
+
+#[tokio::test(start_paused = true)]
 async fn simultaneous_orphan_rotations_keep_one_prompt_socket_usable() {
     let cache = Arc::new(SharedConnectionCache::default());
     let state = Arc::new(NegotiationState::new(SingleConnectionState::Supported));

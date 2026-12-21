@@ -751,11 +751,18 @@ impl<Connector: EndpointConnector> EndpointSlot<Connector> {
             {
                 return None;
             }
-            if kind == FailureKind::Transport {
+            let already_retiring = state
+                .last_retirement
+                .is_some_and(|record| record.generation == failed_generation);
+            let mut effect = if kind == FailureKind::Transport {
                 self.apply_transport_failure(routes, operation, &failure, state, origin)
             } else {
                 self.apply_operation_failure(routes, operation, &failure, state, origin)
+            }?;
+            if already_retiring {
+                effect.retired_generation = None;
             }
+            Some(effect)
         };
         match &failure.fence {
             FailureFence::Session(origin) => origin

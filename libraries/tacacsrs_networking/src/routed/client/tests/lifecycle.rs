@@ -35,6 +35,18 @@ async fn configuration_retirement_logs_once_with_the_published_pool_name() {
     assert_eq!(names, ["published"]);
     let captured = client.bind(OperationKind::Accounting, HOLD).await.unwrap();
     assert!(Arc::ptr_eq(held.cached_connection(), captured.cached_connection()));
+    captured
+        .observe_failure(crate::RequestDeadline::after(HOLD).unwrap())
+        .fail();
+    assert!(client.catalog.endpoints[0].state().connection.is_none());
+    assert_eq!(
+        capture
+            .records()
+            .iter()
+            .filter(|record| record["event"] == "routing.connection.retired")
+            .count(),
+        1
+    );
     tokio::time::advance(Duration::from_secs(10)).await;
     assert!(client.bind(OperationKind::Accounting, HOLD).await.is_err());
 }
@@ -329,6 +341,50 @@ fn failure_guard_can_be_dropped_outside_runtime_context() {
     assert!(client.catalog.endpoints[0]
         .circuit(OperationKind::Accounting)
         .is_open());
+}
+
+#[tokio::test]
+async fn direct_conversation_keeps_original_cutoff_after_catalog_drop() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = Endpoint::new(
+        "direct",
+        PreparedEndpoint::new(
+            listener.local_addr().unwrap().try_into().unwrap(),
+            crate::PreparedTransport::Tcp,
+            false,
+            None,
+            ConnectOptions::default(),
+        ),
+        OperationKind::ALL,
+    );
+    let client = RoutedClient::new(vec![endpoint]);
+    let bound = client
+        .bind(OperationKind::Authentication, HOLD)
+        .await
+        .unwrap();
+    let _session = bound
+        .attempt()
+        .open_conversation(test_setup_deadline())
+        .await
+        .unwrap();
+    let (mut peer, _) = listener.accept().await.unwrap();
+    drop(bound);
+    let replacement = client.with_endpoints(Vec::new()).await;
+    tokio::time::pause();
+    let cutoff = crate::RequestDeadline::after(Duration::from_secs(5)).unwrap();
+    client.retire_replaced_until(&replacement, cutoff);
+    drop(client);
+    let mut byte = [0];
+    assert!(tokio::time::timeout(Duration::from_secs(2), peer.read(&mut byte))
+        .await
+        .is_err());
+    tokio::time::resume();
+    replacement
+        .close_and_join(crate::RequestDeadline::at(tokio::time::Instant::now()))
+        .await
+        .unwrap();
+    assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
 }
 
 #[tokio::test]
