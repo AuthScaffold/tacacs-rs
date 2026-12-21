@@ -74,22 +74,21 @@ impl TacacsPlusServerExt for TacacsPlusServer {
     }
 
     fn pool_options(&self) -> anyhow::Result<tacacsrs_networking::PoolOptions> {
-        let mode = match self.congestion_control {
-            crate::tacacsrs::CongestionControlMode::Adaptive => {
-                tacacsrs_networking::CongestionControl::Adaptive
-            }
-            crate::tacacsrs::CongestionControlMode::Fixed => {
-                tacacsrs_networking::CongestionControl::Fixed
-            }
-            crate::tacacsrs::CongestionControlMode::LeastOutstanding => {
-                tacacsrs_networking::CongestionControl::LeastOutstanding
-            }
+        use tacacsrs_networking::{CongestionControl, ConnectionSelection, PoolOptions};
+
+        use crate::tacacsrs::{CongestionControlMode, ConnectionSelectionMode};
+
+        let selection = match self.connection_selection {
+            ConnectionSelectionMode::LatencyPreferred => ConnectionSelection::LatencyPreferred,
+            ConnectionSelectionMode::LeastOutstanding => ConnectionSelection::LeastOutstanding,
         };
-        tacacsrs_networking::PoolOptions::new(
-            self.max_connections,
-            self.max_in_flight_per_connection,
-            mode,
-        )
+        let mode = match self.congestion_control {
+            CongestionControlMode::ActiveProbing => CongestionControl::ActiveProbing,
+            CongestionControlMode::Fixed => CongestionControl::Fixed,
+            CongestionControlMode::Passive => CongestionControl::Passive,
+        };
+        Ok(PoolOptions::new(self.max_connections, self.max_in_flight_per_connection, mode)?
+            .with_connection_selection(selection))
     }
 }
 
@@ -117,22 +116,26 @@ mod tests {
             single_connection: false,
             max_connections: 4,
             max_in_flight_per_connection: 56,
-            congestion_control: crate::tacacsrs::CongestionControlMode::Adaptive,
+            connection_selection: crate::tacacsrs::ConnectionSelectionMode::LatencyPreferred,
+            congestion_control: crate::tacacsrs::CongestionControlMode::ActiveProbing,
             timeout: 5,
         }
     }
 
     #[test]
-    fn least_outstanding_survives_server_configuration_round_trip() {
+    fn ranking_and_window_round_trip_independently() {
         let mut value = serde_json::to_value(base_server()).unwrap();
-        value["tacacsrs:congestion-control"] = "least-outstanding".into();
-        let server: TacacsPlusServer = serde_json::from_value(value).unwrap();
-        let mode = server.pool_options().unwrap().congestion_control();
-        assert_eq!(mode, tacacsrs_networking::CongestionControl::LeastOutstanding);
-        assert_eq!(
-            serde_json::to_value(server).unwrap()["tacacsrs:congestion-control"],
-            mode.as_str()
-        );
+        for selection in ["latency-preferred", "least-outstanding"] {
+            for window in ["active-probing", "passive", "fixed"] {
+                value["tacacsrs:connection-selection"] = selection.into();
+                value["tacacsrs:congestion-control"] = window.into();
+                let server: TacacsPlusServer = serde_json::from_value(value.clone()).unwrap();
+                let options = server.pool_options().unwrap();
+                assert_eq!(options.connection_selection().as_str(), selection);
+                assert_eq!(options.congestion_control().as_str(), window);
+                assert_eq!(serde_json::to_value(server).unwrap(), value);
+            }
+        }
     }
 
     #[test]

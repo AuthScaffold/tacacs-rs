@@ -108,6 +108,7 @@ pub struct ServerDiagnostics {
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "optional_counter64")]
     pub pooled_connections_in_use: Option<u64>,
     pub configured_max_in_flight_per_connection: u16,
+    pub configured_connection_selection: &'static str,
     pub configured_congestion_control: &'static str,
     pub connection_timeout_seconds: u16,
     /// Lowercase hex SHA-256 digest of the prepared DER client certificate.
@@ -222,6 +223,7 @@ impl ServerDiagnostics {
             shared_max_connections: value.shared_max_connections,
             pooled_connections_in_use: value.pooled_connections_in_use,
             configured_max_in_flight_per_connection: server.max_in_flight_per_connection,
+            configured_connection_selection: server.connection_selection.as_rfc7951_str(),
             configured_congestion_control: server.congestion_control.as_rfc7951_str(),
             connection_timeout_seconds: server.timeout,
             client_certificate_sha256: None,

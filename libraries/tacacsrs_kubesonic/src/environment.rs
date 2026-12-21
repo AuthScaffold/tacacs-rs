@@ -32,6 +32,7 @@ pub struct SourceSettings {
     pub single_connection: bool,
     pub max_connections: u16,
     pub max_in_flight_per_connection: u16,
+    pub connection_selection: tacacsrs_config::tacacsrs::ConnectionSelectionMode,
     pub congestion_control: tacacsrs_config::tacacsrs::CongestionControlMode,
     /// Shared DNS identity for server certificate verification and SNI.
     /// `None` keeps verification against each server's address without SNI.
@@ -312,12 +313,19 @@ impl Environment {
                 .ok()
                 .filter(|&v| (1..=255).contains(&v))
                 .context("TACACSD_UPSTREAM_MAX_IN_FLIGHT_PER_CONNECTION must be in 1..=255")?;
-        let congestion_control =
-            tacacsrs_config::tacacsrs::CongestionControlMode::from_rfc7951_str(
-                &inputs.text("UPSTREAM_CONGESTION_CONTROL", "adaptive")?,
+        let connection_selection =
+            tacacsrs_config::tacacsrs::ConnectionSelectionMode::from_rfc7951_str(
+                &inputs.text("UPSTREAM_CONNECTION_SELECTION", "latency-preferred")?,
             )
             .context(
-                "TACACSD_UPSTREAM_CONGESTION_CONTROL must be adaptive, fixed or least-outstanding",
+                "TACACSD_UPSTREAM_CONNECTION_SELECTION must be latency-preferred or least-outstanding",
+            )?;
+        let congestion_control =
+            tacacsrs_config::tacacsrs::CongestionControlMode::from_rfc7951_str(
+                &inputs.text("UPSTREAM_CONGESTION_CONTROL", "active-probing")?,
+            )
+            .context(
+                "TACACSD_UPSTREAM_CONGESTION_CONTROL must be active-probing, fixed or passive",
             )?;
         let source = SourceSettings {
             socket,
@@ -329,6 +337,7 @@ impl Environment {
             single_connection: inputs.boolean("UPSTREAM_SINGLE_CONNECTION", true)?,
             max_connections,
             max_in_flight_per_connection,
+            connection_selection,
             congestion_control,
             tls_server_name: inputs
                 .take("TLS_SERVER_NAME")
@@ -586,6 +595,7 @@ mod tests {
             ("POLICY_CONNECT_PREFLIGHT", "accounting-watchdog"),
             ("UPSTREAM_MAX_CONNECTIONS", "6"),
             ("UPSTREAM_MAX_IN_FLIGHT_PER_CONNECTION", "48"),
+            ("UPSTREAM_CONNECTION_SELECTION", "least-outstanding"),
             ("UPSTREAM_CONGESTION_CONTROL", "fixed"),
             ("SERVICES_UNIX_SOCKET_MODE", "0600"),
             ("CONFIG_RETRY_INITIAL_MILLISECONDS", "125"),
@@ -595,6 +605,10 @@ mod tests {
         assert_eq!(input.process.upstream_watchdog_interval, Some(Duration::from_secs(30)));
         assert_eq!(input.source.max_connections, 6);
         assert_eq!(input.source.max_in_flight_per_connection, 48);
+        assert_eq!(
+            input.source.connection_selection,
+            tacacsrs_config::tacacsrs::ConnectionSelectionMode::LeastOutstanding
+        );
         assert_eq!(
             input.source.congestion_control,
             tacacsrs_config::tacacsrs::CongestionControlMode::Fixed

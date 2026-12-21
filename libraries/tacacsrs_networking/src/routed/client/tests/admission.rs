@@ -256,7 +256,7 @@ async fn preflight_physical_wait_obeys_zero_queue_without_marking_upstream_faile
         ConnectOptions::default()
             .with_preflight(crate::ConnectPreflight::AccountingWatchdog)
             .with_pool_options(
-                crate::PoolOptions::new(1, 56, crate::CongestionControl::Adaptive).unwrap(),
+                crate::PoolOptions::new(1, 56, crate::CongestionControl::ActiveProbing).unwrap(),
             ),
     );
     let counters = endpoint.counters();

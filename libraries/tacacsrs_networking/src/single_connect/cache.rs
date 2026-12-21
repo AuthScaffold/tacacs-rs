@@ -190,7 +190,7 @@ pub(crate) struct SharedConnectionCache {
 }
 
 impl SharedConnectionCache {
-    pub(crate) fn new(policy: crate::pool::SelectionPolicy) -> Self {
+    pub(crate) fn new(policy: crate::pool::ConnectionSelection) -> Self {
         let mut cache = Self::default();
         cache.selector = Selector::new(policy);
         cache

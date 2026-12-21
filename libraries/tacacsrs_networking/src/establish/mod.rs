@@ -297,7 +297,7 @@ async fn connect_and_handshake(
     // Coalescing small multiplexed writes behind an ACK can inflate the
     // first timing samples before the passive controller has a baseline.
     if endpoint.single_connection()
-        && options.pool_options().congestion_control() == crate::CongestionControl::LeastOutstanding
+        && options.pool_options().congestion_control() == crate::CongestionControl::Passive
     {
         tcp_stream
             .set_nodelay(true)

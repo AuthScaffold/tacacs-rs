@@ -151,6 +151,40 @@ async fn dedicated_entry_neither_clamps_nor_reports_a_pool() {
 }
 
 #[tokio::test]
+async fn changing_either_pool_policy_replaces_the_pool_but_keeps_the_socket_budget() {
+    use tacacsrs_config::tacacsrs::{CongestionControlMode, ConnectionSelectionMode};
+
+    let mut server = test_server("192.0.2.1:49");
+    server.single_connection = true;
+    let state = UpstreamManager::new(
+        vec![server.clone()],
+        Arc::new(FakeConnector::new(HashMap::new())),
+        Duration::from_secs(30),
+        test_health(),
+    );
+    let current = || {
+        state.current_runtime().server_set.servers[0]
+            .endpoint
+            .clone()
+    };
+    let initial = current();
+    server.connection_selection = ConnectionSelectionMode::LeastOutstanding;
+    state.reload_servers(vec![server.clone()]).await.unwrap();
+    let reranked = current();
+    server.congestion_control = CongestionControlMode::Passive;
+    state.reload_servers(vec![server]).await.unwrap();
+    let resized = current();
+    for endpoint in [&reranked, &resized] {
+        assert!(Arc::ptr_eq(
+            &initial.prepared().socket_budget(),
+            &endpoint.prepared().socket_budget()
+        ));
+    }
+    assert!(!initial.shares_pool(&reranked));
+    assert!(!reranked.shares_pool(&resized));
+}
+
+#[tokio::test]
 async fn same_destination_entries_share_the_lowest_cap() {
     let mut first = test_server("192.0.2.1:49");
     first.single_connection = true;

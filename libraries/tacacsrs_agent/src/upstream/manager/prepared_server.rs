@@ -89,6 +89,7 @@ impl PreparedServer {
             single_connection,
             timeout,
             max_in_flight_per_connection,
+            connection_selection,
             congestion_control,
         } = server;
         candidates
@@ -106,6 +107,7 @@ impl PreparedServer {
                     && binding_policy == &other.binding_policy
                     && timeout == &other.timeout
                     && max_in_flight_per_connection == &other.max_in_flight_per_connection
+                    && connection_selection == &other.connection_selection
                     && congestion_control == &other.congestion_control
                     && client_identity == &other.client_identity
                     && server_authentication == &other.server_authentication

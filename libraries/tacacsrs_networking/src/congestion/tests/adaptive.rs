@@ -91,7 +91,7 @@ fn one_fast_loaded_reply_does_not_shorten_the_low_load_probe() {
 fn jitter_does_not_reduce_parallel_capacity() {
     for demand in [1, 4, 16, 48] {
         let mut ctrl = CongestionController::new(
-            PoolOptions::new(3, 56, CongestionControl::Adaptive).unwrap(),
+            PoolOptions::new(3, 56, CongestionControl::ActiveProbing).unwrap(),
         );
         let mut now = Instant::now();
         for ms in [27, 7, 47, 17, 37] {

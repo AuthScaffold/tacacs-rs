@@ -140,7 +140,8 @@ impl TacacsPlusServerBuilder {
                 single_connection: false,
                 max_connections: 4,
                 max_in_flight_per_connection: 56,
-                congestion_control: crate::tacacsrs::CongestionControlMode::Adaptive,
+                connection_selection: crate::tacacsrs::ConnectionSelectionMode::LatencyPreferred,
+                congestion_control: crate::tacacsrs::CongestionControlMode::ActiveProbing,
                 timeout: 5,
             },
         }
@@ -216,7 +217,17 @@ impl TacacsPlusServerBuilder {
         self
     }
 
-    /// Selects the window and connection selection policy for this pool.
+    /// Sets the ranking policy for new sessions.
+    #[must_use]
+    pub const fn with_connection_selection(
+        mut self,
+        selection: crate::tacacsrs::ConnectionSelectionMode,
+    ) -> Self {
+        self.server.connection_selection = selection;
+        self
+    }
+
+    /// Sets the per-connection window policy.
     #[must_use]
     pub const fn with_congestion_control(
         mut self,

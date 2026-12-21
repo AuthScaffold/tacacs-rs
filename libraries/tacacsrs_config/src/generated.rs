@@ -449,7 +449,8 @@ pub mod tacacs_plus {
     fn default_tacacs_plus_server_binding_policy() -> tacacsrs::BindingPolicy { tacacsrs::BindingPolicy::BestEffort }
     fn default_tacacs_plus_server_max_connections() -> u16 { 4 }
     fn default_tacacs_plus_server_max_in_flight_per_connection() -> u16 { 56 }
-    fn default_tacacs_plus_server_congestion_control() -> tacacsrs::CongestionControlMode { tacacsrs::CongestionControlMode::Adaptive }
+    fn default_tacacs_plus_server_connection_selection() -> tacacsrs::ConnectionSelectionMode { tacacsrs::ConnectionSelectionMode::LatencyPreferred }
+    fn default_tacacs_plus_server_congestion_control() -> tacacsrs::CongestionControlMode { tacacsrs::CongestionControlMode::ActiveProbing }
 
     /// List of TACACS+ servers used by the device.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,7 +579,11 @@ pub mod tacacs_plus {
         #[serde(rename = "tacacsrs:max-in-flight-per-connection")]
         #[serde(default = "default_tacacs_plus_server_max_in_flight_per_connection")]
         pub max_in_flight_per_connection: u16,
-        /// Selects the window and connection selection policy for this pool.
+        /// Selects how the pool ranks eligible connections.
+        #[serde(rename = "tacacsrs:connection-selection")]
+        #[serde(default = "default_tacacs_plus_server_connection_selection")]
+        pub connection_selection: tacacsrs::ConnectionSelectionMode,
+        /// Selects the window policy for each connection.
         #[serde(rename = "tacacsrs:congestion-control")]
         #[serde(default = "default_tacacs_plus_server_congestion_control")]
         pub congestion_control: tacacsrs::CongestionControlMode,
@@ -1209,35 +1214,25 @@ pub mod tacacsrs {
         }
     }
 
-    /// Per-connection upstream in-flight window control mode.
+    /// How the pool selects a socket for a new session.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum CongestionControlMode {
-        /// Dynamically clamp the per-connection new-session window inside
-        /// the configured ceiling when queueing delay increases with
-        /// in-flight load without increasing throughput, while preserving
-        /// capacity across network propagation latency shifts.
-        Adaptive,
-        /// Use the full configured per-connection new-session window without
-        /// dynamic queueing-delay clamping.
-        Fixed,
-        /// Select the connection with the fewest outstanding requests and
-        /// rotate ties. Adjust each window using observed traffic without
-        /// periodic low-load probes.
+    pub enum ConnectionSelectionMode {
+        /// Prefer faster sockets with available packing headroom.
+        LatencyPreferred,
+        /// Select the socket with the least committed work and rotate ties.
         LeastOutstanding,
     }
 
-    impl CongestionControlMode {
+    impl ConnectionSelectionMode {
         /// All valid values for this YANG enumeration.
         pub const ALL: &[Self] = &[
-            Self::Adaptive,
-            Self::Fixed,
+            Self::LatencyPreferred,
             Self::LeastOutstanding,
         ];
 
         /// RFC 7951 JSON string values accepted for this YANG enumeration.
         pub const ALLOWED_VALUES: &[&str] = &[
-            "adaptive",
-            "fixed",
+            "latency-preferred",
             "least-outstanding",
         ];
 
@@ -1245,8 +1240,7 @@ pub mod tacacsrs {
         #[must_use]
         pub fn as_rfc7951_str(&self) -> &'static str {
             match self {
-                Self::Adaptive => "adaptive",
-                Self::Fixed => "fixed",
+                Self::LatencyPreferred => "latency-preferred",
                 Self::LeastOutstanding => "least-outstanding",
             }
         }
@@ -1255,9 +1249,84 @@ pub mod tacacsrs {
         #[must_use]
         pub fn from_rfc7951_str(s: &str) -> Option<Self> {
             match s {
-                "adaptive" => Some(Self::Adaptive),
-                "fixed" => Some(Self::Fixed),
+                "latency-preferred" => Some(Self::LatencyPreferred),
                 "least-outstanding" => Some(Self::LeastOutstanding),
+                _ => None,
+            }
+        }
+
+        /// Checks whether the given string is a valid RFC 7951 value.
+        #[must_use]
+        pub fn is_valid(s: &str) -> bool {
+            Self::from_rfc7951_str(s).is_some()
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ConnectionSelectionMode {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            let s = <String as serde::Deserialize>::deserialize(deserializer)?;
+            Self::from_rfc7951_str(&s)
+                .ok_or_else(|| serde::de::Error::unknown_variant(&s, Self::ALLOWED_VALUES))
+        }
+    }
+
+    impl serde::Serialize for ConnectionSelectionMode {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            serializer.serialize_str(self.as_rfc7951_str())
+        }
+    }
+
+    /// Per-connection upstream in-flight window control mode.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CongestionControlMode {
+        /// Adjust the window using reply delay and delivery, briefly reducing
+        /// occupancy when a low-load timing sample is needed.
+        ActiveProbing,
+        /// Use the full configured per-connection new-session window without
+        /// dynamic queueing-delay clamping.
+        Fixed,
+        /// Adjust the window from normal replies without low-load probes.
+        Passive,
+    }
+
+    impl CongestionControlMode {
+        /// All valid values for this YANG enumeration.
+        pub const ALL: &[Self] = &[
+            Self::ActiveProbing,
+            Self::Fixed,
+            Self::Passive,
+        ];
+
+        /// RFC 7951 JSON string values accepted for this YANG enumeration.
+        pub const ALLOWED_VALUES: &[&str] = &[
+            "active-probing",
+            "fixed",
+            "passive",
+        ];
+
+        /// Returns the RFC 7951 JSON string.
+        #[must_use]
+        pub fn as_rfc7951_str(&self) -> &'static str {
+            match self {
+                Self::ActiveProbing => "active-probing",
+                Self::Fixed => "fixed",
+                Self::Passive => "passive",
+            }
+        }
+
+        /// Parses an RFC 7951 string into this YANG enumeration.
+        #[must_use]
+        pub fn from_rfc7951_str(s: &str) -> Option<Self> {
+            match s {
+                "active-probing" => Some(Self::ActiveProbing),
+                "fixed" => Some(Self::Fixed),
+                "passive" => Some(Self::Passive),
                 _ => None,
             }
         }

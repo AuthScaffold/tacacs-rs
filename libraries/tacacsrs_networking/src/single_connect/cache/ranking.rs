@@ -1,7 +1,7 @@
 //! Pool selection uses one load snapshot per connection. The cache owns the
 //! reservation and rechecks capacity before handing the session to the caller.
 
-use crate::pool::SelectionPolicy;
+use crate::pool::ConnectionSelection;
 use crate::session::PoolSelectionMetrics;
 
 mod latency;
@@ -25,10 +25,10 @@ pub(super) enum Selector {
 }
 
 impl Selector {
-    pub(super) fn new(policy: SelectionPolicy) -> Self {
+    pub(super) fn new(policy: ConnectionSelection) -> Self {
         match policy {
-            SelectionPolicy::Latency => Self::Latency,
-            SelectionPolicy::LeastOutstanding => Self::LeastOutstanding(Rotation::default()),
+            ConnectionSelection::LatencyPreferred => Self::Latency,
+            ConnectionSelection::LeastOutstanding => Self::LeastOutstanding(Rotation::default()),
         }
     }
 
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn dropping_a_turn_preserves_ties_and_a_smaller_pool_wraps_the_cursor() {
-        let selector = Selector::new(SelectionPolicy::LeastOutstanding);
+        let selector = Selector::new(ConnectionSelection::LeastOutstanding);
         let mut candidates = [measured(0, 0, 10), measured(1, 0, 50), measured(2, 0, 20)];
         selector.begin(3).commit(1);
         selector.begin(3).rank(&mut candidates, 3);

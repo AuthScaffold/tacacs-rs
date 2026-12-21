@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::pool::{PoolOptions, WindowPolicy};
+use crate::pool::{PoolOptions, CongestionControl};
 
 mod adaptive;
 mod cohort;
@@ -53,15 +53,15 @@ enum WindowController {
 }
 
 impl WindowController {
-    fn new(policy: WindowPolicy, ceiling: usize) -> Self {
+    fn new(policy: CongestionControl, ceiling: usize) -> Self {
         // At or below the adjustment floor all three policies have the same wire behavior.
         if ceiling <= MIN_WINDOW {
             return Self::Fixed { ceiling };
         }
         match policy {
-            WindowPolicy::Fixed => Self::Fixed { ceiling },
-            WindowPolicy::Adaptive => Self::Adaptive(AdaptiveWindow::new(ceiling)),
-            WindowPolicy::Passive => Self::Passive(PassiveWindow::new(ceiling)),
+            CongestionControl::Fixed => Self::Fixed { ceiling },
+            CongestionControl::ActiveProbing => Self::Adaptive(AdaptiveWindow::new(ceiling)),
+            CongestionControl::Passive => Self::Passive(PassiveWindow::new(ceiling)),
         }
     }
 
@@ -106,7 +106,7 @@ impl CongestionController {
     pub(crate) fn new(options: PoolOptions) -> Self {
         let max_window = options.new_session_in_flight_limit();
         Self {
-            window: WindowController::new(options.policy().window, max_window),
+            window: WindowController::new(options.congestion_control(), max_window),
             srtt_ns: 0,
             last_sample_at: None,
         }

@@ -541,7 +541,7 @@ async fn archetype_b_stop_reading_worker_limit_express_continue_and_presend_fail
         }
     });
 
-    let pool_opts = PoolOptions::new(1, 16, CongestionControl::Adaptive).unwrap();
+    let pool_opts = PoolOptions::new(1, 16, CongestionControl::ActiveProbing).unwrap();
     let primary_ep = PreparedEndpoint::new(
         ServerAddress::new(&slow_addr.ip().to_string(), slow_addr.port()).unwrap(),
         PreparedTransport::Tcp,
@@ -1415,7 +1415,7 @@ async fn vip_pool_migrates_steady_traffic_from_slow_backend_node_to_fast_backend
         None,
         ConnectOptions::default()
             .with_timeout(Duration::from_secs(5))
-            .with_pool_options(PoolOptions::new(3, 6, CongestionControl::Adaptive).unwrap()),
+            .with_pool_options(PoolOptions::new(3, 6, CongestionControl::ActiveProbing).unwrap()),
     );
     let client = Arc::new(TacacsClient::connect_prepared(endpoint).await.unwrap());
 

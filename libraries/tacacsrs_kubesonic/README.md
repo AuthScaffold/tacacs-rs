@@ -38,7 +38,8 @@ Names use uppercase words and underscores. Booleans accept only `true` and `fals
 | `TACACSD_UPSTREAM_SINGLE_CONNECTION` | `true` | Persistent single-connection mode. |
 | `TACACSD_UPSTREAM_MAX_CONNECTIONS` | `4` | Maximum concurrent pooled connections per server, `1..=256`. |
 | `TACACSD_UPSTREAM_MAX_IN_FLIGHT_PER_CONNECTION` | `56` | Hard unanswered wire packet limit per connection, `1..=255`. |
-| `TACACSD_UPSTREAM_CONGESTION_CONTROL` | `adaptive` | Per-connection congestion window mode (`adaptive` or `fixed`). |
+| `TACACSD_UPSTREAM_CONNECTION_SELECTION` | `latency-preferred` | Pool ranking (`latency-preferred` or `least-outstanding`). |
+| `TACACSD_UPSTREAM_CONGESTION_CONTROL` | `active-probing` | Per-connection window (`active-probing`, `passive` or `fixed`). |
 | `TACACSD_TLS_SERVER_NAME` | Absent | Shared DNS name for server certificate verification and Server Name Indication (SNI). |
 | `TACACSD_CONFIGDB_WATCH_DEBOUNCE_MILLISECONDS` | `500` | Notification quiet period. |
 | `TACACSD_CONFIGDB_WATCH_MAX_DELAY_MILLISECONDS` | `2000` | Maximum burst delay. |

@@ -75,6 +75,7 @@ pub(crate) fn render(json: &str, format: OutputFormat) -> anyhow::Result<String>
             ("scale-out-max-connections", "Scale-out connection cap"),
             ("pooled-connections-in-use", "Pooled connections in use across owners"),
             ("configured-max-in-flight-per-connection", "Configured max in-flight per connection"),
+            ("configured-connection-selection", "Configured connection selection"),
             ("configured-congestion-control", "Configured congestion control"),
         ] {
             if !diagnostics[key].is_null() {

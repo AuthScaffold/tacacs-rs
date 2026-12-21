@@ -2,10 +2,9 @@ use super::*;
 use crate::congestion::passive::INITIAL_WINDOW;
 
 #[test]
-fn least_outstanding_keeps_sparse_demand_stable_and_fills_a_long_path() {
-    let mut ctrl = CongestionController::new(
-        PoolOptions::new(3, 56, CongestionControl::LeastOutstanding).unwrap(),
-    );
+fn passive_window_keeps_sparse_demand_stable_and_fills_a_long_path() {
+    let mut ctrl =
+        CongestionController::new(PoolOptions::new(3, 56, CongestionControl::Passive).unwrap());
     let mut now = Instant::now();
     let initial = ctrl.effective_window();
     for i in 0..256 {
@@ -27,9 +26,8 @@ fn least_outstanding_keeps_sparse_demand_stable_and_fills_a_long_path() {
 
 #[test]
 fn a_fast_first_reply_does_not_cap_a_busy_short_path() {
-    let mut ctrl = CongestionController::new(
-        PoolOptions::new(3, 56, CongestionControl::LeastOutstanding).unwrap(),
-    );
+    let mut ctrl =
+        CongestionController::new(PoolOptions::new(3, 56, CongestionControl::Passive).unwrap());
     let mut now = Instant::now();
     ctrl.on_reply(now, Duration::from_millis(1), 1, 1);
     for _ in 0..2_000 {
@@ -42,10 +40,9 @@ fn a_fast_first_reply_does_not_cap_a_busy_short_path() {
 }
 
 #[test]
-fn least_outstanding_reverses_unproductive_reductions_without_draining() {
-    let mut ctrl = CongestionController::new(
-        PoolOptions::new(3, 56, CongestionControl::LeastOutstanding).unwrap(),
-    );
+fn passive_window_reverses_unproductive_reductions_without_draining() {
+    let mut ctrl =
+        CongestionController::new(PoolOptions::new(3, 56, CongestionControl::Passive).unwrap());
     let mut now = Instant::now();
     ctrl.on_reply(now, Duration::from_millis(1), 1, 1);
     for i in 0..2000 {
@@ -62,9 +59,8 @@ fn least_outstanding_reverses_unproductive_reductions_without_draining() {
 
 #[test]
 fn a_loaded_rollback_does_not_become_the_new_low_load_baseline() {
-    let mut ctrl = CongestionController::new(
-        PoolOptions::new(3, 56, CongestionControl::LeastOutstanding).unwrap(),
-    );
+    let mut ctrl =
+        CongestionController::new(PoolOptions::new(3, 56, CongestionControl::Passive).unwrap());
     let mut now = Instant::now();
     ctrl.on_reply(now, Duration::from_millis(12), 1, 1);
     // The smaller window loses throughput, but the path still has a wide
@@ -92,9 +88,8 @@ fn finite_arrival_rate_on_constrained_workers_does_not_ratchet_window_upward() {
     let net = Duration::from_millis(5);
     for (rate, seed_init) in [(320_u64, 1_u64), (341, 1), (341, 9), (341, 13)] {
         let mut seed = seed_init;
-        let mut ctrl = CongestionController::new(
-            PoolOptions::new(3, 56, CongestionControl::LeastOutstanding).unwrap(),
-        );
+        let mut ctrl =
+            CongestionController::new(PoolOptions::new(3, 56, CongestionControl::Passive).unwrap());
         let start = Instant::now();
         let mut now = start + Duration::from_millis(25) + net;
         ctrl.on_reply(now, Duration::from_millis(25) + net, 1, 1);
@@ -143,10 +138,9 @@ fn finite_arrival_rate_on_constrained_workers_does_not_ratchet_window_upward() {
 }
 
 #[test]
-fn least_outstanding_sheds_backlog_and_recovers_when_processing_capacity_returns() {
-    let mut ctrl = CongestionController::new(
-        PoolOptions::new(3, 56, CongestionControl::LeastOutstanding).unwrap(),
-    );
+fn passive_window_sheds_backlog_and_recovers_when_processing_capacity_returns() {
+    let mut ctrl =
+        CongestionController::new(PoolOptions::new(3, 56, CongestionControl::Passive).unwrap());
     let mut now = Instant::now();
     let service = Duration::from_millis(25);
     ctrl.on_reply(now, service, 1, 1);

@@ -88,25 +88,35 @@ module tacacsrs {
        group and key share parameters are configurable.";
   }
 
+  typedef connection-selection-mode {
+    type enumeration {
+      enum latency-preferred {
+        description
+          "Prefer faster sockets with available packing headroom.";
+      }
+      enum least-outstanding {
+        description
+          "Select the socket with the least committed work and rotate ties.";
+      }
+    }
+    description "How the pool selects a socket for a new session.";
+  }
+
   typedef congestion-control-mode {
     type enumeration {
-      enum adaptive {
+      enum active-probing {
         description
-          "Dynamically clamp the per-connection new-session window inside
-           the configured ceiling when queueing delay increases with
-           in-flight load without increasing throughput, while preserving
-           capacity across network propagation latency shifts.";
+          "Adjust the window using reply delay and delivery, briefly reducing
+           occupancy when a low-load timing sample is needed.";
       }
       enum fixed {
         description
           "Use the full configured per-connection new-session window without
            dynamic queueing-delay clamping.";
       }
-      enum least-outstanding {
+      enum passive {
         description
-          "Select the connection with the fewest outstanding requests and
-           rotate ties. Adjust each window using observed traffic without
-           periodic low-load probes.";
+          "Adjust the window from normal replies without low-load probes.";
       }
     }
     description
@@ -162,11 +172,16 @@ module tacacsrs {
          headroom for pinned authentication CONTINUE packets. ABORT packets
          expect no reply and consume no reply credit.";
     }
+    leaf connection-selection {
+      type connection-selection-mode;
+      default latency-preferred;
+      description "Selects how the pool ranks eligible connections.";
+    }
     leaf congestion-control {
       type congestion-control-mode;
-      default adaptive;
+      default active-probing;
       description
-        "Selects the window and connection selection policy for this pool.";
+        "Selects the window policy for each connection.";
     }
   }
 
@@ -270,6 +285,7 @@ module tacacsrs {
       leaf scale-out-max-connections { type uint16; description "Current ceiling for additional pooled sockets, including any temporary rejection clamp. Initial and replacement setup use shared-max-connections."; }
       leaf pooled-connections-in-use { type uint64; description "Shared pooled socket permits held by establishing, active, and draining connections across entries and generations. Dedicated connections are excluded."; }
       leaf configured-max-in-flight-per-connection { type uint16; description "Configured hard unanswered packet limit per connection."; }
+      leaf configured-connection-selection { type connection-selection-mode; description "Configured pool ranking policy."; }
       leaf configured-congestion-control { type congestion-control-mode; description "Configured per-connection window control mode."; }
       leaf connection-timeout-seconds { type uint16; units "seconds"; description "Configured connection timeout."; }
       leaf client-certificate-sha256 { type string { pattern '[0-9a-f]{64}'; } description "Lowercase hex SHA-256 digest of the prepared DER client certificate. Absent for TCP, PSK, and TLS without a client certificate."; }

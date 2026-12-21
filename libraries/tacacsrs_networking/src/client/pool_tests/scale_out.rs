@@ -242,7 +242,7 @@ async fn scale_out_publication_uses_the_current_shared_cap() {
     let mut observed = Vec::new();
     for (original, updated) in [(1, 2), (4, 1)] {
         let options = ConnectOptions::default().with_pool_options(
-            crate::PoolOptions::new(original, 56, crate::CongestionControl::Adaptive).unwrap(),
+            crate::PoolOptions::new(original, 56, crate::CongestionControl::ActiveProbing).unwrap(),
         );
         let (client, server) = warm_client_with_options(options).await;
         let lock = client.shared_connection.lock_for_test().await;

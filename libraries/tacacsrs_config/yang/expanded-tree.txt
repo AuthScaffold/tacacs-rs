@@ -160,6 +160,7 @@ module: ietf-system-tacacs-plus
        |  +--rw trs:binding-policy?                 enumeration
        |  +--rw trs:max-connections?                uint16
        |  +--rw trs:max-in-flight-per-connection?   uint16
+       |  +--rw trs:connection-selection?           connection-selection-mode
        |  +--rw trs:congestion-control?             congestion-control-mode
        |  +--ro trs:diagnostics
        |  |  +--ro trs:address?                                   string
@@ -172,6 +173,7 @@ module: ietf-system-tacacs-plus
        |  |  +--ro trs:scale-out-max-connections?                 uint16
        |  |  +--ro trs:pooled-connections-in-use?                 uint64
        |  |  +--ro trs:configured-max-in-flight-per-connection?   uint16
+       |  |  +--ro trs:configured-connection-selection?           connection-selection-mode
        |  |  +--ro trs:configured-congestion-control?             congestion-control-mode
        |  |  +--ro trs:connection-timeout-seconds?                uint16
        |  |  +--ro trs:client-certificate-sha256?                 string

@@ -407,7 +407,9 @@ fn server_type_serialize_single_flag() {
                 single_connection: false,
                 max_connections: 4,
                 max_in_flight_per_connection: 56,
-                congestion_control: tacacsrs_config::tacacsrs::CongestionControlMode::Adaptive,
+                connection_selection:
+                    tacacsrs_config::tacacsrs::ConnectionSelectionMode::LatencyPreferred,
+                congestion_control: tacacsrs_config::tacacsrs::CongestionControlMode::ActiveProbing,
                 timeout: 5,
                 source_ip: None,
                 source_interface: None,
@@ -443,7 +445,9 @@ fn server_type_serialize_two_flags() {
                 single_connection: false,
                 max_connections: 4,
                 max_in_flight_per_connection: 56,
-                congestion_control: tacacsrs_config::tacacsrs::CongestionControlMode::Adaptive,
+                connection_selection:
+                    tacacsrs_config::tacacsrs::ConnectionSelectionMode::LatencyPreferred,
+                congestion_control: tacacsrs_config::tacacsrs::CongestionControlMode::ActiveProbing,
                 timeout: 5,
                 source_ip: None,
                 source_interface: None,

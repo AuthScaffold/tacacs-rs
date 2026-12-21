@@ -3,8 +3,8 @@ use super::*;
 #[test]
 fn late_replies_update_ranking_without_advancing_a_window_or_triggering_a_probe() {
     for mode in [
-        CongestionControl::Adaptive,
-        CongestionControl::LeastOutstanding,
+        CongestionControl::ActiveProbing,
+        CongestionControl::Passive,
         CongestionControl::Fixed,
     ] {
         let mut ctrl = CongestionController::new(PoolOptions::new(3, 56, mode).unwrap());
@@ -23,9 +23,9 @@ fn late_replies_update_ranking_without_advancing_a_window_or_triggering_a_probe(
 #[test]
 fn policies_preserve_credit_bounds_and_do_not_allocate_on_the_reply_path() {
     for mode in [
-        CongestionControl::Adaptive,
+        CongestionControl::ActiveProbing,
         CongestionControl::Fixed,
-        CongestionControl::LeastOutstanding,
+        CongestionControl::Passive,
     ] {
         for hard in [1, 2, 5, 6, 16, 56, 255] {
             let options = PoolOptions::new(3, hard, mode).unwrap();
@@ -39,7 +39,7 @@ fn policies_preserve_credit_bounds_and_do_not_allocate_on_the_reply_path() {
                     ctrl.on_reply(now, Duration::from_millis(10 + (i / 100 % 3) * 50), window, 4);
                     assert!((1..=ctrl.scheduling_window()).contains(&ctrl.effective_window()));
                     assert!(ctrl.scheduling_window() <= ceiling);
-                    if mode != CongestionControl::Adaptive {
+                    if mode != CongestionControl::ActiveProbing {
                         assert!(ctrl.probe_rtt_deadline().is_none());
                     }
                     if mode == CongestionControl::Fixed {
@@ -54,14 +54,14 @@ fn policies_preserve_credit_bounds_and_do_not_allocate_on_the_reply_path() {
 
 #[test]
 fn independent_service_jitter_distinguishes_limited_workers_from_parallel_peers() {
-    check_worker_jitter(CongestionControl::Adaptive);
+    check_worker_jitter(CongestionControl::ActiveProbing);
 }
 
 #[test]
-fn least_outstanding_tracks_processing_capacity_under_independent_jitter() {
-    check_worker_jitter(CongestionControl::LeastOutstanding);
+fn passive_window_tracks_processing_capacity_under_independent_jitter() {
+    check_worker_jitter(CongestionControl::Passive);
     for seed in [69_u32, 344, 1] {
-        let typical = simulated_window(CongestionControl::LeastOutstanding, 16, seed, None);
+        let typical = simulated_window(CongestionControl::Passive, 16, seed, None);
         assert!((16..=22).contains(&typical), "workers=16, seed={seed}, median={typical}");
     }
 }
@@ -71,12 +71,8 @@ fn a_slow_single_connect_reply_does_not_set_the_sustained_window() {
     for initial_ms in [10, 30, 55, 95] {
         for workers in [1, 4, 8, 16, 48] {
             for seed in [69_u32, 344, 1] {
-                let typical = simulated_window(
-                    CongestionControl::LeastOutstanding,
-                    workers,
-                    seed,
-                    Some(initial_ms),
-                );
+                let typical =
+                    simulated_window(CongestionControl::Passive, workers, seed, Some(initial_ms));
                 assert!(
                     (workers..=workers + 6).contains(&typical),
                     "initial={initial_ms}ms, workers={workers}, seed={seed}, median={typical}"

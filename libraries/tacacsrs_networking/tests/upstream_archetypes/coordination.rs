@@ -8,8 +8,9 @@ use tokio::net::TcpListener;
 use tacacsrs_networking::admission::DispatchScheduler;
 use tacacsrs_networking::routed::{BoundEndpoint, Endpoint, OperationKind, RoutedClient};
 use tacacsrs_networking::{
-    CongestionControl, ConnectOptions, PacketReadResult, PacketReader, PacketWriteResult,
-    PacketWriter, PoolOptions, PreparedEndpoint, PreparedTransport, RequestDeadline, TacacsClient,
+    CongestionControl, ConnectionSelection, ConnectOptions, PacketReadResult, PacketReader,
+    PacketWriteResult, PacketWriter, PoolOptions, PreparedEndpoint, PreparedTransport,
+    RequestDeadline, TacacsClient,
 };
 
 use super::{accounting_exchange, build_reply};
@@ -51,14 +52,18 @@ async fn serve_one(listener: &TcpListener) {
     ));
 }
 
-async fn run(mode: CongestionControl) {
+async fn run(selection: ConnectionSelection, mode: CongestionControl) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let prepared = PreparedEndpoint::new(
         listener.local_addr().unwrap().try_into().unwrap(),
         PreparedTransport::Tcp,
         true,
         None,
-        ConnectOptions::default().with_pool_options(PoolOptions::new(1, 56, mode).unwrap()),
+        ConnectOptions::default().with_pool_options(
+            PoolOptions::new(1, 56, mode)
+                .unwrap()
+                .with_connection_selection(selection),
+        ),
     );
     let deadline = RequestDeadline::after(Duration::from_secs(10)).unwrap();
     let old = RoutedClient::new(vec![Endpoint::new("old", prepared.clone(), OperationKind::ALL)]);
@@ -124,11 +129,16 @@ async fn run(mode: CongestionControl) {
 async fn mixed_direct_and_routed_handoff_after_reload_and_cancel() {
     for mode in [
         CongestionControl::Fixed,
-        CongestionControl::Adaptive,
-        CongestionControl::LeastOutstanding,
+        CongestionControl::ActiveProbing,
+        CongestionControl::Passive,
     ] {
-        tokio::time::timeout(Duration::from_secs(12), run(mode))
-            .await
-            .unwrap();
+        for selection in [
+            ConnectionSelection::LatencyPreferred,
+            ConnectionSelection::LeastOutstanding,
+        ] {
+            tokio::time::timeout(Duration::from_secs(12), run(selection, mode))
+                .await
+                .unwrap();
+        }
     }
 }

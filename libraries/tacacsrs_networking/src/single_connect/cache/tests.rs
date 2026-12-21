@@ -9,7 +9,7 @@ async fn least_outstanding_rotates_ties_and_skips_occupied_and_retired_members()
 
     use super::PooledAcquire;
 
-    let cache = SharedConnectionCache::new(crate::pool::SelectionPolicy::LeastOutstanding);
+    let cache = SharedConnectionCache::new(crate::pool::ConnectionSelection::LeastOutstanding);
     let scheduler = TurnScheduler::new(3, Arc::default());
     let claim = scheduler.pool_claim(None);
     let mut peers = Vec::new();

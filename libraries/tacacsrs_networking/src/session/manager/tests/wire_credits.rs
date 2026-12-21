@@ -222,7 +222,7 @@ async fn express_abort_bypasses_hard_limit_blocked_continue_without_reordering()
 #[tokio::test]
 async fn orphans_retain_adaptive_window_credit_until_reply() {
     // Adaptive mode with hard_limit = 16 -> express = 2, max_new = 14, min_window = 4.
-    let options = PoolOptions::new(1, 16, crate::CongestionControl::Adaptive).unwrap();
+    let options = PoolOptions::new(1, 16, crate::CongestionControl::ActiveProbing).unwrap();
     let manager = Arc::new(SessionManager::new_pooled(
         SingleConnectionState::Supported,
         None,

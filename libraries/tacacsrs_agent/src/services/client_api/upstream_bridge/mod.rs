@@ -82,7 +82,9 @@ mod tests {
             single_connection: false,
             max_connections: 4,
             max_in_flight_per_connection: 56,
-            congestion_control: tacacsrs_config::tacacsrs::CongestionControlMode::Adaptive,
+            connection_selection:
+                tacacsrs_config::tacacsrs::ConnectionSelectionMode::LatencyPreferred,
+            congestion_control: tacacsrs_config::tacacsrs::CongestionControlMode::ActiveProbing,
             domain_name: None,
             sni_enabled: None,
             client_identity: None,

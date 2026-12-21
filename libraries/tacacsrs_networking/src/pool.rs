@@ -28,61 +28,49 @@ pub const DEFAULT_MAX_IN_FLIGHT_PER_CONNECTION: u8 = 56;
 /// Maximum express continuation slots reserved on a single connection.
 const MAX_EXPRESS_RESERVED_SLOTS: usize = 8;
 
-/// Public pool presets. Each preset selects one ranking and one window policy.
+/// How a pool ranks connections that can accept a new session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CongestionControl {
-    /// Dynamically clamp the new-session window when queueing delay grows with in-flight load.
+pub enum ConnectionSelection {
+    /// Prefer fast connections with packing headroom.
     #[default]
-    Adaptive,
-    /// Always allow up to the full configured new-session wire limit.
-    Fixed,
-    /// Size credits from observed traffic and rotate ties among the least loaded connections.
+    LatencyPreferred,
+    /// Minimize committed load and rotate ties.
     LeastOutstanding,
 }
 
-impl CongestionControl {
-    const fn policy(self) -> PoolPolicy {
-        match self {
-            Self::Fixed => PoolPolicy {
-                selection: SelectionPolicy::Latency,
-                window: WindowPolicy::Fixed,
-            },
-            Self::Adaptive => PoolPolicy {
-                selection: SelectionPolicy::Latency,
-                window: WindowPolicy::Adaptive,
-            },
-            Self::LeastOutstanding => PoolPolicy {
-                selection: SelectionPolicy::LeastOutstanding,
-                window: WindowPolicy::Passive,
-            },
-        }
-    }
-
-    /// Operational identifier matching the YANG `congestion-control-mode` enumeration.
+impl ConnectionSelection {
+    /// Returns the configured YANG identifier.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Adaptive => "adaptive",
-            Self::Fixed => "fixed",
+            Self::LatencyPreferred => "latency-preferred",
             Self::LeastOutstanding => "least-outstanding",
         }
     }
 }
 
-pub(crate) struct PoolPolicy {
-    pub(crate) selection: SelectionPolicy,
-    pub(crate) window: WindowPolicy,
-}
-
-pub(crate) enum SelectionPolicy {
-    Latency,
-    LeastOutstanding,
-}
-
-pub(crate) enum WindowPolicy {
+/// How each socket adjusts its ordinary request window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CongestionControl {
+    /// Refresh the delay baseline with bounded low-load probes when needed.
+    #[default]
+    ActiveProbing,
+    /// Always allow up to the full configured new-session wire limit.
     Fixed,
-    Adaptive,
+    /// Size credits from normal traffic without forcing low-load intervals.
     Passive,
+}
+
+impl CongestionControl {
+    /// Operational identifier matching the YANG `congestion-control-mode` enumeration.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ActiveProbing => "active-probing",
+            Self::Fixed => "fixed",
+            Self::Passive => "passive",
+        }
+    }
 }
 
 /// Validated connection-pool and per-connection wire-window bounds for one server.
@@ -90,6 +78,7 @@ pub(crate) enum WindowPolicy {
 pub struct PoolOptions {
     max_connections: NonZeroU16,
     max_in_flight_per_connection: NonZeroU8,
+    connection_selection: ConnectionSelection,
     congestion_control: CongestionControl,
 }
 
@@ -100,14 +89,18 @@ impl Default for PoolOptions {
                 .expect("default max connections is non-zero"),
             max_in_flight_per_connection: NonZeroU8::new(DEFAULT_MAX_IN_FLIGHT_PER_CONNECTION)
                 .expect("default max in-flight per connection is non-zero"),
-            congestion_control: CongestionControl::Adaptive,
+            connection_selection: ConnectionSelection::default(),
+            congestion_control: CongestionControl::default(),
         }
     }
 }
 
 impl PoolOptions {
-    pub(crate) const fn policy(self) -> PoolPolicy {
-        self.congestion_control.policy()
+    /// Chooses the pool ranking independently of the per-socket window.
+    #[must_use]
+    pub const fn with_connection_selection(mut self, selection: ConnectionSelection) -> Self {
+        self.connection_selection = selection;
+        self
     }
 
     /// Creates validated pool options.
@@ -138,6 +131,7 @@ impl PoolOptions {
         Ok(Self {
             max_connections: max_connections_nz,
             max_in_flight_per_connection: in_flight_u8,
+            connection_selection: ConnectionSelection::default(),
             congestion_control,
         })
     }
@@ -154,7 +148,13 @@ impl PoolOptions {
         self.max_in_flight_per_connection
     }
 
-    /// Configured pool preset.
+    /// Configured connection ranking.
+    #[must_use]
+    pub const fn connection_selection(self) -> ConnectionSelection {
+        self.connection_selection
+    }
+
+    /// Configured per-socket window policy.
     #[must_use]
     pub const fn congestion_control(self) -> CongestionControl {
         self.congestion_control
@@ -211,13 +211,13 @@ mod tests {
         assert_eq!(one.express_reserved_slots(), 0);
         assert_eq!(one.new_session_in_flight_limit(), 1);
 
-        let two = PoolOptions::new(2, 2, CongestionControl::Adaptive).unwrap();
+        let two = PoolOptions::new(2, 2, CongestionControl::ActiveProbing).unwrap();
         assert_eq!(two.express_reserved_slots(), 1);
         assert_eq!(two.new_session_in_flight_limit(), 1);
 
-        assert!(PoolOptions::new(0, 56, CongestionControl::Adaptive).is_err());
-        assert!(PoolOptions::new(257, 56, CongestionControl::Adaptive).is_err());
-        assert!(PoolOptions::new(4, 0, CongestionControl::Adaptive).is_err());
-        assert!(PoolOptions::new(4, 256, CongestionControl::Adaptive).is_err());
+        assert!(PoolOptions::new(0, 56, CongestionControl::ActiveProbing).is_err());
+        assert!(PoolOptions::new(257, 56, CongestionControl::ActiveProbing).is_err());
+        assert!(PoolOptions::new(4, 0, CongestionControl::ActiveProbing).is_err());
+        assert!(PoolOptions::new(4, 256, CongestionControl::ActiveProbing).is_err());
     }
 }
