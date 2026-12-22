@@ -48,6 +48,7 @@ fn replay<const MISREPORT: bool>(events: &[Event], fail: bool) -> bool {
             return false;
         }
         let mut published = false;
+        let mut retried = false;
         for &event in events {
             match event {
                 Publish if !published => {
@@ -76,14 +77,18 @@ fn replay<const MISREPORT: bool>(events: &[Event], fail: bool) -> bool {
                         return false;
                     }
                 }
-                Retry if published && !fail && backup.is_none() && request.has_untried() => {
+                Retry if published && !fail && backup.is_none() && !retried => {
                     let next = request.bind(HOLD).await.unwrap();
                     if next.index() != 0 {
                         return false;
                     }
                     next.note_success().await;
+                    retried = true;
                 }
                 _ => {}
+            }
+            if published && !fail && request.has_untried() == retried {
+                return false;
             }
             if client.connector.attempts.load(Ordering::Acquire) != 2 {
                 return false;

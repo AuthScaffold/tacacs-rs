@@ -1,4 +1,5 @@
 use crate::model_check;
+use crate::client::DispatchCapacity;
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -30,10 +31,24 @@ fn replay<const IGNORE_CAP: bool>(events: &[Event]) -> bool {
         let mut sibling = None;
         for &event in events {
             match event {
-                Expand => {
-                    client.maybe_spawn_scale_out();
-                    pending |=
-                        sibling.is_none() && tokio::time::Instant::now() >= eligible && cap == 2;
+                Expand if sibling.is_none() && !pending => {
+                    // Three ordinary credits, with a packing threshold of two.
+                    // Expansion must start on the last successful routed grant,
+                    // without waiting for a fourth request to encounter a full pool.
+                    let first = client.open_conversation().await.unwrap();
+                    let second = client.open_conversation().await.unwrap();
+                    if budget.connections_in_use() != 1 {
+                        return false;
+                    }
+                    let grant = client
+                        .try_dispatch_session(&crate::TransportObservation::default())
+                        .await
+                        .unwrap();
+                    if !matches!(grant, DispatchCapacity::Granted(_)) {
+                        return false;
+                    }
+                    drop((first, second, grant));
+                    pending = tokio::time::Instant::now() >= eligible && cap == 2;
                 }
                 Publish if pending => {
                     let stream = peer::accept(&mut dials, 256).await;

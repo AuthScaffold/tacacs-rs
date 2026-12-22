@@ -97,6 +97,11 @@ fn replay<const MIX_EPOCHS: bool>(events: &[Event], supported: [bool; 3]) -> boo
 #[test]
 fn failures_do_not_accumulate_across_transport_epochs() {
     model_check::check(
+        &[Error(0), Error(2), Completed, ChangeEpoch],
+        |s| replay::<false>(s, [true, false, true]),
+        |s| replay::<true>(s, [true, false, true]),
+    );
+    model_check::check(
         &EVENTS,
         |s| replay::<false>(s, [true; 3]),
         |s| replay::<true>(s, [true; 3]),

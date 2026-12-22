@@ -3,6 +3,8 @@ use crate::routed::{Endpoint, EndpointAttempt, RoutedClient};
 use crate::{FixedExchangeError, TransmissionState, TransportPhase};
 use super::*;
 
+mod failover;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Event {
     Confirm,
@@ -16,8 +18,13 @@ use Event::*;
 
 const HOLD: Duration = Duration::from_secs(3);
 
-fn replay<const EARLY_RETRY: bool>(events: &[Event]) -> bool {
+fn replay<const MISCLASSIFY: bool>(events: &[Event]) -> bool {
     peer::run(async {
+        if let Some(&failure) = events.iter().find(|e| matches!(e, FailDial | LoseReply)) {
+            if !failover::check(failure, MISCLASSIFY).await {
+                return false;
+            }
+        }
         let op = OperationKind::Accounting;
         let endpoint = peer::endpoint(1, 4);
         let budget = endpoint.socket_budget();
@@ -157,12 +164,7 @@ fn replay<const EARLY_RETRY: bool>(events: &[Event]) -> bool {
             }
             if event == LoseReply {
                 tokio::time::advance(HOLD).await;
-                let retry = if EARLY_RETRY {
-                    routed.request(op)
-                } else {
-                    request
-                };
-                if retry.has_untried() {
+                if request.has_untried() {
                     return false;
                 }
             }

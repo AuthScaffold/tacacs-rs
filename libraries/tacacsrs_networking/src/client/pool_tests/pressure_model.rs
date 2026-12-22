@@ -63,7 +63,7 @@ impl AsyncWrite for BrokenWriter {
     }
 }
 
-fn replay<const LOSE_CLAIM: bool>(events: &[Event]) -> bool {
+fn replay<const FAULT: bool>(events: &[Event]) -> bool {
     peer::run(async {
         let client = TacacsClient::from_prepared(peer::endpoint(1, 4));
         let budget = client.endpoint.socket_budget();
@@ -80,6 +80,7 @@ fn replay<const LOSE_CLAIM: bool>(events: &[Event]) -> bool {
             }
         });
         let mut session = opened.unwrap();
+        let driver = client.shared_connection.starting_driver().unwrap();
         let mut peer = stream;
         let request = accounting_packet(session.session_id().unwrap());
         let remaining = request.to_bytes().len() - 1;
@@ -111,15 +112,24 @@ fn replay<const LOSE_CLAIM: bool>(events: &[Event]) -> bool {
                 Cut | Stall if submitted => {
                     if event == Cut {
                         drop(peer.take());
-                    } else {
+                    } else if !(FAULT && exchange.is_none()) {
                         tokio::time::advance(
                             client.orphan_wedge_timeout() + Duration::from_secs(1),
                         )
                         .await;
                     }
+                    // Keep the peer open during a stall. Forced shutdown would
+                    // otherwise hide a driver that never returned its permit.
+                    if tokio::time::timeout(Duration::from_secs(1), driver.wait_driver_exited())
+                        .await
+                        .is_err()
+                        || budget.connections_in_use() != 0
+                    {
+                        return false;
+                    }
                     if let Some(future) = exchange.take() {
                         let error = future.await.unwrap_err();
-                        let failure = if LOSE_CLAIM {
+                        let failure = if FAULT {
                             crate::FixedExchangeError::not_sent(error)
                         } else {
                             crate::FixedExchangeError::from_round_trip(error)
@@ -156,6 +166,9 @@ fn replay<const LOSE_CLAIM: bool>(events: &[Event]) -> bool {
 
 #[test]
 fn partial_frame_never_becomes_unsent() {
+    let cancelled = [Submit, Cancel, Stall];
+    assert!(replay::<false>(&cancelled));
+    assert!(!replay::<true>(&cancelled));
     for failure in [WriteError, FlushError] {
         assert!(replay::<false>(&[failure]));
     }

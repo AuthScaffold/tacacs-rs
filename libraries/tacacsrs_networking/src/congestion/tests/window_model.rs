@@ -14,6 +14,36 @@ enum Event {
 use Event::*;
 const EVENTS: [Event; 6] = [Busy, Slow, Idle, Probe, Timer, Orphan];
 
+// All replies have the same delay and send-time occupancy. Reordering
+// their completion counts cannot change the useful peak of the cohort.
+fn after_cohort(completions: impl Iterator<Item = u64> + Clone) -> usize {
+    let options = PoolOptions::new(1, 56, CongestionControl::ActiveProbing).unwrap();
+    let mut controller = CongestionController::new(options);
+    let mut now = Instant::now();
+    controller.on_reply(now, Duration::from_millis(20), 1, 1);
+    let window = controller.effective_window();
+    for completed in completions.cycle().take(window) {
+        now += Duration::from_millis(1);
+        controller.on_reply(now, Duration::from_millis(60), window, completed);
+    }
+    controller.scheduling_window()
+}
+
+fn order_independent<const LOSE_PEAK: bool>(counts: &[u64]) -> bool {
+    let forward = after_cohort(counts.iter().copied());
+    let reverse = if LOSE_PEAK {
+        after_cohort(std::iter::repeat(*counts.last().unwrap()))
+    } else {
+        after_cohort(counts.iter().rev().copied())
+    };
+    forward == reverse
+}
+
+#[test]
+fn slow_cohort_retains_peak_across_reply_orders() {
+    model_check::check(&[3, 12, 24, 48], order_independent::<false>, order_independent::<true>);
+}
+
 fn replay<const LOST_TIMER: bool>(events: &[Event], limit: u16) -> bool {
     for policy in [
         CongestionControl::ActiveProbing,
@@ -95,6 +125,11 @@ fn probe_timer_restores_capacity_without_replies() {
 }
 
 proptest::proptest! {
+    #[test]
+    fn cohort_sequences(counts in proptest::array::uniform4(1u64..=48)) {
+        proptest::prop_assert!(order_independent::<false>(&counts));
+    }
+
     #[test]
     fn window_sequences(events in proptest::collection::vec(proptest::sample::select(EVENTS.to_vec()), 1..32),
         limit in 1..=255u16) {
