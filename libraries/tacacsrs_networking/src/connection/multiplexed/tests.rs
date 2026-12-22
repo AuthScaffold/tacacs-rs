@@ -597,6 +597,42 @@ async fn abort_is_written_before_last_session_closes(single_connect: bool) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn conversation_rejects_obfuscated_input_without_consuming_the_turn() {
+    fn rejected<T>(attempt: impl Future<Output = anyhow::Result<T>>) {
+        use futures::FutureExt as _;
+
+        let Some(Err(error)) = attempt.now_or_never() else {
+            panic!("an obfuscated packet reached session I/O");
+        };
+        assert!(error.is::<crate::InvalidConversationRequest>());
+        assert!(format!("{error:#}").contains("cleartext"), "{error:#}");
+    }
+
+    let (_owner, mut conversation, mut peer) = draining_authentication_conversation(true).await;
+    let id = conversation.session_id().unwrap();
+    let abort = authentication_packet(id, 3, TacacsFlags::empty(), &[0, 0, 0, 0, 1]);
+    let deadline = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+
+    // The header must determine rejection, even if the body resembles an ABORT.
+    let opaque = abort.clone().with_flags(TacacsFlags::empty());
+    let wire = abort.clone().to_obfuscated(b"fixture-key");
+    for packet in [opaque, wire] {
+        rejected(conversation.send_abort(packet.clone()));
+        rejected(conversation.round_trip(packet.clone()));
+        rejected(conversation.round_trip_until(packet, deadline));
+    }
+    assert_eq!(conversation.session_id(), Some(id));
+    let expected = abort.to_bytes();
+    let mut received = Vec::new();
+    tokio::try_join!(conversation.send_abort(abort), async {
+        peer.read_to_end(&mut received).await?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(received, expected);
+}
+
+#[tokio::test(start_paused = true)]
 async fn feedback_session_round_trips_reject_abort_without_consuming_the_turn() {
     let (_owner, mut conversation, mut peer) = draining_authentication_conversation(true).await;
     let id = conversation.session_id().unwrap();

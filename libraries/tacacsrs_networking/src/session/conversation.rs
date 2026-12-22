@@ -4,6 +4,7 @@ use anyhow::Context;
 use tacacsrs_logging::{FaultClassified, FaultCode};
 use tacacsrs_protocol::authentication::continue_packet::AuthenticationContinue;
 use tacacsrs_protocol::conversation::ConversationState;
+use tacacsrs_protocol::enumerations::TacacsFlags;
 use tacacsrs_protocol::packet::{Packet, PacketTrait};
 
 use crate::exchange_error::protocol_reply_failure;
@@ -38,6 +39,10 @@ impl std::error::Error for InvalidConversationRequest {
 /// packet and waits for the corresponding even-sequence server reply. The
 /// conversation enforces one session identifier, packet type, protocol
 /// version, and monotonically increasing sequence numbers.
+///
+/// Supply cleartext bodies with only [`TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG`]
+/// set. The transport handles single-connect negotiation and applies configured
+/// obfuscation. A rejected request leaves the current turn available.
 ///
 /// Use [`send_abort`](Self::send_abort) for authentication aborts. Neither
 /// round-trip method accepts an abort because the server sends no reply.
@@ -100,7 +105,7 @@ impl ClientConversation {
     /// shared connection returns [`crate::PacketNotSent`]. If the transport
     /// cannot confirm an accepted write, this call returns a separate error.
     pub async fn send_abort(&mut self, request: Packet) -> anyhow::Result<()> {
-        if !AuthenticationContinue::is_abort(request.header(), request.body()) {
+        if !Self::is_abort(&request)? {
             return Err(InvalidConversationRequest(anyhow::anyhow!(
                 "Only an authentication CONTINUE with the ABORT flag can use the no-reply lane"
             ))
@@ -186,8 +191,17 @@ impl ClientConversation {
         result
     }
 
+    fn is_abort(request: &Packet) -> Result<bool, InvalidConversationRequest> {
+        if request.header().flags != TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG {
+            return Err(InvalidConversationRequest(anyhow::anyhow!(
+                "Supply a cleartext packet with only TAC_PLUS_UNENCRYPTED_FLAG set"
+            )));
+        }
+        Ok(AuthenticationContinue::is_abort(request.header(), request.body()))
+    }
+
     fn validate_round_trip(&mut self, request: &Packet) -> anyhow::Result<()> {
-        if AuthenticationContinue::is_abort(request.header(), request.body()) {
+        if Self::is_abort(request)? {
             return Err(InvalidConversationRequest(anyhow::anyhow!(
                 "Use send_abort for an authentication CONTINUE with the ABORT flag"
             ))
