@@ -24,6 +24,7 @@ use crate::{
 
 use super::TacacsClient;
 
+mod authentication_model;
 mod capacity;
 mod contention_model;
 mod conversation_model;

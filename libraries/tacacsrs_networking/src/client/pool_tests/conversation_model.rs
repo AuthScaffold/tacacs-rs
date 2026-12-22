@@ -15,7 +15,7 @@ enum Event {
 use Event::*;
 const EVENTS: [Event; 6] = [Challenge, Contend, Invalid, Abort, Stop, Drain];
 
-fn auth(id: u32, seq: u8, body: Vec<u8>, discovery: bool) -> Packet {
+pub(super) fn auth(id: u32, seq: u8, body: Vec<u8>, discovery: bool) -> Packet {
     let mut h = accounting_packet(id).header().clone();
     h.tacacs_type = TacacsType::TacPlusAuthentication;
     h.seq_no = seq;

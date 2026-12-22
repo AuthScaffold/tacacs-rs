@@ -83,6 +83,21 @@ The [controlled peer](../../libraries/tacacsrs_networking/src/client/pool_tests/
 
 The schedules control event order at these boundaries. They do not enumerate every task interleaving inside an event or reproduce TCP buffering, TLS handshakes or operating system scheduling. Use the loopback tests for those transport boundaries. Line and branch coverage can identify paths that a schedule missed, but neither measure counts the legal transitions or proves that the assertions detect every incorrect outcome.
 
+### Distinguishing configuration pressure from a stalled login
+
+The [authentication progress model](../../libraries/tacacsrs_networking/src/client/pool_tests/authentication_model.rs) checks whether a login can finish when two pools share one socket permit. A `GETPASS` prompt on pool A keeps the socket open while the user types. Pool B cannot reuse that socket. If a new `START` waits for B at the front of the authentication queue, the `CONTINUE` that could release A's socket cannot reach the front. Increasing the queue length cannot break this circular wait.
+
+The model uses the default 256 waiting places for the progress check. It exercises two different routing decisions. After a malformed reply opens A's authentication circuit, a fresh `START` can still use A as a last resort. After a valid `ERROR`, an ordered retry must exclude A. If B cannot dial, that retry must finish route selection promptly so that the original login can continue. The model checks the networking decision and the original session ID. The agent's handling of the saved `ERROR` and its published availability are separate concerns tracked in [#355](https://github.com/AuthScaffold/tacacs-rs/issues/355).
+
+| Condition | Protection and severity |
+| --- | --- |
+| A queue of zero prohibits waiting, or a queue of one or two places fills during a burst. | **Configuration pressure.** Immediate local rejection is expected when the request cannot proceed. The queue must accept eligible work again when capacity returns. Size the waiting room for expected bursts and caller deadlines. |
+| Two incompatible pools share a one-socket limit. | **Configuration constraint.** Enforce the cap and preserve the parked login. If both pools must operate concurrently, configure enough connections for both and check the upstream limit. |
+| The peer closes the original socket. | **Transport failure.** End the affected conversation. A continuation cannot move to a different connection. |
+| Two admitted requests depend on each other to release the same socket, or a permit remains charged after teardown. | **Critical scheduler defect.** A caller timeout may end the wait, but it does not demonstrate progress. These outcomes fail the model regardless of the configured queue size. |
+
+For the negative check, the test marks the socket as if a forced drain were guaranteed, then leaves it open. This hides the pinned prompt from routing. Stateright must find an ordering that leaves both requests queued with the sole permit held and neither deadline expired. The test repeats the check with an accounting `WATCHDOG` preflight on B. Separate boundary tests cover zero, one and two waiting places without requiring those configurations to absorb a burst.
+
 ## Reproducing the experiments
 
 Use a Linux development environment with the workspace prerequisites in the [development guide](../../DEVELOPMENT.md). Run the following commands from the repository root. These tests create local fixtures; they do not need access to a live production TACACS+ service.
