@@ -52,6 +52,7 @@ A *state machine* represents the information needed to decide which actions are 
 | Paused Tokio time and controlled wakeups | Expiry, token replenishment, cancellation, and deliberately ordered interleavings | Operating-system timing or real network latency |
 | [Proptest state machines](../../libraries/tacacsrs_networking/tests/proptest_state_machines.rs) | Generated sequences against production queue accounting and weighted selection, compared with a reference model | Every possible history. The budget model terminates refused wire waits; it does not model the complete retry executor. |
 | [Stateright models](../../libraries/tacacsrs_networking/tests/state_machine_model_check.rs) | Reachable states of small models for admission, credits, generations, setup, and handoff | Arbitrary pool sizes, all runtime schedules, or the server's internal queues |
+| [Production schedule replay](../../libraries/tacacsrs_networking/src/model_check.rs) | Every ordering of a small set of events, plus generated histories that repeat or omit events | Races inside an event, arbitrary task scheduling, or unbounded histories |
 | [Loopback peers](../../libraries/tacacsrs_networking/tests/upstream_archetypes.rs) | Real socket traffic against a peer with a controlled behavior | The capacity of a different server implementation |
 | [Daemon proving scenarios](../../executables/tacacsrs_agentd/tests/proxy_traffic/proving.rs) | Multiple ingress paths, real process boundaries, fault recovery, and resource convergence | Long-term stability or an exact production workload |
 
@@ -59,19 +60,28 @@ Some models include an intentionally broken transition. For example, permitting 
 
 The explicit models separate events such as choosing a setup owner, obtaining a physical permit, seeing a sibling fail, and publishing a replacement. Combining these events into a single action would hide races between them. The models still make assumptions: the wire model treats reply delivery as atomic, and progress arguments assume that held resources can eventually be released.
 
+### Checking production transitions
+
+The library tests replay schedules against the networking implementation. For example, the [delivery model](../../libraries/tacacsrs_networking/src/session/manager/tests/delivery_model.rs) separates the writer's claim from write completion and the reader's reply match from delivery to the caller. Cancellation can occur while the writer still holds the packet. At that point the caller can no longer assume that the packet was never sent. A reply matched before the deadline must also remain timely if the caller receives it later.
+
+Stateright enumerates each ordering of the selected events once. Each replay starts from fresh state and ignores events whose prerequisites are absent. Proptest then generates histories that can repeat events, such as several failures separated by reconnect attempts. The tests check observable results against reference decisions or invariants. Each schedule suite also injects a fault into the replay and requires a counterexample. For example, the retry test misclassifies an unknown outcome as a request that was never sent.
+
+The schedules cover delivery and prompt cleanup, setup ownership, admission pacing, ordered retry across catalog replacement, failover outcomes, recovery trials, reconnect delays, aggregate failure evidence, negotiation, connection ranking and congestion windows. The [recovery progress model](../../libraries/tacacsrs_networking/src/routed/progress_model.rs) separately checks that a waiting caller can recover after up to three cancellations, challenges or cold failures. It assumes continued demand, an elapsed recovery interval between attempts and a successful final trial. It checks the circuit notification and connection eligibility directly, without running a network driver.
+
 ## Reproducing the experiments
 
 Use a Linux development environment with the workspace prerequisites in the [development guide](../../DEVELOPMENT.md). Run the following commands from the repository root. These tests create local fixtures; they do not need access to a live production TACACS+ service.
 
 ```bash
 cargo test -p tacacsrs-networking --lib --all-features admission::
+cargo test -p tacacsrs-networking --lib --all-features _model::
 cargo test -p tacacsrs-networking --all-features \
   --test state_machine_model_check \
   --test proptest_state_machines \
   --test upstream_archetypes
 ```
 
-Start with the first command when changing queue selection or token charging. The second command adds generated histories, explicit-state exploration, and real socket peers. For a failure, retain the minimized action sequence or model trace along with the revision and command. A compilation failure is not evidence that a behavioral assertion caught a defect.
+Use the first command for queue selection or token charging. The second runs production schedule replay and recovery progress checks. The third runs the integration models and real socket peers. For a failure, retain the minimized action sequence or model trace along with the revision and command. A compilation failure is not evidence that a behavioral assertion caught a defect.
 
 ### Who wakes when a connection retires
 

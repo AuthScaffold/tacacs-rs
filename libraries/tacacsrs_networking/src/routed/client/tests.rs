@@ -468,6 +468,7 @@ mod failover;
 mod lifecycle;
 mod preference;
 mod recovery;
+mod retry_model;
 mod reload;
 mod setup;
 mod transport;
