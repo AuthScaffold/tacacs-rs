@@ -26,6 +26,7 @@ use super::TacacsClient;
 
 mod authentication_model;
 mod capacity;
+mod closed_loop_model;
 mod contention_model;
 mod conversation_model;
 mod delivery;

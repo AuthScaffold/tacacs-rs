@@ -43,6 +43,40 @@ The [ranking tests](../../libraries/tacacsrs_networking/src/single_connect/cache
 
 The [window comparison tests](../../libraries/tacacsrs_networking/src/congestion/tests/comparison.rs) exercise the same credit bounds across all presets. A separate worker simulation lets each controller change the number of requests in flight. A reduction in the window then changes the queue the next group of replies will encounter. Replaying an identical list of timing samples is useful for checking that a refactor preserves decisions, but that replay cannot establish how the decisions affect future traffic.
 
+## Closing the feedback loop
+
+A slow server can add seconds to a login even when the admission queue is empty. Once the writer has claimed a request, the scheduler cannot take it back to give a later login priority. If the server stops reading while its workers are busy, the unread requests can accumulate in transport buffers. An ASCII login encounters this delay twice: once for `START` and again for `CONTINUE`.
+
+The [closed-loop tests](../../libraries/tacacsrs_networking/src/client/pool_tests/closed_loop_model.rs) schedule arrivals independently of replies. The production scheduler decides when and where to send each request. A simulated peer reads from a finite duplex stream only when it has a free worker. Reducing the worker limit lets existing work finish. Pausing reads leaves work already in service running. Each request retains the service delay in effect when the peer read it. The peer can also delay the return path independently. The production reader observes the resulting reply times, which affect future window and connection choices.
+
+The [bounded Stateright model](../../libraries/tacacsrs_networking/src/client/pool_tests/closed_loop_model/bounded.rs) explores two ordinary requests, one pinned continuation, one worker and three reply credits. It allows one window reduction, cancellation of the first request and replacement of a failed connection. A reduction limits future sends without reclaiming an outstanding reply. A separate eligible destination must remain selectable while the primary is blocked. The model permits only finite disruptions and finite competing work. It checks for a stranded waiter or continuation and requires a fresh request to succeed after replacement. It does not promise success on a permanently unavailable connection.
+
+The tests translate two reachable paths into external events for the production client: a stalled primary with a usable alternate, and a cancelled request followed by replacement. They compare the outcomes rather than requiring identical internal steps. The small abstract window cannot exercise the production adaptation algorithms. A separate replay uses a larger window and enough replies for both adaptive policies to reduce it with replies still outstanding. The [test ledger](../../libraries/tacacsrs_networking/src/model_check/wire.rs) checks claims, cancellations, replies and teardown against the outstanding count on each socket. An orphan retains its credit until a reply or teardown. An expired waiter does not count as successful progress.
+
+Proptest varies bursts, service delays, worker counts, propagation, pauses, cancellations and resets. Every history ends with a healthy interval and new arrivals. The same inputs run under passive control with least-outstanding selection, active probing with latency-preferred selection (the default), and fixed control with least-outstanding selection. The first and third profiles isolate the controller choice. Comparing either with the default changes both settings. All profiles preserve the 4:2:1 authentication, authorization and accounting priorities.
+
+Run the correctness checks from the repository root. To reproduce a generated failure, retain the minimized phase list, traffic mix and buffer size from Proptest. A seed also reproduces the generator inputs for the same revision and dependency versions.
+
+```bash
+PROPTEST_RNG_SEED=357 PROPTEST_CASES=256 cargo test --locked --release \
+  -p tacacsrs-networking --all-features --lib closed_loop_model:: -- --test-threads=1
+```
+
+### Measuring a slow primary
+
+The [on-demand comparison](../../libraries/tacacsrs_networking/src/client/pool_tests/closed_loop_model/workloads/measurements.rs) uses three independent destinations with service delays of 15, 20 and 70 ms, four sockets per destination, eight workers per socket and 8 KiB in each stream direction. Demand starts at 130 operations/s for two seconds, then runs at 366/s for three seconds. The slow-primary scenario raises the first destination's service time to 500 ms for eight seconds while demand stays at 366/s. It restores service and continues at 130/s for ten seconds. Other scenarios slow all destinations or raise demand to 512/s and then 1,024/s.
+
+```bash
+cargo test --locked --release -p tacacsrs-networking --all-features \
+  --lib compare_closed_loop_policies -- --ignored --nocapture
+```
+
+The comparison uses deterministic synthetic operation mixes. In accounting, authorization and authentication order, the mixes are 64.79/32.65/2.56%, 3/95/2% and 40/30/30%. A login counts as one arrival and two packets, with no simulated typing delay. These percentages describe the offered workload, not the relative priority of the queues.
+
+The output reports successful operations over arrivals during the disruption and the 99th percentile of successful completion times. Grant delay runs from arrival to the initial grant. Packet counts by destination count peer reads during the disruption. Queue peaks are samples at arrival-clock advances. The window range, peak outstanding replies, claim-to-read delay and service time cover the whole replay. Claim-to-read includes writer scheduling and buffering; it is not a direct measurement of a TCP queue. The backlog tail measures how long pre-recovery work took to finish after service returned. The baseline recovery value is the first two-second window, sampled at one-second offsets, in which completions of new work matched or exceeded arrivals for that operation. `None` means no such window was observed.
+
+These measurements are diagnostic. They use simulated time, a bounded peer and synthetic arrivals. They do not reproduce TCP, TLS, actual server capacity or live latency distributions. Only correctness and progress checks run by default.
+
 ## Scope of the verification methods
 
 A *state machine* represents the information needed to decide which actions are possible and how each action changes the system. For example, a minimal queue model might record the order of the waiting entries, the available capacity, and the current owner of a grant. An arrival, a cancellation, or a release then moves the model to another state. Proptest generates sequences of such actions and compares the implementation with a reference model. Stateright explores the states reachable under the rules of a bounded model. A counterexample in either case supplies a sequence of events that can be turned into a focused regression test.
