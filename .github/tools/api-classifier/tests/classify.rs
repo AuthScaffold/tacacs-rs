@@ -10,7 +10,7 @@
 //! installs the toolchain before it runs the classifier.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const TOOLCHAIN: &str = "nightly-2025-11-23";
@@ -55,8 +55,13 @@ fn write(path: &Path, content: &str) {
 }
 
 fn commit_baseline(root: &Path) {
+    // Seed the fixture with the workspace's resolved versions. A fresh offline
+    // resolution can reject a yanked version even when it is already cached.
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    std::fs::copy(workspace.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
     let status = Command::new("cargo")
-        .args(["generate-lockfile", "--offline"])
+        .args(["metadata", "--format-version", "1"])
+        .stdout(Stdio::null())
         .current_dir(root)
         .status()
         .unwrap();
