@@ -63,12 +63,13 @@ where
         &self,
         stream: Stream,
         peer_label: String,
+        idle_timeout: std::time::Duration,
     ) -> anyhow::Result<()>
     where
         Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         self.upstream_bridge
-            .handle_connection(stream, peer_label)
+            .handle_connection(stream, peer_label, idle_timeout)
             .await
     }
 }

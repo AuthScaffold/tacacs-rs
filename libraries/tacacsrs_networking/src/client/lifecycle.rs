@@ -63,13 +63,17 @@ impl ClientLifecycle {
         }
     }
 
-    fn register(&self, transport: BoxedTransport) -> anyhow::Result<BoxedTransport> {
+    fn register(
+        &self,
+        transport: BoxedTransport,
+        permit: Option<crate::scheduler::ConnectionSlotPermit>,
+    ) -> anyhow::Result<BoxedTransport> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure!(!state.closed, SetupCancelled);
-        let (transport, control) = TransportControl::wrap(transport, self.activity.clone());
+        let (transport, control) = TransportControl::wrap(transport, self.activity.clone(), permit);
         state
             .transports
             .retain(|transport| transport.strong_count() > 0);
@@ -81,6 +85,7 @@ impl ClientLifecycle {
         self: &Arc<Self>,
         endpoint: PreparedEndpoint,
         setup: Arc<SetupProgress>,
+        permit: Option<crate::scheduler::ConnectionSlotPermit>,
     ) -> anyhow::Result<BoxedTransport> {
         let (sender, receiver) = oneshot::channel();
         let task = {
@@ -102,31 +107,9 @@ impl ClientLifecycle {
                 let setup_started = tokio::time::Instant::now();
                 let mut stats = ConnectionAttempt::new(endpoint.counters())
                     .with_setup_origin(setup.origin().cloned());
-                let result = {
-                    use std::future::Future;
-
-                    let transport =
-                        crate::establish::establish_transport(&endpoint, &mut stats, deadline);
-                    tokio::pin!(transport);
-                    let expires = async {
-                        match deadline {
-                            Some(deadline) => tokio::time::sleep_until(deadline.expires_at()).await,
-                            None => std::future::pending().await,
-                        }
-                    };
-                    tokio::select! {
-                        biased;
-                        () = setup.wait_for_expiry() => Err(DeadlineElapsed::server().into()),
-                        result = std::future::poll_fn(|cx| setup.poll(is_open, || transport.as_mut().poll(cx))) => result,
-                        () = expires => {
-                            let elapsed = setup
-                                .exchange_deadline()
-                                .map_or_else(DeadlineElapsed::caller, crate::ExchangeDeadline::elapsed);
-                            setup.cancel(is_open());
-                            Err(elapsed.into())
-                        }
-                    }
-                };
+                let transport =
+                    crate::establish::establish_transport(&endpoint, &mut stats, deadline);
+                let result = setup.drive(is_open, transport).await;
                 let result = match result {
                     Ok(transport) => {
                         let transport = stats.complete_transport(transport);
@@ -138,7 +121,7 @@ impl ClientLifecycle {
                         lifecycle
                             .upgrade()
                             .context(SetupCancelled)
-                            .and_then(|lifecycle| lifecycle.register(transport))
+                            .and_then(|lifecycle| lifecycle.register(transport, permit))
                     }
                     Err(error) => {
                         let peer = stats.peer_addr();

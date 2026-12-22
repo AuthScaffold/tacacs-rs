@@ -26,9 +26,10 @@ tokio-openssl = "0.6.5"
 tokio-util = "0.7.18"
 
 [dev-dependencies]
-tokio = { version = "1.52.3", features = ["rt-multi-thread"] }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "signal", "test-util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = "3.27.0"
 async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false }
 serde_json = "1"

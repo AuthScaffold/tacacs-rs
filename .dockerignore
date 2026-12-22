@@ -77,3 +77,12 @@ executables/*/**
 !lde/containers/config/
 !lde/containers/config/certificates/
 !lde/containers/config/certificates/**
+
+# Offline lab tests run as part of the ARMhf end-to-end suite.
+lde/labs/**
+!lde/labs/runner/policies.py
+!lde/labs/runner/rates.py
+!lde/labs/runner/reporting.py
+!lde/labs/runner/comparison.html
+!lde/labs/topologies/multi-region/chaos/chaos.py
+!lde/labs/topologies/multi-region/chaos/proxies.json

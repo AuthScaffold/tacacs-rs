@@ -110,6 +110,7 @@ pub(super) struct SessionReply {
     deadline: RequestDeadline,
     next_turn: Option<ClientTurnOpener>,
     acknowledgement: Option<ReplyAcknowledgement>,
+    local_write: Option<oneshot::Sender<()>>,
     ingress: Option<ReplyIngress>,
 }
 
@@ -125,6 +126,7 @@ impl SessionReply {
             deadline,
             next_turn: None,
             acknowledgement: None,
+            local_write: None,
             ingress: None,
         }
     }
@@ -138,8 +140,13 @@ impl SessionReply {
         self
     }
 
-    pub(super) fn with_untracked_error(mut self, ingress: Option<IngressRequest>) -> Self {
+    pub(super) fn with_untracked_error(
+        mut self,
+        ingress: Option<IngressRequest>,
+        done: oneshot::Sender<()>,
+    ) -> Self {
         self.ingress = ingress.map(ReplyIngress::UntrackedError);
+        self.local_write = Some(done);
         self
     }
 
@@ -209,13 +216,31 @@ where
     Writer: AsyncWrite + Unpin + Send,
 {
     let packet_writer = obfuscation_key.map(|key| PacketWriter::new(Some(key)));
-    while let Some(reply) = replies.recv().await {
+    while let Some(mut reply) = replies.recv().await {
         if reply
             .acknowledgement
             .as_ref()
             .is_some_and(|ack| ack.claimed.swap(true, Ordering::Relaxed))
         {
             continue;
+        }
+        // An oversized frame can close input while a challenge is queued.
+        // Return a terminal error instead of requesting input we cannot read.
+        if reply
+            .next_turn
+            .as_ref()
+            .is_some_and(ClientTurnOpener::read_loop_stopped)
+        {
+            let mut request = reply.packet.header().clone();
+            request.seq_no = request.seq_no.saturating_sub(1);
+            reply.packet =
+                super::error_reply::local_error_reply(&request, "Downstream connection closing")
+                    .map_err(ProxyConnectionError::Downstream)?
+                    .with_flags(request.flags);
+            reply.next_turn = None;
+            if let Some(ReplyIngress::Tracked { kind, .. }) = &mut reply.ingress {
+                *kind = TrackedReplyKind::FallbackError;
+            }
         }
         let claimed_ingress = reply.ingress.and_then(ReplyIngress::claim);
         if reply
@@ -268,6 +293,9 @@ where
         }
         if let Some(ack) = reply.acknowledgement {
             let _received = ack.sender.send(delivery);
+        }
+        if let Some(done) = reply.local_write {
+            let _ = done.send(());
         }
     }
     let _closed = writer.shutdown().await;

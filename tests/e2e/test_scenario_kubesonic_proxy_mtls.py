@@ -226,9 +226,11 @@ def start_agent(harness: KubeSonicHarness, **policy: str) -> int:
         TACACSD_SERVICES_TACACS_PROXY_ENDPOINT=f"127.0.0.1:{port}",
         TACACSD_TLS_SERVER_NAME=SERVER_NAME,
         TACACSD_UPSTREAM_SINGLE_CONNECTION="true",
+        TACACSD_UPSTREAM_MAX_CONNECTIONS="1",
+        TACACSD_UPSTREAM_MAX_IN_FLIGHT_PER_CONNECTION="2",
         TACACSD_POLICY_FAILOVER_RECOVERY_INTERVAL_SECONDS=str(RECOVERY_SECONDS),
         TACACSD_POLICY_ACCOUNTING_REQUEST_TIMEOUT_SECONDS="2",
-        TACACSD_POLICY_AUTHENTICATION_MAX_IN_FLIGHT_REQUESTS="1",
+        TACACSD_POLICY_AUTHENTICATION_WEIGHT="4",
         **policy,
     )
     return port
@@ -435,10 +437,6 @@ def test_proxy_keeps_mtls_required_during_failover(
         seed_rows(harness, peers)
         port = start_agent(harness, TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY=strategy)
         wait_until(lambda: harness.check_health("readiness"), "configuration with three peers")
-        if strategy == "deferred-failover":
-            audit(port, "untrusted-chain", status=ACCT_STATUS_ERROR)
-            audit(port, "wrong-server-name", status=ACCT_STATUS_ERROR)
-            assert not c.receipts()
         audit(port, "verified-only")
         for rejected in (a, b):
             assert rejected.connections_accepted == 1

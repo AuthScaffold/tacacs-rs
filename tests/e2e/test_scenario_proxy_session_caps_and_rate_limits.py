@@ -212,19 +212,65 @@ def running_policy_scenario(
     binaries: Path,
     process_manager: ProcessManager,
     initial_policy: dict[str, object],
+    *,
+    max_in_flight_per_connection: int | None = None,
 ) -> Iterator[ProxyPolicyHarness]:
     harness = ProxyPolicyHarness(tmp_path, socket_dir, binaries, process_manager)
     harness.write_policy(initial_policy)
     harness.upstream.start()
     try:
+        server_args = [
+            "--server-addr",
+            f"127.0.0.1:{harness.upstream.port}",
+            "--use-tls",
+            "--insecure-disable-certificate-verification",
+        ]
+        if max_in_flight_per_connection is not None:
+            import base64
+            import ssl
+
+            cert_b64 = base64.b64encode(
+                ssl.PEM_cert_to_DER_cert(
+                    (tmp_path / "upstream-cert.pem").read_text(encoding="ascii")
+                )
+            ).decode("ascii")
+            config_path = tmp_path / "server-config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "ietf-system-tacacs-plus:tacacs-plus": {
+                            "server": [
+                                {
+                                    "name": "tls-upstream",
+                                    "server-type": "authentication authorization accounting",
+                                    "address": "127.0.0.1",
+                                    "port": harness.upstream.port,
+                                    "single-connection": True,
+                                    "tacacsrs:max-connections": 1,
+                                    "tacacsrs:max-in-flight-per-connection": max_in_flight_per_connection,
+                                    "tacacsrs:congestion-control": "fixed",
+                                    "server-authentication": {
+                                        "ee-certs": {
+                                            "inline-definition": {
+                                                "certificate": [
+                                                    {"name": "upstream", "cert-data": cert_b64}
+                                                ]
+                                            }
+                                        }
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            server_args = ["--config", str(config_path)]
         agent = process_manager.spawn(
             "agent",
             [
                 str(binaries / "tacacsrs-agentd"),
-                "--server-addr",
-                f"127.0.0.1:{harness.upstream.port}",
-                "--use-tls",
-                "--insecure-disable-certificate-verification",
+                *server_args,
                 "--service-mode",
                 "both",
                 "--listen-endpoint",
@@ -313,13 +359,14 @@ def test_independent_admission_queue_limit_and_live_no_wait_update(
     binaries: Path,
     process_manager: ProcessManager,
 ) -> None:
-    """Retains two queued requests across a no-wait update without changing active capacity."""
+    """Retains two queued requests across a no-wait update and schedules authorization by weight."""
     with running_policy_scenario(
         tmp_path,
         socket_dir,
         binaries,
         process_manager,
-        {"accounting": {"max-in-flight-requests": 1, "max-queued-requests": 2}},
+        {"accounting": {"weight": 1, "max-queued-requests": 2}},
+        max_in_flight_per_connection=1,
     ) as harness, harness.open_single_connect_client() as mux_sock:
         def accounting(session_id: int, tag: str) -> None:
             send_packet(
@@ -341,22 +388,9 @@ def test_independent_admission_queue_limit_and_live_no_wait_update(
         assert rejected.session_id == 0x4104
         assert decode_acct_status(rejected)[0] == ACCT_STATUS_ERROR
 
-        send_packet(
-            mux_sock,
-            tacacs_type=TAC_PLUS_AUTHOR,
-            seq_no=1,
-            session_id=0x4105,
-            body=_author_body(),
-            secret=PROXY_SECRET,
-            single_connect=True,
-        )
-        authorized = read_packet(mux_sock, secret=PROXY_SECRET)
-        assert authorized.session_id == 0x4105
-        assert decode_author_status(authorized)[0] == AUTHOR_STATUS_PASS_ADD
-
         revision = harness.applied_policy_revision()
         harness.write_policy(
-            {"accounting": {"max-in-flight-requests": 1, "max-queued-requests": 0}}
+            {"accounting": {"weight": 1, "max-queued-requests": 0}}
         )
         wait_until(
             lambda: harness.applied_policy_revision() > revision,
@@ -367,13 +401,31 @@ def test_independent_admission_queue_limit_and_live_no_wait_update(
         assert rejected.session_id == 0x4106
         assert decode_acct_status(rejected)[0] == ACCT_STATUS_ERROR
 
+        # Authorization has its own independent queue budget and higher WRR weight (2 > 1).
+        send_packet(
+            mux_sock,
+            tacacs_type=TAC_PLUS_AUTHOR,
+            seq_no=1,
+            session_id=0x4105,
+            body=_author_body(),
+            secret=PROXY_SECRET,
+            single_connect=True,
+        )
+
         harness.release_held.set()
-        completed = []
-        for _ in range(3):
+        completed_acct = []
+        saw_author = False
+        for _ in range(4):
             reply = read_packet(mux_sock, secret=PROXY_SECRET)
-            assert decode_acct_status(reply)[0] == ACCT_STATUS_SUCCESS
-            completed.append(reply.session_id)
-        assert completed == [0x4101, 0x4102, 0x4103]
+            if reply.session_id == 0x4105:
+                assert decode_author_status(reply)[0] == AUTHOR_STATUS_PASS_ADD
+                saw_author = True
+            else:
+                assert decode_acct_status(reply)[0] == ACCT_STATUS_SUCCESS
+                completed_acct.append(reply.session_id)
+        assert saw_author
+        assert completed_acct[0] == 0x4101
+        assert set(completed_acct) == {0x4101, 0x4102, 0x4103}
 
         accounting(0x4107, "immediate-after-drain")
         reply = read_packet(mux_sock, secret=PROXY_SECRET)

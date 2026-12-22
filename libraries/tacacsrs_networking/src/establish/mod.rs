@@ -67,6 +67,8 @@ pub struct ConnectOptions {
     preflight: ConnectPreflight,
     /// Maximum encoded TACACS+ packet body length accepted when reading replies.
     packet_body_limit: crate::PacketBodyLimit,
+    /// Connection pool cap and per-connection wire window bounds.
+    pool: crate::PoolOptions,
 }
 
 impl ConnectOptions {
@@ -116,6 +118,19 @@ impl ConnectOptions {
 
     pub(crate) fn packet_body_limit(&self) -> crate::PacketBodyLimit {
         self.packet_body_limit.clone()
+    }
+
+    /// Overrides the per-server connection pool and per-connection wire window settings.
+    #[must_use]
+    pub const fn with_pool_options(mut self, pool: crate::PoolOptions) -> Self {
+        self.pool = pool;
+        self
+    }
+
+    /// Returns the configured connection pool and wire window options.
+    #[must_use]
+    pub const fn pool_options(&self) -> crate::PoolOptions {
+        self.pool
     }
 }
 
@@ -279,6 +294,15 @@ async fn connect_and_handshake(
     let tcp_stream = connect_tcp(address, connection_guard, &options.binding)
         .await
         .with_context(|| format!("Failed to establish TCP connection to {address}"))?;
+    // Coalescing small multiplexed writes behind an ACK can inflate the
+    // first timing samples before the passive controller has a baseline.
+    if endpoint.single_connection()
+        && options.pool_options().congestion_control() == crate::CongestionControl::Passive
+    {
+        tcp_stream
+            .set_nodelay(true)
+            .context("Failed to enable TCP_NODELAY")?;
+    }
     let connect_ms = u64::try_from(tcp_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let peer_addr = tcp_stream.peer_addr().ok();
     let local_addr = tcp_stream.local_addr().ok();

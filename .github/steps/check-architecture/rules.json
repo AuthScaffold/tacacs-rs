@@ -47,7 +47,8 @@
       "tacacsrs-config",
       "tacacsrs-credential-resolution",
       "tacacsrs-logging",
-      "tacacsrs-provider"
+      "tacacsrs-provider",
+      "tacacsrs-secrets"
     ],
     "tacacsrs-kubesonic": [
       "tacacsrs-composition",

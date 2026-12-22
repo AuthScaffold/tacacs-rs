@@ -10,7 +10,7 @@
 //! installs the toolchain before it runs the classifier.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const TOOLCHAIN: &str = "nightly-2025-11-23";
@@ -52,6 +52,26 @@ fn write(path: &Path, content: &str) {
         std::fs::create_dir_all(parent).unwrap();
     }
     std::fs::write(path, content).unwrap();
+}
+
+fn commit_baseline(root: &Path) {
+    // Seed the fixture with the workspace's resolved versions. A fresh offline
+    // resolution can reject a yanked version even when it is already cached.
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    std::fs::copy(workspace.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
+    let status = Command::new("cargo")
+        .args(["metadata", "--format-version", "1"])
+        .stdout(Stdio::null())
+        .current_dir(root)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["config", "user.name", "Test"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "baseline"]);
+    git(root, &["tag", BASELINE_TAG]);
 }
 
 fn unique() -> u64 {
@@ -102,12 +122,7 @@ fn setup_with_features(baseline_lib: &str, current_lib: &str, features: &str) ->
     );
     write(&root.join("src/lib.rs"), baseline_lib);
 
-    git(root, &["init", "-q"]);
-    git(root, &["config", "user.email", "test@example.com"]);
-    git(root, &["config", "user.name", "Test"]);
-    git(root, &["add", "-A"]);
-    git(root, &["commit", "-qm", "baseline"]);
-    git(root, &["tag", BASELINE_TAG]);
+    commit_baseline(root);
 
     if current_lib != baseline_lib {
         write(&root.join("src/lib.rs"), current_lib);
@@ -135,12 +150,7 @@ fn setup_feature_change(baseline_features: &str, current_features: &str) -> Temp
 
     write(&root.join("Cargo.toml"), &manifest(baseline_features));
     write(&root.join("src/lib.rs"), lib);
-    git(root, &["init", "-q"]);
-    git(root, &["config", "user.email", "test@example.com"]);
-    git(root, &["config", "user.name", "Test"]);
-    git(root, &["add", "-A"]);
-    git(root, &["commit", "-qm", "baseline"]);
-    git(root, &["tag", BASELINE_TAG]);
+    commit_baseline(root);
 
     write(&root.join("Cargo.toml"), &manifest(current_features));
     git(root, &["add", "-A"]);
@@ -179,12 +189,7 @@ fn setup_with_dependency(dependency: &str, baseline_lib: &str, current_lib: &str
     );
     write(&root.join("fixture-lib/src/lib.rs"), baseline_lib);
 
-    git(root, &["init", "-q"]);
-    git(root, &["config", "user.email", "test@example.com"]);
-    git(root, &["config", "user.name", "Test"]);
-    git(root, &["add", "-A"]);
-    git(root, &["commit", "-qm", "baseline"]);
-    git(root, &["tag", BASELINE_TAG]);
+    commit_baseline(root);
 
     if baseline_lib != current_lib {
         write(&root.join("fixture-lib/src/lib.rs"), current_lib);
@@ -422,6 +427,26 @@ fn external_default_method_change_documents_the_analyzer_limit() {
     let output = run_tool(&repo.path);
     assert_eq!(bump_of(&output), "patch");
     assert_partial_warning(&output);
+}
+
+#[test]
+fn stale_workspace_lock_fails_without_rewriting_it() {
+    require_toolchain();
+    let repo = setup("pub fn alpha() {}\n", "pub fn alpha() {}\n");
+    let manifest = repo.path.join("Cargo.toml");
+    let lock = repo.path.join("Cargo.lock");
+    let before = std::fs::read(&lock).unwrap();
+    write(
+        &manifest,
+        &std::fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("1.0.0", "1.0.1"),
+    );
+    let output = run_tool(&repo.path);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--locked"));
+    assert_eq!(std::fs::read(lock).unwrap(), before);
 }
 
 #[test]

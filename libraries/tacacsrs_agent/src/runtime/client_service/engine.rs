@@ -606,7 +606,7 @@ where
                     socket_mode: prepared.unix_socket_mode(),
                     max_connections: prepared.max_connections(),
                     max_client_api_streams: prepared.max_client_api_streams(),
-                    connection_lifetime: prepared.connection_lifetime(),
+                    connection_idle_timeout: prepared.connection_idle_timeout(),
                 },
             )],
             None => Vec::new(),

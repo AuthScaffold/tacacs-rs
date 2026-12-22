@@ -5,24 +5,130 @@
 //! the shared-connection cache as a capability; the
 //! [`single_connect`](crate::single_connect) module owns the cache slot, epoch,
 //! closed flag, and the publication fence.
+//!
+//! ## Lock Ordering
+//!
+//! Synchronous mutexes across `tacacsrs-networking` obey a strict DAG without cycles:
+//! - `SharedConnectionCache::slots` (`tokio::sync::RwLock`) -> `TransportEpoch::current`
+//!   -> `SharedConnectionCache::transport_failure` / `ClientLifecycle::state` / `PoolTasks` (leaf).
+//! - `SessionManager::state` -> `ServerCounters` (leaf) / `QueueBudgetInner::state` (leaf).
+//! - `SharedConnectionCache::slots` -> optional least-outstanding cursor
+//!   -> `TurnScheduler::state` -> `SessionManager::state`.
+//! - `PendingConnect` (`std::sync::Mutex`) -> `TurnScheduler::state`
+//!   -> `PhysicalSocketBudget::state` / `QueueBudgetInner::state` (leaf).
+//! - `PoolTasks` (`TacacsClient::pool_tasks`) is a strict leaf lock: never acquire
+//!   `TransportEpoch`, `TurnScheduler`, `ClientLifecycle`, or `ServerCounters` while holding it.
 
+use std::future::Future;
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
+
+use tacacsrs_logging::FaultClassified as _;
 
 use crate::ExchangeDeadline;
+use crate::admission::AdmissionContext;
 use crate::connection::MultiplexedConnection;
+use crate::exchange_error::PacketNotSent;
+use crate::routed::OperationKind;
+use crate::scheduler::{CapacityWait, ConnectionSlotPermit, SocketDemand, TurnTicket};
 use crate::session::{ClientConversation, ClientSession, DedicatedSession};
-use crate::single_connect::{FirstReplyPublication, SingleConnectionState};
+use crate::single_connect::{
+    FirstReplyPublication, PooledAcquire, ReplacementDialGuard, SingleConnectionState,
+};
 use crate::transport::{BoxedTransport, Transport};
 use crate::transport_observation::SetupProgress;
 
+use super::maintenance::PoolSetupGuard;
 use super::TacacsClient;
 
-struct ConnectAttemptGuard<'client> {
+/// The pool owns one published dial. A routed reservation has no progress
+/// or deadline to publish until the caller actually activates its grant.
+struct SetupLease<'client> {
     client: &'client TacacsClient,
     attempt: Arc<SetupProgress>,
+    _owner: PoolSetupGuard,
 }
 
-impl Drop for ConnectAttemptGuard<'_> {
+impl<'client> SetupLease<'client> {
+    fn publish(
+        client: &'client TacacsClient,
+        pending: &mut Option<Arc<SetupProgress>>,
+        owner: PoolSetupGuard,
+        deadline: Option<ExchangeDeadline>,
+    ) -> Self {
+        debug_assert!(pending.is_none());
+        let attempt = Arc::new(SetupProgress::shared(
+            &client.shared_connection,
+            &client.pending_connect,
+            deadline,
+        ));
+        *pending = Some(Arc::clone(&attempt));
+        owner.publish();
+        Self {
+            client,
+            attempt,
+            _owner: owner,
+        }
+    }
+}
+
+enum ConnectionSlotAcquisition {
+    Permit(ConnectionSlotPermit),
+    Restored,
+    Dedicated,
+}
+
+enum SessionChoice {
+    Dedicated,
+    Negotiating,
+    Shared(ClientSession),
+    Busy(Option<tokio::time::Instant>),
+    Setup,
+}
+
+async fn wait_for_capacity(
+    changed: impl Future<Output = ()>,
+    retry_at: Option<tokio::time::Instant>,
+) {
+    if let Some(until) = retry_at {
+        let _ = tokio::time::timeout_at(until, changed).await;
+    } else {
+        changed.await;
+    }
+}
+
+enum SetupChoice {
+    Dedicated,
+    Negotiating,
+    Restored,
+    Busy,
+    Owner(PoolSetupGuard),
+}
+
+enum SetupSocket {
+    Ready(ConnectionSlotPermit),
+    Waiting(SocketDemand),
+}
+
+enum DirectSetup<'client> {
+    Rescan,
+    WaitForTurn,
+    Follow(Arc<SetupProgress>),
+    Establish(SetupLease<'client>, SetupSocket),
+}
+
+pub(crate) enum DispatchGrant {
+    Shared(ClientSession),
+    Dedicated,
+    Setup(PoolSetupGuard, ConnectionSlotPermit),
+}
+
+pub(crate) enum DispatchCapacity {
+    Granted(DispatchGrant),
+    Busy(CapacityWait),
+}
+
+impl Drop for SetupLease<'_> {
     fn drop(&mut self) {
         self.attempt
             .release(self.client.lifecycle.ensure_open().is_ok());
@@ -30,25 +136,26 @@ impl Drop for ConnectAttemptGuard<'_> {
 }
 
 impl TacacsClient {
-    /// Creates a client session suitable for running TACACS+ flows.
-    ///
-    /// When `single_connection` is enabled, the first session opens a
-    /// negotiating [`MultiplexedConnection`] and sends `TAC_PLUS_SINGLE_CONNECT_FLAG`
-    /// on its first packet. Concurrent callers wait for the first reply on that
-    /// connection:
-    ///
-    /// - If the first reply echoes `TAC_PLUS_SINGLE_CONNECT_FLAG`, the
-    ///   connection is published into [`SharedConnectionCache`](crate::single_connect::SharedConnectionCache)
-    ///   immediately on that first reply and waiting callers multiplex onto the
-    ///   same connection without opening extra transports.
-    /// - If the first reply omits `TAC_PLUS_SINGLE_CONNECT_FLAG`, the client
-    ///   records terminal `NotSupported` and wakes waiting callers to open
-    ///   dedicated connections while the initial session finishes and closes its
-    ///   connection on completion.
-    /// - If the initial probe fails or is cancelled before a valid first reply
-    ///   arrives, negotiation resets to `Initial` and the next caller probes.
+    pub(super) fn orphan_wedge_timeout(&self) -> Duration {
+        self.endpoint
+            .connection_timeout()
+            .map_or(Duration::from_secs(15), |t| {
+                t.saturating_mul(2)
+                    .clamp(Duration::from_secs(2), Duration::from_secs(30))
+            })
+    }
+
     pub(super) async fn create_session(&self) -> anyhow::Result<ClientSession> {
-        self.create_session_for(None, None).await
+        self.create_session_for_operation(OperationKind::Authentication, None, None)
+            .await
+    }
+
+    pub(super) async fn create_session_for_kind(
+        &self,
+        operation: OperationKind,
+    ) -> anyhow::Result<ClientSession> {
+        self.create_session_for_operation(operation, None, None)
+            .await
     }
 
     #[cfg(test)]
@@ -56,29 +163,40 @@ impl TacacsClient {
         &self,
         deadline: crate::RequestDeadline,
     ) -> anyhow::Result<ClientSession> {
-        self.create_session_for(Some(deadline.into()), None).await
+        self.create_session_for_operation(
+            OperationKind::Authentication,
+            Some(deadline.into()),
+            None,
+        )
+        .await
     }
 
     pub(super) async fn create_session_observed_until(
         &self,
+        operation: OperationKind,
         deadline: ExchangeDeadline,
         observation: &crate::TransportObservation,
     ) -> anyhow::Result<ClientSession> {
-        self.create_session_for(Some(deadline), Some(observation))
+        self.create_session_for_operation(operation, Some(deadline), Some(observation))
             .await
     }
 
-    pub(super) async fn create_session_for(
+    pub(super) async fn create_session_for_operation(
         &self,
+        operation: OperationKind,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
     ) -> anyhow::Result<ClientSession> {
         self.lifecycle.ensure_open()?;
-        let session = self.create_open_session(deadline, observation).await?;
+        let admission = AdmissionContext::current();
+        let mut session = self
+            .create_open_session(operation, deadline, observation, &admission)
+            .await?;
         if let Some(observation) = observation {
-            observation.session(session.transport_origin())?;
+            session.observe(observation)?;
         }
         self.lifecycle.ensure_open()?;
+        admission.activate();
         Ok(session.with_counters(self.endpoint.counters()))
     }
 
@@ -99,99 +217,388 @@ impl TacacsClient {
         Ok(())
     }
 
-    async fn create_open_session(
+    /// Acquires setup capacity or a session from a concurrently restored pool.
+    async fn acquire_connection_slot(
         &self,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
+        ticket: &TurnTicket<'_>,
+        mut demand: SocketDemand,
+    ) -> anyhow::Result<ConnectionSlotAcquisition> {
+        let operation = ticket.operation();
+        loop {
+            let notified = ticket.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            self.lifecycle.ensure_open()?;
+            self.check_recorded_transport_failure(observation)?;
+            if self.single_connection_state() == SingleConnectionState::NotSupported {
+                self.turn_scheduler.finish_turn(ticket);
+                return Ok(ConnectionSlotAcquisition::Dedicated);
+            }
+            if let Some(deadline) = deadline {
+                if let Err(elapsed) = deadline.check() {
+                    return Err(PacketNotSent::from_source(elapsed.fault_code(), elapsed).into());
+                }
+            }
+            if self.shared_connection.live_pooled_count() > 0 {
+                return Ok(ConnectionSlotAcquisition::Restored);
+            } else if let Some(permit) = self
+                .turn_scheduler
+                .try_claim_connection_for_turn(operation, ticket.id())?
+            {
+                return Ok(ConnectionSlotAcquisition::Permit(permit));
+            } else {
+                demand.reclaim();
+            }
+            match deadline {
+                Some(deadline) => {
+                    if let Err(elapsed) = deadline.run(&mut notified).await {
+                        return Err(
+                            PacketNotSent::from_source(elapsed.fault_code(), elapsed).into()
+                        );
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+
+    async fn acquire_pooled(&self, ticket: Option<&TurnTicket<'_>>) -> PooledAcquire {
+        self.shared_connection
+            .acquire_pooled_session(&self.turn_scheduler.pool_claim(ticket), |last| {
+                // Direct callers honor a capability denial. Routed probes rediscover it.
+                let next = if ticket.is_some() {
+                    Self::state_after_rejection(last)
+                } else {
+                    SingleConnectionState::Initial
+                };
+                self.update_single_connection_state(next);
+            })
+            .await
+    }
+
+    /// Decide what can proceed now. Callers own notification registration and waiting.
+    async fn choose_session(
+        &self,
+        ticket: Option<&TurnTicket<'_>>,
+        deadline: Option<ExchangeDeadline>,
+        observation: Option<&crate::TransportObservation>,
+        before_scan: impl FnOnce(),
+    ) -> anyhow::Result<SessionChoice> {
+        self.lifecycle.ensure_open()?;
+        self.check_recorded_transport_failure(observation)?;
+        if let Some(deadline) = deadline {
+            deadline.check()?;
+        }
+        match self.single_connection_state() {
+            SingleConnectionState::NotSupported => return Ok(SessionChoice::Dedicated),
+            SingleConnectionState::Negotiating => return Ok(SessionChoice::Negotiating),
+            SingleConnectionState::Initial => return Ok(SessionChoice::Setup),
+            SingleConnectionState::Supported => {}
+        }
+
+        before_scan();
+        let eligible = match ticket {
+            Some(ticket) => self
+                .turn_scheduler
+                .is_turn(ticket.operation(), ticket.id())?,
+            None => true,
+        };
+        let mut retry_at = None;
+        if eligible {
+            match self.acquire_pooled(ticket).await {
+                PooledAcquire::Acquired {
+                    session,
+                    should_scale_out,
+                } => {
+                    if should_scale_out {
+                        self.maybe_spawn_scale_out();
+                    }
+                    return Ok(SessionChoice::Shared(ClientSession::shared(session)));
+                }
+                PooledAcquire::Busy { should_scale_out } => {
+                    if should_scale_out {
+                        retry_at = self.maybe_spawn_scale_out();
+                    }
+                    if ticket.is_none() {
+                        return Ok(SessionChoice::Busy(retry_at));
+                    }
+                }
+                PooledAcquire::Empty if ticket.is_none() => return Ok(SessionChoice::Setup),
+                PooledAcquire::Empty => {}
+            }
+        }
+        // A direct turn waits here only while there is still a live pool.
+        // Routed probes use the scan result and recheck after claiming setup.
+        if self.single_connection_state() == SingleConnectionState::Supported
+            && self.shared_connection.live_pooled_count() > 0
+        {
+            Ok(SessionChoice::Busy(retry_at))
+        } else {
+            Ok(SessionChoice::Setup)
+        }
+    }
+
+    fn choose_setup(&self, ticket: Option<&TurnTicket<'_>>) -> anyhow::Result<SetupChoice> {
+        if let Some(ticket) = ticket {
+            if !self
+                .turn_scheduler
+                .is_turn(ticket.operation(), ticket.id())?
+            {
+                return Ok(SetupChoice::Busy);
+            }
+        }
+        let Some(owner) = PoolSetupGuard::try_acquire(&self.pool_tasks, &self.turn_scheduler, true)
+        else {
+            return Ok(SetupChoice::Busy);
+        };
+        // A sibling may have restored capacity between the scan and the setup claim.
+        Ok(match self.single_connection_state() {
+            SingleConnectionState::NotSupported => SetupChoice::Dedicated,
+            SingleConnectionState::Negotiating => SetupChoice::Negotiating,
+            SingleConnectionState::Supported if self.shared_connection.live_pooled_count() != 0 => {
+                SetupChoice::Restored
+            }
+            SingleConnectionState::Initial | SingleConnectionState::Supported => {
+                SetupChoice::Owner(owner)
+            }
+        })
+    }
+
+    fn direct_setup(
+        &self,
+        ticket: &TurnTicket<'_>,
+        deadline: Option<ExchangeDeadline>,
+        admission: &crate::admission::AdmissionContext,
+        waiting: &mut Option<crate::admission::WireWaitGuard>,
+    ) -> anyhow::Result<DirectSetup<'_>> {
+        let mut pending = self
+            .pending_connect
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(attempt) = pending.as_ref() {
+            return Ok(DirectSetup::Follow(Arc::clone(attempt)));
+        }
+        let owner = match self.choose_setup(Some(ticket))? {
+            SetupChoice::Owner(owner) => owner,
+            SetupChoice::Busy => {
+                admission.enter_or_resume(waiting, deadline)?;
+                return Ok(DirectSetup::WaitForTurn);
+            }
+            SetupChoice::Dedicated | SetupChoice::Negotiating | SetupChoice::Restored => {
+                return Ok(DirectSetup::Rescan)
+            }
+        };
+        let claim = ticket.request_socket();
+        let socket = match self
+            .turn_scheduler
+            .try_claim_connection_for_turn(ticket.operation(), ticket.id())?
+        {
+            Some(permit) => SetupSocket::Ready(permit),
+            None => {
+                admission.enter_or_resume(waiting, deadline)?;
+                SetupSocket::Waiting(claim)
+            }
+        };
+        Ok(DirectSetup::Establish(SetupLease::publish(self, &mut pending, owner, deadline), socket))
+    }
+
+    /// A routed queue head probes each pool without joining a server queue.
+    /// Register the notification before inspecting capacity so a concurrent
+    /// reply cannot be missed between the probe and the global wait.
+    pub(crate) async fn try_dispatch_session(
+        &self,
+        observation: &crate::TransportObservation,
+    ) -> anyhow::Result<DispatchCapacity> {
+        let changed = self.turn_scheduler.capacity_changed();
+        let negotiated = self.single_connection_state.changed();
+        match self
+            .choose_session(None, None, Some(observation), || {})
+            .await?
+        {
+            SessionChoice::Dedicated => Ok(DispatchCapacity::Granted(DispatchGrant::Dedicated)),
+            SessionChoice::Negotiating => Ok(DispatchCapacity::Busy(CapacityWait::new(negotiated))),
+            SessionChoice::Shared(session) => {
+                let mut session = session.with_counters(self.endpoint.counters());
+                session.observe(observation)?;
+                Ok(DispatchCapacity::Granted(DispatchGrant::Shared(session)))
+            }
+            SessionChoice::Busy(retry_at) => {
+                Ok(DispatchCapacity::Busy(CapacityWait::new(changed).with_retry(retry_at)))
+            }
+            SessionChoice::Setup => self.try_dispatch_setup(changed),
+        }
+    }
+
+    fn try_dispatch_setup(
+        &self,
+        changed: tokio::sync::futures::OwnedNotified,
+    ) -> anyhow::Result<DispatchCapacity> {
+        let negotiated = self.single_connection_state.changed();
+        Ok(match self.choose_setup(None)? {
+            SetupChoice::Dedicated => DispatchCapacity::Granted(DispatchGrant::Dedicated),
+            SetupChoice::Negotiating => DispatchCapacity::Busy(CapacityWait::new(negotiated)),
+            SetupChoice::Restored | SetupChoice::Busy => {
+                DispatchCapacity::Busy(CapacityWait::new(changed))
+            }
+            SetupChoice::Owner(owner) => {
+                // A cancelled owner can leave one transport poll settling.
+                // Do not replace its publication until the poll releases it.
+                if let Some(previous) = self
+                    .pending_connect
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                {
+                    return Ok(DispatchCapacity::Busy(
+                        CapacityWait::new(changed).with_setup(previous),
+                    ));
+                }
+                match self.turn_scheduler.try_dispatch_socket() {
+                    Ok(permit) => DispatchCapacity::Granted(DispatchGrant::Setup(owner, permit)),
+                    Err(handoff) => {
+                        DispatchCapacity::Busy(self.turn_scheduler.socket_wait(changed, handoff))
+                    }
+                }
+            }
+        })
+    }
+
+    pub(crate) async fn open_grant(
+        &self,
+        grant: DispatchGrant,
+        deadline: ExchangeDeadline,
+        observation: &crate::TransportObservation,
+        admission: &AdmissionContext,
+    ) -> anyhow::Result<ClientSession> {
+        deadline.check()?;
+        self.lifecycle.ensure_open()?;
+        let mut session = match grant {
+            DispatchGrant::Shared(session) => return Ok(session),
+            DispatchGrant::Dedicated => ClientSession::dedicated(
+                self.create_fresh_dedicated_session(Some(deadline), Some(observation), admission)
+                    .await?,
+            ),
+            DispatchGrant::Setup(owner, permit) => {
+                let lease = {
+                    let mut pending = self
+                        .pending_connect
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    SetupLease::publish(self, &mut pending, owner, Some(deadline))
+                };
+                // Direct callers that encountered the unactivated reservation
+                // can now follow the published setup.
+                self.turn_scheduler.wake_selected_waiter();
+                lease.activate(permit, Some(observation), admission).await?
+            }
+        };
+        session.observe(observation)?;
+        Ok(session.with_counters(self.endpoint.counters()))
+    }
+
+    async fn create_open_session(
+        &self,
+        operation: OperationKind,
+        deadline: Option<ExchangeDeadline>,
+        observation: Option<&crate::TransportObservation>,
+        admission: &AdmissionContext,
     ) -> anyhow::Result<ClientSession> {
         if !self.endpoint.single_connection() {
             self.check_recorded_transport_failure(observation)?;
-            return Ok(ClientSession::dedicated(
-                self.create_fresh_dedicated_session(deadline, observation)
-                    .await?,
-            ));
+            let session = self
+                .create_fresh_dedicated_session(deadline, observation, admission)
+                .await?;
+            return Ok(ClientSession::dedicated(session));
         }
 
+        let mut session_wait_guard = None;
+        let turn = self
+            .turn_scheduler
+            .enqueue_admitted(operation, admission.clone())?;
+        let ticket = &turn;
+
         loop {
-            self.lifecycle.ensure_open()?;
-            self.check_recorded_transport_failure(observation)?;
-            if let Some(deadline) = deadline {
-                deadline.check()?;
-            }
-
-            match self.single_connection_state() {
-                SingleConnectionState::NotSupported => {
-                    return Ok(ClientSession::dedicated(
-                        self.create_fresh_dedicated_session(deadline, observation)
-                            .await?,
-                    ));
-                }
-                SingleConnectionState::Supported => {
-                    if let Some(session) = self.try_create_shared_session().await {
-                        return Ok(session);
-                    }
-                }
-                SingleConnectionState::Negotiating => {
-                    let Some((id, origin)) = self.single_connection_state.active_negotiation()
-                    else {
-                        continue;
-                    };
-                    if let Some(observation) = observation {
-                        observation.transport(origin)?;
-                    }
-                    self.single_connection_state
-                        .wait_for_negotiation(id, || self.lifecycle.ensure_open(), deadline)
-                        .await?;
-                    continue;
-                }
-                SingleConnectionState::Initial => {}
-            }
-
-            let (attempt, owner) = {
-                let mut pending = self
-                    .pending_connect
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(attempt) = pending.as_ref() {
-                    (Arc::clone(attempt), false)
-                } else {
-                    match self.single_connection_state() {
-                        SingleConnectionState::NotSupported
-                        | SingleConnectionState::Negotiating => {
-                            drop(pending);
-                            continue;
-                        }
-                        SingleConnectionState::Initial | SingleConnectionState::Supported => {
-                            let attempt = Arc::new(SetupProgress::shared(
-                                &self.shared_connection,
-                                &self.pending_connect,
-                                deadline,
-                            ));
-                            *pending = Some(Arc::clone(&attempt));
-                            (attempt, true)
-                        }
-                    }
-                }
-            };
-
-            if !owner {
-                attempt
-                    .wait(
-                        || self.lifecycle.ensure_open().is_ok(),
-                        deadline,
-                        || match observation {
-                            Some(observation) => observation.pending(Arc::clone(&attempt)),
-                            None => Ok(()),
-                        },
-                    )
+            {
+                let notified = ticket.notified();
+                tokio::pin!(notified);
+                let choice = self
+                    .choose_session(Some(ticket), deadline, observation, || {
+                        notified.as_mut().enable();
+                    })
                     .await?;
-                continue;
+                match choice {
+                    SessionChoice::Dedicated => {
+                        let session = self
+                            .create_fresh_dedicated_session(deadline, observation, admission)
+                            .await?;
+                        return Ok(ClientSession::dedicated(session));
+                    }
+                    SessionChoice::Shared(session) => return Ok(session),
+                    SessionChoice::Busy(retry_at) => {
+                        admission.enter_or_resume(&mut session_wait_guard, deadline)?;
+                        let wait = wait_for_capacity(&mut notified, retry_at);
+                        match deadline {
+                            Some(deadline) => deadline.run(wait).await.map_err(|elapsed| {
+                                PacketNotSent::from_source(elapsed.fault_code(), elapsed)
+                            })?,
+                            None => wait.await,
+                        }
+                        continue;
+                    }
+                    SessionChoice::Negotiating => {
+                        let Some((id, origin)) = self.single_connection_state.active_negotiation()
+                        else {
+                            continue;
+                        };
+                        if let Some(observation) = observation {
+                            observation.transport(origin)?;
+                        }
+                        admission.enter_or_resume(&mut session_wait_guard, deadline)?;
+                        self.single_connection_state
+                            .wait_for_negotiation(id, || self.lifecycle.ensure_open(), deadline)
+                            .await?;
+                        continue;
+                    }
+                    SessionChoice::Setup => {}
+                }
             }
 
-            let _guard = ConnectAttemptGuard {
-                client: self,
-                attempt: Arc::clone(&attempt),
-            };
+            let (lease, socket) =
+                match self.direct_setup(ticket, deadline, admission, &mut session_wait_guard)? {
+                    DirectSetup::Rescan => continue,
+                    DirectSetup::Establish(lease, socket) => (lease, socket),
+                    DirectSetup::WaitForTurn => {
+                        match deadline {
+                            Some(deadline) => deadline.run(ticket.notified()).await?,
+                            None => ticket.notified().await,
+                        }
+                        continue;
+                    }
+                    DirectSetup::Follow(attempt) => {
+                        admission.enter_or_resume(&mut session_wait_guard, deadline)?;
+                        attempt
+                            .wait(
+                                || self.lifecycle.ensure_open().is_ok(),
+                                deadline,
+                                || match observation {
+                                    Some(observation) => observation.pending(Arc::clone(&attempt)),
+                                    None => Ok(()),
+                                },
+                            )
+                            .await?;
+                        continue;
+                    }
+                };
+
+            #[cfg(test)]
+            super::test_hooks::PoolHooks::pause(
+                &self.pool_tasks,
+                |hooks| hooks.owner_recheck_pause.take(),
+                (),
+            )
+            .await;
 
             self.lifecycle.ensure_open()?;
             if let Some(deadline) = deadline {
@@ -199,65 +606,144 @@ impl TacacsClient {
             }
 
             if self.single_connection_state() == SingleConnectionState::Supported {
-                if let Some(session) = self.try_create_shared_session().await {
-                    return Ok(session);
+                if let PooledAcquire::Acquired { session, .. } =
+                    self.acquire_pooled(Some(ticket)).await
+                {
+                    return Ok(ClientSession::shared(session));
                 }
             }
 
-            let origin = if self.report_transport_failure {
-                match self.shared_connection.begin_transport_unless_failed() {
-                    Ok(origin) => origin,
-                    Err(failed) => {
-                        if let Some(observation) = observation {
-                            observation.transport(failed)?;
+            if self.single_connection_state() == SingleConnectionState::NotSupported {
+                drop(socket);
+                drop(lease);
+                let session = self
+                    .create_fresh_dedicated_session(deadline, observation, admission)
+                    .await?;
+                return Ok(ClientSession::dedicated(session));
+            }
+
+            let slot_permit = match socket {
+                SetupSocket::Ready(permit) => permit,
+                SetupSocket::Waiting(demand) => {
+                    match self
+                        .acquire_connection_slot(deadline, observation, ticket, demand)
+                        .await?
+                    {
+                        ConnectionSlotAcquisition::Permit(permit) => permit,
+                        ConnectionSlotAcquisition::Restored => continue,
+                        ConnectionSlotAcquisition::Dedicated => {
+                            drop(lease);
+                            let session = self
+                                .create_fresh_dedicated_session(deadline, observation, admission)
+                                .await?;
+                            return Ok(ClientSession::dedicated(session));
                         }
-                        anyhow::bail!(
-                            "The shared TACACS+ transport failed; routed selection must choose another endpoint"
-                        );
                     }
                 }
-            } else {
-                self.shared_connection.begin_transport()
             };
-            attempt.start(origin.clone())?;
-            if let Some(observation) = observation {
-                observation.pending(Arc::clone(&attempt))?;
-            }
-            let transport = self
-                .lifecycle
-                .establish(self.endpoint.clone(), attempt)
-                .await;
-            if let Some(deadline) = deadline {
-                deadline.check()?;
+
+            // A sibling may have restored the pool while this owner waited for a
+            // physical permit. Release the unused permit before resuming selection.
+            if self.shared_connection.live_pooled_count() > 0 {
+                drop(slot_permit);
+                drop(lease);
+                continue;
             }
 
-            let session = self.start_negotiating_session_with_transport(transport?, origin)?;
+            let session = lease.activate(slot_permit, observation, admission).await?;
+            self.turn_scheduler.finish_turn(ticket);
             return Ok(session);
         }
     }
+}
 
+impl SetupLease<'_> {
+    async fn activate(
+        &self,
+        slot_permit: ConnectionSlotPermit,
+        observation: Option<&crate::TransportObservation>,
+        admission: &AdmissionContext,
+    ) -> anyhow::Result<ClientSession> {
+        let deadline = self.attempt.exchange_deadline();
+        let replacement_dial_guard = self.client.shared_connection.begin_replacement_dial();
+        let origin = if self.client.report_transport_failure {
+            match self
+                .client
+                .shared_connection
+                .join_or_begin_transport_unless_failed()
+            {
+                Ok(origin) => origin,
+                Err(failed) => {
+                    if let Some(observation) = observation {
+                        observation.transport(failed)?;
+                    }
+                    anyhow::bail!(
+                            "The shared TACACS+ transport failed; routed selection must choose another endpoint"
+                        );
+                }
+            }
+        } else {
+            self.client.shared_connection.join_or_begin_transport()
+        };
+        self.attempt.start(origin.clone())?;
+        if let Some(observation) = observation {
+            observation.pending(Arc::clone(&self.attempt))?;
+        }
+        // A speculative permit can still be returned to a restored pool.
+        // Release the queue reservation only when committing to this dial.
+        admission.activate();
+        let endpoint = self.client.endpoint.for_dial();
+        let transport = self
+            .client
+            .lifecycle
+            .establish(endpoint.clone(), Arc::clone(&self.attempt), Some(slot_permit))
+            .await;
+        if let Some(deadline) = deadline {
+            deadline.check()?;
+        }
+
+        self.client.start_negotiating_session_with_transport(
+            transport?,
+            origin,
+            Some(replacement_dial_guard),
+            &endpoint,
+        )
+    }
+}
+
+impl TacacsClient {
     /// Opens a sequential packet conversation for transparent proxying and
     /// interactive TACACS+ authentication.
     ///
     /// # Errors
-    ///
     /// Returns an error when a dedicated or shared session cannot be created.
     pub async fn open_conversation(&self) -> anyhow::Result<ClientConversation> {
         self.create_session().await.map(ClientConversation::new)
     }
 
-    /// Opens a conversation and captures its actual session or setup-attempt origin.
+    /// Opens a conversation scheduled under `operation` and captures its transport origin.
     ///
     /// # Errors
     /// Returns session creation failures or an observation already bound to another transport.
+    pub(crate) async fn open_conversation_observed_for(
+        &self,
+        operation: OperationKind,
+        observation: &crate::TransportObservation,
+        deadline: ExchangeDeadline,
+    ) -> anyhow::Result<ClientConversation> {
+        self.create_session_for_operation(operation, Some(deadline), Some(observation))
+            .await
+            .map(ClientConversation::new)
+    }
+
+    #[allow(dead_code)]
     pub(crate) async fn open_conversation_observed(
         &self,
         observation: &crate::TransportObservation,
         deadline: ExchangeDeadline,
     ) -> anyhow::Result<ClientConversation> {
-        self.create_session_for(Some(deadline), Some(observation))
+        self.open_conversation_observed_for(OperationKind::Authentication, observation, deadline)
             .await
-            .map(ClientConversation::new)
     }
 
     #[cfg(test)]
@@ -265,16 +751,20 @@ impl TacacsClient {
         &self,
         deadline: Option<crate::RequestDeadline>,
     ) -> anyhow::Result<ClientSession> {
+        let permit = self.turn_scheduler.claim_test_permit();
         let transport = self
             .lifecycle
             .establish(
                 self.endpoint.clone(),
                 Arc::new(SetupProgress::dedicated(deadline.map(Into::into), None)),
+                permit,
             )
             .await?;
         self.start_negotiating_session_with_transport(
             transport,
             self.shared_connection.begin_transport(),
+            None,
+            &self.endpoint,
         )
     }
 
@@ -282,20 +772,23 @@ impl TacacsClient {
         &self,
         transport: BoxedTransport,
         origin: crate::TransportOrigin,
+        replacement_dial: Option<ReplacementDialGuard>,
+        endpoint: &crate::PreparedEndpoint,
     ) -> anyhow::Result<ClientSession> {
         let Some(publication) = FirstReplyPublication::begin(
             Arc::clone(&self.shared_connection),
             Arc::clone(&self.single_connection_state),
             origin.clone(),
-        ) else {
+        )
+        .map(|pub_handle| pub_handle.with_replacement_dial(replacement_dial)) else {
             return Ok(ClientSession::dedicated(
-                self.create_dedicated_session_with_transport(transport),
+                self.create_dedicated_session_with_transport(transport, endpoint),
             ));
         };
 
         let counters = transport.counters();
         let connection = Arc::new(MultiplexedConnection::new_negotiating(
-            Some(Arc::clone(self.endpoint.log_identity())),
+            Some(Arc::clone(endpoint.log_identity())),
             self.endpoint.obfuscation_key.clone(),
             self.endpoint.packet_body_limit(),
             counters,
@@ -303,10 +796,14 @@ impl TacacsClient {
             Arc::downgrade(&self.shared_connection),
             Arc::downgrade(&self.single_connection_state),
             origin,
+            self.endpoint.pool_options(),
+            self.orphan_wedge_timeout(),
+            Some(Arc::clone(&self.turn_scheduler)),
         ));
         let session = connection.create_session().map(ClientSession::shared)?;
-        let (reader, writer) = transport.split();
-        connection.run_with_halves(reader, writer);
+        self.shared_connection
+            .start_driver(&connection, transport)?;
+        self.turn_scheduler.register_member(&connection);
         Ok(session)
     }
 
@@ -316,53 +813,23 @@ impl TacacsClient {
 
     pub(super) fn update_single_connection_state(&self, new_state: SingleConnectionState) {
         self.single_connection_state.update(new_state);
+        self.turn_scheduler.wake_all_waiters();
     }
 
-    fn update_state_after_shared_connection_rejection(
-        &self,
+    pub(super) fn state_after_rejection(
         connection: &Arc<MultiplexedConnection>,
-    ) {
+    ) -> SingleConnectionState {
         match connection.single_connection_state() {
-            SingleConnectionState::NotSupported => {
-                self.update_single_connection_state(SingleConnectionState::NotSupported);
-            }
-            SingleConnectionState::Initial
-            | SingleConnectionState::Negotiating
-            | SingleConnectionState::Supported => {
-                self.update_single_connection_state(SingleConnectionState::Initial);
-            }
+            SingleConnectionState::NotSupported => SingleConnectionState::NotSupported,
+            _ => SingleConnectionState::Initial,
         }
     }
 
-    async fn try_create_shared_session(&self) -> Option<ClientSession> {
-        let connection = self.shared_connection.current().await?;
-
-        if !connection.can_create_sessions() {
-            self.clear_shared_connection(&connection).await;
-            return None;
-        }
-
-        let session = connection.create_session().map(ClientSession::shared);
-
-        match session {
-            Ok(session) => Some(session),
-            Err(error) => {
-                tracing::debug!(
-                    server.name = self.endpoint.server_name(),
-                    server.addr = %self.endpoint.address(),
-                    error = %format_args!("{error:#}"),
-                    "Cached connection failed to create a session"
-                );
-                self.clear_shared_connection(&connection).await;
-                None
-            }
-        }
-    }
-
+    #[cfg(test)]
     async fn clear_shared_connection(&self, connection: &Arc<MultiplexedConnection>) {
         self.shared_connection
             .clear_if_same(connection, || {
-                self.update_state_after_shared_connection_rejection(connection)
+                self.update_single_connection_state(Self::state_after_rejection(connection))
             })
             .await;
     }
@@ -371,10 +838,12 @@ impl TacacsClient {
         &self,
         deadline: Option<ExchangeDeadline>,
         observation: Option<&crate::TransportObservation>,
+        admission: &AdmissionContext,
     ) -> anyhow::Result<DedicatedSession> {
         if let Some(deadline) = deadline {
             deadline.check()?;
         }
+        admission.activate();
         let cache = self
             .report_transport_failure
             .then_some(&self.shared_connection);
@@ -382,21 +851,26 @@ impl TacacsClient {
         if let Some(observation) = observation {
             observation.pending(Arc::clone(&setup))?;
         }
+        let endpoint = self.endpoint.for_dial();
         let transport = self
             .lifecycle
-            .establish(self.endpoint.clone(), setup)
+            .establish(endpoint.clone(), setup, None)
             .await?;
         if let Some(deadline) = deadline {
             deadline.check()?;
         }
 
-        Ok(self.create_dedicated_session_with_transport(transport))
+        Ok(self.create_dedicated_session_with_transport(transport, &endpoint))
     }
 
     fn create_dedicated_session_with_transport(
         &self,
         transport: BoxedTransport,
+        endpoint: &crate::PreparedEndpoint,
     ) -> DedicatedSession {
+        if let Some(control) = transport.control().and_then(|control| control.upgrade()) {
+            control.release_pooled_permit();
+        }
         let obfuscation_key = self
             .endpoint
             .obfuscation_key
@@ -406,7 +880,7 @@ impl TacacsClient {
             transport,
             obfuscation_key,
             self.endpoint.packet_body_limit(),
-            Some(Arc::clone(self.endpoint.log_identity())),
+            Some(Arc::clone(endpoint.log_identity())),
         )
     }
 }

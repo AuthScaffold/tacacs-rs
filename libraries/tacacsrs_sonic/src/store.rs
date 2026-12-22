@@ -15,16 +15,15 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use redis::aio::MultiplexedConnection;
-use redis::AsyncCommands;
 use tokio::sync::{Notify, mpsc};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use tacacsrs_credential_resolution::{
     CredentialChangeError, CredentialChangeEvent, CredentialChangeScope, CredentialChangeSource,
-    CredentialChangeStream, CredentialKind, CredentialReference,
+    CredentialChangeStream,
 };
 
-use crate::mapping::{SonicForwarderSettings, SonicHash, SonicTacacsTables};
+use crate::mapping::{SonicHash, SonicTacacsTables};
 
 /// Default Redis URL when the operator does not override it.
 ///
@@ -38,35 +37,106 @@ pub const TACPLUS_SERVER_TABLE: &str = "TACPLUS_SERVER";
 /// CONFIG_DB key prefix for the global table.
 pub const TACPLUS_GLOBAL_TABLE: &str = "TACPLUS";
 
-/// CONFIG_DB key prefix for TLS 1.3 EPSK upstream servers.
+/// CONFIG_DB key prefix for TLS upstream servers.
 pub const TACPLUS_SERVER_TLS_TABLE: &str = "TACPLUS_SERVER_TLS";
 
-/// CONFIG_DB key for central-agent bind-time settings.
-pub const TACPLUS_FORWARDER_TABLE: &str = "TACPLUS_FORWARDER";
+/// CONFIG_DB key prefix for central-agent services and policy.
+pub const TACPLUS_AGENT_TABLE: &str = "TACPLUS_AGENT";
 
-/// SONiC EPSK file change source that is separate from credential resolution.
-#[derive(Debug, Clone)]
+const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// SONiC credential changes, independent of Redis observations.
+#[derive(Clone)]
 pub struct SonicCredentialChangeSource {
-    root: PathBuf,
+    roots: Vec<PathBuf>,
     debounce: Duration,
 }
 
 impl SonicCredentialChangeSource {
-    /// Creates a change source for one protected EPSK object root.
+    /// Creates a change source for a protected SSL profile directory.
     #[must_use]
     pub fn new(root: PathBuf, debounce: Duration) -> Self {
-        Self { root, debounce }
+        Self {
+            roots: vec![root],
+            debounce,
+        }
+    }
+
+    pub(crate) fn with_directories(mut self, additional: &[PathBuf]) -> Self {
+        self.roots.extend_from_slice(additional);
+        self
     }
 }
 
 #[async_trait]
 impl CredentialChangeSource for SonicCredentialChangeSource {
     async fn subscribe(&self) -> Result<CredentialChangeStream, CredentialChangeError> {
-        let changes = watch_credential_changes(self.root.clone(), self.debounce)
-            .map_err(|_| CredentialChangeError)?;
+        let debounce = self.debounce;
+        let mut active = 0;
+        let mut streams = Vec::new();
+        for root in &self.roots {
+            let watcher = start_watch(root.clone(), debounce).await;
+            active += usize::from(watcher.is_some());
+            streams.push(root_changes(root.clone(), debounce, watcher));
+        }
+        if active == 0 {
+            return Err(CredentialChangeError);
+        }
+        // Unavailable makes the supervisor drop the entire subscription.
+        let changes = futures_util::stream::select_all(streams).filter_map(move |event| {
+            let event = match event {
+                CredentialChangeEvent::Unavailable => {
+                    active -= 1;
+                    (active == 0).then_some(event)
+                }
+                CredentialChangeEvent::Recovered => {
+                    active += 1;
+                    Some(event)
+                }
+                CredentialChangeEvent::Changed(_) => Some(event),
+            };
+            std::future::ready(event)
+        });
         let stream = tokio_stream::once(CredentialChangeEvent::Recovered).chain(changes);
         Ok(Box::pin(stream))
     }
+}
+
+async fn start_watch(root: PathBuf, debounce: Duration) -> Option<CredentialChangeStream> {
+    match tokio::task::spawn_blocking(move || watch_credential_changes(root, debounce)).await {
+        Ok(Ok(stream)) => Some(stream),
+        _ => {
+            tracing::warn!(
+                event = "credentials.watch.degraded",
+                code = tacacsrs_logging::FaultCode::CredentialResolutionFailed.as_str(),
+                "Failed to register a SONiC credential directory watch"
+            );
+            None
+        }
+    }
+}
+
+fn root_changes(
+    root: PathBuf,
+    debounce: Duration,
+    watcher: Option<CredentialChangeStream>,
+) -> CredentialChangeStream {
+    Box::pin(futures_util::stream::unfold((root, watcher), move |(root, watcher)| async move {
+        if let Some(mut stream) = watcher {
+            return match stream.next().await {
+                None | Some(CredentialChangeEvent::Unavailable) => {
+                    Some((CredentialChangeEvent::Unavailable, (root, None)))
+                }
+                Some(event) => Some((event, (root, Some(stream)))),
+            };
+        }
+        loop {
+            tokio::time::sleep(DEFAULT_RETRY_INTERVAL).await;
+            if let Some(stream) = start_watch(root.clone(), debounce).await {
+                return Some((CredentialChangeEvent::Recovered, (root, Some(stream))));
+            }
+        }
+    }))
 }
 
 /// Connection settings for the SONiC ConfigDB Redis instance.
@@ -83,7 +153,9 @@ pub struct SonicConnection {
     pub retry_interval: Duration,
     /// Interval between full-read reconciliations without keyspace notifications.
     pub reconcile_interval: Duration,
-    /// EPSK root watched for same-ID atomic replacement.
+    /// Host policy for profile and explicit credential files.
+    pub credential_roots: crate::SonicCredentialRoots,
+    /// Profile directory watched for same-ID atomic replacement.
     pub credential_watch_root: Option<PathBuf>,
 }
 
@@ -93,10 +165,11 @@ impl Default for SonicConnection {
             url: DEFAULT_REDIS_URL.to_string(),
             db_index: 4,
             debounce: Duration::from_millis(250),
-            retry_interval: Duration::from_secs(5),
+            retry_interval: DEFAULT_RETRY_INTERVAL,
             reconcile_interval: Duration::from_secs(60),
+            credential_roots: crate::SonicCredentialRoots::default(),
             credential_watch_root: Some(PathBuf::from(
-                crate::SonicCredentialRoots::DEFAULT_EPSK_ROOT,
+                crate::SonicCredentialRoots::DEFAULT_PROFILE_ROOT,
             )),
         }
     }
@@ -142,46 +215,28 @@ impl SonicConnection {
         Ok(conn)
     }
 
-    /// Returns the keyspace pattern that covers TACPLUS tables.
+    /// Returns notification patterns for exactly the tables in the snapshot.
     #[must_use]
-    pub fn keyspace_pattern(&self) -> String {
-        format!("__keyspace@{}__:TACPLUS*", self.db_index)
+    pub fn keyspace_patterns(&self) -> [String; 4] {
+        [
+            TACPLUS_GLOBAL_TABLE,
+            TACPLUS_AGENT_TABLE,
+            TACPLUS_SERVER_TABLE,
+            TACPLUS_SERVER_TLS_TABLE,
+        ]
+        .map(|table| format!("__keyspace@{}__:{table}|*", self.db_index))
     }
-
-    /// Loads validated bind-time forwarder settings before listener creation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when ConfigDB is unavailable or the global forwarder
-    /// row is missing or invalid.
-    pub async fn load_forwarder_settings(&self) -> anyhow::Result<SonicForwarderSettings> {
-        let mut connection = self.connect().await?;
-        read_forwarder_settings(&mut connection)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("TACPLUS_FORWARDER|global is required"))
-    }
-}
-
-async fn read_forwarder_settings(
-    conn: &mut MultiplexedConnection,
-) -> anyhow::Result<Option<SonicForwarderSettings>> {
-    let key = format!("{TACPLUS_FORWARDER_TABLE}|global");
-    let fields: SonicHash = conn
-        .hgetall(&key)
-        .await
-        .with_context(|| format!("HGETALL failed for {key}"))?;
-    SonicForwarderSettings::from_hash(&fields)
 }
 
 /// Reads the supported TACACS+ ConfigDB tables in one atomic Redis operation.
 ///
-/// One Lua script reads all rows with `TACPLUS*` prefixes. A concurrent
-/// ConfigDB update cannot create a mixed snapshot.
+/// One Lua script reads the agent settings and only the selected server
+/// tables. A concurrent ConfigDB update cannot create a mixed snapshot.
 ///
 /// # Errors
 ///
 /// Returns an error if the script fails or the reply is malformed. Missing
-/// tables are valid and produce an empty configuration.
+/// tables produce empty sections for the mapper to validate.
 pub async fn read_tacacs_tables(
     conn: &mut MultiplexedConnection,
 ) -> anyhow::Result<SonicTacacsTables> {
@@ -189,7 +244,7 @@ pub async fn read_tacacs_tables(
         .arg(TACACS_SNAPSHOT_SCRIPT)
         .arg(0)
         .arg(TACPLUS_GLOBAL_TABLE)
-        .arg(TACPLUS_FORWARDER_TABLE)
+        .arg(TACPLUS_AGENT_TABLE)
         .arg(TACPLUS_SERVER_TABLE)
         .arg(TACPLUS_SERVER_TLS_TABLE)
         .query_async(conn)
@@ -228,8 +283,8 @@ async fn refresh_device_metadata(conn: &mut MultiplexedConnection) {
     }
 }
 
-/// Reads the four TACACS+ tables in one atomic execution and returns
-/// `[global, forwarder, [key, hash, ...], [key, hash, ...]]`.
+/// Returns `[global, agent rows, TCP rows, TLS rows]` in one atomic execution.
+/// Unselected tables have empty sections so their contents cannot reject a snapshot.
 const TACACS_SNAPSHOT_SCRIPT: &str = r"
 local function collect(prefix)
     local rows = {}
@@ -240,11 +295,12 @@ local function collect(prefix)
     end
     return rows
 end
+local mode = redis.call('HGET', ARGV[2] .. '|global', 'transport_mode')
 return {
     redis.call('HGETALL', ARGV[1] .. '|global'),
-    redis.call('HGETALL', ARGV[2] .. '|global'),
-    collect(ARGV[3]),
-    collect(ARGV[4]),
+    collect(ARGV[2]),
+    (mode == 'tcp' or mode == 'both') and collect(ARGV[3]) or {},
+    (mode == 'tls' or mode == 'both') and collect(ARGV[4]) or {},
 }
 ";
 
@@ -263,9 +319,10 @@ fn parse_snapshot(reply: redis::Value) -> anyhow::Result<SonicTacacsTables> {
         parse_keyed_hashes(sections.pop().expect("tls section present"), TACPLUS_SERVER_TLS_TABLE)?;
     let servers =
         parse_keyed_hashes(sections.pop().expect("server section present"), TACPLUS_SERVER_TABLE)?;
-    let forwarder = parse_hash(sections.pop().expect("forwarder section present"))?;
+    let agent =
+        parse_keyed_hashes(sections.pop().expect("agent section present"), TACPLUS_AGENT_TABLE)?;
     let global = parse_hash(sections.pop().expect("global section present"))?;
-    Ok(SonicTacacsTables::with_extended_tables(global, servers, tls_servers, forwarder))
+    Ok(SonicTacacsTables::with_extended_tables(global, servers, tls_servers, agent))
 }
 
 /// Parses an `HGETALL` reply (`[field, value, ...]`) into a hash.
@@ -338,7 +395,7 @@ fn redis_string(value: redis::Value) -> anyhow::Result<String> {
     }
 }
 
-/// Watches the reviewed EPSK root and emits debounced complete-reload signals.
+/// Watches a credential directory tree and emits debounced reload signals.
 ///
 /// # Panics
 /// Panics when called outside a Tokio runtime.
@@ -374,18 +431,18 @@ fn credential_changes(root: PathBuf, debounce: Duration) -> anyhow::Result<Crede
                 event,
             );
         },
-        Config::default(),
+        Config::default().with_follow_symlinks(false),
     )
     .context("create SONiC credential watcher")?;
     if let Some(parent) = root.parent() {
         watcher
             .watch(parent, RecursiveMode::NonRecursive)
-            .context("watch SONiC EPSK parent")?;
+            .context("watch SONiC credential parent")?;
     }
-    if root.exists() {
+    if root.try_exists()? {
         watcher
-            .watch(&root, RecursiveMode::NonRecursive)
-            .context("watch SONiC EPSK root")?;
+            .watch(&root, RecursiveMode::Recursive)
+            .context("watch SONiC credential root")?;
     }
 
     let (signal_tx, signal_rx) = mpsc::channel(1);
@@ -419,16 +476,25 @@ fn credential_changes(root: PathBuf, debounce: Duration) -> anyhow::Result<Crede
                 scope = CredentialChangeScope::Unknown;
             }
             if refresh_root_watch.swap(false, Ordering::AcqRel) {
-                let _ = watcher.unwatch(&root);
-                if root.exists() && watcher.watch(&root, RecursiveMode::NonRecursive).is_err() {
+                let path = root.clone();
+                let refreshed = tokio::task::spawn_blocking(move || {
+                    let _ = watcher.unwatch(&path);
+                    if path.try_exists()? {
+                        watcher.watch(&path, RecursiveMode::Recursive)?;
+                    }
+                    Ok::<_, anyhow::Error>(watcher)
+                })
+                .await;
+                let Ok(Ok(updated)) = refreshed else {
                     tracing::warn!(
                         event = "credentials.watch.degraded",
                         code = tacacsrs_logging::FaultCode::CredentialResolutionFailed.as_str(),
-                        "Failed to re-register SONiC EPSK root directory watch"
+                        "Failed to re-register SONiC credential root directory watch"
                     );
                     let _ = signal_tx.send(CredentialChangeEvent::Unavailable).await;
                     break;
-                }
+                };
+                watcher = updated;
                 scope = CredentialChangeScope::Unknown;
             }
             if signal_tx
@@ -513,9 +579,8 @@ fn credential_change_scope(
     if matches!(event.kind, EventKind::Access(_)) {
         return None;
     }
-    let mut references = std::collections::BTreeSet::new();
     for path in &event.paths {
-        if path == root {
+        if path == root || (path.starts_with(root) && path.parent() != Some(root)) {
             return Some(CredentialChangeScope::Unknown);
         }
         if path.parent() != Some(root) {
@@ -524,20 +589,11 @@ fn credential_change_scope(
         let Some(reference) = path.file_name().and_then(|name| name.to_str()) else {
             return Some(CredentialChangeScope::Unknown);
         };
-        if is_opaque_object_id(reference) {
-            references.insert(reference.to_owned());
+        if !reference.starts_with('.') || !reference.ends_with(".tmp") {
+            return Some(CredentialChangeScope::Unknown);
         }
     }
-    match references.len() {
-        0 => None,
-        1 => Some(CredentialChangeScope::Known {
-            kind: CredentialKind::SymmetricKey,
-            reference: CredentialReference::SymmetricKey(
-                references.into_iter().next().expect("one reference"),
-            ),
-        }),
-        _ => Some(CredentialChangeScope::Unknown),
-    }
+    None
 }
 
 fn merge_credential_change_scopes(
@@ -551,22 +607,46 @@ fn merge_credential_change_scopes(
     }
 }
 
-fn is_opaque_object_id(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    value.len() <= 64
-        && first.is_ascii_alphanumeric()
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-}
-
 #[cfg(test)]
 mod tests {
+    use tacacsrs_credential_resolution::{CredentialKind, CredentialReference};
     use notify::event::{AccessKind, EventAttributes, ModifyKind};
     use redis::Value;
 
     use super::*;
+
+    #[tokio::test]
+    async fn unavailable_directory_retries_without_interrupting_healthy_watch() {
+        let temp = tempfile::tempdir().unwrap();
+        let healthy = temp.path().join("profiles");
+        let missing = temp.path().join("vendor/credentials");
+        std::fs::create_dir(&healthy).unwrap();
+        let source = SonicCredentialChangeSource::new(healthy.clone(), Duration::from_millis(20))
+            .with_directories(std::slice::from_ref(&missing));
+        let mut changes = source.subscribe().await.unwrap();
+        assert!(matches!(changes.next().await, Some(CredentialChangeEvent::Recovered)));
+        std::fs::write(healthy.join("key.pem"), b"replacement").unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), changes.next())
+                .await
+                .unwrap(),
+            Some(CredentialChangeEvent::Changed(_))
+        ));
+        std::fs::create_dir_all(&missing).unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(8), changes.next())
+                .await
+                .unwrap(),
+            Some(CredentialChangeEvent::Recovered)
+        ));
+        std::fs::write(missing.join("key.pem"), b"replacement").unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), changes.next())
+                .await
+                .unwrap(),
+            Some(CredentialChangeEvent::Changed(_))
+        ));
+    }
 
     #[tokio::test]
     async fn dropping_idle_credential_stream_stops_its_watcher_worker() {
@@ -652,22 +732,16 @@ mod tests {
     }
 
     #[test]
-    fn credential_event_scope_identifies_objects_and_widens_root_replacement() {
+    fn profile_files_and_directory_replacement_require_reconciliation() {
         let root = Path::new("/credentials/epsk");
         let known = credential_change_scope(
             Ok(event(
                 EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any)),
-                "/credentials/epsk/object-1",
+                "/credentials/epsk/object-1/key.pem",
             )),
             root,
         );
-        assert_eq!(
-            known,
-            Some(CredentialChangeScope::Known {
-                kind: CredentialKind::SymmetricKey,
-                reference: CredentialReference::SymmetricKey("object-1".to_owned()),
-            }),
-        );
+        assert_eq!(known, Some(CredentialChangeScope::Unknown),);
         assert_eq!(
             credential_change_scope(
                 Ok(event(EventKind::Modify(ModifyKind::Any), "/credentials/epsk")),
@@ -711,10 +785,10 @@ mod tests {
     #[test]
     fn opaque_object_filter_matches_reviewed_grammar() {
         for valid in ["a", "A1", "object-1", "object_1"] {
-            assert!(is_opaque_object_id(valid));
+            assert!(crate::tls::valid_epsk(valid));
         }
         for invalid in ["", "_object", "-object", ".tmp", "a/b", "../a"] {
-            assert!(!is_opaque_object_id(invalid));
+            assert!(!crate::tls::valid_epsk(invalid));
         }
     }
 
@@ -830,7 +904,12 @@ mod tests {
     fn parse_snapshot_maps_a_complete_generation() {
         let reply = Value::Array(vec![
             hgetall(&[("passkey", "global-secret"), ("timeout", "5")]),
-            hgetall(&[("src_ip", "127.0.0.1")]),
+            Value::Array(vec![
+                bulk("TACPLUS_AGENT|global"),
+                hgetall(&[("transport_mode", "both")]),
+                bulk("TACPLUS_AGENT|certificate_revocation"),
+                hgetall(&[("enforcement", "hard-fail")]),
+            ]),
             Value::Array(vec![
                 bulk("TACPLUS_SERVER|10.0.0.1"),
                 hgetall(&[("priority", "1")]),
@@ -844,7 +923,8 @@ mod tests {
         let tables = parse_snapshot(reply).expect("well-formed snapshot parses");
 
         assert_eq!(tables.global.get("timeout").map(String::as_str), Some("5"));
-        assert_eq!(tables.forwarder.get("src_ip").map(String::as_str), Some("127.0.0.1"));
+        assert_eq!(tables.agent["global"]["transport_mode"], "both");
+        assert_eq!(tables.agent["certificate_revocation"]["enforcement"], "hard-fail");
         assert!(tables.servers.contains_key("10.0.0.1"));
         assert_eq!(
             tables

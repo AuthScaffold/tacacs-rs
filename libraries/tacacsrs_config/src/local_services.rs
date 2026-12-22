@@ -129,7 +129,7 @@ pub struct PreparedLocalServices {
     unix_socket_mode: u32,
     max_connections: usize,
     max_client_api_streams: u32,
-    connection_lifetime: std::time::Duration,
+    connection_idle_timeout: std::time::Duration,
 }
 
 impl PreparedLocalServices {
@@ -145,10 +145,10 @@ impl PreparedLocalServices {
         self.max_client_api_streams
     }
 
-    /// Returns the maximum local connection lifetime.
+    /// Returns the maximum idle interval between local sessions or RPCs.
     #[must_use]
-    pub const fn connection_lifetime(&self) -> std::time::Duration {
-        self.connection_lifetime
+    pub const fn connection_idle_timeout(&self) -> std::time::Duration {
+        self.connection_idle_timeout
     }
 
     /// Returns the client API socket path when that service is enabled.
@@ -227,8 +227,8 @@ pub fn prepare_local_services(source: &LocalServices) -> anyhow::Result<Prepared
         "local-services/max-client-api-streams must be greater than zero"
     );
     ensure!(
-        source.connection_lifetime_seconds > 0,
-        "local-services/connection-lifetime-seconds must be greater than zero"
+        source.connection_idle_timeout_seconds > 0,
+        "local-services/connection-idle-timeout-seconds must be greater than zero"
     );
     ensure!(
         source.client_api_enabled || source.tacacs_proxy_enabled,
@@ -270,8 +270,8 @@ pub fn prepare_local_services(source: &LocalServices) -> anyhow::Result<Prepared
         unix_socket_mode: u32::from(source.unix_socket_mode),
         max_connections: usize::from(source.max_connections),
         max_client_api_streams: u32::from(source.max_client_api_streams),
-        connection_lifetime: std::time::Duration::from_secs(u64::from(
-            source.connection_lifetime_seconds,
+        connection_idle_timeout: std::time::Duration::from_secs(u64::from(
+            source.connection_idle_timeout_seconds,
         )),
     })
 }
@@ -342,7 +342,7 @@ mod tests {
         assert_eq!(prepared.unix_socket_mode(), 0o660);
         assert_eq!(prepared.max_connections(), 512);
         assert_eq!(prepared.max_client_api_streams(), 64);
-        assert_eq!(prepared.connection_lifetime(), std::time::Duration::from_secs(300));
+        assert_eq!(prepared.connection_idle_timeout(), std::time::Duration::from_secs(300));
         assert_eq!(source, original);
     }
 
@@ -351,17 +351,17 @@ mod tests {
         for field in [
             "max-connections",
             "max-client-api-streams",
-            "connection-lifetime-seconds",
+            "connection-idle-timeout-seconds",
         ] {
             let input = serde_json::json!({"tacacsrs:local-services": {field: 0}});
             assert!(parse_local_services(&serde_json::to_vec(&input).unwrap()).is_err());
         }
-        let source = parse_local_services(br#"{"tacacsrs:local-services":{"max-connections":2,"max-client-api-streams":3,"connection-lifetime-seconds":4}}"#).unwrap();
+        let source = parse_local_services(br#"{"tacacsrs:local-services":{"max-connections":2,"max-client-api-streams":3,"connection-idle-timeout-seconds":4}}"#).unwrap();
         let original = source.clone();
         let prepared = prepare_local_services(&source).unwrap();
         assert_eq!(prepared.max_connections(), 2);
         assert_eq!(prepared.max_client_api_streams(), 3);
-        assert_eq!(prepared.connection_lifetime(), std::time::Duration::from_secs(4));
+        assert_eq!(prepared.connection_idle_timeout(), std::time::Duration::from_secs(4));
         assert_eq!(source, original);
     }
 

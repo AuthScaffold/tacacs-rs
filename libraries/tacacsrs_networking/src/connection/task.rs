@@ -1,8 +1,10 @@
 //! Cancellation-safe ownership of a single connection driver task.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
 
 use tokio::sync::Mutex;
 use tokio::task::{AbortHandle, JoinHandle};
@@ -58,6 +60,34 @@ impl DriverTask {
         self.abort.abort();
     }
 
+    /// Collects a completed task without waiting or dropping an unobserved result.
+    pub(crate) fn try_join_finished(&self) -> Option<anyhow::Result<()>> {
+        let mut slot = self.handle.try_lock().ok()?;
+        let Some(handle) = slot.as_mut() else {
+            return Some(Ok(()));
+        };
+        if !handle.is_finished() {
+            return None;
+        }
+        let Poll::Ready(result) = Pin::new(handle).poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            return None;
+        };
+        slot.take();
+        Some(Self::join_result(result))
+    }
+
+    fn join_result(
+        result: Result<anyhow::Result<()>, tokio::task::JoinError>,
+    ) -> anyhow::Result<()> {
+        match result {
+            Err(error) if error.is_cancelled() => Ok(()),
+            result => result
+                .map_err(anyhow::Error::from)
+                .and_then(std::convert::identity),
+        }
+    }
+
     pub(crate) async fn join_until(&self, deadline: RequestDeadline) -> anyhow::Result<()> {
         let mut slot = if let Ok(slot) = deadline.run(self.handle.lock()).await {
             slot
@@ -69,18 +99,10 @@ impl DriverTask {
             return Ok(());
         };
         let result = match deadline.run(&mut *handle).await {
-            Ok(Err(error)) if error.is_cancelled() => Ok(()),
-            Ok(result) => result
-                .map_err(anyhow::Error::from)
-                .and_then(std::convert::identity),
+            Ok(result) => Self::join_result(result),
             Err(_) => {
                 handle.abort();
-                match handle.await {
-                    Err(error) if error.is_cancelled() => Ok(()),
-                    result => result
-                        .map_err(anyhow::Error::from)
-                        .and_then(std::convert::identity),
-                }
+                Self::join_result(handle.await)
             }
         };
         slot.take();

@@ -98,6 +98,9 @@ impl PacketWriter {
         }
         let packet = self.prepare_packet(packet);
         let bytes = packet.to_bytes();
+        if let Some(counters) = &self.counters {
+            counters.record_operation_request(&packet);
+        }
 
         match writer.write_all(&bytes).await {
             Ok(()) => {

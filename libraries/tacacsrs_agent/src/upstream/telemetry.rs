@@ -32,9 +32,12 @@ pub(crate) const fn classify_admission_fault(error: &AdmissionError) -> FaultCod
     match error {
         AdmissionError::Closed => FaultCode::ServiceClosed,
         AdmissionError::BodyTooLarge { .. } => FaultCode::AdmissionBodyTooLarge,
-        AdmissionError::CapacityTimeout { .. } => FaultCode::AdmissionRateLimited,
+        AdmissionError::CapacityTimeout { .. } => FaultCode::RequestDeadlineElapsed,
+        AdmissionError::RateLimited => FaultCode::AdmissionRateLimited,
         AdmissionError::Full => FaultCode::AdmissionQueueFull,
-        AdmissionError::NoEligibleServer { .. } => FaultCode::NoEligibleServer,
+        AdmissionError::NoEligibleServer { .. } | AdmissionError::Unavailable { .. } => {
+            FaultCode::NoEligibleServer
+        }
     }
 }
 
@@ -50,6 +53,18 @@ pub(crate) fn emit_server_attempt_failure(
     detail: &dyn fmt::Display,
 ) {
     let server = endpoint.server_fields(None);
+    if fault == FaultCode::RequestDeadlineElapsed {
+        tracing::warn!(
+            event = "ingress.deadline.elapsed",
+            code = fault.as_str(),
+            config_gen,
+            surface = service_surface_name(service),
+            operation = operation.name(),
+            server = %JsonField(&server),
+            "Caller deadline elapsed during an upstream attempt"
+        );
+        return;
+    }
     let disposition = match outcome {
         FailureOutcome::TerminalFailure => "terminal",
         FailureOutcome::FailoverRescued => "failover",
@@ -77,6 +92,20 @@ pub(crate) fn emit_server_failure_summary(
 ) {
     let server = endpoint.server_fields(None);
     let operation = OperationKind::ALL[bucket.operation_index].name();
+    if bucket.fault == FaultCode::RequestDeadlineElapsed {
+        tracing::warn!(
+            event = "ingress.deadline.summary",
+            code = bucket.fault.as_str(),
+            config_gen,
+            server = %JsonField(&server),
+            operation,
+            window_secs,
+            count = bucket.total,
+            suppressed = bucket.suppressed,
+            "Caller deadlines elapsed during upstream attempts"
+        );
+        return;
+    }
     tracing::warn!(
         event = "upstream.failure.summary",
         code = bucket.fault.as_str(),

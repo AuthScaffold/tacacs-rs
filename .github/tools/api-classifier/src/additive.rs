@@ -55,10 +55,12 @@ pub fn surface_delta(
     baseline_manifest: &Path,
     package: &str,
     toolchain: &str,
+    current_target: &Path,
+    baseline_target: &Path,
 ) -> Result<SurfaceDelta> {
-    let current_api = render_public_api(current_manifest, package, toolchain)
+    let current_api = render_public_api(current_manifest, package, toolchain, current_target)
         .context("rendering the current public API")?;
-    let baseline_api = render_public_api(baseline_manifest, package, toolchain)
+    let baseline_api = render_public_api(baseline_manifest, package, toolchain, baseline_target)
         .context("rendering the baseline public API")?;
 
     if baseline_api.missing_item_ids().next().is_some()
@@ -85,19 +87,13 @@ pub fn surface_delta(
     }
 }
 
-/// Render the public API of one package into an owned [`PublicApi`].
-///
-/// The rustdoc JSON is generated into an owned temporary target directory that
-/// is removed once this function returns, after the API has been parsed out of
-/// it. All features are enabled so the analyzed surface matches the
-/// breaking-change engine, which also runs with `--all-features`; an addition
-/// behind a non-default feature is therefore detected here as well.
-fn render_public_api(manifest_path: &Path, package: &str, toolchain: &str) -> Result<PublicApi> {
-    let target_dir = tempfile::Builder::new()
-        .prefix("api-classifier-rustdoc-")
-        .tempdir()
-        .context("creating a temporary rustdoc target directory")?;
-
+/// Reuse compiled dependencies, but render again without private or hidden items.
+fn render_public_api(
+    manifest_path: &Path,
+    package: &str,
+    toolchain: &str,
+    target_dir: &Path,
+) -> Result<PublicApi> {
     // Capture the `cargo rustdoc` output instead of inheriting this process's
     // standard output, so the only thing on our stdout stays the JSON result.
     let mut build_stderr = Vec::new();
@@ -106,7 +102,7 @@ fn render_public_api(manifest_path: &Path, package: &str, toolchain: &str) -> Re
         .manifest_path(manifest_path)
         .package(package)
         .all_features(true)
-        .target_dir(target_dir.path())
+        .target_dir(target_dir)
         .build_with_captured_output(std::io::sink(), &mut build_stderr);
     let json_path = build.with_context(|| {
         format!(
@@ -115,7 +111,6 @@ fn render_public_api(manifest_path: &Path, package: &str, toolchain: &str) -> Re
         )
     })?;
 
-    // Parse the API before `target_dir` drops and removes the JSON file.
     Builder::from_rustdoc_json(&json_path)
         .build()
         .with_context(|| format!("parsing the public API for `{package}`"))

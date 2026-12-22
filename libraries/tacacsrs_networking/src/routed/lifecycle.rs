@@ -3,7 +3,8 @@
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, ensure};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+use tokio::time::Instant;
 
 use crate::{PreparedEndpoint, RequestDeadline};
 use crate::connection::failure::{combine_results, record_failure};
@@ -15,7 +16,58 @@ use super::catalog::{Catalog, Catalogs};
 /// Maximum graceful retirement wait before forcing connector cleanup.
 const FAILURE_RETIREMENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Drain {
+    Idle,
+    Failed,
+}
+
+#[derive(Clone)]
+pub(super) struct RouteCutoff(watch::Sender<Option<Instant>>);
+
+impl Default for RouteCutoff {
+    fn default() -> Self {
+        Self(watch::Sender::new(None))
+    }
+}
+
+impl RouteCutoff {
+    pub(super) fn get(&self) -> Option<Instant> {
+        *self.0.borrow()
+    }
+
+    pub(super) fn shorten(&self, deadline: RequestDeadline) {
+        let expiry = deadline.expires_at();
+        self.0.send_if_modified(|current| {
+            if current.is_some_and(|at| at <= expiry) {
+                return false;
+            }
+            *current = Some(expiry);
+            true
+        });
+    }
+
+    pub(super) async fn expired(&self) {
+        let mut updates = self.0.subscribe();
+        loop {
+            let expiry = *updates.borrow_and_update();
+            if let Some(at) = expiry {
+                if at <= Instant::now()
+                    || tokio::time::timeout_at(at, updates.changed())
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+            } else {
+                let _ = updates.changed().await;
+            }
+        }
+    }
+}
+
 struct State<Connection: ?Sized> {
+    retired_routes: Vec<(String, RouteCutoff)>,
     closed: bool,
     cutoff: Option<RequestDeadline>,
     connections: Vec<Arc<Connection>>,
@@ -71,6 +123,7 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
             endpoint_identity: None,
             connector,
             state: Mutex::new(State {
+                retired_routes: Vec::new(),
                 closed: false,
                 cutoff: None,
                 connections: Vec::new(),
@@ -90,6 +143,73 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         lifecycle.endpoint_identity = Some(endpoint.identity());
         lifecycle._payload = endpoint.prepared().preparation_payload.clone();
         lifecycle
+    }
+
+    pub(super) fn record_retired_route(&self, name: &str, cutoff: &RouteCutoff) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state
+            .retired_routes
+            .iter()
+            .any(|(_, old)| old.0.same_channel(&cutoff.0))
+        {
+            state.retired_routes.push((name.to_owned(), cutoff.clone()));
+        }
+    }
+
+    pub(super) fn shorten_routes(
+        self: &Arc<Self>,
+        deadline: &mut impl FnMut(&str) -> RequestDeadline,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Once the pool itself drains, its cleanup deadline must remain selectable
+        // even if the last catalog has already dropped.
+        let draining = state.cutoff.is_some();
+        if !draining {
+            state
+                .retired_routes
+                .retain(|(_, cutoff)| cutoff.0.sender_count() > 1);
+        }
+        let routes = state.retired_routes.clone();
+        drop(state);
+        for (name, cutoff) in routes {
+            cutoff.shorten(deadline(&name));
+        }
+        if draining {
+            self.retire_pool();
+        }
+    }
+
+    pub(super) fn reusable(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !state.closed && state.cutoff.is_none()
+    }
+
+    pub(super) fn retire_pool(self: &Arc<Self>) {
+        let last = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retired_routes
+            .iter()
+            .filter_map(|(_, cutoff)| cutoff.get())
+            .max();
+        if let Some(at) = last {
+            // An immediate cutoff must reject work on existing handles before
+            // publication returns, even if the cleanup task has not run yet.
+            if at <= Instant::now() {
+                self.close();
+            }
+            self.retire(RequestDeadline::at(at));
+        }
     }
 
     pub(super) fn connector(&self) -> &Connector {
@@ -122,55 +242,77 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         (state.closed || remaining.is_some_and(|time| time.is_zero()), remaining)
     }
 
+    pub(super) fn factory(
+        self: &Arc<Self>,
+        endpoint: PreparedEndpoint,
+        operation: OperationKind,
+    ) -> impl std::future::Future<Output = anyhow::Result<PendingConnection<Connector>>> + Send + 'static
+    {
+        let owner = Arc::downgrade(self);
+        let connector = Arc::clone(&self.connector);
+        async move {
+            if let Some(owner) = owner.upgrade() {
+                owner.reap_unused_connections().await;
+            }
+            let connection = connector.connect(endpoint, operation).await?;
+            let Some(owner) = owner.upgrade() else {
+                connector.close(&connection);
+                anyhow::bail!("The TACACS+ endpoint owner was dropped");
+            };
+            {
+                let mut state = owner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.closed {
+                    drop(state);
+                    connector.close(&connection);
+                    anyhow::bail!("The TACACS+ endpoint is retired");
+                }
+                state.runtime = Some(tokio::runtime::Handle::current());
+                state.connections.push(connection.clone());
+            }
+            let pending = PendingConnection {
+                owner,
+                connection,
+                adopted: false,
+            };
+            pending.owner.ensure_open()?;
+            Ok(pending)
+        }
+    }
+
+    pub(super) fn spawn_setup(
+        &self,
+        setup: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) -> anyhow::Result<Arc<DriverTask>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure!(
+            !state.closed && state.cutoff.is_none_or(|deadline| deadline.check().is_ok()),
+            "The TACACS+ endpoint is retired"
+        );
+        state.setups.retain(|task| !task.is_finished());
+        state.runtime = Some(tokio::runtime::Handle::current());
+        let task = Arc::new(DriverTask::spawn(setup));
+        state.setups.push(task.clone());
+        Ok(task)
+    }
+
     pub(super) async fn connect(
         self: &Arc<Self>,
         endpoint: PreparedEndpoint,
         operation: OperationKind,
+        admission: &crate::admission::AdmissionContext,
     ) -> anyhow::Result<PendingConnection<Connector>> {
-        self.reap_unused_connections().await;
         let (sender, receiver) = oneshot::channel();
-        let task = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ensure!(
-                !state.closed && state.cutoff.is_none_or(|deadline| deadline.check().is_ok()),
-                "The TACACS+ endpoint is retired"
-            );
-            state.setups.retain(|task| !task.is_finished());
-            state.runtime = Some(tokio::runtime::Handle::current());
-            let owner = Arc::downgrade(self);
-            let connector = Arc::clone(&self.connector);
-            let task = Arc::new(DriverTask::spawn(async move {
-                let result = connector
-                    .connect(endpoint, operation)
-                    .await
-                    .and_then(|connection| {
-                        let Some(owner) = owner.upgrade() else {
-                            connector.close(&connection);
-                            anyhow::bail!("The TACACS+ endpoint owner was dropped");
-                        };
-                        let mut state = owner
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        state.connections.push(connection.clone());
-                        drop(state);
-                        let pending = PendingConnection {
-                            owner,
-                            connection,
-                            adopted: false,
-                        };
-                        pending.owner.ensure_open()?;
-                        Ok(pending)
-                    });
-                let _delivered = sender.send(result);
-                Ok(())
-            }));
-            state.setups.push(task.clone());
-            task
-        };
+        let factory = self.factory(endpoint, operation);
+        let task = self.spawn_setup(admission.caller_setup(async move {
+            let _delivered = sender.send(factory.await);
+            Ok(())
+        }))?;
         let _setup = SetupGuard(task);
         let connection = receiver
             .await
@@ -217,9 +359,12 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
             })));
     }
 
-    /// Stops new sessions on a detached connection and lets established sessions finish.
-    pub(super) fn retire_detached(&self, connection: Arc<Connector::Connection>) {
-        self.connector.close(&connection);
+    /// Gives established sessions a bounded grace period on a detached connection.
+    pub(super) fn retire_detached(&self, connection: Arc<Connector::Connection>, drain: Drain) {
+        match drain {
+            Drain::Idle => self.connector.close(&connection),
+            Drain::Failed => self.connector.close_for_bounded_drain(&connection),
+        }
         let mut state = self
             .state
             .lock()
@@ -232,19 +377,15 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
             return;
         };
         let connector = self.connector.clone();
+        let deadline = RequestDeadline::at(Instant::now() + FAILURE_RETIREMENT_BUDGET);
         state
             .cleanups
             .push(Arc::new(DriverTask::spawn_on(&runtime, async move {
-                if tokio::time::timeout(FAILURE_RETIREMENT_BUDGET, connector.retire(&connection))
-                    .await
-                    .is_err()
-                {
-                    connector
-                        .close_and_join(
-                            &connection,
-                            RequestDeadline::at(tokio::time::Instant::now()),
-                        )
-                        .await?;
+                // Idle eviction need not interrupt a direct conversation. On a
+                // failed generation, even a parked prompt must release its socket.
+                let retired = deadline.run(connector.retire(&connection)).await;
+                if drain == Drain::Failed || retired.is_err() {
+                    connector.close_and_join(&connection, deadline).await?;
                 }
                 Ok(())
             })));
@@ -420,6 +561,31 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
         })));
     }
 
+    fn finish_retirement(self: &Arc<Self>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (Some(cutoff), Some(runtime)) = (state.cutoff, state.runtime.clone()) else {
+            return;
+        };
+        if state.closed || cutoff.check().is_err() {
+            return;
+        }
+        // No catalog can bind here again. Start draining now, but leave time
+        // for a clean writer shutdown without extending the original cutoff.
+        if let Some(timer) = state.retirement.take() {
+            timer.abort();
+        }
+        let owner = Arc::downgrade(self);
+        state.retirement = Some(Arc::new(DriverTask::spawn_on(&runtime, async move {
+            if let Some(owner) = owner.upgrade() {
+                owner.join_connections(cutoff).await?;
+            }
+            Ok(())
+        })));
+    }
+
     pub(super) async fn close_and_join(&self, deadline: RequestDeadline) -> anyhow::Result<()> {
         let result = self.join_connections(deadline).await;
         let retirement = self
@@ -452,7 +618,12 @@ impl<Connector: EndpointConnector> EndpointLifecycle<Connector> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.cutoff.is_some() && !state.closed
+        !state.retired_routes.is_empty()
+            && (!state.closed
+                || state
+                    .retirement
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished()))
     }
 
     fn finished(&self) -> bool {
@@ -536,6 +707,7 @@ impl<Connector: EndpointConnector> RoutingRuntime<Connector> {
     }
 
     pub(super) fn discard_idle(&self, endpoint: &Arc<EndpointLifecycle<Connector>>) {
+        endpoint.finish_retirement();
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -709,7 +881,9 @@ mod tests {
             None,
             ConnectOptions::default(),
         );
-        let mut pending = Box::pin(lifecycle.connect(endpoint, OperationKind::Accounting));
+        let admission = crate::admission::AdmissionContext::current();
+        let mut pending =
+            Box::pin(lifecycle.connect(endpoint, OperationKind::Accounting, &admission));
         std::future::poll_fn(|context| {
             assert!(pending.as_mut().poll(context).is_pending());
             std::task::Poll::Ready(())
@@ -749,6 +923,7 @@ mod tests {
                     ConnectOptions::default(),
                 ),
                 OperationKind::Accounting,
+                &crate::admission::AdmissionContext::current(),
             ))
             .unwrap();
         drop(pending);
@@ -786,7 +961,9 @@ mod tests {
                 None,
                 ConnectOptions::default().with_preflight(ConnectPreflight::AccountingWatchdog),
             );
-            let mut pending = Box::pin(lifecycle.connect(endpoint, OperationKind::Accounting));
+            let admission = crate::admission::AdmissionContext::current();
+            let mut pending =
+                Box::pin(lifecycle.connect(endpoint, OperationKind::Accounting, &admission));
             std::future::poll_fn(|context| {
                 assert!(pending.as_mut().poll(context).is_pending());
                 std::task::Poll::Ready(())

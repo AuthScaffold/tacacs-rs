@@ -437,7 +437,7 @@ mod ipc {
                     socket_mode: 0o600,
                     max_connections: 4,
                     max_client_api_streams: 4,
-                    connection_lifetime: Duration::from_secs(30),
+                    connection_idle_timeout: Duration::from_secs(30),
                 },
                 fixture,
                 readiness,

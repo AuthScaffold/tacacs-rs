@@ -1441,6 +1441,38 @@ async fn rejected_conversation_reply_counts_one_invalid_reply() {
 }
 
 #[tokio::test]
+async fn feedback_session_cancelled_dedicated_round_trip_releases_wire_load() {
+    use crate::session::{ClientSession, DedicatedSession};
+    use crate::transport::BoxedTransport;
+    use crate::transport::mock::MockTransport;
+
+    for timed in [false, true] {
+        let counters = crate::ServerCounters::default();
+        let transport = BoxedTransport::new(MockTransport::new())
+            .with_counters(counters.for_connection(None, None));
+        let _record = transport.connection_record().unwrap();
+        let session = DedicatedSession::new(transport, None);
+        let packet = test_packet(session.session_id(), 1, TacacsFlags::TAC_PLUS_UNENCRYPTED_FLAG);
+        let mut conversation = crate::ClientConversation::new(ClientSession::dedicated(session));
+        {
+            let attempt = async {
+                if timed {
+                    let deadline = crate::RequestDeadline::after(Duration::from_secs(1)).unwrap();
+                    conversation.round_trip_until(packet, deadline).await
+                } else {
+                    conversation.round_trip(packet).await
+                }
+            };
+            tokio::pin!(attempt);
+            assert!(futures::poll!(&mut attempt).is_pending());
+            assert_eq!(counters.snapshot().diagnostics.expected_replies, 1);
+        }
+        assert_eq!(counters.snapshot().diagnostics.expected_replies, 0);
+        assert_eq!(conversation.session_id(), None);
+    }
+}
+
+#[tokio::test]
 async fn local_conversation_request_rejection_sends_no_packet_and_is_not_malformed() {
     use tokio::io::AsyncReadExt;
 
@@ -2439,6 +2471,91 @@ fn test_setup_deadline() -> crate::ExchangeDeadline {
         .into()
 }
 
+#[tokio::test]
+async fn routed_setup_is_visible_to_direct_followers_only_after_activation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TacacsClient::from_prepared(stalled_tls_endpoint(&listener, true));
+    let owner = crate::TransportObservation::default();
+    let super::DispatchCapacity::Granted(grant) =
+        client.try_dispatch_session(&owner).await.unwrap()
+    else {
+        panic!("expected a cold setup reservation");
+    };
+    assert!(client.pending_connect.lock().unwrap().is_none());
+    let follower = crate::TransportObservation::default();
+    let mut waiting = Box::pin(client.open_conversation_observed(&follower, test_setup_deadline()));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(follower.observed().is_none());
+    let admission = crate::admission::AdmissionContext::current();
+    let mut opening = Box::pin(client.open_grant(grant, test_setup_deadline(), &owner, &admission));
+    assert!(futures::poll!(&mut opening).is_pending());
+    let _peer = accept_stalled_handshake(&listener).await;
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let observed = follower
+        .observed()
+        .expect("a follower must observe the active dial");
+    assert!(observed
+        .origin
+        .same_source(&owner.observed().unwrap().origin));
+    drop(waiting);
+    assert!(client.pending_connect.lock().unwrap().is_some());
+    drop(opening);
+    client
+        .close_and_join(test_setup_deadline().deadline())
+        .await
+        .unwrap();
+    assert!(client.pending_connect.lock().unwrap().is_none());
+    assert_eq!(client.turn_scheduler.connections_in_use(), 0);
+}
+
+#[tokio::test]
+async fn routed_probes_wait_for_a_cancelled_transport_poll_to_settle() {
+    use std::sync::Arc;
+    use crate::transport_observation::SetupProgress;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TacacsClient::from_prepared(stalled_tls_endpoint(&listener, true));
+    let previous =
+        Arc::new(SetupProgress::shared(&client.shared_connection, &client.pending_connect, None));
+    previous.start(crate::TransportOrigin::fixed(None)).unwrap();
+    *client.pending_connect.lock().unwrap() = Some(previous.clone());
+    let poll = previous.hold_ready_poll();
+    previous.release(true);
+    let observation = crate::TransportObservation::default();
+    let super::DispatchCapacity::Busy(wait) =
+        client.try_dispatch_session(&observation).await.unwrap()
+    else {
+        panic!("the old poll still owns setup");
+    };
+    let mut wait = std::pin::pin!(wait.wait());
+    assert!(futures::poll!(&mut wait).is_pending());
+    drop(poll);
+    assert!(futures::poll!(&mut wait).is_ready());
+    assert!(matches!(
+        client.try_dispatch_session(&observation).await.unwrap(),
+        super::DispatchCapacity::Granted(_)
+    ));
+}
+
+#[tokio::test]
+async fn dedicated_diagnostics_bypass_the_pool_even_when_turns_are_closed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = PreparedEndpoint::new(
+        listener.local_addr().unwrap().try_into().unwrap(),
+        crate::PreparedTransport::Tcp,
+        false,
+        None,
+        ConnectOptions::default(),
+    );
+    let client = TacacsClient::connect_prepared(endpoint).await.unwrap();
+    client.turn_scheduler.close();
+    let _session = client.open_conversation().await.unwrap();
+    let _peer = listener.accept().await.unwrap();
+    assert_eq!(client.turn_scheduler.connections_in_use(), 0);
+    assert!(!client.turn_scheduler.has_waiters());
+    assert!(client.pending_connect.lock().unwrap().is_none());
+}
+
 async fn accept_stalled_handshake(listener: &TcpListener) -> tokio::net::TcpStream {
     use tokio::io::AsyncReadExt;
 
@@ -2625,7 +2742,7 @@ async fn definitive_dedicated_setup_failure_survives_caller_cancellation() {
 }
 
 #[tokio::test]
-async fn negotiation_waiter_rebinds_to_the_replacement_probe() {
+async fn negotiation_waiter_becomes_the_replacement_probe() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut endpoint = server_template();
     endpoint.address = listener.local_addr().unwrap().try_into().unwrap();
@@ -2645,14 +2762,13 @@ async fn negotiation_waiter_rebinds_to_the_replacement_probe() {
         .same_source(&first_origin));
 
     drop(first);
-    let replacement = client.create_session().await.unwrap();
-    let replacement_origin = replacement.transport_origin();
+    let _replacement = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("the oldest negotiation waiter must become the replacement owner")
+        .unwrap();
     let (_replacement_peer, _) = listener.accept().await.unwrap();
-    assert!(!replacement_origin.same_source(&first_origin));
-
-    assert!(futures::poll!(&mut waiter).is_pending());
     let rebound = observation.observed().unwrap();
-    assert!(rebound.origin.same_source(&replacement_origin));
+    assert!(!rebound.origin.same_source(&first_origin));
     assert_eq!(rebound.phase, crate::TransportPhase::Connected);
 }
 

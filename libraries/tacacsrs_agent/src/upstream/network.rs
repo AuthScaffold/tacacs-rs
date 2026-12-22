@@ -74,6 +74,9 @@ impl tacacsrs_networking::routed::EndpointConnector for NetworkUpstreamConnector
     fn close(&self, connection: &Self::Connection) {
         connection.close();
     }
+    fn close_for_bounded_drain(&self, connection: &Self::Connection) {
+        connection.connection.close_for_bounded_drain();
+    }
     async fn close_and_join(
         &self,
         connection: &Self::Connection,
@@ -169,6 +172,9 @@ impl tacacsrs_networking::routed::EndpointConnector for ErasedNetworkConnector {
     fn close(&self, connection: &Self::Connection) {
         connection.close();
     }
+    fn close_for_bounded_drain(&self, connection: &Self::Connection) {
+        connection.close_for_bounded_drain();
+    }
     async fn close_and_join(
         &self,
         connection: &Self::Connection,
@@ -199,6 +205,11 @@ impl UpstreamConnection for TacacsUpstreamConnection {
         self.connection.shared_transport_epoch()
     }
 
+    #[cfg(test)]
+    fn tracks_wire_slots(&self) -> bool {
+        true
+    }
+
     fn transport_failure_origin(&self) -> Option<tacacsrs_networking::TransportOrigin> {
         self.connection.transport_failure_origin()
     }
@@ -211,6 +222,11 @@ impl UpstreamConnection for TacacsUpstreamConnection {
         self.connection.close();
     }
 
+    #[cfg(test)]
+    fn close_for_bounded_drain(&self) {
+        self.connection.close_for_bounded_drain();
+    }
+
     async fn close_and_join(
         &self,
         deadline: tacacsrs_networking::RequestDeadline,
@@ -220,6 +236,10 @@ impl UpstreamConnection for TacacsUpstreamConnection {
 }
 
 impl EndpointAttempt for TacacsUpstreamAttempt {
+    fn native_attempt(&self) -> Option<&NativeAttempt> {
+        Some(&self.connection)
+    }
+
     fn observed_transport(&self) -> Option<tacacsrs_networking::ObservedTransport> {
         self.connection.observed_transport()
     }
@@ -235,8 +255,17 @@ impl UpstreamAttempt for TacacsUpstreamAttempt {
         &self,
         deadline: ExchangeDeadline,
     ) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
+        self.open_conversation_for(OperationKind::Authentication, deadline)
+            .await
+    }
+
+    async fn open_conversation_for(
+        &self,
+        operation: OperationKind,
+        deadline: ExchangeDeadline,
+    ) -> anyhow::Result<tacacsrs_networking::ClientConversation> {
         self.connection
-            .open_conversation(deadline)
+            .open_conversation_for(operation, deadline)
             .await
             .with_context(|| format!("Failed to open a session on {}", self.server_address))
     }

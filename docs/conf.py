@@ -1,5 +1,7 @@
 """Sphinx configuration for the TACACS-rs documentation book."""
 
+from sphinx.roles import XRefRole
+
 project = "TACACS-rs"
 author = "AuthScaffold"
 copyright = "AuthScaffold contributors"
@@ -67,6 +69,8 @@ def _rewrite_repository_links(app, docname, source):
 
 
 def setup(app):
+    app.add_object_type("yang", "yang", "single: %s", objname="YANG node")
+    app.add_role_to_domain("std", "yang", XRefRole(warn_dangling=True), override=True)
     app.connect("source-read", _rewrite_repository_links)
 
 # GitHub renders Markdown heading and line anchors with JavaScript, so the

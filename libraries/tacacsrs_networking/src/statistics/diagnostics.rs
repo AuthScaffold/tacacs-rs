@@ -1,8 +1,14 @@
 //! Read-only connection and operation telemetry. No packet contents are retained.
+//!
+//! Wire updates lock only their connection's gauge record. Snapshot, registration,
+//! and disconnect paths lock the scope registry before server counters. Snapshots
+//! release the counter lock before reading connection gauges. Snapshot
+//! aggregation samples each connection once; disconnect removes its scope and
+//! fences late updates before releasing the server lock.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use tacacsrs_protocol::enumerations::{
@@ -42,6 +48,9 @@ pub struct ConnectionDetails {
     pub peer: Option<SocketAddr>,
     pub established_at: SystemTime,
     pub single_connect: Option<bool>,
+    pub wire_in_flight: u64,
+    pub orphaned_in_flight: u64,
+    pub effective_window: Option<u64>,
     pub tls: Option<TlsDetails>,
 }
 
@@ -95,6 +104,8 @@ impl DisconnectReason {
 /// except `passed` extends `consecutive_failures`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OperationStatistics {
+    /// Initial packets dispatched to the writer, including WATCHDOG requests
+    /// and writes that later fail. Sampled independently of reply outcomes.
     pub requests: u64,
     pub passed: u64,
     pub denied: u64,
@@ -130,6 +141,10 @@ pub struct DiagnosticsSnapshot {
     pub connecting: u64,
     pub connected: u64,
     pub expected_replies: u64,
+    pub orphaned_in_flight: u64,
+    pub scale_out_max_connections: Option<u16>,
+    pub shared_max_connections: Option<u16>,
+    pub pooled_connections_in_use: Option<u64>,
     pub last_attempt: Option<SystemTime>,
     pub last_success: Option<SystemTime>,
     pub last_disconnect: Option<SystemTime>,
@@ -175,10 +190,61 @@ pub struct DiagnosticsSnapshot {
 #[derive(Debug)]
 pub(super) struct ConnectionScope {
     details: ConnectionDetails,
+    // Only the registry lock protects this index. The atomic permits updates through Arc.
+    registry_index: AtomicUsize,
     reason: AtomicU8,
+    wire: Mutex<ConnectionWireState>,
+}
+
+#[derive(Debug, Default)]
+struct ConnectionWireState {
+    disconnected: bool,
+    in_flight: u64,
+    orphaned: u64,
+    single_connect: Option<bool>,
+    window: Option<u64>,
+}
+
+impl ConnectionWireState {
+    fn sample(&self, connection: &mut ConnectionDetails) {
+        connection.wire_in_flight = self.in_flight;
+        connection.orphaned_in_flight = self.orphaned;
+        connection.single_connect = self.single_connect;
+        connection.effective_window = self.window;
+    }
 }
 
 impl ServerCounters {
+    pub(super) fn sample_wire_state(
+        scopes: &[Arc<ConnectionScope>],
+        diagnostics: &mut DiagnosticsSnapshot,
+    ) {
+        diagnostics.expected_replies = 0;
+        diagnostics.orphaned_in_flight = 0;
+        diagnostics.connections = Vec::with_capacity(scopes.len().min(MAX_CONNECTION_DETAILS));
+        diagnostics.connections_omitted =
+            u64::try_from(scopes.len().saturating_sub(MAX_CONNECTION_DETAILS)).unwrap_or(u64::MAX);
+        for scope in scopes {
+            let detail = (diagnostics.connections.len() < MAX_CONNECTION_DETAILS)
+                .then(|| scope.details.clone());
+            let wire = scope.wire.lock().unwrap_or_else(PoisonError::into_inner);
+            diagnostics.expected_replies =
+                diagnostics.expected_replies.saturating_add(wire.in_flight);
+            diagnostics.orphaned_in_flight =
+                diagnostics.orphaned_in_flight.saturating_add(wire.orphaned);
+            if let Some(mut detail) = detail {
+                wire.sample(&mut detail);
+                diagnostics.connections.push(detail);
+            }
+            if let Some(last) = &mut diagnostics.last_connection {
+                if last.id == scope.details.id {
+                    wire.sample(last);
+                }
+            }
+        }
+        diagnostics.connections.sort_unstable_by_key(|row| row.id);
+    }
+
     pub(crate) fn connection_details(&self) -> Option<&ConnectionDetails> {
         self.1.as_ref().map(|scope| &scope.details)
     }
@@ -201,6 +267,7 @@ impl ServerCounters {
     }
 
     pub(crate) fn for_connection(&self, peer: Option<SocketAddr>, tls: Option<TlsDetails>) -> Self {
+        let mut scopes = self.3.lock().unwrap_or_else(PoisonError::into_inner);
         let mut snapshot = self
             .0
             .lock()
@@ -212,20 +279,25 @@ impl ServerCounters {
             tls,
             established_at: SystemTime::now(),
             single_connect: None,
+            wire_in_flight: 0,
+            orphaned_in_flight: 0,
+            effective_window: None,
         };
         diagnostics.connected += 1;
         diagnostics.last_connection = Some(details.clone());
-        if diagnostics.connections.len() < MAX_CONNECTION_DETAILS {
-            diagnostics.connections.push(details.clone());
-        } else {
-            diagnostics.connections_omitted += 1;
-        }
+        let scope = Arc::new(ConnectionScope {
+            details,
+            registry_index: AtomicUsize::new(scopes.len()),
+            reason: AtomicU8::new(0),
+            wire: Mutex::default(),
+        });
+        scopes.push(Arc::clone(&scope));
         Self(
             Arc::clone(&self.0),
-            Some(Arc::new(ConnectionScope {
-                details,
-                reason: AtomicU8::new(0),
-            })),
+            Some(scope),
+            self.2.clone(),
+            Arc::clone(&self.3),
+            Arc::clone(&self.4),
         )
     }
 
@@ -248,19 +320,32 @@ impl ServerCounters {
             DisconnectReason::Other
         });
         let reason = DisconnectReason::from_code(scope.reason.load(Ordering::Acquire));
+        let mut scopes = self.3.lock().unwrap_or_else(PoisonError::into_inner);
         let mut snapshot = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let diagnostics = &mut snapshot.diagnostics;
-        diagnostics.connected = diagnostics.connected.saturating_sub(1);
-        let length = diagnostics.connections.len();
-        diagnostics
-            .connections
-            .retain(|connection| connection.id != scope.details.id);
-        if diagnostics.connections.len() == length {
-            diagnostics.connections_omitted = diagnostics.connections_omitted.saturating_sub(1);
+        let mut wire = scope.wire.lock().unwrap_or_else(PoisonError::into_inner);
+        if wire.disconnected {
+            return;
         }
+        wire.disconnected = true;
+        wire.in_flight = 0;
+        wire.orphaned = 0;
+        let index = scope.registry_index.load(Ordering::Relaxed);
+        scopes.swap_remove(index);
+        if let Some(moved) = scopes.get(index) {
+            moved.registry_index.store(index, Ordering::Relaxed);
+        }
+        let diagnostics = &mut snapshot.diagnostics;
+        if let Some(last) = &mut diagnostics.last_connection {
+            if last.id == scope.details.id {
+                wire.sample(last);
+            }
+        }
+        drop(wire);
+        drop(scopes);
+        diagnostics.connected = diagnostics.connected.saturating_sub(1);
         diagnostics.last_disconnect = Some(SystemTime::now());
         diagnostics.last_disconnect_reason = Some(reason);
         if reason != DisconnectReason::Graceful {
@@ -278,24 +363,43 @@ impl ServerCounters {
         }
     }
 
-    pub(crate) fn single_connect(&self, supported: bool) {
+    pub(crate) fn update_connection_wire_state(
+        &self,
+        wire_in_flight: u64,
+        orphaned_in_flight: u64,
+        effective_window: Option<u64>,
+    ) {
+        if let Some(scope) = &self.1 {
+            let mut wire = scope.wire.lock().unwrap_or_else(PoisonError::into_inner);
+            if wire.disconnected {
+                return;
+            }
+            wire.in_flight = wire_in_flight;
+            wire.orphaned = orphaned_in_flight;
+            wire.window = effective_window;
+        }
+    }
+
+    pub(crate) fn record_operation_request(&self, packet: &Packet) {
+        if packet.header().seq_no != 1 {
+            return;
+        }
+        let requests = match packet.header().tacacs_type {
+            TacacsType::TacPlusAuthentication => &self.4.authentication,
+            TacacsType::TacPlusAuthorisation => &self.4.authorization,
+            TacacsType::TacPlusAccounting => &self.4.accounting,
+        };
+        requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn single_connect(&self, supported: bool, initial_window: usize) {
         let Some(scope) = &self.1 else {
             return;
         };
-        let mut snapshot = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let diagnostics = &mut snapshot.diagnostics;
-        for connection in &mut diagnostics.connections {
-            if connection.id == scope.details.id {
-                connection.single_connect = Some(supported);
-            }
-        }
-        if let Some(connection) = &mut diagnostics.last_connection {
-            if connection.id == scope.details.id {
-                connection.single_connect = Some(supported);
-            }
+        let mut wire = scope.wire.lock().unwrap_or_else(PoisonError::into_inner);
+        if !wire.disconnected {
+            wire.single_connect = Some(supported);
+            wire.window = supported.then(|| u64::try_from(initial_window).unwrap_or(u64::MAX));
         }
     }
 
@@ -304,8 +408,8 @@ impl ServerCounters {
             std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof => {
                 DisconnectReason::Peer
             }
-            std::io::ErrorKind::TimedOut => DisconnectReason::NoResponse,
             _ if writing => DisconnectReason::WriteError,
+            std::io::ErrorKind::TimedOut => DisconnectReason::NoResponse,
             _ => DisconnectReason::ReadError,
         };
         if let Some(scope) = &self.1 {
@@ -348,24 +452,6 @@ impl ServerCounters {
             };
             *count = count.wrapping_add(1);
         }
-    }
-
-    pub(crate) fn awaiting_reply(&self, packet: &Packet) -> ReplyWait {
-        let mut snapshot = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let diagnostics = &mut snapshot.diagnostics;
-        diagnostics.expected_replies += 1;
-        if packet.header().seq_no == 1 {
-            let operation = match packet.header().tacacs_type {
-                TacacsType::TacPlusAuthentication => &mut diagnostics.authentication,
-                TacacsType::TacPlusAuthorisation => &mut diagnostics.authorization,
-                TacacsType::TacPlusAccounting => &mut diagnostics.accounting,
-            };
-            operation.requests = operation.requests.wrapping_add(1);
-        }
-        ReplyWait(self.clone())
     }
 
     pub(crate) fn terminal_reply(&self, packet: &Packet) {
@@ -609,8 +695,6 @@ fn snapshot_id() -> u64 {
     NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(crate) struct ReplyWait(ServerCounters);
-
 pub(crate) struct WatchdogPreflight {
     counters: ServerCounters,
     pub(crate) succeeded: bool,
@@ -632,22 +716,56 @@ impl Drop for WatchdogPreflight {
     }
 }
 
-impl Drop for ReplyWait {
-    fn drop(&mut self) {
-        let mut snapshot = self
-            .0
-             .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        snapshot.diagnostics.expected_replies =
-            snapshot.diagnostics.expected_replies.saturating_sub(1);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::statistics::ConnectionRecord;
+
+    #[test]
+    fn feedback_registry_disconnect_moves_only_the_last_scope() {
+        let counters = ServerCounters::default();
+        let connections = (0..128)
+            .map(|_| counters.for_connection(None, None))
+            .collect::<Vec<_>>();
+        connections[1].disconnected(true);
+        {
+            let scopes = counters.3.lock().unwrap();
+            assert_eq!(scopes.len(), 127);
+            assert!(Arc::ptr_eq(&scopes[1], connections[127].1.as_ref().unwrap()));
+            assert!(Arc::ptr_eq(&scopes[2], connections[2].1.as_ref().unwrap()));
+        }
+        connections[127].disconnected(true);
+        connections[1].disconnected(true);
+        for connection in &connections {
+            connection.update_connection_wire_state(1, 0, None);
+        }
+        let snapshot = counters.snapshot().diagnostics;
+        assert_eq!(snapshot.expected_replies, 126);
+        assert_eq!(snapshot.connections_omitted, 94);
+        assert_eq!(snapshot.last_connection.unwrap().wire_in_flight, 0);
+    }
+
+    #[test]
+    fn gemini_snapshot_shows_surviving_socket_after_a_burst() {
+        let counters = ServerCounters::default();
+        let records = (0..MAX_CONNECTION_DETAILS)
+            .map(|_| ConnectionRecord::new(counters.for_connection(None, None)))
+            .collect::<Vec<_>>();
+        let survivor = counters.for_connection(None, None);
+        survivor.single_connect(true, 12);
+        survivor.update_connection_wire_state(3, 1, Some(12));
+        assert_eq!(counters.snapshot().diagnostics.connections_omitted, 1);
+        drop(records);
+        let snapshot = counters.snapshot().diagnostics;
+        assert_eq!(snapshot.connected, 1);
+        assert_eq!(snapshot.connections_omitted, 0);
+        assert_eq!(snapshot.connections.len(), 1);
+        let row = &snapshot.connections[0];
+        assert_eq!(row.id, survivor.connection_details().unwrap().id);
+        assert_eq!(row.single_connect, Some(true));
+        assert_eq!(row.effective_window, Some(12));
+        assert_eq!((row.wire_in_flight, row.orphaned_in_flight), (3, 1));
+    }
 
     #[test]
     fn connection_details_are_bounded_and_close_once() {
@@ -676,10 +794,8 @@ mod tests {
         assert_eq!(snapshot.diagnostics.other_disconnects, 0);
     }
 
-    #[test]
-    fn reply_wait_drop_clears_gauge_without_a_reply() {
-        let counters = ServerCounters::default();
-        let packet = Packet::new(
+    fn initial_packet() -> Packet {
+        Packet::new(
             tacacsrs_protocol::header::Header {
                 major_version:
                     tacacsrs_protocol::enumerations::TacacsMajorVersion::TacacsPlusMajor1,
@@ -693,12 +809,78 @@ mod tests {
             },
             Vec::new(),
         )
-        .unwrap();
-        let waiting = counters.awaiting_reply(&packet);
-        assert_eq!(counters.snapshot().diagnostics.expected_replies, 1);
-        drop(waiting);
-        assert_eq!(counters.snapshot().diagnostics.expected_replies, 0);
+        .unwrap()
+    }
+
+    #[test]
+    fn feedback_snapshot_packet_counters_progress_while_sampling_wire_state() {
+        use crate::statistics::CounterEvent;
+        use std::time::{Duration, Instant};
+
+        let counters = ServerCounters::default();
+        let connection = counters.for_connection(None, None);
+        let wire = connection.1.as_ref().unwrap().wire.lock().unwrap();
+        let reader = counters.clone();
+        let snapshot = std::thread::spawn(move || reader.snapshot());
+        let limit = Instant::now() + Duration::from_secs(2);
+        while counters.3.try_lock().is_ok() {
+            assert!(Instant::now() < limit);
+            std::thread::yield_now();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = counters.clone();
+        let packets = std::thread::spawn(move || {
+            writer.record(CounterEvent::MessageSent);
+            writer.record(CounterEvent::MessageReceived);
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(wire);
+        snapshot.join().unwrap();
+        packets.join().unwrap();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn writer_counts_dispatch_while_server_snapshot_is_locked() {
+        let counters = ServerCounters::default();
+        let writer = counters.for_connection(None, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard = counters.0.lock().unwrap();
+        let worker = std::thread::spawn(move || {
+            writer.record_operation_request(&initial_packet());
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(guard);
+        worker.join().unwrap();
+        assert_eq!(result, Ok(()));
         assert_eq!(counters.snapshot().diagnostics.authentication.requests, 1);
+    }
+
+    #[test]
+    fn wire_state_tracks_orphans_and_reconciles_on_disconnect() {
+        let counters = ServerCounters::default();
+        let packet = initial_packet();
+        counters.record_operation_request(&packet);
+        let conn1 = counters.for_connection(None, None);
+        let rec1 = ConnectionRecord::new(conn1.clone());
+        conn1.update_connection_wire_state(3, 1, Some(48));
+        let snap = counters.snapshot().diagnostics;
+        assert_eq!(snap.expected_replies, 3);
+        assert_eq!(snap.orphaned_in_flight, 1);
+        assert_eq!(snap.connections[0].wire_in_flight, 3);
+        assert_eq!(snap.connections[0].orphaned_in_flight, 1);
+        assert_eq!(snap.connections[0].effective_window, Some(48));
+        assert_eq!(snap.authentication.requests, 1);
+
+        // Late reply frees the orphan while 2 active remain, then abrupt disconnect clears all.
+        conn1.update_connection_wire_state(2, 0, Some(48));
+        assert_eq!(counters.snapshot().diagnostics.expected_replies, 2);
+        assert_eq!(counters.snapshot().diagnostics.orphaned_in_flight, 0);
+        rec1.close(false);
+        assert_eq!(counters.snapshot().diagnostics.expected_replies, 0);
+        assert_eq!(counters.snapshot().diagnostics.orphaned_in_flight, 0);
     }
 
     #[test]
@@ -827,5 +1009,254 @@ mod tests {
         assert_eq!(snapshot.read_errors, 1);
         assert_eq!(snapshot.write_errors, 0);
         assert_eq!(snapshot.peer_disconnects, 1);
+    }
+
+    #[test]
+    fn post_disconnect_wire_updates_cannot_resurrect_expected_or_orphaned_gauges() {
+        let owner = ServerCounters::default();
+        let conn = owner.for_connection(None, None);
+        let late_clone = conn.clone();
+        let record = ConnectionRecord::new(conn);
+
+        late_clone.update_connection_wire_state(8, 3, Some(28));
+        assert_eq!(owner.snapshot().diagnostics.expected_replies, 8);
+        assert_eq!(owner.snapshot().diagnostics.orphaned_in_flight, 3);
+
+        record.close(false);
+        let closed_snap = owner.snapshot().diagnostics;
+        assert_eq!(closed_snap.connected, 0);
+        assert_eq!(closed_snap.expected_replies, 0);
+        assert_eq!(closed_snap.orphaned_in_flight, 0);
+
+        // Late/stale wire-state publication on a cloned handle after disconnect must be fenced out.
+        late_clone.update_connection_wire_state(12, 5, Some(28));
+        let after_late = owner.snapshot().diagnostics;
+        assert_eq!(after_late.connected, 0);
+        assert_eq!(after_late.expected_replies, 0);
+        assert_eq!(after_late.orphaned_in_flight, 0);
+        assert!(after_late.connections.is_empty());
+    }
+
+    mod proptest_fencing {
+        use proptest::prelude::*;
+        use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
+
+        use super::*;
+        use crate::{TransportEpoch, TransportOrigin};
+
+        #[derive(Clone, Debug)]
+        struct RefConn {
+            open: bool,
+            wire: u64,
+            orphan: u64,
+        }
+
+        #[derive(Clone, Debug)]
+        struct RefDiagEpochState {
+            epoch: u64,
+            origins: Vec<u64>,
+            conns: Vec<RefConn>,
+        }
+
+        #[derive(Clone, Debug)]
+        enum DiagEpochTransition {
+            AdvanceEpoch,
+            SiblingOrigin,
+            InvalidateEpoch,
+            OpenConn,
+            UpdateWire { idx: usize, wire: u64, orphan: u64 },
+            CloseConn { idx: usize, graceful: bool },
+        }
+
+        struct DiagEpochMachine;
+
+        impl ReferenceStateMachine for DiagEpochMachine {
+            type State = RefDiagEpochState;
+            type Transition = DiagEpochTransition;
+
+            fn init_state() -> BoxedStrategy<Self::State> {
+                Just(RefDiagEpochState {
+                    epoch: 0,
+                    origins: Vec::new(),
+                    conns: Vec::new(),
+                })
+                .boxed()
+            }
+
+            fn transitions(state: &Self::State) -> BoxedStrategy<Self::Transition> {
+                let mut choices: Vec<BoxedStrategy<Self::Transition>> = vec![
+                    Just(DiagEpochTransition::AdvanceEpoch).boxed(),
+                    Just(DiagEpochTransition::SiblingOrigin).boxed(),
+                    Just(DiagEpochTransition::InvalidateEpoch).boxed(),
+                    Just(DiagEpochTransition::OpenConn).boxed(),
+                ];
+                let len = state.conns.len();
+                if len > 0 {
+                    choices.push(
+                        (0..len, 0_u64..=56, 0_u64..=28)
+                            .prop_map(|(idx, wire, orphan)| DiagEpochTransition::UpdateWire {
+                                idx,
+                                wire: wire.max(orphan),
+                                orphan,
+                            })
+                            .boxed(),
+                    );
+                    choices.push(
+                        (0..len, any::<bool>())
+                            .prop_map(|(idx, graceful)| DiagEpochTransition::CloseConn {
+                                idx,
+                                graceful,
+                            })
+                            .boxed(),
+                    );
+                }
+                proptest::strategy::Union::new(choices).boxed()
+            }
+
+            fn preconditions(state: &Self::State, transition: &Self::Transition) -> bool {
+                match *transition {
+                    DiagEpochTransition::UpdateWire { idx, .. }
+                    | DiagEpochTransition::CloseConn { idx, .. } => idx < state.conns.len(),
+                    _ => true,
+                }
+            }
+
+            fn apply(mut state: Self::State, transition: &Self::Transition) -> Self::State {
+                match *transition {
+                    DiagEpochTransition::AdvanceEpoch => {
+                        state.epoch += 1;
+                        state.origins.push(state.epoch);
+                    }
+                    DiagEpochTransition::SiblingOrigin => {
+                        state.origins.push(state.epoch);
+                    }
+                    DiagEpochTransition::InvalidateEpoch => {
+                        state.epoch += 1;
+                    }
+                    DiagEpochTransition::OpenConn => {
+                        state.conns.push(RefConn {
+                            open: true,
+                            wire: 0,
+                            orphan: 0,
+                        });
+                    }
+                    DiagEpochTransition::UpdateWire { idx, wire, orphan } => {
+                        if state.conns[idx].open {
+                            state.conns[idx].wire = wire;
+                            state.conns[idx].orphan = orphan;
+                        }
+                    }
+                    DiagEpochTransition::CloseConn { idx, .. } => {
+                        state.conns[idx].open = false;
+                        state.conns[idx].wire = 0;
+                        state.conns[idx].orphan = 0;
+                    }
+                }
+                state
+            }
+        }
+
+        struct LiveDiagEpochSut {
+            epoch: TransportEpoch,
+            origins: Vec<(u64, TransportOrigin)>,
+            owner: ServerCounters,
+            conns: Vec<(ServerCounters, Option<ConnectionRecord>)>,
+        }
+
+        impl StateMachineTest for DiagEpochMachine {
+            type SystemUnderTest = LiveDiagEpochSut;
+            type Reference = Self;
+
+            fn init_test(
+                _: &<Self::Reference as ReferenceStateMachine>::State,
+            ) -> Self::SystemUnderTest {
+                LiveDiagEpochSut {
+                    epoch: TransportEpoch::default(),
+                    origins: Vec::new(),
+                    owner: ServerCounters::default(),
+                    conns: Vec::new(),
+                }
+            }
+
+            fn apply(
+                mut sut: Self::SystemUnderTest,
+                ref_state: &<Self::Reference as ReferenceStateMachine>::State,
+                transition: <Self::Reference as ReferenceStateMachine>::Transition,
+            ) -> Self::SystemUnderTest {
+                match transition {
+                    DiagEpochTransition::AdvanceEpoch => {
+                        sut.origins.push((ref_state.epoch, sut.epoch.advance()));
+                    }
+                    DiagEpochTransition::SiblingOrigin => {
+                        let origin = sut
+                            .epoch
+                            .sibling_origin()
+                            .unwrap_or_else(|| sut.epoch.current_origin());
+                        sut.origins.push((ref_state.epoch, origin));
+                    }
+                    DiagEpochTransition::InvalidateEpoch => {
+                        sut.epoch.invalidate();
+                    }
+                    DiagEpochTransition::OpenConn => {
+                        let c = sut.owner.for_connection(None, None);
+                        let rec = ConnectionRecord::new(c.clone());
+                        sut.conns.push((c, Some(rec)));
+                    }
+                    DiagEpochTransition::UpdateWire { idx, wire, orphan } => {
+                        // Intentionally callable even after `CloseConn` via the retained `ServerCounters` clone!
+                        sut.conns[idx]
+                            .0
+                            .update_connection_wire_state(wire, orphan, Some(48));
+                    }
+                    DiagEpochTransition::CloseConn { idx, graceful } => {
+                        if let Some(rec) = sut.conns[idx].1.take() {
+                            rec.close(graceful);
+                        }
+                    }
+                }
+                sut
+            }
+
+            fn check_invariants(
+                sut: &Self::SystemUnderTest,
+                ref_state: &<Self::Reference as ReferenceStateMachine>::State,
+            ) {
+                for &(born, ref origin) in &sut.origins {
+                    assert_eq!(origin.with_current(|| ()).is_some(), born == ref_state.epoch);
+                }
+                let snap = sut.owner.snapshot().diagnostics;
+                let open_count =
+                    u64::try_from(ref_state.conns.iter().filter(|c| c.open).count()).unwrap();
+                let total_wire: u64 = ref_state.conns.iter().map(|c| c.wire).sum();
+                let total_orphan: u64 = ref_state.conns.iter().map(|c| c.orphan).sum();
+                assert_eq!(snap.connected, open_count);
+                assert_eq!(snap.expected_replies, total_wire);
+                assert_eq!(snap.orphaned_in_flight, total_orphan);
+            }
+
+            fn teardown(
+                mut sut: Self::SystemUnderTest,
+                _: <Self::Reference as ReferenceStateMachine>::State,
+            ) {
+                sut.conns.clear();
+                let snap = sut.owner.snapshot().diagnostics;
+                assert_eq!(snap.connected, 0);
+                assert_eq!(snap.expected_replies, 0);
+                assert_eq!(snap.orphaned_in_flight, 0);
+            }
+        }
+
+        prop_state_machine! {
+            #![proptest_config(ProptestConfig {
+                cases: 96,
+                failure_persistence: None,
+                .. ProptestConfig::default()
+            })]
+
+            #[test]
+            fn epoch_and_connection_diagnostics_match_reference_state_machine(
+                sequential 1..40 => DiagEpochMachine
+            );
+        }
     }
 }

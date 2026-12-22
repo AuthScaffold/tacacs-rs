@@ -10,8 +10,8 @@ The following table summarizes where each group of settings lives, how you chang
 | --- | --- | --- | --- |
 | Upstream servers and shared credential bundles | `ietf-system-tacacs-plus:tacacs-plus` (`server`, `client-credentials`, `server-credentials`) | `--server-addr` and the inline upstream flags, a `--config` YANG JSON file, or ConfigDB rows in SONiC and KubeSONiC mode | The daemon reloads a `--config` file and ConfigDB rows while it runs. Inline flag values need a restart. |
 | Certificate revocation | `tacacsrs:certificate-revocation` inside `tacacs-plus` | The `--config` file, or `TACACSD_REVOCATION_` variables in KubeSONiC mode | The daemon reloads the `--config` file. KubeSONiC environment changes need a restart. |
-| Local listeners | `tacacsrs:local-services` under `ietf-system:system` | Listener flags, a `--local-services` file, the SONiC `TACPLUS_FORWARDER\|global` row, or `TACACSD_SERVICES_` variables | Restart. The SONiC forwarder row is the exception: the daemon moves the proxy listener at runtime. |
-| Runtime policy | `tacacsrs:runtime-policy` under `ietf-system:system` | A `--runtime-policy` file, or `TACACSD_POLICY_` variables in KubeSONiC mode | The daemon watches the policy file and applies each valid update. KubeSONiC environment changes need a restart. |
+| Local listeners | `tacacsrs:local-services` under `ietf-system:system` | Listener flags, a `--local-services` file, the SONiC `TACPLUS_AGENT\|global` row, or `TACACSD_SERVICES_` variables | SONiC applies listener changes at runtime. Other sources require a restart. |
+| Runtime policy | `tacacsrs:runtime-policy` under `ietf-system:system` | A `--runtime-policy` file, SONiC `TACPLUS_AGENT` rows, or KubeSONiC `TACACSD_POLICY_` variables | File and SONiC updates apply at runtime. KubeSONiC environment changes need a restart. |
 | Process bootstrap | Command-line flags or environment, not YANG | `--worker-threads`, `-v`, `--host-integration`, `--statistics-file`, and `--upstream-watchdog-interval-seconds`, or the `TACACSD_PROCESS_` and `TACACSD_LOG_` variables in KubeSONiC mode | Restart. |
 
 The agent options are listed in [command-line options](agent.md#command-line-options). The listener resource is described in [canonical listener resource](agent.md#canonical-listener-resource), and the policy resource in [runtime policy](agent.md#runtime-policy).
@@ -82,7 +82,7 @@ In `--server-addr` mode, the daemon builds the snapshot from the flags and valid
 
 In `--config` mode, the datastore watches the YANG JSON file. After each relevant file event, the datastore reads and validates the whole file again. A valid result becomes a new candidate, and an invalid result produces `CandidateRejected` while the previous snapshot stays active. The file follows the [basic JSON shape](#basic-json-shape).
 
-In `--sonic` mode, the SONiC datastore maps ConfigDB rows into the YANG model and observes Redis keyspace notifications. The `TACPLUS_FORWARDER|global` row also supplies the proxy endpoint of the local services. `--listen-endpoint` and `--socket-mode` remain available and patch the SONiC local services. See [SONiC](sonic.md) for the schema mapping, startup, and [hot reload behavior](sonic.md#hot-reload-behavior).
+In `--sonic` mode, the SONiC datastore maps ConfigDB rows into the YANG model and observes Redis keyspace notifications. The `TACPLUS_AGENT|global` row also supplies the proxy endpoint of the local services. `--listen-endpoint` and `--socket-mode` remain available and patch the SONiC local services. See [SONiC](sonic.md) for the schema mapping, startup, and [hot reload behavior](sonic.md#hot-reload-behavior).
 
 In `--kubesonic` mode, ConfigDB server rows and mounted credential files are live inputs, and environment values are startup inputs. See [KubeSONiC](kubesonic.md) for the `TACACSD_` variables.
 
@@ -90,7 +90,7 @@ In `--kubesonic` mode, ConfigDB server rows and mounted credential files are liv
 
 Outside SONiC and KubeSONiC mode, the listener flags (`--listen-endpoint`, `--proxy-endpoint`, `--service-mode`, `--socket-mode`, `--proxy-credential-source`, and `--proxy-shared-secret`) patch the default `tacacsrs:local-services` resource. Alternatively, `--local-services <FILE>` loads a complete resource from a file, and the command line rejects the listener flags when you use it. The daemon reads either input once at startup. See [canonical listener resource](agent.md#canonical-listener-resource).
 
-`--runtime-policy <FILE>` is available in the `--server-addr`, `--config`, and `--sonic` modes. The policy is a separate resource with its own observation: the daemon watches the file and applies each valid update atomically. An invalid update leaves the last known-good policy active and marks runtime health as degraded. Without the flag, the daemon uses the generated YANG defaults. See [runtime policy](agent.md#runtime-policy).
+In `--server-addr` and `--config` modes, `--runtime-policy <FILE>` selects a watched policy file. Without the flag, these modes use the generated YANG defaults. In `--sonic` mode, configure [runtime policy in CONFIG_DB](sonic.md#runtime-policy-in-config-db) alongside the server rows. An invalid update leaves the last known-good policy active and marks runtime health as degraded. See [runtime policy](agent.md#runtime-policy).
 
 ### How tacon loads configuration
 
@@ -159,7 +159,7 @@ The host supplies devices, VRFs, addresses, and routes. The client never install
 
 Native Linux Docker deployments can use `--network host`. The application does not require `--privileged` or `CAP_NET_ADMIN`. Recent Linux kernels permit the initial device binding without `CAP_NET_RAW`. Older kernels and capability or seccomp restrictions can reject device binding. These errors follow the selected binding policy. Strict deployments need the required host permission.
 
-DNS resolution still uses the process resolver. VRF-aware DNS and scoped destination addresses are not supported. Address-plus-port uniqueness remains unchanged. Overlapping server addresses in different VRFs are not supported.
+DNS resolution still uses the process resolver. VRF-aware DNS and scoped destination addresses are not supported. Distinct named server entries may use the same address and port, including through different VRFs or source bindings. Entries with matching destination and routing constraints share pooled socket capacity; different routing constraints have separate budgets. See [scheduler connection modes](scheduler.md#single-connect-and-dedicated-mode).
 
 The reproducible Linux lab uses disposable user and network namespaces:
 
@@ -263,7 +263,7 @@ The container has these leaves:
 
 | Leaf | Default | Meaning |
 | --- | --- | --- |
-| `enforcement` | `disabled` | The policy: `disabled`, `hard-fail`, `soft-fail`, or `warn-only`. |
+| {yang}`enforcement <tacacsrs:certificate-revocation/enforcement>` | `disabled` | The policy: `disabled`, `hard-fail`, `soft-fail`, or `warn-only`. |
 | `soft-fail-grace-seconds` | `86400` | Time after the `nextUpdate` of a CRL during which `soft-fail` still accepts that CRL. The range is 1 to 2592000. |
 | `allowed-distribution-point` | none | Ordered URL patterns for CRLs that the agent can fetch. At least one pattern is required when `enforcement` is not `disabled`. |
 | `prefetch-distribution-point` | none | Exact CRL URLs that the agent fetches at startup and keeps fresh. Each URL must match an allowed pattern. |
@@ -447,7 +447,7 @@ A run mode supplies its resolver through a `CredentialProvider` from [`tacacsrs-
 | Run mode | Credential provider | Source of material |
 | --- | --- | --- |
 | `--server-addr`, `--config` | None | Inline values and shared bundles only. A central reference fails preparation. |
-| `--sonic` | SONiC resolver | `shared-secret` comes inline from the ConfigDB `passkey` field. EPSK keys come from files under `/etc/sonic/tacacs/credentials/epsk/<id>`, named by `psk_secret_ref`. See [SONiC schema mapping](sonic.md#configdb-schema-mapping) and [secret handling](sonic.md#secret-handling). |
+| `--sonic` | SONiC resolver | `passkey` supplies the TCP shared secret. mTLS uses `tls_profile_id` or explicit PEM paths under approved directories. `psk_secret_ref` selects `/etc/sonic/ssl-certs/<id>/psk.bin`. See [SONiC TLS credentials](sonic.md#tls-credentials-and-transport-selection). |
 | `--kubesonic` | Mounted credential files | The client certificate, client key, and CA trust come from files that `TACACSD_TLS_` variables name. The provider watches the file contents. See [KubeSONiC](kubesonic.md). |
 | `tacon` | None | Inline values and shared bundles only. |
 
@@ -465,7 +465,9 @@ The separate `tacacsrs:runtime-policy` container under `ietf-system:system` conf
 
 ### Request admission and rate limits
 
-`runtime-policy` bounds concurrent upstream work and steady upstream packet rates across the Client API and the raw TACACS+ proxy:
+The [scheduler guide](scheduler.md) explains how these controls interact, how the connection window self-tunes, and how to distinguish local overload from upstream failure.
+
+`runtime-policy` bounds pending operation queues, work-conserving scheduling shares, and steady upstream packet rates across the Client API and the raw TACACS+ proxy:
 
 ```json
 {
@@ -476,8 +478,8 @@ The separate `tacacsrs:runtime-policy` container under `ietf-system:system` conf
     "proxy-frame-read-timeout-seconds": 15,
     "authentication": {
       "max-body-length": 4096,
-      "max-in-flight-requests": 64,
-      "max-queued-requests": 64,
+      "weight": 4,
+      "max-queued-requests": 256,
       "max-packets-per-second": 128,
       "request-timeout-seconds": 30,
       "prompt-idle-timeout-seconds": 120
@@ -486,24 +488,30 @@ The separate `tacacsrs:runtime-policy` container under `ietf-system:system` conf
 }
 ```
 
-Each operation container (`authentication`, `authorization`, and `accounting`) sets five shared limits, and `authentication` adds `prompt-idle-timeout-seconds`:
+Each operation container (`authentication`, `authorization`, and `accounting`) sets five shared controls, and `authentication` adds `prompt-idle-timeout-seconds`:
 
 | Leaf | Default | Meaning |
 | --- | --- | --- |
-| `request-timeout-seconds` | `30` | Active execution budget for the request, including admission, connection setup, retries, and active continuation round trips. |
+| `request-timeout-seconds` | `30` | Time allowed per request, including admission, connection setup and retries. For interactive authentication, each `START` or `CONTINUE` gets a fresh timeout through delivery of its reply. |
 | `prompt-idle-timeout-seconds` | `120` (authentication only) | Maximum idle wait for one downstream `CONTINUE` packet after a server challenge reply, without consuming `request-timeout-seconds`. |
-| `max-body-length` | `4096` for authentication, `16384` for authorization and accounting | Largest request body. The value must not exceed `max-packet-body-length`. |
-| `max-in-flight-requests` | `64` | Requests that wait for an upstream server reply at one time. A multi-packet proxy session releases its slot while it waits for the client's `CONTINUE` input, and acquires a slot again for the next upstream round trip. |
-| `max-queued-requests` | `64` | Additional pending admission reservations for this operation, independent of the in-flight limit. Zero permits only immediate admission to an active slot. |
+| `max-body-length` | `4096` for {yang}`authentication <tacacsrs:runtime-policy/authentication/max-body-length>`, `16384` for {yang}`authorization <tacacsrs:runtime-policy/authorization/max-body-length>` and {yang}`accounting <tacacsrs:runtime-policy/accounting/max-body-length>` | Largest request body. The value must not exceed {yang}`max-packet-body-length <tacacsrs:runtime-policy/max-packet-body-length>`. |
+| `weight` | `4` for {yang}`authentication <tacacsrs:runtime-policy/authentication/weight>`, `2` for {yang}`authorization <tacacsrs:runtime-policy/authorization/weight>`, `1` for {yang}`accounting <tacacsrs:runtime-policy/accounting/weight>` | Relative share (`1..=1024`) of the agent's weighted dispatch turns when multiple operations are eligible. A class can use unused opportunities. |
+| `max-queued-requests` | `256` | Waiting places shared by this operation's normal and retry FIFOs across both interfaces. Zero permits no waiting. `CONTINUE` joins the normal authentication queue. Valid `ABORT` packets bypass admission. |
 | `max-packets-per-second` | `128` for authentication, `256` for authorization, `512` for accounting | Steady upstream packet rate for the operation. |
 
-When immediate admission is unavailable and the operation's queue is full, the service returns a local overload error without upstream I/O or failover. Queue capacity does not change listener connection limits or packet rate protections. Live reductions retain active work and existing FIFO waiters; new reservations must fit the updated bounds. Before this independent setting, queue capacity equaled the in-flight limit. If an existing configuration uses a custom in-flight limit and omits `max-queued-requests`, its queue now defaults to 64. Set the queue limit explicitly to the previous in-flight limit to preserve that capacity.
+Set the pool limits in each server entry. `tacacsrs:max-connections` accepts `1..=256` and defaults to `4`. Single-connect entries for the same configured network destination and local routing constraints share the lowest cap in the active configuration. [Allow extra server capacity](scheduling/connections.md#allow-for-overlap-during-configuration-changes) for retiring configurations, round-robin destinations that reach the same backend, and dedicated sockets.
 
-Four top-level leaves apply to downstream proxy framing and aggregate operation limits. `max-packet-body-length` (default 65536) bounds the frame buffer for downstream proxy requests and upstream server replies. `max-proxy-sessions-per-connection` (default 64) bounds the concurrent active sessions on one single-connect proxy connection. `proxy-frame-read-timeout-seconds` (default 15) bounds the time to complete one downstream proxy packet frame or wait on an idle socket without active sessions, tolerating scheduler preemption between header and body writes. `max-upstream-packets-per-second` (default 512) bounds the combined upstream packet rate of all three operations. Every rate limiter allows a one-second burst, and paces excess arrivals in FIFO order up to the active server timeout and the request deadline. [Runtime policy](agent.md#runtime-policy) in the agent chapter describes how admission and the limiters interact.
+`tacacsrs:max-in-flight-per-connection` accepts `1..=255` and defaults to `56`. The default leaves eight credits for continuations above a maximum of 48 ordinary requests. For [connection selection](scheduling/connections.md#connection-ranking-behind-a-load-balancer), choose `latency-preferred` (default) or `least-outstanding` in `tacacsrs:connection-selection`. Either ranking works with any [window policy](scheduling/congestion.md): set `tacacsrs:congestion-control` to `active-probing` (default), `passive` or `fixed`.
+
+The agent checks alternative servers as soon as the preferred pool is busy, even when the queue has space. If all eligible pools are busy, a request may wait within its original deadline. Known unavailability can fail immediately. A safe retry keeps its rate charge and can seek a waiting place under the current limit. Live policy updates adjust weights, queue bounds, and rates in place while retaining existing work.
+
+Four top-level leaves apply to downstream proxy framing and aggregate operation limits. `max-packet-body-length` (default 65536) bounds the frame buffer for downstream proxy requests and upstream server replies. `max-proxy-sessions-per-connection` (default 64) bounds the concurrent active sessions on one single-connect proxy connection. `proxy-frame-read-timeout-seconds` (default 15) bounds the time to complete a downstream frame after its first byte arrives. Before that byte, `local-services/connection-idle-timeout-seconds` applies only when no sessions are active and no local replies are pending. `max-upstream-packets-per-second` (default 512) bounds the combined upstream packet rate of all three operations. Every rate limiter allows a one-second burst and paces excess arrivals within the caller's deadline. [Runtime policy](agent.md#runtime-policy) in the agent chapter describes how admission and the limiters interact.
 
 Set each operation's `max-body-length` to a request size supported by every upstream server that can receive that operation. Include the fixed body fields, argument-count and length octets, and every payload byte. Individual fields can fit their one-byte lengths while the complete message exceeds a server's receive limit. Increasing the proxy's limit does not increase the upstream server's limit. Some servers actively disconnect instead of returning a protocol error for an oversized request.
 
-Requests that exceed a configured local size limit receive a local `ERROR` when a reply can be encoded, without opening an upstream session or trying fallback servers. Exceeding `max-packet-body-length` also closes the downstream connection because the oversized body remains unread. A disconnect after transmission leaves the request outcome unknown and does not permit replay. The proxy cannot infer from a disconnect alone that the upstream rejected a large message; compare encoded message sizes with the server's configured receive limit when diagnosing this behavior.
+The raw proxy rejects a request above a local size limit before forwarding it. It sends a local `ERROR` when a reply is permitted and can be encoded. A valid `ABORT` expects no reply. If the declared frame exceeds `max-packet-body-length`, the proxy drains accepted sibling exchanges and closes the downstream connection because the remaining body is unread. See [oversized frames](scheduling/conversations.md#why-an-oversized-frame-ends-a-downstream-connection).
+
+A disconnect after possible transmission leaves the outcome unknown. The proxy cannot infer from the disconnect alone that the server rejected a large message. Compare the encoded message size with the server's receive limit before changing either setting.
 
 ### Connect preflight
 
@@ -546,7 +554,7 @@ This section explains which checks a configuration candidate must pass, what hap
 
 A candidate passes three stages before the agent publishes it. First, schema validation in `tacacsrs-config` checks the parsed model. Second, runtime readiness checks that the agent can use every server. Third, native preparation resolves credentials and builds the runtime endpoints. Schema validation enforces these rules, among others:
 
-- Server names are unique, and no two servers use the same address and port.
+- Server names are unique. Different names may share an address and port.
 - Each server selects either `source-ip` or `source-interface` for local binding, and the source and destination address families match. See [local TCP binding](#local-tcp-binding).
 - `sni-enabled` requires `domain-name`.
 - Each server selects TLS or `shared-secret`, not both and not neither. `tacon --validation-relaxation` can relax this rule for migration and testing; the agent cannot.
@@ -570,7 +578,7 @@ The following table summarizes which inputs the agent reloads while it runs. Inp
 | `--config` YANG JSON file | Live. The datastore watches the file and validates each new version. |
 | `--server-addr` flag values | Startup input. The agent watches the `--client-certificate` and `--client-key` files. |
 | SONiC and KubeSONiC server rows | Live through Redis keyspace notifications. See [SONiC hot reload behavior](sonic.md#hot-reload-behavior). |
-| SONiC `TACPLUS_FORWARDER\|global` row | Live. The runtime moves the proxy listener to the new endpoint. |
+| SONiC `TACPLUS_AGENT\|global` row | Live. The runtime moves the proxy listener to the new endpoint. |
 | `--runtime-policy` file | Live. |
 | Provider-backed credentials | Live through provider notifications and scheduled refresh. See [provider refresh](#provider-refresh). |
 | `--local-services` file and listener flags | Startup input. |

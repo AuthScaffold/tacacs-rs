@@ -86,6 +86,8 @@ pub struct ConnectionPolicyDiagnostics {
     pub cold_reconnect_blocked_by: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "milliseconds")]
     pub reconnect_eligible_in_milliseconds: Option<Duration>,
+    #[serde(serialize_with = "counter64")]
+    pub consecutive_connect_failures: u64,
     pub refresh_required: bool,
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "milliseconds")]
     pub replacement_eligible_in_milliseconds: Option<Duration>,
@@ -116,6 +118,7 @@ impl From<EndpointRoutingSnapshot> for ConnectionPolicyDiagnostics {
             cold_reconnect_allowed: value.reconnect.allowed,
             cold_reconnect_blocked_by: value.reconnect.blocked_by.map(|reason| reason.as_str()),
             reconnect_eligible_in_milliseconds: value.reconnect.eligible_in,
+            consecutive_connect_failures: value.reconnect.consecutive_connect_failures,
             refresh_required: value.reconnect.refresh_required,
             replacement_eligible_in_milliseconds: value.reconnect.replacement_eligible_in,
             idle_evict_in_milliseconds: value.idle_evict_in,
@@ -156,6 +159,7 @@ mod tests {
                 allowed: false,
                 blocked_by: Some(ReconnectBlockReason::ConnectionBackoff),
                 eligible_in: Some(Duration::from_nanos(1)),
+                consecutive_connect_failures: 2,
                 refresh_required: false,
                 replacement_eligible_in: None,
             },

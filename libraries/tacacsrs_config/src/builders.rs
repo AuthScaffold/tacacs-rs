@@ -138,6 +138,10 @@ impl TacacsPlusServerBuilder {
                 egress_interface: None,
                 binding_policy: crate::tacacsrs::BindingPolicy::BestEffort,
                 single_connection: false,
+                max_connections: 4,
+                max_in_flight_per_connection: 56,
+                connection_selection: crate::tacacsrs::ConnectionSelectionMode::LatencyPreferred,
+                congestion_control: crate::tacacsrs::CongestionControlMode::ActiveProbing,
                 timeout: 5,
             },
         }
@@ -193,6 +197,43 @@ impl TacacsPlusServerBuilder {
     #[must_use]
     pub fn with_single_connection(mut self, single_connection: bool) -> Self {
         self.server.single_connection = single_connection;
+        self
+    }
+
+    /// Sets the maximum number of concurrent connections to this server (`1..=256`).
+    #[must_use]
+    pub const fn with_max_connections(mut self, max_connections: u16) -> Self {
+        self.server.max_connections = max_connections;
+        self
+    }
+
+    /// Sets the hard per-connection unanswered packet limit (`1..=255`).
+    #[must_use]
+    pub const fn with_max_in_flight_per_connection(
+        mut self,
+        max_in_flight_per_connection: u16,
+    ) -> Self {
+        self.server.max_in_flight_per_connection = max_in_flight_per_connection;
+        self
+    }
+
+    /// Sets the ranking policy for new sessions.
+    #[must_use]
+    pub const fn with_connection_selection(
+        mut self,
+        selection: crate::tacacsrs::ConnectionSelectionMode,
+    ) -> Self {
+        self.server.connection_selection = selection;
+        self
+    }
+
+    /// Sets the per-connection window policy.
+    #[must_use]
+    pub const fn with_congestion_control(
+        mut self,
+        congestion_control: crate::tacacsrs::CongestionControlMode,
+    ) -> Self {
+        self.server.congestion_control = congestion_control;
         self
     }
 
@@ -521,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn build_rejects_duplicate_endpoints() {
+    fn review_round6_named_entries_may_share_a_destination() {
         let result = TacacsPlusBuilder::new()
             .with_server_builder(
                 TacacsPlusServerBuilder::new(
@@ -543,11 +584,18 @@ mod tests {
             )
             .build();
 
-        let err = result.expect_err("duplicate endpoints must be rejected");
-        assert!(
-            err.to_string().contains("duplicate server address+port"),
-            "unexpected error: {err}",
-        );
+        let config = result.expect("distinct named policies may target the same destination");
+        assert_eq!(config.server.len(), 2);
+        crate::prepare::validate_materialized_servers(
+            &config.server,
+            &crate::ValidationOptions::default(),
+        )
+        .expect("materialized runtime validation must accept the same entries");
+        let json = serde_json::json!({
+            "ietf-system-tacacs-plus:tacacs-plus": config,
+        });
+        crate::parse_yang_json(&json.to_string())
+            .expect("the same named entries must survive the production parser");
     }
 
     #[test]

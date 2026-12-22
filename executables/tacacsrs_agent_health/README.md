@@ -87,15 +87,8 @@ Reading these fields does not start a connection, acquire a recovery trial, rene
     counter and require completed transport setup and required TLS verification.
 - `connected` and `connecting` are gauges. Connection state is not agent
     readiness or proof that a remote server will accept an operation.
-- `expected-replies` counts requests awaiting validated completion, including
-    queued sends. Completion, failure, or cancellation releases the gauge. It is
-    not the difference between sent and received packet totals.
-- AAA counters count per-server attempts and validated terminal responses.
-    Authentication challenges are not terminal responses. Denials do not become
-    transport failures or trigger a different retry policy. `invalid-replies`
-    counts replies that failed message validation; the agent never resends
-    those requests. Consecutive failure counts include invalid replies, use
-    local completion order, and reset on a successful terminal reply.
+- `expected-replies` sums outstanding packets across the endpoint's connection scopes. A pooled request that loses its caller after the writer takes it still occupies a credit. `orphaned-in-flight` is a subset of outstanding work. See [reading scheduler diagnostics](../../docs/scheduling/operations.md#reading-the-diagnostics).
+- Per-operation `requests` counts initial packets when the writer starts a write, including WATCHDOG traffic and writes that later fail. A packet withdrawn before the write does not count. Authentication challenges are not terminal responses. `invalid-replies` counts validation failures, which do not permit replay. Consecutive failures use local completion order and reset on a successful terminal reply.
 - Active connections have separate IDs and negotiated TLS metadata. At most
     32 active detail rows are retained per server; `connections-omitted` reports
     additional active transports. Aggregate connection gauges remain complete.

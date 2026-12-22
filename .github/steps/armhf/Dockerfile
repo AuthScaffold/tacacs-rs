@@ -29,6 +29,7 @@ COPY lde/containers/config/certificates lde/containers/config/certificates
 RUN rm -f libraries/tacacsrs_networking/examples/samples/client.*
 COPY lde/containers/config/certificates/client.* libraries/tacacsrs_networking/examples/samples/
 COPY .github/steps/armhf .github/steps/armhf
+COPY lde/labs lde/labs
 COPY tests/e2e tests/e2e
 
 FROM tools AS verify

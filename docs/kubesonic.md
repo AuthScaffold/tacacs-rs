@@ -4,16 +4,16 @@ This chapter explains how to run `tacacsrs-agentd` with the `--kubesonic` profil
 
 ## KubeSONiC compared with SONiC mode
 
-Both profiles read TACACS+ servers from CONFIG_DB, but they serve different deployments. The `--sonic` profile, described in [SONiC](sonic.md), maps all SONiC TACACS+ tables, including shared secrets, TLS PSK rows, and the local forwarder row. The `--kubesonic` profile reads only the existing `TACPLUS_SERVER` rows and connects to each server with TLS 1.3 and a mounted client certificate (mutual TLS). It does not use a Kubernetes API client or require new ConfigDB tables. Use `--kubesonic` when the switch runs the agent as a Kubernetes workload with kubelet-managed certificates. Use `--sonic` when the agent runs as a native SONiC service or when the servers use shared secrets or PSK.
+Both profiles read TACACS+ servers from CONFIG_DB, but they serve different deployments. The [SONiC profile](sonic.md) reads agent settings from `TACPLUS_AGENT` and uses `transport_mode` in `TACPLUS_AGENT|global` to select the server tables. The `--kubesonic` profile reads only the existing `TACPLUS_SERVER` rows and connects to each server with TLS 1.3 and a mounted client certificate (mutual TLS). It does not use a Kubernetes API client or require new ConfigDB tables. Use `--kubesonic` when the switch runs the agent as a Kubernetes workload with kubelet-managed certificates. Use `--sonic` when the agent runs as a native SONiC service or when the servers use shared secrets or PSK.
 
 The following table summarizes the differences:
 
 | Aspect | `--sonic` | `--kubesonic` |
 | --- | --- | --- |
-| ConfigDB tables | `TACPLUS\|global`, `TACPLUS_SERVER\|*`, `TACPLUS_SERVER_TLS\|*`, `TACPLUS_FORWARDER\|global` | `TACPLUS_SERVER\|*` only, and only its `tcp_port` and `priority` fields |
+| ConfigDB tables | `TACPLUS\|global`, `TACPLUS_SERVER\|*`, `TACPLUS_SERVER_TLS\|*`, `TACPLUS_AGENT\|global` | `TACPLUS_SERVER\|*` only, and only its `tcp_port` and `priority` fields |
 | Upstream transport | TCP with a shared secret, or TLS 1.3 with an external PSK | TLS 1.3 with a client certificate and required server certificate verification |
-| Credentials | `passkey` fields and EPSK files under `/etc/sonic/tacacs/credentials/epsk/` | Mounted certificate, private key, and CA files |
-| Local listeners | `TACPLUS_FORWARDER\|global` row | `TACACSD_SERVICES_` environment variables |
+| Credentials | `passkey` fields, SSL profiles and approved mTLS files | Mounted certificate, private key, and CA files |
+| Local listeners | `TACPLUS_AGENT\|global` row | `TACACSD_SERVICES_` environment variables |
 | Runtime controls | Command-line flags | `TACACSD_` environment variables only |
 | Loopback server rows | Kept; the runtime filters proxy self-targets | Excluded on every port |
 
@@ -90,6 +90,10 @@ These variables control how the datastore reads ConfigDB and how each mapped ser
 | `TACACSD_CONFIG_RETRY_MAX_MILLISECONDS` | Maximum observation recovery delay | `30000` | Positive |
 | `TACACSD_UPSTREAM_CONNECT_TIMEOUT_SECONDS` | Timeout for each mapped server | `5` | `1` to `65535` |
 | `TACACSD_UPSTREAM_SINGLE_CONNECTION` | Persistent single-connection mode for each server | `true` | `true` or `false` |
+| `TACACSD_UPSTREAM_MAX_CONNECTIONS` | Maximum concurrent pooled connections per server | `4` | `1` to `256` |
+| `TACACSD_UPSTREAM_MAX_IN_FLIGHT_PER_CONNECTION` | Hard unanswered wire packet limit per connection | `56` | `1` to `255` |
+| `TACACSD_UPSTREAM_CONNECTION_SELECTION` | Pool ranking | `latency-preferred` | `latency-preferred` or `least-outstanding` |
+| `TACACSD_UPSTREAM_CONGESTION_CONTROL` | Per-socket window | `active-probing` | `active-probing`, `passive` or `fixed` |
 | `TACACSD_TLS_SERVER_NAME` | Shared DNS name for server certificate verification and Server Name Indication (SNI) | Absent | DNS name without a port or wildcard |
 
 If the upstream certificates identify the service by a DNS name while ConfigDB supplies IP addresses, set `TACACSD_TLS_SERVER_NAME` to that DNS name. The profile copies the name into the canonical `domain-name` leaf and enables SNI for every discovered server. ConfigDB still controls the connection addresses, ports, and priority order. Each server must present a certificate with a DNS subject alternative name that covers the name. A change to the setting needs a process restart. Without the setting, the profile verifies each server against its address and sends no SNI.
@@ -118,7 +122,7 @@ The optional `TACACSD_REVOCATION_` variables set the global `tacacsrs:certificat
 
 | Variable | Meaning | Default | Validation |
 | --- | --- | --- | --- |
-| `TACACSD_REVOCATION_ENFORCEMENT` | Revocation policy | `disabled` | `disabled`, `hard-fail`, `soft-fail`, or `warn-only` |
+| {yang}`TACACSD_REVOCATION_ENFORCEMENT <tacacsrs:certificate-revocation/enforcement>` | Revocation policy | `disabled` | `disabled`, `hard-fail`, `soft-fail`, or `warn-only` |
 | `TACACSD_REVOCATION_SOFT_FAIL_GRACE_SECONDS` | Time after `nextUpdate` during which `soft-fail` accepts a validated CRL | `86400` | Canonical range |
 | `TACACSD_REVOCATION_ALLOWED_DISTRIBUTION_POINTS` | Whitespace-separated `http://` URL patterns that the agent can fetch CRLs from | Absent | Not empty; required when enforcement is enabled |
 | `TACACSD_REVOCATION_PREFETCH_DISTRIBUTION_POINTS` | Whitespace-separated CRL URLs that the agent fetches at startup and keeps fresh | Absent | Not empty; each URL must match an allowed pattern |
@@ -138,7 +142,7 @@ TACACSD_REVOCATION_CACHE_DIRECTORY=/var/cache/tacacsrs/crl
 
 ### Local services and process
 
-The `TACACSD_SERVICES_` variables set the canonical `tacacsrs:local-services` resource, and the `TACACSD_PROCESS_` and `TACACSD_LOG_` variables control the process. The profile enables both the Client API and the TACACS+ proxy by default. See [canonical listener resource](agent.md#canonical-listener-resource) for the meaning of each listener field.
+The `TACACSD_SERVICES_` variables set the canonical {yang}`tacacsrs:local-services` resource, and the `TACACSD_PROCESS_` and `TACACSD_LOG_` variables control the process. The profile enables both the Client API and the TACACS+ proxy by default. See [canonical listener resource](agent.md#canonical-listener-resource) for the meaning of each listener field.
 
 | Variable | Meaning | Default | Validation |
 | --- | --- | --- | --- |
@@ -149,7 +153,7 @@ The `TACACSD_SERVICES_` variables set the canonical `tacacsrs:local-services` re
 | `TACACSD_SERVICES_UNIX_SOCKET_MODE` | Unix socket permissions | `0666` | Octal, `0000` to `0777` |
 | `TACACSD_SERVICES_MAX_CONNECTIONS` | Maximum local connections | `512` | Positive |
 | `TACACSD_SERVICES_MAX_CLIENT_API_STREAMS` | Maximum Client API streams | `64` | Positive |
-| `TACACSD_SERVICES_CONNECTION_LIFETIME_SECONDS` | Maximum local connection lifetime | `300` | Positive |
+| {yang}`TACACSD_SERVICES_CONNECTION_IDLE_TIMEOUT_SECONDS <tacacsrs:local-services/connection-idle-timeout-seconds>` | Seconds a local connection can wait without an active proxy session, pending local reply or Client API stream | `300` | Positive |
 | `TACACSD_PROCESS_WORKER_THREADS` | Async worker threads | `1` | Positive |
 | `TACACSD_PROCESS_HOST_INTEGRATION` | Host notification mode | `none` | `none`, `auto`, or `systemd` |
 | `TACACSD_PROCESS_STATISTICS_FILE` | YANG statistics file | Absent | Absolute path, distinct from protected inputs and listeners |
@@ -161,7 +165,7 @@ The profile emits compact single-line JSON (`v: 1`), enriches the `device` objec
 
 ### Runtime policy
 
-Each canonical runtime policy leaf maps to a `TACACSD_POLICY_` variable. To form the name, replace hyphens and path separators in the YANG path with underscores and use uppercase. The canonical validators own the ranges, and [runtime policy](agent.md#runtime-policy) explains each leaf. Unlike `--runtime-policy` in the other profiles, these values are fixed at startup.
+Each leaf under {yang}`tacacsrs:runtime-policy` maps to a `TACACSD_POLICY_` variable. To form the suffix, replace hyphens and path separators in the relative YANG path with underscores and use uppercase. The profile reads these values at startup. See [runtime policy](agent.md#runtime-policy) for admission and failover behavior.
 
 | Variable | Default |
 | --- | --- |
@@ -172,7 +176,7 @@ Each canonical runtime policy leaf maps to a `TACACSD_POLICY_` variable. To form
 | `TACACSD_POLICY_FAILOVER_RECOVERY_INTERVAL_SECONDS` | `30` |
 | `TACACSD_POLICY_UPSTREAM_CONNECTION_IDLE_TIMEOUT_SECONDS` | `60` |
 | `TACACSD_POLICY_MAX_UPSTREAM_PACKETS_PER_SECOND` | `512` |
-| `TACACSD_POLICY_MAX_PACKET_BODY_LENGTH` | `65536` |
+| {yang}`TACACSD_POLICY_MAX_PACKET_BODY_LENGTH <tacacsrs:runtime-policy/max-packet-body-length>` | `65536` |
 | `TACACSD_POLICY_MAX_PROXY_SESSIONS_PER_CONNECTION` | `64` |
 | `TACACSD_POLICY_PROXY_FRAME_READ_TIMEOUT_SECONDS` | `15` |
 | `TACACSD_POLICY_CLIENT_API_FAILOVER_STRATEGY` | `ordered-safe-retry` |
@@ -182,7 +186,9 @@ Each canonical runtime policy leaf maps to a `TACACSD_POLICY_` variable. To form
 | `TACACSD_POLICY_CANDIDATE_PREPARATION_MAX_RESOLUTION_REQUESTS` | `256` |
 | `TACACSD_POLICY_CANDIDATE_PREPARATION_MAX_RETAINED_MATERIAL_BYTES` | `67108864` |
 
-Both services default to `ordered-safe-retry`, which permits another eligible upstream for the same request after a validated `ERROR` or a failure before transmission. Completed execution on an alternative establishes that server as preferred for the operation. An all-error request returns an error without changing preference, allowing the downstream client to apply its own local fallback policy. The explicit `deferred-failover` option permits one attempt; an `ERROR` alone does not promote an alternative. Both strategies require mutual TLS for every KubeSONiC upstream.
+Both strategies allow the agent to reschedule an initial request that provably never reached the transport. For example, if certificate verification fails during setup, the agent can try another eligible upstream before sending the request. Both strategies require mutual TLS for every KubeSONiC upstream.
+
+The default `ordered-safe-retry` strategy also permits another eligible upstream after a validated `ERROR`. Completed execution on an alternative after that reply can establish the alternative as preferred for the operation. An all-error request leaves preference unchanged. The explicit `deferred-failover` option returns the first validated `ERROR` without trying another server.
 
 Safe retry does not permit replay after uncertain delivery, such as a connection closing before an accounting reply, or after an authentication challenge. A normal denial ends retries. An unexpected shared transport failure moves affected operations to alternatives, while clean idle closure reconnects on demand. Earlier servers receive real recovery trials after `TACACSD_POLICY_FAILOVER_RECOVERY_INTERVAL_SECONDS`.
 
@@ -194,14 +200,16 @@ Connect preflight accepts `disabled` or `accounting-watchdog`. The `TACACSD_POLI
 
 | Suffix | Authentication default | Authorization default | Accounting default |
 | --- | --- | --- | --- |
-| `REQUEST_TIMEOUT_SECONDS` | `30` | `30` | `30` |
-| `PROMPT_IDLE_TIMEOUT_SECONDS` | `120` | — | — |
-| `MAX_BODY_LENGTH` | `4096` | `16384` | `16384` |
-| `MAX_IN_FLIGHT_REQUESTS` | `64` | `64` | `64` |
-| `MAX_QUEUED_REQUESTS` | `64` | `64` | `64` |
+| `REQUEST_TIMEOUT_SECONDS` | {yang}`30 per turn <tacacsrs:runtime-policy/authentication/request-timeout-seconds>` | {yang}`30 <tacacsrs:runtime-policy/authorization/request-timeout-seconds>` | {yang}`30 <tacacsrs:runtime-policy/accounting/request-timeout-seconds>` |
+| `PROMPT_IDLE_TIMEOUT_SECONDS` | {yang}`120 <tacacsrs:runtime-policy/authentication/prompt-idle-timeout-seconds>` | — | — |
+| `MAX_BODY_LENGTH` | {yang}`4096 <tacacsrs:runtime-policy/authentication/max-body-length>` | {yang}`16384 <tacacsrs:runtime-policy/authorization/max-body-length>` | {yang}`16384 <tacacsrs:runtime-policy/accounting/max-body-length>` |
+| `WEIGHT` | {yang}`4 <tacacsrs:runtime-policy/authentication/weight>` | {yang}`2 <tacacsrs:runtime-policy/authorization/weight>` | {yang}`1 <tacacsrs:runtime-policy/accounting/weight>` |
+| `MAX_QUEUED_REQUESTS` | {yang}`256 <tacacsrs:runtime-policy/authentication/max-queued-requests>` | {yang}`256 <tacacsrs:runtime-policy/authorization/max-queued-requests>` | {yang}`256 <tacacsrs:runtime-policy/accounting/max-queued-requests>` |
 | `MAX_PACKETS_PER_SECOND` | `128` | `256` | `512` |
 
-`MAX_QUEUED_REQUESTS` sets pending admission capacity independently for each operation and accepts unsigned 32-bit values including zero. Zero permits only immediate admission to an active slot; packet rate protections still apply. A full queue returns a local overload error without upstream I/O or failover and does not change listener connection limits. If this variable is omitted, queue capacity is 64 even with a custom `MAX_IN_FLIGHT_REQUESTS`. Previously, the in-flight value also set queue capacity. Set each queue variable explicitly to its previous in-flight value to preserve that capacity.
+`WEIGHT` (`1..=1024`) sets each operation's relative share of the shared scheduler. `MAX_QUEUED_REQUESTS` accepts unsigned 32-bit values and bounds the operation's normal and retry queues together. Zero permits immediate dispatch only. Listener limits are independent.
+
+Redis priority determines server order. A busy preferred pool can spill work to another eligible server without changing that order. If all eligible pools are busy, the request can wait in the global queue. The [dispatch study](scheduling/dispatch.md) explains how retry priority, rate allowance, and server availability interact.
 
 ### Loopback registration variables
 

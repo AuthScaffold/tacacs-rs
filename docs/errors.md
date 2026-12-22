@@ -2,6 +2,8 @@
 
 This chapter explains how TACACS-rs reports problems and how you find their cause. It covers log output and verbosity, the error facts that the local IPC API returns, the difference between a TACACS+ denial and a failure, the exit codes of the command-line tools, the health states of the agent, and the statistics that help you debug a server. The last section lists common symptoms with their likely causes and the checks that confirm them.
 
+For queue growth, window changes, orphaned requests, or connection-pool churn, use the [scheduler troubleshooting guide](scheduling/operations.md#troubleshooting).
+
 ## Structured JSON logging and verbosity
 
 `tacacsrs-agentd`, `tacon`, `session-wrapper`, and `tacacsrs-agent-ipc-emulatord` write single-line compact JSON records (`v: 1` NDJSON) to standard error through [`tacacsrs-logging`](../libraries/tacacsrs_logging/README.md). Under systemd, the journal collects each JSON line, so `journalctl -u tacacsrs-agentd.service -o cat` yields newline-delimited JSON suitable for `jq`, Splunk, or Kusto ingestion across large switch fleets. The `-v` flag enables logging and sets the default filter level, and each additional `-v` raises it:
@@ -80,13 +82,17 @@ If the agent cannot produce a TACACS+ reply, the local IPC API returns a `Servic
 
 The agent advises a retry only when the request was not sent and the category is `Unavailable`, `Overloaded`, `Deadline`, or `Transport`. A request with delivery `OutcomeUnknown` is never retriable, because a replay could duplicate an accounting record or affect lockout state. The text form of an error is the message followed by `via <server>` when a server is known.
 
-Admission errors appear before any upstream I/O, and their messages name the cause directly:
+The following messages identify local admission decisions. A refusal to wait can also occur on a later attempt, so use the final delivery facts to decide whether replay is safe.
 
 - "The TACACS+ request admission queue is full" (`Overloaded`)
+- "The packet rate limit prevents admission before the deadline" (`Overloaded`)
 - "TACACS+ request body length ... exceeds the configured maximum of ..." (`InvalidRequest`)
 - "No request capacity became available within ..." (`Deadline`)
 - "No configured TACACS+ server supports ...; waiting for initial configuration" (`Unavailable`)
+- "No TACACS+ server is currently available for ..." (`Unavailable`)
 - "The TACACS+ service is closed" (`Cancelled`)
+
+The two `Unavailable` messages distinguish missing operation support from a route that currently cannot connect. In the latter case, check `cold-reconnect-blocked-by` and the remaining delay. When a bound attempt runs out of caller time, `ingress.deadline.elapsed` and `ingress.deadline.summary` identify the selected endpoint without reporting a server failure. Neither event proves delivery.
 
 If the client cannot reach the agent at all, the error comes from the client side. The IPC client reports "Failed to connect to IPC Unix domain socket ..." for a connect failure. A failure during a call reports that the RPC failed at the IPC transport and treats the outcome as unknown.
 
@@ -204,7 +210,9 @@ Check these items:
 
 ### Raw proxy listener reports pending
 
-If `tacacsrs-agent-health details` shows the proxy listener as `Pending`, the proxy has no endpoint yet. On SONiC, the endpoint comes from a valid `TACPLUS_FORWARDER|global` row, and the proxy waits until that row exists. With the `local-proxy-row` credential source, the proxy also rejects connections until the first valid configuration generation. Check the forwarder row as [configure the local forwarder](sonic.md#configure-the-local-forwarder) describes. If the row is invalid, the log shows that the candidate was rejected, and the previous listeners stay active.
+If `tacacsrs-agent-health details` shows the proxy listener as `Pending` on SONiC, check [the agent settings in CONFIG_DB](sonic.md#configure-the-sonic-agent). The daemon requires `TACPLUS_AGENT|global` with a valid `transport_mode`. When the proxy is enabled, `local_listen_address` must be a loopback address. The port defaults to `49` if you omit `local_listen_port`.
+
+If `proxy_credential_source` is `global`, verify that `TACPLUS|global` supplies a usable `passkey`. Check the journal for a rejected configuration candidate. The proxy waits for the first valid snapshot before binding. If the daemon rejects a later update, the previous listeners stay active.
 
 ### All servers fail
 

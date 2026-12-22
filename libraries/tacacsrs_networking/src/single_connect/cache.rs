@@ -1,67 +1,276 @@
-//! Shared-connection cache ownership for single-connection promotion.
+//! Shared-connection pool publication and retirement.
 //!
-//! [`SharedConnectionCache`] is the single owner of the promoted shared
-//! [`MultiplexedConnection`]. It keeps the cache slot, the epoch counter, the
-//! closed flag, and the retiring list private so that no other scope can publish
-//! a connection without passing through the guarded [`publish_if_current`] fence.
+//! Publication locks the pool slots, then the transport epoch, then pool metadata.
+//! Negotiation settles only inside those fences. A rejected candidate stays in
+//! the retiring set so its live sessions and driver remain owned through teardown.
 //!
-//! # Publication fence
-//!
-//! A deferred promotion races against client shutdown and against a newer
-//! negotiation epoch. The cache resolves both races under one write lock:
-//!
-//! ```text
-//! acquire slot write lock
-//!     |
-//!     v
-//! closed, or caller epoch != current epoch?
-//!     |
-//!     +-- yes --> drop the candidate connection, publish nothing
-//!     |
-//!     +-- no ---> upgrade the dedicated connection and store it
-//! ```
-//!
-//! The closed flag and epoch are read while the write lock is held and *before*
-//! the dedicated connection is upgraded, so a concurrent close or retirement can
-//! never be overwritten by a late promotion.
+//! Orphan rotation rechecks sibling availability under the slots write lock and
+//! disables admission under the candidate's session-manager lock. Concurrent
+//! rotations cannot each remove what they observed as a non-final usable socket.
 //!
 //! [`publish_if_current`]: SharedConnectionCache::publish_if_current
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 
 use crate::RequestDeadline;
 use crate::connection::MultiplexedConnection;
 use crate::connection::failure::record_failure;
+use crate::session::SharedSession;
+use crate::single_connect::SingleConnectionState;
 
-/// Owns the cached shared connection and retires it when the last owner drops.
+mod ranking;
+use ranking::{Candidate, Selector};
+
+/// Post-publish window (`500ms`) within which an abrupt mid-flight I/O reset of an
+/// incumbent socket is correlated with plain-TCP accept-new / evict-old connection caps.
+const POST_PUBLISH_ABRUPT_EVICTION_WINDOW: Duration = Duration::from_millis(500);
+
+/// RAII guard tracking an in-progress replacement dial/negotiation so dying draining sockets
+/// in `retiring` never poison the active pool epoch while replacement setup is running.
+pub(crate) struct ReplacementDialGuard(Weak<SharedConnectionCache>);
+
+impl Drop for ReplacementDialGuard {
+    fn drop(&mut self) {
+        let Some(cache) = self.0.upgrade() else {
+            return;
+        };
+        let mut meta = cache.lock_meta();
+        meta.in_flight_replacement_dials = meta.in_flight_replacement_dials.saturating_sub(1);
+    }
+}
+
+/// RAII guard tracking an in-progress scale-out sibling dial so accept-new / LRU-evict-old
+/// incumbents are isolated and survive onto the incoming sibling.
+pub(crate) struct SiblingDialGuard {
+    cache: Arc<SharedConnectionCache>,
+    failure_sequence: u64,
+    origin: crate::TransportOrigin,
+}
+
+impl Drop for SiblingDialGuard {
+    fn drop(&mut self) {
+        let finalized = self.origin.with_current(|| {
+            let mut meta = self.cache.lock_meta();
+            meta.finish_sibling_dial();
+            if !meta.closed
+                && meta.in_flight_sibling_dials == 0
+                && meta.member_failure_sequence != self.failure_sequence
+                && !meta
+                    .live_mirrors
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .any(|conn| PoolMeta::is_viable_member(&conn))
+            {
+                self.cache.store_transport_failure(&self.origin);
+            }
+        });
+        if finalized.is_none() {
+            self.cache.lock_meta().finish_sibling_dial();
+        }
+    }
+}
+
+pub(crate) enum PooledAcquire {
+    Acquired {
+        session: SharedSession,
+        should_scale_out: bool,
+    },
+    Busy {
+        should_scale_out: bool,
+    },
+    Empty,
+}
+
+enum PoolSelection {
+    Ready(PooledAcquire),
+    Prune { should_scale_out: bool },
+}
+
+#[derive(Default)]
+struct PoolMeta {
+    closed: bool,
+    generation: u64,
+    confirmed_epoch: u64,
+    live_mirrors: Vec<Weak<MultiplexedConnection>>,
+    starting: Vec<Arc<MultiplexedConnection>>,
+    retiring: Vec<Arc<MultiplexedConnection>>,
+    joined_failure: Option<anyhow::Error>,
+    in_flight_replacement_dials: usize,
+    in_flight_sibling_dials: usize,
+    lru_repopulate_tokens: usize,
+    member_failure_sequence: u64,
+    last_scale_out_published_at: Option<Instant>,
+}
+
+impl PoolMeta {
+    fn finish_start(&mut self, connection: &Arc<MultiplexedConnection>) {
+        self.starting
+            .retain(|pending| !Arc::ptr_eq(pending, connection));
+    }
+
+    fn retire_starting(&mut self) {
+        while let Some(connection) = self.starting.pop() {
+            self.retain_retiring(connection);
+        }
+    }
+
+    fn finish_sibling_dial(&mut self) {
+        self.in_flight_sibling_dials = self.in_flight_sibling_dials.saturating_sub(1);
+        self.lru_repopulate_tokens = self.lru_repopulate_tokens.min(self.in_flight_sibling_dials);
+    }
+
+    fn is_viable_member(conn: &Arc<MultiplexedConnection>) -> bool {
+        !conn.driver_finished()
+            && (conn.can_create_sessions()
+                || conn.single_connection_state() == SingleConnectionState::Negotiating)
+    }
+
+    fn retain_retiring(&mut self, connection: Arc<MultiplexedConnection>) {
+        self.finish_start(&connection);
+        self.reap_finished();
+        connection.disable_new_sessions();
+        if !self
+            .retiring
+            .iter()
+            .any(|retired| Arc::ptr_eq(retired, &connection))
+        {
+            self.retiring.push(connection);
+        }
+    }
+
+    fn reap_finished(&mut self) {
+        let failure = &mut self.joined_failure;
+        for members in [&mut self.starting, &mut self.retiring] {
+            members.retain(|connection| match connection.try_join_finished() {
+                Some(result) => {
+                    if let Err(error) = result {
+                        record_failure(failure, error);
+                    }
+                    false
+                }
+                None => true,
+            });
+        }
+    }
+
+    fn preserve_epoch_on_dial(&mut self) -> bool {
+        self.reap_finished();
+        (self.in_flight_sibling_dials > 0 && self.lru_repopulate_tokens > 0)
+            || self
+                .live_mirrors
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|conn| Self::is_viable_member(&conn))
+            || self.retiring.iter().any(|conn| conn.has_live_sessions())
+    }
+}
+
+/// Owns the pooled shared connections and retires them when the last owner drops.
 ///
-/// The client holds this as a capability. It never reaches into the slot, epoch,
-/// or retiring list directly; it calls the methods below instead.
+/// The default policy packs light traffic onto fast connections. The
+/// least-outstanding policy shares traffic among open connections instead.
 #[derive(Default)]
 pub(crate) struct SharedConnectionCache {
-    /// The currently published shared connection, if negotiation promoted one.
-    slot: RwLock<Option<Arc<MultiplexedConnection>>>,
-    /// Epoch counter that invalidates promotions captured before a retirement.
-    generation: AtomicU64,
-    /// Set once the client closes; blocks any further publication.
-    closed: AtomicBool,
+    /// Active pooled shared connections in warm-packing preference order.
+    slots: RwLock<Vec<Arc<MultiplexedConnection>>>,
+    selector: Selector,
+    /// Synchronized pool metadata, mirrors, retiring set, and dial/close fences.
+    meta: Mutex<PoolMeta>,
     transport_failure: Mutex<Option<crate::TransportOrigin>>,
     transport_epoch: crate::TransportEpoch,
-    confirmed_epoch: AtomicU64,
-    /// Connections removed from the slot that still have sessions draining.
-    retiring: Mutex<Vec<Arc<MultiplexedConnection>>>,
+    #[cfg(test)]
+    ranking_scratch_slots: std::sync::atomic::AtomicUsize,
 }
 
 impl SharedConnectionCache {
+    pub(crate) fn new(policy: crate::pool::ConnectionSelection) -> Self {
+        let mut cache = Self::default();
+        cache.selector = Selector::new(policy);
+        cache
+    }
+
+    fn lock_meta(&self) -> std::sync::MutexGuard<'_, PoolMeta> {
+        self.meta.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn begin_replacement_dial(self: &Arc<Self>) -> ReplacementDialGuard {
+        self.lock_meta().in_flight_replacement_dials += 1;
+        ReplacementDialGuard(Arc::downgrade(self))
+    }
+
+    /// Owns the driver before spawning it. Publication only changes eligibility.
+    pub(crate) fn start_driver(
+        &self,
+        connection: &Arc<MultiplexedConnection>,
+        transport: crate::transport::BoxedTransport,
+    ) -> anyhow::Result<()> {
+        let mut meta = self.lock_meta();
+        anyhow::ensure!(!meta.closed, "The TACACS+ connection pool is closed");
+        meta.reap_finished();
+        meta.starting.push(Arc::clone(connection));
+        connection.run(transport);
+        Ok(())
+    }
+
+    pub(crate) fn begin_sibling_dial(
+        self: &Arc<Self>,
+        origin: &crate::TransportOrigin,
+    ) -> SiblingDialGuard {
+        let mut meta = self.lock_meta();
+        meta.in_flight_sibling_dials += 1;
+        SiblingDialGuard {
+            cache: Arc::clone(self),
+            failure_sequence: meta.member_failure_sequence,
+            origin: origin.clone(),
+        }
+    }
+
+    /// Correlates a peer-initiated clean `IdleEof` on an active pooled member with an
+    /// active sibling dial so an incoming sibling can repopulate an emptied pool without
+    /// falsely clamping `dynamic_max` behind a multi-node load-balanced VIP.
+    pub(crate) fn note_peer_idle_eof(&self, eof_conn: &MultiplexedConnection) {
+        let mut meta = self.lock_meta();
+        let is_retiring = meta
+            .retiring
+            .iter()
+            .any(|conn| std::ptr::eq(Arc::as_ptr(conn), eof_conn));
+        if !is_retiring && meta.in_flight_sibling_dials > 0 {
+            meta.lru_repopulate_tokens = meta
+                .in_flight_sibling_dials
+                .min(meta.lru_repopulate_tokens + 1);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn begin_transport(&self) -> crate::TransportOrigin {
         self.transport_epoch.advance()
     }
 
+    /// Joins the active un-failed pool generation when draining sessions or an incoming sibling
+    /// dial remain live, or opens a fresh epoch otherwise.
+    pub(crate) fn join_or_begin_transport(&self) -> crate::TransportOrigin {
+        self.transport_epoch.join_or_advance(|| {
+            (self.lock_meta().preserve_epoch_on_dial(), self.transport_failure_origin().is_some())
+        })
+    }
+
+    /// Allocates a sibling transport origin sharing the active pool generation's epoch.
+    pub(crate) fn begin_sibling_transport(&self) -> Option<crate::TransportOrigin> {
+        {
+            let meta = self.lock_meta();
+            if meta.closed || meta.confirmed_epoch == 0 {
+                return None;
+            }
+        }
+        self.transport_epoch.sibling_origin()
+    }
+
     pub(crate) fn transport_epoch(&self) -> u64 {
-        self.confirmed_epoch.load(Ordering::Acquire)
+        self.lock_meta().confirmed_epoch
     }
 
     pub(crate) fn transport_failure_origin(&self) -> Option<crate::TransportOrigin> {
@@ -80,40 +289,110 @@ impl SharedConnectionCache {
         matches!(still_recorded, Some(true)).then_some(origin)
     }
 
+    /// Synchronous count of live usable or negotiating pooled connections.
+    pub(crate) fn live_pooled_count(&self) -> usize {
+        let mut meta = self.lock_meta();
+        if meta.closed {
+            return 0;
+        }
+        meta.live_mirrors.retain(|weak| {
+            weak.upgrade()
+                .is_some_and(|c| PoolMeta::is_viable_member(&c))
+        });
+        meta.live_mirrors.len()
+    }
+
+    /// Records a connection driver failure, atomically checking surviving viable members
+    /// and in-progress replacement/scale-out dials under `PoolMeta`.
+    pub(crate) fn record_connection_failure(
+        &self,
+        failed_conn: &MultiplexedConnection,
+        origin: &crate::TransportOrigin,
+    ) {
+        failed_conn.disable_new_sessions();
+        let first_pool_failure = origin.with_current(|| {
+            let mut meta = self.lock_meta();
+            meta.live_mirrors.retain(|weak| {
+                weak.upgrade().is_some_and(|conn| {
+                    !std::ptr::eq(Arc::as_ptr(&conn), failed_conn)
+                        && PoolMeta::is_viable_member(&conn)
+                })
+            });
+            let has_viable_sibling = !meta.live_mirrors.is_empty();
+            let is_retiring = meta
+                .retiring
+                .iter()
+                .any(|conn| std::ptr::eq(Arc::as_ptr(conn), failed_conn));
+            let sibling_dialling = meta.in_flight_sibling_dials > 0;
+            let just_published = meta
+                .last_scale_out_published_at
+                .is_some_and(|at| at.elapsed() <= POST_PUBLISH_ABRUPT_EVICTION_WINDOW);
+            if !is_retiring && (sibling_dialling || just_published) {
+                failed_conn.record_eviction();
+                if sibling_dialling {
+                    meta.lru_repopulate_tokens = meta
+                        .in_flight_sibling_dials
+                        .min(meta.lru_repopulate_tokens + 1);
+                    meta.member_failure_sequence = meta.member_failure_sequence.wrapping_add(1);
+                }
+            }
+            let replacement_dialling = meta.in_flight_replacement_dials > 0;
+            if has_viable_sibling || (is_retiring && replacement_dialling) || sibling_dialling {
+                origin.mark_isolated_member_failure();
+                false
+            } else {
+                self.store_transport_failure(origin)
+            }
+        });
+        // Concurrent drivers may all see an empty pool. Publish the failure
+        // under the epoch fence, then broadcast once outside both locks.
+        if first_pool_failure == Some(true) {
+            failed_conn.notify_pool_unavailable();
+        }
+    }
+
     /// Records that the transport identified by `origin` failed.
-    ///
-    /// Setup and driver code call this before waking waiters, so any caller that
-    /// observes the failure also observes this marker. If a replacement has
-    /// already started, the epoch fence rejects the stale origin.
+    #[cfg(test)]
     pub(crate) fn record_transport_failure(&self, origin: &crate::TransportOrigin) {
         let _recorded = origin.with_current(|| self.store_transport_failure(origin));
     }
 
     /// Publishes a failure from a native setup.
-    ///
-    /// Shared setup still owns the pending slot, which prevents another dial
-    /// from advancing the origin. Dedicated origins never advance. Neither
-    /// path needs to wait for routing code that holds the epoch lock.
     pub(crate) fn record_setup_failure(&self, origin: &crate::TransportOrigin) {
-        self.store_transport_failure(origin);
+        let _ = origin.with_current(|| {
+            let meta = self.lock_meta();
+            if meta
+                .live_mirrors
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|connection| PoolMeta::is_viable_member(&connection))
+            {
+                origin.mark_isolated_member_failure();
+            } else if !meta.closed {
+                self.store_transport_failure(origin);
+            }
+        });
     }
 
-    fn store_transport_failure(&self, origin: &crate::TransportOrigin) {
-        *self
+    fn store_transport_failure(&self, origin: &crate::TransportOrigin) -> bool {
+        let previous = self
             .transport_failure
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(origin.clone());
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(origin.clone());
+        previous.is_none_or(|old| old.raw_epoch() != origin.raw_epoch())
     }
 
-    /// Starts a replacement transport unless the current transport has a recorded failure.
-    ///
-    /// The failure check and the epoch advance are atomic with
-    /// [`Self::record_transport_failure`]. A caller that passed an earlier
-    /// failure check therefore cannot start a replacement that hides a
-    /// failure recorded in the meantime.
-    ///
-    /// # Errors
-    /// Returns the recorded failure's origin when the current transport failed.
+    pub(crate) fn join_or_begin_transport_unless_failed(
+        &self,
+    ) -> Result<crate::TransportOrigin, crate::TransportOrigin> {
+        self.transport_epoch.join_or_advance_unless_failed(
+            || self.lock_meta().preserve_epoch_on_dial(),
+            || self.transport_failure_origin(),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn begin_transport_unless_failed(
         &self,
     ) -> Result<crate::TransportOrigin, crate::TransportOrigin> {
@@ -121,249 +400,510 @@ impl SharedConnectionCache {
             .advance_unless_failed(|| self.transport_failure_origin())
     }
 
-    /// Returns the current epoch so a negotiation can detect later retirements.
-    ///
-    /// A promotion captures this value when it starts and presents it to
-    /// [`Self::publish_if_current`] when the session completes.
     pub(crate) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.lock_meta().generation
     }
 
-    /// Permanently blocks publication after the client closes.
+    /// Permanently blocks publication after the client closes under one `PoolMeta` fence.
     pub(crate) fn mark_closed(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.confirmed_epoch.store(0, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut slot) = self.slot.try_write() {
-            if let Some(connection) = slot.take() {
-                self.retain_retiring(connection);
+        {
+            let mut meta = self.lock_meta();
+            meta.closed = true;
+            meta.retire_starting();
+            meta.confirmed_epoch = 0;
+            meta.generation = meta.generation.wrapping_add(1);
+            meta.live_mirrors.clear();
+            meta.lru_repopulate_tokens = 0;
+        }
+        if let Ok(mut slots) = self.slots.try_write() {
+            let mut meta = self.lock_meta();
+            for connection in slots.drain(..) {
+                meta.retain_retiring(connection);
             }
         }
     }
 
-    /// Returns the published shared connection without serializing callers.
-    ///
-    /// This is the hot path for shared-session creation; it only takes the read
-    /// side of the slot lock.
+    /// Returns the primary published shared connection, if any.
+    #[cfg(test)]
     pub(crate) async fn current(&self) -> Option<Arc<MultiplexedConnection>> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.lock_meta().closed {
             return None;
         }
-        self.slot.read().await.clone()
+        self.slots.read().await.first().cloned()
     }
 
-    /// Advances the epoch and moves any cached connection into retirement.
-    ///
-    /// Bumping the epoch under the write lock fences every promotion that was
-    /// captured earlier, so a slow negotiation cannot repopulate the slot after
-    /// this returns.
-    pub(crate) async fn stop_accepting_new_sessions(&self) {
-        let mut slot = self.slot.write().await;
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        if let Some(connection) = slot.take() {
-            self.confirmed_epoch.store(0, Ordering::Release);
-            self.retain_retiring(connection);
+    /// Ranks eligible pool members and reserves a session under the current turn.
+    // Keep each scratch tier out of the caller's stack frame.
+    #[inline(never)]
+    fn rank_pool<const CAPACITY: usize>(
+        &self,
+        slots: &[Arc<MultiplexedConnection>],
+        claim: &crate::scheduler::PoolClaim<'_>,
+    ) -> PoolSelection {
+        if self.lock_meta().closed || slots.is_empty() {
+            return PoolSelection::Ready(PooledAcquire::Empty);
+        }
+        // Serialize the snapshot and cursor advance even for callers without a queued turn.
+        let turn = self.selector.begin(slots.len());
+        let mut storage = [Candidate::default(); CAPACITY];
+        #[cfg(test)]
+        self.ranking_scratch_slots
+            .store(CAPACITY, std::sync::atomic::Ordering::Relaxed);
+        let mut count = 0;
+        let mut viable = 0;
+        let mut negotiating = false;
+        for (index, conn) in slots.iter().enumerate() {
+            if conn.driver_finished() {
+                continue;
+            }
+            if conn.single_connection_state() == SingleConnectionState::Negotiating {
+                negotiating |= conn.age() < super::SIBLING_STARTUP_WINDOW;
+                viable += 1;
+                continue;
+            }
+            if !conn.can_create_sessions() {
+                continue;
+            }
+            viable += 1;
+            let metrics = conn.pool_selection_metrics();
+            if metrics.window > 0 && count < CAPACITY {
+                storage[count] = Candidate { index, metrics };
+                count += 1;
+            }
+        }
+
+        let candidates = &mut storage[..count];
+        let should_scale_out = turn.rank(candidates, viable) && !negotiating;
+
+        let mut needs_prune = viable < slots.len();
+        for chosen in candidates {
+            if chosen.metrics.load >= chosen.metrics.window {
+                continue;
+            }
+            match claim.reserve_session(&slots[chosen.index]) {
+                Ok(Some(session)) => {
+                    turn.commit(chosen.index);
+                    return PoolSelection::Ready(PooledAcquire::Acquired {
+                        session,
+                        should_scale_out,
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => needs_prune = true,
+            }
+        }
+        if needs_prune {
+            PoolSelection::Prune { should_scale_out }
+        } else {
+            PoolSelection::Ready(PooledAcquire::Busy { should_scale_out })
         }
     }
 
-    /// Removes the cached connection only if it is the one the caller observed.
-    ///
-    /// A different connection can already occupy the slot after a reconnect, so
-    /// the pointer identity check avoids retiring a healthy replacement.
-    /// The callback updates capability state under the same cache lock.
+    /// Claims a ranked session, pruning rejected members when no session was acquired.
+    pub(crate) async fn acquire_pooled_session<OnAllRejected>(
+        &self,
+        claim: &crate::scheduler::PoolClaim<'_>,
+        on_all_rejected: OnAllRejected,
+    ) -> PooledAcquire
+    where
+        OnAllRejected: FnOnce(&Arc<MultiplexedConnection>) + Send,
+    {
+        let selection = {
+            let slots = self.slots.read().await;
+            match slots.len() {
+                0..=4 => self.rank_pool::<4>(&slots, claim),
+                5..=16 => self.rank_pool::<16>(&slots, claim),
+                17..=64 => self.rank_pool::<64>(&slots, claim),
+                _ => self.rank_pool::<{ crate::MAX_CONNECTIONS_PER_SERVER_LIMIT as usize }>(
+                    &slots, claim,
+                ),
+            }
+        };
+        let should_scale_out = match selection {
+            PoolSelection::Ready(result) => return result,
+            PoolSelection::Prune { should_scale_out } => should_scale_out,
+        };
+
+        // Prune dead/rejected connections under the write lock.
+        let mut slots = self.slots.write().await;
+        let mut last_removed = None;
+        let mut i = 0;
+        let mut retired_now = Vec::new();
+        while i < slots.len() {
+            let dead = !PoolMeta::is_viable_member(&slots[i]);
+            if dead {
+                let removed = slots.remove(i);
+                last_removed = Some(Arc::clone(&removed));
+                retired_now.push(removed);
+            } else {
+                i += 1;
+            }
+        }
+        {
+            let mut meta = self.lock_meta();
+            for conn in retired_now {
+                meta.retain_retiring(conn);
+            }
+            if meta.closed {
+                for conn in slots.drain(..) {
+                    meta.retain_retiring(conn);
+                }
+                meta.confirmed_epoch = 0;
+                meta.live_mirrors.clear();
+                return PooledAcquire::Empty;
+            }
+            meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+            if slots.is_empty() {
+                meta.confirmed_epoch = 0;
+            }
+        }
+        if slots.is_empty() {
+            if let Some(ref removed) = last_removed {
+                on_all_rejected(removed);
+            }
+            PooledAcquire::Empty
+        } else {
+            PooledAcquire::Busy { should_scale_out }
+        }
+    }
+
+    /// Advances the epoch and moves all cached connections into retirement.
+    pub(crate) async fn stop_accepting_new_sessions(&self) {
+        let mut slots = self.slots.write().await;
+        if !slots.is_empty() {
+            self.transport_epoch.invalidate();
+        }
+        let mut meta = self.lock_meta();
+        meta.retire_starting();
+        meta.generation = meta.generation.wrapping_add(1);
+        meta.confirmed_epoch = 0;
+        meta.lru_repopulate_tokens = 0;
+        for connection in slots.drain(..) {
+            meta.retain_retiring(connection);
+        }
+        meta.live_mirrors.clear();
+    }
+
+    /// Gracefully moves an orphan-saturated connection out of `slots` into `retiring`
+    /// without marking the endpoint transport failed or cancelling active sessions.
+    pub(crate) async fn retire_draining_if_same(
+        &self,
+        connection: &Arc<MultiplexedConnection>,
+        on_pool_empty: impl FnOnce() + Send,
+    ) {
+        let mut slots = self.slots.write().await;
+        if let Some(pos) = slots.iter().position(|c| Arc::ptr_eq(c, connection)) {
+            let has_other = slots
+                .iter()
+                .any(|conn| !Arc::ptr_eq(conn, connection) && PoolMeta::is_viable_member(conn));
+            if !connection.retire_for_orphan_rotation(has_other) {
+                return;
+            }
+            let removed = slots.remove(pos);
+            let became_empty = slots.is_empty();
+            {
+                let mut meta = self.lock_meta();
+                if became_empty {
+                    meta.confirmed_epoch = 0;
+                }
+                meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+                meta.retain_retiring(removed);
+            }
+            if became_empty {
+                on_pool_empty();
+            }
+        } else {
+            connection.disable_new_sessions();
+        }
+    }
+
+    /// Removes `connection` if still present; invokes `rejected` only if the pool becomes empty.
+    #[cfg(test)]
     pub(crate) async fn clear_if_same(
         &self,
         connection: &Arc<MultiplexedConnection>,
         rejected: impl FnOnce() + Send,
     ) {
-        let mut slot = self.slot.write().await;
-        if slot
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, connection))
-        {
-            rejected();
-            self.confirmed_epoch.store(0, Ordering::Release);
-            if let Some(connection) = slot.take() {
-                self.retain_retiring(connection);
+        let mut slots = self.slots.write().await;
+        if let Some(pos) = slots.iter().position(|c| Arc::ptr_eq(c, connection)) {
+            let removed = slots.remove(pos);
+            let empty = slots.is_empty();
+            {
+                let mut meta = self.lock_meta();
+                if empty {
+                    meta.confirmed_epoch = 0;
+                }
+                meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+                meta.retain_retiring(removed);
+            }
+            if empty {
+                rejected();
             }
         }
     }
 
-    /// Evicts a poisoned connection without keeping it in graceful retirement.
+    /// Evicts a poisoned connection; invokes `rejected` only if the pool becomes empty.
     pub(crate) async fn evict_if_same(
         &self,
         connection: &Arc<MultiplexedConnection>,
         rejected: impl FnOnce() + Send,
     ) {
-        let mut slot = self.slot.write().await;
-        if slot
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, connection))
-        {
-            rejected();
-            self.confirmed_epoch.store(0, Ordering::Release);
-            if let Some(connection) = slot.take() {
-                connection.disable_new_sessions();
+        let mut slots = self.slots.write().await;
+        if let Some(pos) = slots.iter().position(|c| Arc::ptr_eq(c, connection)) {
+            let removed = slots.remove(pos);
+            let became_empty = slots.is_empty();
+            {
+                let mut meta = self.lock_meta();
+                if became_empty {
+                    meta.confirmed_epoch = 0;
+                }
+                meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+                meta.retain_retiring(removed);
+            }
+            if became_empty {
+                rejected();
             }
         }
     }
 
-    /// Publishes a promoted connection only while the cache is still current.
+    /// Promotes the lowest-EWMA-RTT viable connection to `slots[0]` and retires any
+    /// slower/extra (`index >= 1`) connections that have been completely idle for `idle_timeout`.
     ///
-    /// The closed flag and `expected_generation` are checked while the write
-    /// lock is held and before `upgrade` runs. When the fence rejects the
-    /// publication, `upgrade` is never called and the candidate connection is
-    /// dropped, so a late promotion cannot overwrite a close or a newer epoch.
-    /// The callback can reject a stale negotiation epoch by returning `None`.
-    pub(crate) async fn publish_if_current<Upgrade>(
+    /// Returns the number of viable connections remaining in `slots`.
+    pub(crate) async fn prune_idle_non_best_connections<OnAllRejected>(
+        &self,
+        idle_timeout: Duration,
+        on_all_rejected: OnAllRejected,
+    ) -> usize
+    where
+        OnAllRejected: FnOnce(&Arc<MultiplexedConnection>) + Send,
+    {
+        {
+            let slots = self.slots.read().await;
+            if slots.len() == 1 && PoolMeta::is_viable_member(&slots[0]) {
+                return 1;
+            }
+        }
+        let mut slots = self.slots.write().await;
+        let mut last_dead_removed = None;
+        let mut retired_now = Vec::new();
+        let mut idx = 0;
+        while idx < slots.len() {
+            if !PoolMeta::is_viable_member(&slots[idx]) {
+                let removed = slots.remove(idx);
+                last_dead_removed = Some(Arc::clone(&removed));
+                retired_now.push(removed);
+            } else {
+                idx += 1;
+            }
+        }
+        // Snapshot each socket's RTT once (`sort_by_cached_key`) so concurrent replies
+        // cannot violate `Ord` consistency, keeping the fastest VIP node at `slots[0]`.
+        slots.sort_by_cached_key(|conn| match conn.smoothed_rtt_ns() {
+            Some(srtt) => (0_u8, srtt),
+            None => (1_u8, u64::MAX),
+        });
+        if slots.len() > 1 {
+            let mut i = 1;
+            while i < slots.len() {
+                let idle_long_enough = slots[i].wire_in_flight() == 0
+                    && !slots[i].has_live_sessions()
+                    && slots[i].idle_since().elapsed() >= idle_timeout;
+                if idle_long_enough && slots[i].retire_for_scale_in() {
+                    retired_now.push(slots.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        let became_empty = slots.is_empty();
+        {
+            let mut meta = self.lock_meta();
+            for conn in retired_now {
+                meta.retain_retiring(conn);
+            }
+            meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+            if became_empty {
+                meta.confirmed_epoch = 0;
+            }
+        }
+        if became_empty {
+            if let Some(ref removed) = last_dead_removed {
+                on_all_rejected(removed);
+            }
+        }
+        slots.len()
+    }
+
+    /// Settles negotiation under the same epoch and membership fence as publication.
+    /// `settle` returns the negotiated capability, or `None` for an obsolete probe.
+    pub(crate) async fn publish_if_current(
         &self,
         expected_generation: u64,
-        upgrade: Upgrade,
-    ) where
-        Upgrade: FnOnce() -> Option<Arc<MultiplexedConnection>> + Send,
-    {
-        let mut slot = self.slot.write().await;
-        if self.closed.load(Ordering::Acquire)
-            || expected_generation != self.generation.load(Ordering::Acquire)
-        {
-            return;
+        connection: &Arc<MultiplexedConnection>,
+        settle: impl FnOnce() -> Option<bool> + Send,
+    ) -> bool {
+        let mut slots = self.slots.write().await;
+        let origin = connection.transport_origin();
+        let accepted = origin
+            .with_current(|| {
+                let mut meta = self.lock_meta();
+                if meta.closed || expected_generation != meta.generation {
+                    return false;
+                }
+                match settle() {
+                    Some(true) => {
+                        meta.finish_start(connection);
+                        origin.confirm_shared();
+                        *self
+                            .transport_failure
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = None;
+                        meta.confirmed_epoch = origin.shared_epoch().unwrap_or_default();
+                        if !slots.iter().any(|conn| Arc::ptr_eq(conn, connection)) {
+                            slots.push(Arc::clone(connection));
+                        }
+                        meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+                        true
+                    }
+                    Some(false) => {
+                        meta.retain_retiring(Arc::clone(connection));
+                        true
+                    }
+                    None => false,
+                }
+            })
+            .unwrap_or(false);
+        if !accepted {
+            self.lock_meta().retain_retiring(Arc::clone(connection));
         }
-        if let Some(connection) = upgrade() {
-            connection.transport_origin().confirm_shared();
-            self.confirmed_epoch.store(
-                connection
-                    .transport_origin()
-                    .shared_epoch()
-                    .unwrap_or_default(),
-                Ordering::Release,
-            );
-            *self
-                .transport_failure
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = None;
-            *slot = Some(connection);
+        for member in slots.iter() {
+            member.notify_pool_changed();
         }
+        accepted
+    }
+
+    /// Appends an additional scale-out connection into the pool atomically under `slots` + `PoolMeta`.
+    ///
+    /// Does not call `confirm_shared()` prematurely; the new socket confirms shared capability
+    /// on its own first validated single-connect reply per RFC 8907 §4.3.
+    pub(crate) async fn publish_scale_out_if_current(
+        &self,
+        expected_generation: u64,
+        connection: Arc<MultiplexedConnection>,
+        socket_budget: &crate::PhysicalSocketBudget,
+        _dial_guard: &mut SiblingDialGuard,
+        on_repopulated: impl FnOnce() + Send,
+    ) -> bool {
+        let mut slots = self.slots.write().await;
+        let origin = connection.transport_origin();
+        let published = origin
+            .with_current(|| {
+                if self
+                    .transport_failure_origin()
+                    .is_some_and(|failed| failed.raw_epoch() == origin.raw_epoch())
+                {
+                    return false;
+                }
+                let mut meta = self.lock_meta();
+                if meta.closed
+                    || expected_generation != meta.generation
+                    || !PoolMeta::is_viable_member(&connection)
+                {
+                    return false;
+                }
+                slots.retain(|member| {
+                    if PoolMeta::is_viable_member(member) {
+                        true
+                    } else {
+                        meta.retain_retiring(Arc::clone(member));
+                        false
+                    }
+                });
+                meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+                let was_empty = slots.is_empty();
+                if was_empty {
+                    meta.confirmed_epoch = 0;
+                }
+                if !socket_budget.allows_scale_out_publication() {
+                    return false;
+                }
+                if was_empty {
+                    if meta.lru_repopulate_tokens == 0 {
+                        return false;
+                    }
+                    meta.lru_repopulate_tokens -= 1;
+                    meta.confirmed_epoch = connection
+                        .transport_origin()
+                        .raw_epoch()
+                        .unwrap_or_default();
+                }
+                meta.last_scale_out_published_at = Some(Instant::now());
+                meta.finish_start(&connection);
+                slots.push(Arc::clone(&connection));
+                meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
+                for member in slots.iter() {
+                    member.notify_pool_changed();
+                }
+                if was_empty {
+                    on_repopulated();
+                }
+                true
+            })
+            .unwrap_or(false);
+        if !published {
+            connection.disable_new_sessions();
+            self.lock_meta().retain_retiring(connection);
+        }
+        published
     }
 
     /// Joins every retiring connection until `deadline`, keeping only the live ones.
-    ///
-    /// Returns the first drain failure after attempting to join all connections.
-    ///
-    /// # Errors
-    ///
-    /// Returns a driver I/O error or task failure from a retiring connection.
     pub(crate) async fn retire_all_until(&self, deadline: RequestDeadline) -> anyhow::Result<()> {
-        let retiring = self
-            .retiring
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let mut failure = None;
+        let retiring = self.lock_meta().retiring.clone();
         for connection in retiring {
             if let Err(error) = connection.close_and_join(deadline).await {
-                record_failure(&mut failure, error);
+                record_failure(&mut self.lock_meta().joined_failure, error);
             }
         }
-        self.retiring
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|connection| !connection.driver_finished());
-        failure.map_or(Ok(()), Err)
-    }
-
-    /// Disables new sessions on a connection and tracks it until its driver ends.
-    ///
-    /// Finished connections are pruned first so the retiring list cannot grow
-    /// without bound across repeated reconnects.
-    fn retain_retiring(&self, connection: Arc<MultiplexedConnection>) {
-        let mut retiring = self.retiring.lock().unwrap_or_else(PoisonError::into_inner);
-        retiring.retain(|connection| !connection.driver_finished());
-        connection.disable_new_sessions();
-        retiring.push(connection);
+        let mut meta = self.lock_meta();
+        meta.reap_finished();
+        meta.joined_failure.take().map_or(Ok(()), Err)
     }
 
     #[cfg(test)]
     pub(crate) async fn lock_for_test(&self) -> impl Drop + '_ {
-        self.slot.write().await
+        self.slots.write().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ranking_scratch_slots_for_test(&self) -> usize {
+        self.ranking_scratch_slots
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
     pub(crate) async fn store_for_test(&self, connection: Arc<MultiplexedConnection>) {
-        *self.slot.write().await = Some(connection);
+        let mut slots = self.slots.write().await;
+        slots.clear();
+        slots.push(connection);
+        let mut meta = self.lock_meta();
+        meta.live_mirrors = slots.iter().map(Arc::downgrade).collect();
     }
 
     #[cfg(test)]
     pub(crate) fn retiring_is_empty_for_test(&self) -> bool {
-        self.retiring
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
+        self.lock_meta().retiring.is_empty()
     }
 }
 
 impl Drop for SharedConnectionCache {
     fn drop(&mut self) {
-        if let Some(connection) = self.slot.get_mut().take() {
+        for connection in self.slots.get_mut().drain(..) {
             connection.disable_new_sessions();
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::SharedConnectionCache;
-
-    // The upgrade closure returns `Option<Arc<MultiplexedConnection>>`; a `panic!` body
-    // coerces to that type and fails the test if the fence ever calls it.
-
-    #[tokio::test]
-    async fn closed_cache_rejects_publication_without_invoking_upgrade() {
-        let cache = SharedConnectionCache::default();
-        cache.mark_closed();
-        cache
-            .publish_if_current(cache.generation(), || {
-                panic!("the upgrade closure must not run when the cache is closed")
-            })
-            .await;
-        assert!(cache.current().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn stale_generation_rejects_publication_without_invoking_upgrade() {
-        let cache = SharedConnectionCache::default();
-        let captured = cache.generation();
-        cache.stop_accepting_new_sessions().await;
-        assert_ne!(captured, cache.generation());
-        cache
-            .publish_if_current(captured, || {
-                panic!("the upgrade closure must not run for a stale generation")
-            })
-            .await;
-        assert!(cache.current().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn rejection_callback_runs_only_for_current_connection_under_cache_lock() {
-        use std::sync::Arc;
-
-        use crate::connection::MultiplexedConnection;
-
-        let cache = SharedConnectionCache::default();
-        let stale = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
-        let current = Arc::new(MultiplexedConnection::new_single_connect_confirmed(None, None));
-        cache.store_for_test(current.clone()).await;
-        cache
-            .clear_if_same(&stale, || panic!("stale rejection must not update capability"))
-            .await;
-        assert!(Arc::ptr_eq(&cache.current().await.unwrap(), &current));
-        let mut called = false;
-        cache
-            .clear_if_same(&current, || {
-                assert!(cache.slot.try_write().is_err());
-                called = true;
-            })
-            .await;
-        assert!(called);
-        assert!(cache.current().await.is_none());
-    }
-}
+mod tests;

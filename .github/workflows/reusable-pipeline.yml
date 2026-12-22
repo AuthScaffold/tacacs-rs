@@ -113,7 +113,7 @@ jobs:
           rustup toolchain install nightly-2025-11-23 --profile minimal
       - name: Test delivery scripts and workflow contracts
         shell: bash
-        run: python3 -m pytest .github/steps/cargo-metadata .github/steps/check-architecture .github/steps/compute-versions .github/steps/inject-versions .github/steps/source-release
+        run: python3 -m pytest .github/steps/cargo-metadata .github/steps/check-architecture .github/steps/compute-versions .github/steps/inject-versions .github/steps/source-release .github/skills/process-review-feedback/tests
       - name: Test API classification against real Git fixtures
         shell: bash
         run: env -u CARGO_TARGET_DIR cargo +1.91.0 test --manifest-path .github/tools/api-classifier/Cargo.toml --locked

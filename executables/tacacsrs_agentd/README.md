@@ -6,7 +6,7 @@ For full deployment and failover guidance, see the [agent daemon chapter](../../
 
 ## KubeSONiC containers
 
-Use `tacacsrs-agentd --kubesonic` for the environment-only KubeSONiC profile. It reads existing server rows without requiring SONiC forwarder or TLS tables. All supported runtime controls use grouped `TACACSD_` variables. Server and credential updates use native supervision without child-process restarts.
+Use `tacacsrs-agentd --kubesonic` for the environment-only KubeSONiC profile. It reads existing `TACPLUS_SERVER` rows without requiring `TACPLUS_AGENT` or `TACPLUS_SERVER_TLS`. All supported runtime controls use grouped `TACACSD_` variables. Server and credential updates use native supervision without child-process restarts.
 
 The profile defaults to both local services, mounted kubelet identity, explicit mounted CA trust, and disabled loopback registration. See the [KubeSONiC guide](../../libraries/tacacsrs_kubesonic/README.md) for the full input inventory, clear-list policy, registration ownership, and migration rules.
 
@@ -39,7 +39,7 @@ Keep vendor parsing and I/O in the provider crate and keep CLI argument handling
 - `add_invalid_source_shutdown` stops the daemon with an error when the runtime reports `SourceConfigurationInvalid`.
 - `revocation::add_crl_revocation` creates the CRL verifier from [`tacacsrs-revocation`](../../libraries/tacacsrs_revocation/README.md), registers `UpstreamRevocation`, and runs the `"CRL revocation refresh"` hosted service.
 
-The inline and file profiles convert listener arguments into a `LocalServicesPatch` for `DatastoreSourceConfig`. The SONiC profile passes that patch to `SonicSource::with_listener_patch`, while the SONiC forwarder row supplies the proxy endpoint at runtime.
+The inline and file profiles convert listener arguments into a `LocalServicesPatch` for `DatastoreSourceConfig`. The SONiC profile reads `TACPLUS_AGENT|global` for the proxy and Client API settings. The packaged service leaves listener selection to Redis. Vendors can add approved directories for explicit mTLS files with the repeatable `--sonic-credential-root` option. See [SONiC TLS credentials](../../docs/sonic.md#tls-credentials-and-transport-selection).
 
 All hosted services share one captured shutdown budget with domain drain. Each service finishes its cleanup before returning after shutdown; at the deadline, the agent aborts and joins pending services and completes forced listener and upstream cleanup.
 
@@ -56,7 +56,7 @@ tacacsrs-agent-health \
 
 Outside KubeSONiC mode, use `--host-integration none` in containers. KubeSONiC defaults `TACACSD_PROCESS_HOST_INTEGRATION` to `none`. `auto` selects systemd only when `NOTIFY_SOCKET` is present. Explicit `systemd` requires the notification socket and helper, sends `READY=1` once after the enabled listeners bind, and sends `STOPPING=1` before listener drain. `READY=1` does not wait for configuration or upstream health. The systemd status text reports them.
 
-The daemon supervises SONiC ConfigDB startup and notification subscriptions. In SONiC mode, the Client API listener binds immediately at startup, while the TACACS+ proxy listener stays pending until ConfigDB supplies `TACPLUS_FORWARDER|global`. The daemon retries unavailable configuration with capped backoff, applies valid snapshots without a restart, and retains the last-known-good configuration after invalid reloads or subscription outages.
+The daemon supervises SONiC ConfigDB startup and notification subscriptions. In SONiC mode, the Client API listener binds immediately at startup, while the TACACS+ proxy listener stays pending until ConfigDB supplies `TACPLUS_AGENT|global`. The daemon retries unavailable configuration with capped backoff, applies valid snapshots without a restart, and retains the last-known-good configuration after invalid reloads or subscription outages.
 
 The process registers SIGINT and SIGTERM once, before asynchronous bootstrap.
 Either signal cancels startup or requests listener drain through the signal-free agent API.
@@ -73,13 +73,15 @@ Runtime health reports this state. The gRPC health service, the `tacacsrs-agent-
 
 The upstream watchdog is optional and is disabled by default. Use `--upstream-watchdog-interval-seconds SECONDS` to enable it. In KubeSONiC mode, use `TACACSD_PROCESS_UPSTREAM_WATCHDOG_INTERVAL_SECONDS` instead of that flag.
 
-The watchdog sends one RFC 8907 accounting record with the `WATCHDOG` flag after each new server set and then once in each interval. Readiness waits for the first successful probe of each new server set. A policy reload does not start a new server set. The probe tries every eligible accounting server once, independent of the configured failover strategy. The probe does not use client admission slots. A reply with any accounting status counts as a success. An error status still proves the connection, the transport security, and the shared secret. If no server replies, the daemon adds the `UpstreamWatchdogFailed` degradation reason and withdraws readiness. A later successful probe restores readiness. Thus the host can see an upstream failure before the first client request.
+The watchdog submits an RFC 8907 accounting `WATCHDOG` operation after each new server set and once per interval. It shares accounting admission, the caller deadline, and the Client API retry policy. The first valid reply, including `ERROR`, proves reachability without changing preference or recovery. A result from an obsolete server set cannot change current health.
+
+Readiness waits for a successful probe of each new server set. A policy-only reload does not start a new server set. Local admission pressure or cancellation can leave the result inconclusive. A failed probe adds `UpstreamWatchdogFailed` and withdraws readiness until a later probe succeeds. See [upstream scheduling](../../docs/scheduler.md) for the difference between this readiness check and connection preflight.
 
 Watchdog records count in the accounting statistics of each server. A strict server can reject a `WATCHDOG` record that has no earlier `START` record. This rejection does not withdraw readiness. If the active server set has no accounting server, the watchdog sends nothing.
 
 The independent `PolicySupervisor` submits canonical policy through `apply_policy_candidate`. Configuration supervision runs in the agent. Host integration, statistics export, and profile services run as separately named hosted services. Agentd retains process controls, signal handling, and component selection. The [agent embedding guide](../../libraries/tacacsrs_agent/README.md#embedding) documents the runtime contract.
 
-Outside KubeSONiC mode, use `--runtime-policy <FILE>` to load live failover strategies and request limits. The daemon keeps the last-known-good policy after an invalid update. KubeSONiC uses the startup `TACACSD_POLICY_` inputs instead.
+Inline and file modes accept `--runtime-policy <FILE>` for live failover strategies and request limits. SONiC reads [runtime policy in CONFIG_DB](../../docs/sonic.md#runtime-policy-in-config-db). The daemon keeps the last-known-good policy after an invalid update. KubeSONiC uses the startup `TACACSD_POLICY_` inputs instead.
 
 Set `shutdown-timeout-seconds` in that canonical policy resource to bound graceful service cleanup. Its default is 30 seconds; zero is invalid.
 The daemon captures the applied value once when cleanup begins. Later policy updates do not renew the deadline.
@@ -101,13 +103,13 @@ Without that instrumentation cfg, a `console` build reports that profiling is di
 
 ## Runtime Service Modes
 
-In inline and YANG file modes, use `--service-mode client-api`, `--service-mode tacacs-proxy`, or `--service-mode both` to choose which local runtime services the daemon hosts. If you omit `--service-mode`, the daemon runs `client-api` by default and runs `both` when you supply `--proxy-endpoint`. Proxy modes require `--proxy-endpoint` or a `--local-services` file. SONiC mode rejects `--service-mode`, `--proxy-endpoint`, and `--proxy-credential-source` because SONiC ConfigDB controls both local services and the forwarder endpoint.
+In inline and YANG file modes, use `--service-mode client-api`, `--service-mode tacacs-proxy`, or `--service-mode both` to choose which local runtime services the daemon hosts. If you omit `--service-mode`, the daemon runs `client-api` by default and runs `both` when you supply `--proxy-endpoint`. Proxy modes require `--proxy-endpoint` or a `--local-services` file. SONiC mode rejects `--service-mode`, `--proxy-endpoint`, and `--proxy-credential-source` because `TACPLUS_AGENT|global` in ConfigDB controls the local services and proxy endpoint.
 
 When the raw TACACS+ proxy listens on a TCP endpoint, do not configure that same endpoint as an upstream TACACS+ server. That configuration sends client traffic back into the proxy and can create a packet storm. To prevent this loop, the daemon removes non-TLS upstream entries whose address and port parse or resolve to the local TCP proxy endpoint, including loopback IPv4, loopback IPv6, and hostnames such as `localhost`. If a TLS upstream entry resolves to the local proxy endpoint, the daemon rejects the configuration candidate.
 
 Downstream TACACS+ proxy obfuscation follows the configured `proxy-credential-source` policy in `prepare_proxy_policy`. In inline and YANG file CLI modes, the default credential source is `unobfuscated`, so local proxy clients must send unobfuscated TACACS+ packets unless you configure another credential source. Supplying `--proxy-shared-secret` with `--proxy-endpoint` selects `inline` mode and requires local proxy clients to obfuscate packets with that non-empty secret.
 
-Selecting `--proxy-credential-source local-proxy-row`, which SONiC mode uses by default when `TACPLUS_FORWARDER|global` is present, takes the downstream shared secret from the highest-priority upstream row that matches the numeric TCP proxy endpoint before self-loop removal, including secrets inherited from global configuration. If no matching local proxy row exists, or if that highest-priority matching row has no non-empty shared secret, the daemon rejects the configuration candidate rather than falling back to unobfuscated plaintext traffic. While a `local-proxy-row` proxy has no endpoint yet, downstream credentials remain unavailable and the proxy accepts no traffic.
+Selecting `--proxy-credential-source local-proxy-row` in inline or file mode takes the downstream shared secret from the highest-priority upstream row that matches the numeric TCP proxy endpoint before self-loop removal, including secrets inherited from global configuration. If no matching local proxy row exists, or if that highest-priority matching row has no non-empty shared secret, the daemon rejects the configuration candidate. In SONiC mode, set `proxy_credential_source` in `TACPLUS_AGENT|global` to `none` (default) or `global` to use the global passkey.
 
 ## TLS Client Certificates and Keys
 

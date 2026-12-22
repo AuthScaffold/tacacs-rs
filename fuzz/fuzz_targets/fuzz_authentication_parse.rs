@@ -9,6 +9,14 @@ use tacacsrs_protocol::body::TacacsBodyTrait;
 use tacacsrs_protocol::packet::Packet;
 
 fuzz_target!(|data: &[u8]| {
+    if let Some(prefix) = data.get(..AuthenticationContinue::HEADER_LENGTH) {
+        let declared = data
+            .get(5..9)
+            .map_or(u32::try_from(data.len()).unwrap_or(u32::MAX), |bytes| {
+                u32::from_be_bytes(bytes.try_into().unwrap())
+            });
+        let _ = AuthenticationContinue::flags_from_prefix(prefix.try_into().unwrap(), declared);
+    }
     // Body-level parsing: from_bytes must never panic, and any body that parses
     // must round-trip through to_bytes()/from_bytes() to identical bytes.
     if let Ok(start) = AuthenticationStart::from_bytes(data) {
@@ -18,6 +26,16 @@ fuzz_target!(|data: &[u8]| {
         round_trip_reply(&reply);
     }
     if let Ok(continuation) = AuthenticationContinue::from_bytes(data) {
+        assert_eq!(
+            AuthenticationContinue::flags_from_prefix(
+                data[..AuthenticationContinue::HEADER_LENGTH]
+                    .try_into()
+                    .unwrap(),
+                u32::try_from(data.len()).unwrap(),
+            )
+            .unwrap(),
+            continuation.flags
+        );
         round_trip_continue(&continuation);
     }
 

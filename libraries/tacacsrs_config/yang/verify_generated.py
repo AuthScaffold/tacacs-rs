@@ -141,15 +141,21 @@ def verify_generated(clean: bool) -> None:
         first_rust = temporary_path / "first-generated.rs"
         second_tree = temporary_path / "second-tree.txt"
         second_rust = temporary_path / "second-generated.rs"
+        first_reference = temporary_path / "first-reference.md"
+        second_reference = temporary_path / "second-reference.md"
 
         run_generator(first_tree, "tree", clean=clean)
         verify_source_module(manifest)
         run_generator(first_rust, "rust")
+        run_generator(first_reference, "yang-reference")
         run_generator(second_tree, "tree")
         run_generator(second_rust, "rust")
+        run_generator(second_reference, "yang-reference")
 
         assert_equal(first_tree, second_tree, "tree regeneration is not deterministic")
         assert_equal(first_rust, second_rust, "Rust regeneration is not deterministic")
+        assert_equal(first_reference, second_reference, "reference regeneration is not deterministic")
+        assert_equal(SCRIPT_DIR / "reference.md", first_reference, "checked-in YANG reference")
         assert_equal(SCRIPT_DIR / "expanded-tree.txt", first_tree, "checked-in expanded tree")
         assert_equal(
             SCRIPT_DIR.parent / "src" / "generated.rs",

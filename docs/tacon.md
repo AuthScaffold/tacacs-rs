@@ -64,6 +64,8 @@ Strict validation rejects combining `--use-tls` with `-k`/`--shared-secret` beca
 | --- | --- |
 | `--dedicated` | Use a one-shot connection per request (no session multiplexing) |
 
+For a direct connectivity check, use `--dedicated` without a service endpoint. Each request connects to the selected server without entering the agent's dispatch queues, waiting for a pooled turn, or ranking connections. Without `--dedicated`, the selected server's `single-connection` setting determines whether the direct client can reuse connections.
+
 For direct and batch execution, the selected YANG server's `timeout` bounds TCP connection establishment. This timeout does not bound TLS handshakes or complete request execution.
 
 An omitted server port now selects 49 for legacy TCP or 300 with `--use-tls`, including PSK mode. The earlier CLI default was 49 for both modes. Explicit ports remain unchanged, and malformed explicit ports fail. Certificate TLS now requires a matching DNS or IP SAN. Disabling SNI does not disable peer identity verification. See [certificate peer identity](configuration.md#certificate-peer-identity) for YANG identity selection and migration details.

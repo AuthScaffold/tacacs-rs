@@ -56,7 +56,7 @@ use tacacsrs_config::TacacsPlusServer;
 use tacacsrs_networking::routed::EndpointConnector;
 
 use super::server_set::{RuntimeRoutingSnapshot, ServerSet};
-use super::prepared_server::PreparedServer;
+use super::prepared_server::{PreparedServer, SocketBudgetKey, SocketBudgets};
 use super::UpstreamManager;
 use crate::config::{PreparedProxyPolicy, RuntimePolicy};
 use crate::runtime::{RuntimeGeneration, RuntimeHealthPublisher, UpstreamAvailability};
@@ -142,6 +142,12 @@ impl NativePreparation {
         if let Some(pause) = pause {
             pause();
         }
+        let mut budgets: SocketBudgets = baseline
+            .iter()
+            .map(|s| s.endpoint.prepared())
+            .filter(|endpoint| endpoint.single_connection())
+            .map(|endpoint| (SocketBudgetKey::from(endpoint), endpoint.socket_budget()))
+            .collect();
         for server in self.servers.drain(..) {
             let reusable = baseline
                 .iter()
@@ -149,7 +155,13 @@ impl NativePreparation {
                 .cloned();
             let slot = match reusable {
                 Some(slot) => Ok(slot),
-                None => PreparedServer::new(server, options.clone()).map(Arc::new),
+                None => PreparedServer::new(
+                    server,
+                    options.clone(),
+                    &mut budgets,
+                    self.prepared_servers.iter().chain(baseline),
+                )
+                .map(Arc::new),
             };
             match slot {
                 Ok(slot) => self.prepared_servers.push(slot),
@@ -543,15 +555,33 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
             .preparation_base
             .take()
             .unwrap_or_else(|| self.current_server_set());
+        let baseline = PreparedServer::reusable_servers(&previous.servers, &candidate.servers);
         if let Some(preparation) = &candidate.preparation {
+            let mut retained_pools: Vec<&tacacsrs_networking::routed::Endpoint> = Vec::new();
             for server in &candidate.servers {
-                if let Some(slot) = previous
-                    .servers
+                if let Some(slot) = baseline
                     .iter()
                     .find(|slot| slot.server.as_ref() == server.as_ref())
+                    .or_else(|| PreparedServer::compatible(server, baseline.iter()))
                 {
+                    let prepared = slot.endpoint.prepared();
+                    let shared = prepared.transport_payload_bytes();
+                    let first = !retained_pools
+                        .iter()
+                        .any(|endpoint| endpoint.shares_pool(&slot.endpoint));
+                    if first {
+                        retained_pools.push(&slot.endpoint);
+                    }
                     preparation.with_ledger(|ledger| {
-                        ledger.reserve_logical(slot.endpoint.prepared().retained_payload_bytes())
+                        if first {
+                            ledger.reserve_logical(shared)?;
+                        }
+                        if slot.server.name == server.name
+                            && slot.server.server_type == server.server_type
+                        {
+                            ledger.reserve_logical(prepared.retained_payload_bytes() - shared)?;
+                        }
+                        Ok(())
                     })?;
                 }
             }
@@ -572,7 +602,6 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                 None => None,
             },
         };
-        let baseline = previous.clone();
         let options = match candidate.preparation.as_ref() {
             Some(preparation) => self
                 .connect_options
@@ -585,7 +614,6 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         let requires_native = worker.servers.iter().any(|server| {
             (server.client_identity.is_some() || server.server_authentication.is_some())
                 && !baseline
-                    .servers
                     .iter()
                     .any(|slot| slot.server.as_ref() == server.as_ref())
         });
@@ -593,7 +621,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
         let requires_native = requires_native || pause.is_some();
         let prepare = move || {
             worker.run(
-                &baseline.servers,
+                &baseline,
                 options,
                 #[cfg(test)]
                 pause,
@@ -741,6 +769,7 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
                     materialization
                 },
             );
+            PreparedServer::apply_committed_socket_caps(&new_set.servers);
             generation
         };
         after_commit();
@@ -786,7 +815,6 @@ impl<Connector: EndpointConnector> UpstreamManager<Connector> {
 
         #[cfg(test)]
         self.publication.wait_for_publication_pause().await;
-        previous.client.retire_replaced(&new_set.client).await;
 
         Ok(())
     }
