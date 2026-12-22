@@ -601,6 +601,8 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         let start = route.state().position;
         // Busy endpoints are excluded from this scan, but not from the next
         // scan of the same request after a capacity notification.
+        #[cfg(test)]
+        crate::model_check::wire::step("routing");
         request.reset_attempts(&mut waits.attempted);
         let mut interval = Duration::ZERO;
         for pass in [

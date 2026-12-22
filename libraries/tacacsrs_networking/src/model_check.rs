@@ -4,6 +4,8 @@
 
 use stateright::{Checker, Model, Property};
 
+pub(crate) mod wire;
+
 struct Schedules<A> {
     events: Vec<A>,
     agrees: fn(&[A]) -> bool,
