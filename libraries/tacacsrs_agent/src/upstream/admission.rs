@@ -85,11 +85,12 @@ impl AdmissionRegistry {
 
     pub(crate) fn update(&self, policy: &RuntimePolicy) {
         self.update_queue_limits(policy);
+        // A worker can run synchronously when the rate update wakes it.
+        self.weights.update(policy.operation_weights());
         self.scheduler.update(
             OperationKind::ALL.map(|operation| policy.limits(operation).max_packets_per_second()),
             policy.max_upstream_packets_per_second(),
         );
-        self.weights.update(policy.operation_weights());
     }
 
     #[cfg(test)]
@@ -468,6 +469,75 @@ mod tests {
         assert_eq!(registry.statistics()[op.index()].queued, 0);
         assert_eq!(registry.statistics()[op.index()].active, 1);
         drop(permit);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn policy_wakeup_selects_the_new_weight_winner_before_update_returns() {
+        use std::future::Future;
+        use std::sync::Mutex;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        use futures_util::future::BoxFuture;
+
+        // Model a worker running the newly preferred lane as soon as the
+        // aggregate rate change notifies it, before update() can continue.
+        struct Worker(Mutex<BoxFuture<'static, Result<(), PoolError>>>);
+        impl Wake for Worker {
+            fn wake(self: Arc<Self>) {
+                let mut task = self.0.lock().unwrap();
+                let result = task.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                assert_eq!(result, Poll::Ready(Ok(())), "the wake observed stale weights");
+            }
+        }
+        let policy = |auth, author, rate| {
+            let limits = |weight| RequestLimits::new(1024, weight).unwrap();
+            RuntimePolicy::new(
+                FailoverStrategy::default(),
+                FailoverStrategy::default(),
+                OperationPolicies::new(limits(auth), limits(author), limits(1)),
+                Duration::from_secs(30),
+            )
+            .unwrap()
+            .with_max_upstream_packets_per_second(rate)
+            .unwrap()
+        };
+        let registry = Arc::new(AdmissionRegistry::new(&policy(4, 1, 1)));
+        let deadline = RequestDeadline::after(Duration::from_secs(10)).unwrap();
+        registry
+            .scheduler
+            .acquire(OperationKind::Accounting, deadline)
+            .await
+            .unwrap();
+        let mut first = Box::pin(
+            registry
+                .scheduler
+                .acquire(OperationKind::Authentication, deadline),
+        );
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        let owner = registry.clone();
+        let worker = Arc::new(Worker(Mutex::new(Box::pin(async move {
+            owner
+                .scheduler
+                .acquire(OperationKind::Authorization, deadline)
+                .await
+        }))));
+        let waker = Waker::from(worker.clone());
+        assert!(worker
+            .0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        registry.update(&policy(1, 4, 2));
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        first.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

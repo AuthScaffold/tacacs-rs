@@ -128,7 +128,12 @@ impl Fifo {
         }
         if let Some(previous) = entry.previous {
             self.entries[previous].next = entry.next;
-            None
+            // A cancelled predecessor can move its successor's next expiry
+            // check earlier. No other follower needs to reset its timer.
+            let next = &self.entries[entry.next?].head;
+            (self.entries[previous].head.deadline.expires_at()
+                < head.deadline.expires_at().min(next.deadline.expires_at()))
+            .then(|| Arc::clone(next))
         } else {
             self.first = entry.next;
             if self.entries.is_empty()
@@ -148,28 +153,69 @@ pub(super) struct Lanes {
 }
 
 impl super::QueueBudgetState {
+    fn expire_entry(&mut self, retry: bool, index: usize, now: Instant) -> Option<Arc<Head>> {
+        let entry = &self.lanes.lane(retry).entries[index];
+        let head = Arc::clone(&entry.head);
+        let owner = entry.owner.upgrade();
+        let next = self.lanes.retire(&head);
+        if let Some(owner) = owner {
+            if owner.deadline.expires_at() <= now {
+                owner.release_locked(self, true);
+            }
+        }
+        head.wake.notify_one();
+        next
+    }
+
     pub(super) fn expire_fronts(&mut self, now: Instant) {
         for retry in [true, false] {
             let mut successor = None;
-            while let Some(entry) = self
-                .lanes
-                .lane(retry)
-                .front_entry()
-                .filter(|entry| entry.head.deadline.expires_at() <= now)
-            {
-                let head = Arc::clone(&entry.head);
-                let owner = entry.owner.upgrade();
-                successor = self.lanes.retire(&head);
-                if let Some(owner) = owner {
-                    if owner.deadline.expires_at() <= now {
-                        owner.release_locked(self, true);
-                    }
+            loop {
+                let lane = self.lanes.lane(retry);
+                let Some(index) = lane.first else {
+                    break;
+                };
+                if lane.entries[index].head.deadline.expires_at() > now {
+                    break;
                 }
-                head.wake.notify_one();
+                successor = self.expire_entry(retry, index, now);
             }
             if let Some(next) = successor {
                 next.wake.notify_one();
             }
+        }
+    }
+
+    /// Returns the next time to recheck the queue, or `None` for the front.
+    /// A reserved ticket might never be polled. Only its immediate successor
+    /// needs to wake when it expires.
+    pub(super) fn front_wait(
+        &mut self,
+        head: &Head,
+        deadline: RequestDeadline,
+    ) -> Result<Option<Instant>, AdmissionError> {
+        let now = Instant::now();
+        let expiry = deadline.expires_at().min(head.deadline.expires_at());
+        if now >= expiry {
+            return Err(AdmissionError::Expired);
+        }
+        if self.closed {
+            return Err(AdmissionError::Closed);
+        }
+        self.expire_fronts(now);
+        let index = head.position.load(Ordering::Acquire);
+        loop {
+            let lane = self.lanes.lane(head.paid);
+            let entry = lane.entries.get(index).ok_or(AdmissionError::Expired)?;
+            let Some(previous) = entry.previous else {
+                return Ok(None);
+            };
+            let predecessor = lane.entries[previous].head.deadline.expires_at();
+            if predecessor > now {
+                return Ok(Some(expiry.min(predecessor)));
+            }
+            // We are the successor and are already running.
+            self.expire_entry(head.paid, previous, now);
         }
     }
 }
@@ -327,21 +373,15 @@ impl WaitingHead<'_> {
         // Publish eligibility before a retiring retry exposes the normal head.
         self.head.runnable.store(true, Ordering::Release);
         loop {
-            deadline.check().map_err(|_| AdmissionError::Expired)?;
-            {
+            let wake_at = {
                 let mut state = queue.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if state.closed {
-                    return Err(AdmissionError::Closed);
-                }
-                if state.lanes.is_front(&self.head) {
-                    return Ok(());
-                }
-            }
+                state.front_wait(&self.head, deadline)?
+            };
+            let Some(wake_at) = wake_at else {
+                return Ok(());
+            };
             self.enter_wait(deadline, allow_wait)?;
-            deadline
-                .run(self.head.wake.notified())
-                .await
-                .map_err(|_| AdmissionError::Expired)?;
+            let _ = tokio::time::timeout_at(wake_at, self.head.wake.notified()).await;
         }
     }
 

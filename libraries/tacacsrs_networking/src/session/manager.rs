@@ -470,7 +470,7 @@ impl SessionManager {
     /// Samples `(active_sessions, pending_wire_replies)` under a single lock.
     pub(crate) fn close_session_counts(&self) -> (usize, usize) {
         let state = self.lock_state();
-        (state.table.routes.len(), state.table.wire_in_flight)
+        (state.table.live_sessions, state.table.wire_in_flight)
     }
 
     /// Current `(load, effective_window, soft_pack_limit)` for pooled bin-packing.

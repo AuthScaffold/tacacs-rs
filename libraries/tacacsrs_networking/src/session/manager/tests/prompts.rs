@@ -7,6 +7,48 @@ fn authentication_packet(id: u32, seq_no: u8, body: Vec<u8>) -> Packet {
     Packet::new(header, body).unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn queued_abort_survives_caller_expiry_only_on_its_original_connection() {
+    for disconnect in [false, true] {
+        let manager = Arc::new(SessionManager::with_state(SingleConnectionState::Supported));
+        let session = manager.create_session().unwrap();
+        let id = session.session_id();
+        let mut conversation =
+            crate::ClientConversation::new(crate::session::ClientSession::shared(session));
+        let mut start = Box::pin(conversation.round_trip(authentication_packet(
+            id,
+            1,
+            vec![1, 1, 1, 1, 0, 0, 0, 0],
+        )));
+        assert!(futures::poll!(&mut start).is_pending());
+        assert!(matches!(manager.poll_next_outbound(), OutboundPoll::Ready(..)));
+        manager
+            .send_message_to_session(authentication_packet(id, 2, vec![5, 0, 0, 0, 0, 0]))
+            .unwrap();
+        start.await.unwrap();
+
+        let abort = authentication_packet(id, 3, vec![0, 0, 0, 0, 1]);
+        let result =
+            tokio::time::timeout(Duration::from_secs(1), conversation.send_abort(abort.clone()))
+                .await;
+        assert!(result.is_err());
+        assert_eq!(conversation.session_id(), None);
+        assert_eq!(manager.wire_in_flight(), 0);
+        if disconnect {
+            manager.close_all_sessions_with_error(None);
+            assert!(!matches!(manager.poll_next_outbound(), OutboundPoll::Ready(..)));
+        } else {
+            let OutboundPoll::Ready(packet, write) = manager.poll_next_outbound() else {
+                panic!("caller expiry must not withdraw accepted cleanup");
+            };
+            assert_eq!(packet.packet.to_bytes(), abort.to_bytes());
+            assert_eq!(manager.wire_in_flight(), 0);
+            drop(write);
+        }
+        assert!(!manager.has_live_sessions());
+    }
+}
+
 #[tokio::test]
 async fn destination_rechecks_on_challenge_and_prompt_completion() {
     let budget = crate::PhysicalSocketBudget::new(1);

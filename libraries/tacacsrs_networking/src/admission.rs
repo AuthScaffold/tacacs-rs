@@ -954,31 +954,26 @@ impl QueueTicket {
     /// Returns an error if the budget closes or the deadline expires.
     pub async fn wait_for_front(&self, deadline: RequestDeadline) -> Result<(), AdmissionError> {
         let slot = &self.slot;
-        let deadline = RequestDeadline::at(deadline.expires_at().min(slot.deadline.expires_at()));
         let Some(head) = &slot.initial else {
+            slot.deadline.check().map_err(|_| slot.record_expiry())?;
             deadline.check().map_err(|_| slot.record_expiry())?;
             return Ok(());
         };
         loop {
-            deadline.check().map_err(|_| slot.record_expiry())?;
-            {
-                let mut state = slot
-                    .budget()
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.closed {
-                    return Err(AdmissionError::Closed);
-                }
-                state.expire_fronts(Instant::now());
-                if state.lanes.is_front(head) {
-                    return Ok(());
-                }
-            }
-            deadline
-                .run(head.wake.notified())
-                .await
-                .map_err(|_| slot.record_expiry())?;
+            let wake_at = slot
+                .budget()
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .front_wait(head, deadline)
+                .map_err(|error| match error {
+                    AdmissionError::Expired => slot.record_expiry(),
+                    other => other,
+                })?;
+            let Some(wake_at) = wake_at else {
+                return Ok(());
+            };
+            let _ = tokio::time::timeout_at(wake_at, head.wake.notified()).await;
         }
     }
 

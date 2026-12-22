@@ -104,6 +104,8 @@ stateDiagram-v2
 
 An **orphan** is an unanswered request whose caller has gone away after the writer claimed the packet. The connection retains its reply credit and session ID until a matching late reply arrives or the connection closes. This prevents new requests from reusing occupied credits or receiving a late reply intended for another session.
 
+The connection close log counts a request as active until the client observes cancellation or timeout. Once the client marks the request as orphaned, it still contributes to `pending_replies` but no longer contributes to `active_sessions`. A slow reply alone does not make the request an orphan.
+
 Orphans count against the adaptive window and connection-ranking load as well as the configured hard limit. For example, if the adaptive window is eight and all eight requests become orphans, cancellation does not admit eight more requests. New initial packets wait for replies or another usable connection. A matching late reply still contributes to the connection's latency estimate.
 
 When orphans occupy at least three quarters of the ordinary scheduling window and the oldest has waited at least one second, the pool can consider graceful rotation. The threshold follows sustained changes in the adaptive window. During a temporary latency probe, the pool uses the saved window so the probe itself cannot trigger rotation. If the last socket still has live sessions and some ordinary headroom, it retains that socket while seeking a replacement. The pool checks membership again before removing a socket so that two simultaneous rotations cannot each assume the other socket will remain.
@@ -113,6 +115,8 @@ An independent silence timer becomes relevant if orphans remain and either no li
 ## Client-initiated termination
 
 A valid `ABORT` is a continuation with the abort flag. The server does not owe a reply. The proxy bypasses packet-rate admission, and the upstream writer needs no reply credit. The proxy still checks framing, size, session ownership, and the expected turn. A completed write ends the local abort operation; the caller need not wait for dedicated socket shutdown.
+
+Once the shared writer accepts an `ABORT`, the caller's deadline limits how long the caller waits for confirmation. The writer can still send the queued packet after that deadline to release the session on the server. If the original connection closes first, the writer discards the packet. The proxy never sends it on a replacement connection.
 
 An abort for a session that is already gone does not start another login. On a live session, setting an abort bit on an invalid sequence does not make it a valid abort. The proxy can return a local `ERROR` when the protocol still permits a reply. Once it accepts a valid abort, it suppresses fallback replies even if writing upstream subsequently fails.
 

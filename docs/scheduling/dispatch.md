@@ -107,7 +107,7 @@ When an eligible connection is busy, another reply may make the request dispatch
 
 Setting `max-queued-requests` to zero removes the option to wait. A ready request can still obtain a grant, including a permit to start a connection. If the dispatcher cannot grant a turn immediately, the rate allowance is unavailable, or every eligible pool requires a wait, the agent returns overload. A preflight already running in a pool can still complete for subsequent clients.
 
-Cancellation and expiry end waiting differently. Each entry has a stable slot number and links to its neighbors. When a caller cancels, the scheduler uses that number to unlink the entry and release its capacity immediately. The scheduler also removes expired entries from the front before choosing candidates. A retry never receives a fresh caller deadline. A client that has already disconnected cannot receive an error reply; the agent still releases its local resources.
+Each entry has a stable slot number and links to its neighbors. When a caller cancels, the scheduler uses that number to unlink the entry and release its capacity immediately. A waiting request checks the earlier of its own deadline and its immediate predecessor's deadline. This lets it reclaim an expired reservation even if the preceding task never ran. If cancellation moves that check earlier, only the affected successor needs to wake. Expiry never lets a request pass a live predecessor, and a retry never receives a fresh caller deadline.
 
 ### Overlapping waits on one request
 

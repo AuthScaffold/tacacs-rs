@@ -97,6 +97,8 @@ impl ClientConversation {
     /// the session without a server `REPLY`. This call waits for the transport
     /// write. Once the abort passes validation, cancelling this call also ends
     /// the conversation, but does not establish whether the abort was sent.
+    /// A shared writer keeps an accepted abort queued for best-effort cleanup
+    /// on the original connection. It never retries it on another connection.
     ///
     /// # Errors
     ///

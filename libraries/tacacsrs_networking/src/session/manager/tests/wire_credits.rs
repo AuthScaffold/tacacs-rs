@@ -166,10 +166,11 @@ async fn orphaned_wire_request_is_not_idle_on_peer_eof() {
         panic!("request must be pulled before cancellation");
     };
     drop(write);
+    assert_eq!(manager.close_session_counts(), (1, 1));
     drop(session);
     assert_eq!(manager.orphaned_in_flight(), 1);
     assert!(!manager.retire_if_idle(), "peer EOF with a pending orphan is a mid-flight close");
-    assert_eq!(manager.close_session_counts().1, 1);
+    assert_eq!(manager.close_session_counts(), (0, 1));
 }
 
 #[tokio::test]

@@ -473,6 +473,56 @@ async fn feedback_ticket_wait_cannot_extend_the_reservation() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn sleeping_follower_reclaims_unpolled_reservations_without_new_arrivals() {
+    for cancel_middle in [false, true] {
+        let queue = OperationQueueBudget::new(3);
+        let start = Instant::now();
+        let short = RequestDeadline::after(Duration::from_secs(1)).unwrap();
+        let first = queue.reserve(short).unwrap();
+        let middle = cancel_middle.then(|| queue.reserve(deadline()).unwrap());
+        let last = queue.reserve(deadline()).unwrap();
+        let mut wait = Box::pin(last.wait_for_front(deadline()));
+        assert!(futures::poll!(&mut wait).is_pending());
+        drop(middle);
+        wait.await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        drop(first);
+        assert_eq!(queue.snapshot().wait_expiries, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_middle_reservation_does_not_let_a_follower_pass_the_live_head() {
+    let queue = OperationQueueBudget::new(3);
+    let first = RequestDeadline::after(Duration::from_secs(3)).unwrap();
+    let _head = queue.reserve(first).unwrap();
+    let middle = queue
+        .reserve(RequestDeadline::after(Duration::from_secs(1)).unwrap())
+        .unwrap();
+    let last = queue.reserve(deadline()).unwrap();
+    let mut wait = Box::pin(last.wait_for_front(deadline()));
+    assert!(futures::poll!(&mut wait).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(futures::poll!(&mut wait).is_pending());
+    assert_eq!(queue.snapshot().queued, 2);
+    drop(middle);
+    wait.await.unwrap();
+    assert_eq!(Instant::now(), first.expires_at());
+    assert_eq!(queue.snapshot().wait_expiries, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_follower_reclaims_an_unpolled_head() {
+    let rate = NonZeroU32::MIN;
+    let scheduler = DispatchScheduler::new([rate; 3], rate);
+    let op = crate::routed::OperationKind::Authentication;
+    let short = RequestDeadline::after(Duration::from_secs(1)).unwrap();
+    let _head = scheduler.queue(op).reserve(short).unwrap();
+    scheduler.acquire(op, deadline()).await.unwrap();
+    assert_eq!(Instant::now(), short.expires_at());
+}
+
+#[tokio::test(start_paused = true)]
 async fn unpolled_expired_head_releases_its_place_exactly_once() {
     let budget = OperationQueueBudget::new(1);
     let short = RequestDeadline::after(Duration::from_secs(1)).unwrap();
