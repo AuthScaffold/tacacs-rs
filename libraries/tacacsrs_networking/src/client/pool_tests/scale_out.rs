@@ -42,23 +42,24 @@ async fn scale_out_cooldown_expiry_retries_a_blocked_turn_without_another_reply(
     let primary = client.shared_connection.current().await.unwrap();
     let _busy = primary.create_session().unwrap();
     client.turn_scheduler.clamp_after_capacity_failure();
-    let crate::client::DispatchCapacity::Busy(mut routed) = client
+    let crate::client::DispatchCapacity::Busy(routed) = client
         .try_dispatch_session(&crate::TransportObservation::default())
         .await
         .unwrap()
     else {
         panic!("the clamped pool must wait");
     };
-    assert!(futures::poll!(&mut routed.signal).is_pending());
+    let mut routed = std::pin::pin!(routed.wait());
+    assert!(futures::poll!(&mut routed).is_pending());
     let mut waiting = Box::pin(client.create_session());
     assert!(futures::poll!(&mut waiting).is_pending());
     tokio::time::advance(Duration::from_secs(29)).await;
-    assert!(futures::poll!(&mut routed.signal).is_pending());
+    assert!(futures::poll!(&mut routed).is_pending());
     assert!(futures::poll!(&mut waiting).is_pending());
     assert_eq!(client.endpoint.socket_budget().connections_in_use(), 1);
     tokio::time::advance(Duration::from_secs(2)).await;
     tokio::task::yield_now().await;
-    assert!(futures::poll!(&mut routed.signal).is_ready());
+    assert!(futures::poll!(&mut routed).is_ready());
     assert!(futures::poll!(&mut waiting).is_pending());
     assert_eq!(client.endpoint.socket_budget().connections_in_use(), 2);
     tokio::time::resume();

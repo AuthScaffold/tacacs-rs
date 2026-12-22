@@ -3,7 +3,7 @@
 //! Direct setup registers one demand per turn. Globally scheduled heads share
 //! a demand until the last waiter departs. A permit always lives with the socket.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -339,27 +339,30 @@ pub(crate) struct SocketDemand {
 
 /// One binding's continuous demand, independent of individual notification futures.
 #[derive(Default)]
-pub(crate) struct DispatchDemands(Vec<SocketDemand>);
+pub(crate) struct DispatchDemands(HashMap<usize, (SocketDemand, bool)>);
 
 impl DispatchDemands {
     pub(crate) fn refresh<'a>(
         &mut self,
-        budgets: impl Iterator<Item = &'a Arc<PhysicalSocketBudget>> + Clone,
+        budgets: impl Iterator<Item = &'a Arc<PhysicalSocketBudget>>,
     ) {
-        self.0
-            .retain(|entry| budgets.clone().any(|b| Arc::ptr_eq(b, &entry.budget)));
         for budget in budgets {
-            if !self
+            // Aliases share an entry. Its demand holds the Arc, so the address
+            // cannot be reused while the entry retains its FIFO position.
+            let key = Arc::as_ptr(budget) as usize;
+            let (_, seen) = self
                 .0
-                .iter()
-                .any(|entry| Arc::ptr_eq(&entry.budget, budget))
-            {
-                self.0.push(budget.request_socket(&budget.dispatch_demand));
+                .entry(key)
+                .or_insert_with(|| (budget.request_socket(&budget.dispatch_demand), false));
+            *seen = true;
+        }
+        self.0.retain(|_, (demand, seen)| {
+            if !std::mem::take(seen) {
+                return false;
             }
-        }
-        for demand in &mut self.0 {
             demand.reclaim();
-        }
+            true
+        });
     }
 }
 

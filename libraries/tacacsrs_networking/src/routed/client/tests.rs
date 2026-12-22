@@ -7,6 +7,82 @@ use tokio::sync::Notify;
 use crate::{ConnectOptions, PreparedEndpoint};
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn blocked_rescan_cost() {
+    use std::task::{Context, Waker};
+
+    use crate::routed::request::RESCAN_PROBES;
+    use crate::scheduler::TurnScheduler;
+
+    const WAKES: usize = 4;
+    let mut within_budget = true;
+    for count in [1, 3, 64, 129] {
+        let mut occupied = Vec::new();
+        let mut schedulers = Vec::new();
+        let endpoints = (0..count)
+            .map(|i| {
+                let endpoint = PreparedEndpoint::new(
+                    crate::ServerAddress::new("127.0.0.1", 49).unwrap(),
+                    crate::PreparedTransport::Tcp,
+                    true,
+                    None,
+                    ConnectOptions::default().with_pool_options(
+                        crate::PoolOptions::new(1, 1, crate::CongestionControl::Fixed).unwrap(),
+                    ),
+                );
+                let scheduler =
+                    TurnScheduler::with_budget(endpoint.socket_budget(), Arc::default());
+                occupied.push(scheduler.claim_test_permit().unwrap());
+                schedulers.push(scheduler);
+                Endpoint::new(i.to_string(), endpoint, OperationKind::ALL)
+            })
+            .collect();
+        let client = RoutedClient::new(endpoints);
+        let op = OperationKind::Accounting;
+        // Keep each pool leased so idle eviction tasks do not enter the measurement.
+        let mut leases = Vec::new();
+        let mut excluded = Vec::new();
+        for i in 0..count {
+            leases.push(client.bind_excluding(op, HOLD, &excluded).await.unwrap());
+            excluded.push(i);
+        }
+        let deadline = crate::RequestDeadline::after(HOLD).unwrap();
+        let rate = std::num::NonZeroU32::new(1).unwrap();
+        let dispatcher = crate::admission::DispatchScheduler::new([rate; 3], rate);
+        let permit = crate::admission::OperationQueueBudget::new(1)
+            .reserve(deadline)
+            .unwrap()
+            .into_dispatch_permit(deadline)
+            .unwrap();
+        let mut bind = Box::pin(permit.scope_wire_activation(dispatcher.dispatch(
+            op,
+            deadline,
+            true,
+            client.bind(op, HOLD),
+        )));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(bind.as_mut().poll(&mut cx).is_pending());
+        RESCAN_PROBES.set(0);
+        let measured = allocation_counter::measure(|| {
+            for _ in 0..WAKES {
+                schedulers[count - 1].notify_socket_idle();
+                assert!(bind.as_mut().poll(&mut cx).is_pending());
+            }
+        });
+        let probes = RESCAN_PROBES.get();
+        eprintln!(
+            "destinations={count} wakes={WAKES} attempted_probes={probes} allocations={} bytes={}",
+            measured.count_total, measured.bytes_total
+        );
+        // NativeAttempt and its TransportObservation each own one Arc.
+        within_budget &= (count * WAKES..=3 * count * WAKES).contains(&probes)
+            && measured.count_total <= (2 * count * WAKES) as u64;
+        drop(occupied.pop());
+        assert_eq!(bind.await.unwrap().unwrap().index(), count - 1);
+    }
+    assert!(within_budget);
+}
+
 fn test_setup_deadline() -> crate::ExchangeDeadline {
     crate::RequestDeadline::after(Duration::from_secs(60))
         .unwrap()

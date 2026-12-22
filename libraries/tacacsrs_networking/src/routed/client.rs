@@ -1,6 +1,7 @@
 //! Endpoint selection, reconnect serialization, and binding outcomes.
 
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -8,7 +9,7 @@ use std::time::Duration;
 use anyhow::bail;
 
 use crate::admission::AdmissionContext;
-use crate::scheduler::CapacityWait;
+use crate::scheduler::{CapacityWait, PhysicalSocketBudget};
 
 use super::{Endpoint, EndpointAttempt, EndpointConnector, NativeConnector, OperationKind};
 use super::binding::BoundEndpoint;
@@ -16,7 +17,7 @@ use super::catalog::Catalog;
 use super::circuit::{OperationCircuit, RecoveryPermit};
 use super::endpoint::{AcquireFailure, AcquireFailureKind, Acquisition, EndpointSlot};
 use super::lifecycle::{EndpointLifecycle, RoutingRuntime};
-use super::request::RoutedRequest;
+use super::request::{RoutedRequest, ScanAttempts};
 
 #[derive(Clone, Copy)]
 enum SelectionPass {
@@ -25,42 +26,23 @@ enum SelectionPass {
     LastResort,
 }
 
-#[derive(Default)]
-struct ScanWaits {
-    signals: Vec<CapacityWait>,
-    capacity_count: usize,
+enum Wake {
+    Capacity(CapacityWait),
+    Recovery(OperationKind, Duration),
+    Retry,
 }
 
-impl ScanWaits {
-    fn watch_capacity<Connector: EndpointConnector>(
-        wait: CapacityWait,
-        slot: Arc<EndpointSlot<Connector>>,
-    ) -> CapacityWait {
-        CapacityWait {
-            budget: wait.budget,
-            signal: Box::pin(async move {
-                tokio::select! {
-                    () = wait.signal => {},
-                    () = slot.cutoff.expired() => {},
-                    () = slot.lifecycle.wait_closed() => {},
-                }
-            }),
-        }
-    }
-
-    fn watch_recovery<Connector: EndpointConnector>(
-        &mut self,
-        slot: Arc<EndpointSlot<Connector>>,
-        operation: OperationKind,
-        interval: Duration,
-    ) {
-        self.signals.push(CapacityWait::new(async move {
-            let circuit = slot.circuit(operation);
-            // Subscribe before rechecking eligibility. A trial may have ended
-            // during the scan, or it may end before we poll the notification.
-            let changed = circuit.trial_changed();
-            let state = circuit.snapshot(tokio::time::Instant::now(), interval);
-            let recovery = async {
+async fn watch<Connector: EndpointConnector>(slot: Arc<EndpointSlot<Connector>>, wake: Wake) {
+    let changed = async {
+        match wake {
+            Wake::Capacity(wait) => wait.wait().await,
+            Wake::Retry => {}
+            Wake::Recovery(operation, interval) => {
+                let circuit = slot.circuit(operation);
+                // Subscribe before rechecking eligibility. A trial may have ended
+                // during the scan, or it may end before we poll the notification.
+                let changed = circuit.trial_changed();
+                let state = circuit.snapshot(tokio::time::Instant::now(), interval);
                 if state.trial_in_progress {
                     changed.await;
                 } else if let Some(delay) = state.recovery_eligible_in {
@@ -68,13 +50,65 @@ impl ScanWaits {
                         let _ = tokio::time::timeout(delay, changed).await;
                     }
                 }
-            };
-            tokio::select! {
-                () = recovery => {},
-                () = slot.lifecycle.wait_closed() => {},
-                () = slot.cutoff.expired() => {},
             }
-        }));
+        }
+    };
+    tokio::select! {
+        () = changed => {},
+        () = slot.lifecycle.wait_closed() => {},
+        () = slot.cutoff.expired() => {},
+    }
+}
+
+struct Subscription<F> {
+    signal: Pin<Box<Option<F>>>,
+    budget: Option<Arc<PhysicalSocketBudget>>,
+}
+
+struct ScanWaits<Connector: EndpointConnector, F> {
+    watch: fn(Arc<EndpointSlot<Connector>>, Wake) -> F,
+    signals: Vec<Subscription<F>>,
+    active: usize,
+    capacity_count: usize,
+    attempted: ScanAttempts,
+}
+
+impl<Connector: EndpointConnector, F: Future<Output = ()>> ScanWaits<Connector, F> {
+    fn push(&mut self, slot: &Arc<EndpointSlot<Connector>>, mut wake: Wake) {
+        let budget = match &mut wake {
+            Wake::Capacity(wait) => wait.budget.take(),
+            _ => None,
+        };
+        let signal = (self.watch)(Arc::clone(slot), wake);
+        if let Some(entry) = self.signals.get_mut(self.active) {
+            entry.signal.set(Some(signal));
+            entry.budget = budget;
+        } else {
+            self.signals.push(Subscription {
+                signal: Box::pin(Some(signal)),
+                budget,
+            });
+        }
+        self.active += 1;
+    }
+
+    fn ready(&mut self, start: usize, cx: &mut std::task::Context<'_>) -> bool {
+        self.signals[start..self.active].iter_mut().any(|entry| {
+            entry
+                .signal
+                .as_mut()
+                .as_pin_mut()
+                .is_some_and(|signal| signal.poll(cx).is_ready())
+        })
+    }
+
+    fn clear(&mut self) {
+        // Cancel subscriptions before the next probe, but keep their pinned storage.
+        for entry in &mut self.signals[..self.active] {
+            entry.signal.set(None);
+            entry.budget = None;
+        }
+        self.active = 0;
     }
 }
 
@@ -473,7 +507,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         RoutedRequest::new(self.clone(), operation)
     }
 
-    pub(super) fn has_untried(&self, operation: OperationKind, attempted: &[usize]) -> bool {
+    pub(super) fn has_untried(&self, operation: OperationKind, attempted: &ScanAttempts) -> bool {
         if self.runtime.ensure_open().is_err() {
             return false;
         }
@@ -492,10 +526,10 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
     pub(super) fn untried_endpoint(
         &self,
         index: usize,
-        attempted: &[usize],
+        attempted: &ScanAttempts,
     ) -> Option<&EndpointSlot<Connector>> {
         let slot = &self.catalog.endpoints[index];
-        (!attempted.contains(&index) && slot.is_open()).then_some(slot)
+        (!attempted.contains(index) && slot.is_open()).then_some(slot)
     }
 
     pub(super) async fn bind_attempt(
@@ -504,41 +538,39 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         recovery_interval: Duration,
         admission: &AdmissionContext,
     ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
-        let mut waits = ScanWaits::default();
+        let mut waits = ScanWaits {
+            watch,
+            signals: Vec::new(),
+            active: 0,
+            capacity_count: 0,
+            attempted: ScanAttempts::default(),
+        };
         let mut demands = crate::scheduler::DispatchDemands::default();
         let mut waiting = None;
         loop {
             let result = self
                 .scan_endpoints(request, recovery_interval, admission, &mut waits)
                 .await?;
-            if result.is_some() || waits.signals.is_empty() {
+            if result.is_some() || waits.active == 0 {
                 if let Some(guard) = waiting {
                     crate::admission::WireWaitGuard::finish_pre_session_wait(guard);
                 }
                 return Ok(result);
             }
             // Do not charge a queue slot if a skipped route is already usable.
-            if poll_fn(|cx| {
-                Poll::Ready(
-                    waits.signals[waits.capacity_count..]
-                        .iter_mut()
-                        .any(|wait| wait.signal.as_mut().poll(cx).is_ready()),
-                )
-            })
-            .await
-            {
-                waits.signals.clear();
+            if poll_fn(|cx| Poll::Ready(waits.ready(waits.capacity_count, cx))).await {
+                waits.clear();
                 continue;
             }
             let deadline = admission.caller().map(crate::ExchangeDeadline::from);
             admission.enter_or_resume(&mut waiting, deadline)?;
-            demands.refresh(waits.signals.iter().filter_map(|wait| wait.budget.as_ref()));
+            demands.refresh(
+                waits.signals[..waits.capacity_count]
+                    .iter()
+                    .filter_map(|wait| wait.budget.as_ref()),
+            );
             let changed = poll_fn(|cx| {
-                if waits
-                    .signals
-                    .iter_mut()
-                    .any(|wait| wait.signal.as_mut().poll(cx).is_ready())
-                {
+                if waits.ready(0, cx) {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
@@ -549,7 +581,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             } else {
                 changed.await;
             }
-            waits.signals.clear();
+            waits.clear();
         }
     }
 
@@ -558,7 +590,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         request: &RoutedRequest<Connector>,
         recovery_interval: Duration,
         admission: &AdmissionContext,
-        waits: &mut ScanWaits,
+        waits: &mut ScanWaits<Connector, impl Future<Output = ()>>,
     ) -> anyhow::Result<Option<BoundEndpoint<Connector>>> {
         self.runtime.ensure_open()?;
         let operation = request.operation;
@@ -569,24 +601,23 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         let start = route.state().position;
         // Busy endpoints are excluded from this scan, but not from the next
         // scan of the same request after a capacity notification.
-        let mut attempted = request.attempted();
-        let capacity = &mut waits.signals;
+        request.reset_attempts(&mut waits.attempted);
         let mut interval = Duration::ZERO;
         for pass in [
             SelectionPass::ScheduledRecovery(recovery_interval),
             SelectionPass::Available,
             SelectionPass::LastResort,
         ] {
-            let prior_waits = capacity.len();
+            let prior_waits = waits.active;
             for index in pass.indices(&route.indices, start) {
-                let Some(slot) = self.untried_endpoint(index, &attempted) else {
+                let Some(slot) = self.untried_endpoint(index, &waits.attempted) else {
                     continue;
                 };
                 let Some(access) = pass.access(slot.circuit(operation), admission) else {
                     continue;
                 };
                 let revision = access.revision();
-                attempted.push(index);
+                waits.attempted.insert(index);
                 if matches!(pass, SelectionPass::LastResort) {
                     tracing::debug!(
                         server.name = slot.endpoint.name(),
@@ -624,20 +655,20 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                         let reserved = tokio::select! {
                             biased;
                             () = slot.cutoff.expired() => continue,
-                            result = self.reserve_capacity(request, admission, revision, &binding, capacity) => result?,
+                            result = self.reserve_capacity(request, admission, revision, &binding, waits) => result?,
                         };
                         if !reserved || !slot.is_open() {
                             continue;
                         }
                         if deferred && !binding.claim_recovery() {
-                            attempted.pop();
+                            waits.attempted.remove(index);
                             continue;
                         }
                         request.exclude(&[index]);
-                        if !capacity.is_empty() {
+                        if waits.active != 0 {
                             admission.record_capacity_spill();
                         }
-                        if attempted.len() > 1 {
+                        if waits.attempted.count > 1 {
                             admission.begin_alternate_selection();
                         }
                         return Ok(Some(binding));
@@ -654,19 +685,11 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                             if budget.pinned_by_prompts() {
                                 continue;
                             }
-                            CapacityWait::new(async move {
-                                tokio::select! {
-                                    () = changed.signal => {},
-                                    () = handoff => {},
-                                }
-                            })
+                            changed.with_handoff(handoff)
                         } else {
                             changed
                         };
-                        capacity.push(ScanWaits::watch_capacity(
-                            changed,
-                            Arc::clone(&self.catalog.endpoints[index]),
-                        ));
+                        waits.push(&self.catalog.endpoints[index], Wake::Capacity(changed));
                     }
                     Err(error) => {
                         if !slot.is_open() {
@@ -681,21 +704,17 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
             }
             // Only a busy closed circuit prevents an early last-resort trial.
             // Waits from scheduled recovery alone do not imply a healthy route.
-            if matches!(pass, SelectionPass::Available) && capacity.len() > prior_waits {
+            if matches!(pass, SelectionPass::Available) && waits.active > prior_waits {
                 interval = recovery_interval;
                 break;
             }
         }
         // Busy endpoints already have a capacity signal. Only skipped circuits
         // need a recovery signal; an eligible but busy trial must not wake itself.
-        waits.capacity_count = capacity.len();
+        waits.capacity_count = waits.active;
         for &index in &route.indices {
-            if self.untried_endpoint(index, &attempted).is_some() {
-                waits.watch_recovery(
-                    Arc::clone(&self.catalog.endpoints[index]),
-                    operation,
-                    interval,
-                );
+            if self.untried_endpoint(index, &waits.attempted).is_some() {
+                waits.push(&self.catalog.endpoints[index], Wake::Recovery(operation, interval));
             }
         }
         Ok(None)
@@ -707,7 +726,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
         admission: &AdmissionContext,
         revision: u64,
         binding: &BoundEndpoint<Connector>,
-        capacity: &mut Vec<crate::scheduler::CapacityWait>,
+        waits: &mut ScanWaits<Connector, impl Future<Output = ()>>,
     ) -> anyhow::Result<bool> {
         let Some(deadline) = admission.caller() else {
             return Ok(true);
@@ -730,10 +749,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 {
                     return Ok(false);
                 }
-                capacity.push(ScanWaits::watch_capacity(
-                    changed,
-                    Arc::clone(&self.catalog.endpoints[binding.index()]),
-                ));
+                waits.push(&self.catalog.endpoints[binding.index()], Wake::Capacity(changed));
             }
             Err(source) => {
                 let index = binding.index();
@@ -758,7 +774,7 @@ impl<Connector: EndpointConnector> RoutedClient<Connector> {
                 } else if super::is_anyhow_setup_cancelled(&source)
                     && binding.allow_rebind_after_setup_cancel()
                 {
-                    capacity.push(crate::scheduler::CapacityWait::new(std::future::ready(())));
+                    waits.push(&self.catalog.endpoints[index], Wake::Retry);
                 }
             }
         }

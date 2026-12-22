@@ -425,7 +425,7 @@ impl TacacsClient {
                 Ok(DispatchCapacity::Granted(DispatchGrant::Shared(session)))
             }
             SessionChoice::Busy(retry_at) => {
-                Ok(DispatchCapacity::Busy(CapacityWait::new(wait_for_capacity(changed, retry_at))))
+                Ok(DispatchCapacity::Busy(CapacityWait::new(changed).with_retry(retry_at)))
             }
             SessionChoice::Setup => self.try_dispatch_setup(changed),
         }
@@ -451,12 +451,9 @@ impl TacacsClient {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone()
                 {
-                    return Ok(DispatchCapacity::Busy(CapacityWait::new(async move {
-                        tokio::select! {
-                            () = previous.wait_released() => {}
-                            () = changed => {}
-                        }
-                    })));
+                    return Ok(DispatchCapacity::Busy(
+                        CapacityWait::new(changed).with_setup(previous),
+                    ));
                 }
                 match self.turn_scheduler.try_dispatch_socket() {
                     Ok(permit) => DispatchCapacity::Granted(DispatchGrant::Setup(owner, permit)),

@@ -23,6 +23,53 @@ pub(super) struct AttemptState {
     pub(super) setup_wait_error: Option<anyhow::Error>,
 }
 
+/// A scan includes both persistent request exclusions and temporarily busy endpoints.
+/// Keep the first 64 bits inline and reuse any overflow words across wakes.
+#[derive(Default)]
+pub(super) struct ScanAttempts {
+    first: u64,
+    rest: Vec<u64>,
+    pub(super) count: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static RESCAN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl ScanAttempts {
+    pub(super) fn contains(&self, index: usize) -> bool {
+        #[cfg(test)]
+        RESCAN_PROBES.update(|n| n + 1);
+        let word = match index / 64 {
+            0 => self.first,
+            n => self.rest.get(n - 1).copied().unwrap_or_default(),
+        };
+        word & (1 << (index % 64)) != 0
+    }
+
+    fn word(&mut self, index: usize) -> &mut u64 {
+        let n = index / 64;
+        if n == 0 {
+            return &mut self.first;
+        }
+        if n > self.rest.len() {
+            self.rest.resize(n, 0);
+        }
+        &mut self.rest[n - 1]
+    }
+
+    pub(super) fn insert(&mut self, index: usize) {
+        *self.word(index) |= 1 << (index % 64);
+        self.count += 1;
+    }
+
+    pub(super) fn remove(&mut self, index: usize) {
+        *self.word(index) &= !(1 << (index % 64));
+        self.count -= 1;
+    }
+}
+
 /// One operation request, including all its safe retry attempts.
 ///
 /// A failed pool member can release its endpoint for one more scheduled
@@ -93,7 +140,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
         if indices.is_empty() {
             return anyhow::anyhow!("No TACACS+ server is available for {}", self.operation.name());
         }
-        let attempted = self.attempted();
+        let attempted = self.lock_state().attempted.len();
         let now = tokio::time::Instant::now();
         let mut connection_backoff = 0usize;
         let mut refresh_cooldown = 0usize;
@@ -119,7 +166,7 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
             "No TACACS+ server is available for {} (eligible={}, attempted={}, on_hold={}, connection_backoff={}, refresh_cooldown={})",
             self.operation.name(),
             indices.len(),
-            attempted.len(),
+            attempted,
             on_hold,
             connection_backoff,
             refresh_cooldown,
@@ -133,7 +180,9 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
     /// between the check and selection.
     #[must_use]
     pub fn has_untried(&self) -> bool {
-        self.client.has_untried(self.operation, &self.attempted())
+        let mut attempted = ScanAttempts::default();
+        self.reset_attempts(&mut attempted);
+        self.client.has_untried(self.operation, &attempted)
     }
 
     fn lock_state(&self) -> MutexGuard<'_, AttemptState> {
@@ -148,8 +197,20 @@ impl<Connector: EndpointConnector> RoutedRequest<Connector> {
         self.lock_state().setup_wait_error = Some(error);
     }
 
-    pub(super) fn attempted(&self) -> Vec<usize> {
-        self.lock_state().attempted.clone()
+    pub(super) fn reset_attempts(&self, scan: &mut ScanAttempts) {
+        scan.first = 0;
+        scan.rest.fill(0);
+        scan.count = 0;
+        let state = self.lock_state();
+        for &index in &state.attempted {
+            if index < self.client.catalog.endpoints.len() {
+                scan.insert(index);
+            } else {
+                // Ignore out-of-catalog exclusions for membership, but preserve
+                // the caller's original attempt count for alternate selection.
+                scan.count += 1;
+            }
+        }
     }
 
     /// Excludes this request's outcomes from aggregate operation health evidence.

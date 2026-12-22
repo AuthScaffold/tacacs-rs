@@ -25,7 +25,7 @@ async fn routed_probe_waits_for_negotiation_without_bypassing_a_direct_turn() {
     let (client, server) = cold_client(ConnectOptions::default(), true).await;
     let mut owner = client.open_conversation().await.unwrap();
     let observation = crate::TransportObservation::default();
-    let DispatchCapacity::Busy(mut negotiated) =
+    let DispatchCapacity::Busy(negotiated) =
         client.try_dispatch_session(&observation).await.unwrap()
     else {
         panic!("a routed probe must wait for the first reply");
@@ -37,15 +37,15 @@ async fn routed_probe_waits_for_negotiation_without_bypassing_a_direct_turn() {
         .round_trip(accounting_packet(owner.session_id().unwrap()))
         .await
         .unwrap();
-    assert!(futures::poll!(&mut negotiated.signal).is_ready());
-    let DispatchCapacity::Busy(mut blocked) =
-        client.try_dispatch_session(&observation).await.unwrap()
+    assert!(futures::poll!(std::pin::pin!(negotiated.wait())).is_ready());
+    let DispatchCapacity::Busy(blocked) = client.try_dispatch_session(&observation).await.unwrap()
     else {
         panic!("a routed probe must respect the selected direct ticket");
     };
-    assert!(futures::poll!(&mut blocked.signal).is_pending());
+    let mut blocked = std::pin::pin!(blocked.wait());
+    assert!(futures::poll!(&mut blocked).is_pending());
     let _direct = direct.await.unwrap();
-    assert!(futures::poll!(&mut blocked.signal).is_ready());
+    assert!(futures::poll!(&mut blocked).is_ready());
     assert!(matches!(
         client.try_dispatch_session(&observation).await.unwrap(),
         DispatchCapacity::Granted(DispatchGrant::Shared(_))

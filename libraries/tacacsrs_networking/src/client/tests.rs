@@ -2522,14 +2522,15 @@ async fn routed_probes_wait_for_a_cancelled_transport_poll_to_settle() {
     let poll = previous.hold_ready_poll();
     previous.release(true);
     let observation = crate::TransportObservation::default();
-    let super::DispatchCapacity::Busy(mut wait) =
+    let super::DispatchCapacity::Busy(wait) =
         client.try_dispatch_session(&observation).await.unwrap()
     else {
         panic!("the old poll still owns setup");
     };
-    assert!(futures::poll!(&mut wait.signal).is_pending());
+    let mut wait = std::pin::pin!(wait.wait());
+    assert!(futures::poll!(&mut wait).is_pending());
     drop(poll);
-    assert!(futures::poll!(&mut wait.signal).is_ready());
+    assert!(futures::poll!(&mut wait).is_ready());
     assert!(matches!(
         client.try_dispatch_session(&observation).await.unwrap(),
         super::DispatchCapacity::Granted(_)

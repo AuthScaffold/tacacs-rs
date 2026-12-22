@@ -3,6 +3,41 @@ use std::collections::VecDeque;
 use super::*;
 
 #[test]
+fn blocked_rescan_visits_each_budget_once() {
+    let mut within_budget = true;
+    for count in [1, 3, 64, 129] {
+        let budgets: Vec<_> = (0..count).map(|_| PhysicalSocketBudget::new(1)).collect();
+        let mut demands = DispatchDemands::default();
+        let visits = std::cell::Cell::new(0usize);
+        let inputs = || budgets.iter().inspect(|_| visits.set(visits.get() + 1));
+        demands.refresh(inputs());
+        let initial = visits.replace(0);
+        let allocations = allocation_counter::measure(|| demands.refresh(inputs()));
+        eprintln!(
+            "destinations={count} initial_budget_visits={initial} unchanged_budget_visits={} allocations={}",
+            visits.get(), allocations.count_total
+        );
+        within_budget &= initial == count && visits.get() == count && allocations.count_total == 0;
+    }
+    assert!(within_budget);
+}
+
+#[test]
+fn reordered_and_aliased_destinations_keep_only_continuous_fifo_positions() {
+    let [a, b, c] = std::array::from_fn(|_| PhysicalSocketBudget::new(1));
+    let mut demands = DispatchDemands::default();
+    demands.refresh([&a, &b, &a, &c].into_iter());
+    let direct = [&a, &b, &c].map(|budget| budget.request_socket(&Arc::default()));
+    demands.refresh([&c, &a, &c].into_iter());
+    demands.refresh([&b, &c, &a].into_iter());
+    assert!(a.try_dispatch().is_some());
+    assert!(b.try_dispatch().is_none());
+    assert!(c.try_dispatch().is_some());
+    drop(direct);
+    assert!(b.try_dispatch().is_some());
+}
+
+#[test]
 fn direct_turns_reuse_warmed_storage_and_bound_idle_retention() {
     for depth in crate::complexity::DEPTHS {
         let scheduler = TurnScheduler::new(1, Arc::default());
@@ -91,7 +126,7 @@ impl TurnScheduler {
         let wait = self.blocked_socket();
         let mut demands = DispatchDemands::default();
         demands.refresh(wait.budget.iter());
-        wait.signal.await;
+        wait.wait().await;
     }
 }
 
@@ -174,11 +209,12 @@ async fn feedback_handoff_direct_cancellation_after_routed_rescan() {
     let owner = ticket.request_socket();
     let mut demands = DispatchDemands::default();
 
-    let mut first = routed.blocked_socket();
+    let first = routed.blocked_socket();
     demands.refresh(first.budget.iter());
-    assert!(futures::poll!(&mut first.signal).is_pending());
+    let mut first = Box::pin(first.wait());
+    assert!(futures::poll!(&mut first).is_pending());
     drop(held);
-    assert!(futures::poll!(&mut first.signal).is_ready());
+    assert!(futures::poll!(&mut first).is_ready());
     drop(first);
 
     // The direct owner still leads the FIFO even though the socket is free.
@@ -189,10 +225,10 @@ async fn feedback_handoff_direct_cancellation_after_routed_rescan() {
         .expect("direct owner has priority");
     drop(owner);
     drop(ticket);
-    let mut retry = routed.socket_wait(changed, handoff);
+    let retry = routed.socket_wait(changed, handoff);
     demands.refresh(retry.budget.iter());
     assert!(
-        futures::poll!(&mut retry.signal).is_ready(),
+        futures::poll!(Box::pin(retry.wait())).is_ready(),
         "the routed successor missed the direct owner's cancellation"
     );
     assert!(routed.try_dispatch_socket().is_ok());
@@ -205,19 +241,21 @@ async fn unrelated_rescan_preserves_global_socket_priority() {
     let direct = TurnScheduler::with_budget(budget, Arc::default());
     let held = direct.try_dispatch_socket().unwrap();
     let mut demands = DispatchDemands::default();
-    let mut wait = global.blocked_socket();
-    demands.refresh(wait.budget.iter());
-    assert!(futures::poll!(&mut wait.signal).is_pending());
+    let blocked = global.blocked_socket();
+    demands.refresh(blocked.budget.iter());
+    let mut wait = Box::pin(blocked.wait());
+    assert!(futures::poll!(&mut wait).is_pending());
     let ticket = direct.enqueue(OperationKind::Accounting).unwrap();
     let _demand = ticket.request_socket();
     for _ in 0..8 {
         drop(wait);
-        wait = global.blocked_socket();
-        demands.refresh(wait.budget.iter());
-        assert!(futures::poll!(&mut wait.signal).is_pending());
+        let blocked = global.blocked_socket();
+        demands.refresh(blocked.budget.iter());
+        wait = Box::pin(blocked.wait());
+        assert!(futures::poll!(&mut wait).is_pending());
     }
     drop(held);
-    assert!(futures::poll!(&mut wait.signal).is_ready());
+    assert!(futures::poll!(&mut wait).is_ready());
     let permit = global.try_dispatch_socket().unwrap();
     demands.refresh(std::iter::empty());
     drop(permit);
@@ -264,7 +302,7 @@ async fn cancelling_one_global_waiter_preserves_the_other_socket_handoff() {
             let wait = waiting.socket_wait(changed, handoff);
             let mut demands = DispatchDemands::default();
             demands.refresh(wait.budget.iter());
-            wait.signal.await;
+            wait.wait().await;
         }
     };
     let mut authentication = Box::pin(wait_for_grant());

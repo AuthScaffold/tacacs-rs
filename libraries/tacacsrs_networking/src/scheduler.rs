@@ -157,15 +157,61 @@ impl TurnWake {
 
 /// A subscription lasts one scan. The binding retains any destination demand separately.
 pub(crate) struct CapacityWait {
-    pub(crate) signal: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    changed: OwnedNotified,
+    alternate: AlternateWake,
     pub(crate) budget: Option<Arc<PhysicalSocketBudget>>,
 }
 
+enum AlternateWake {
+    None,
+    Retry(tokio::time::Instant),
+    Handoff(OwnedNotified),
+    Setup(Arc<crate::transport_observation::SetupProgress>),
+}
+
 impl CapacityWait {
-    pub(crate) fn new(signal: impl std::future::Future<Output = ()> + Send + 'static) -> Self {
+    pub(crate) fn new(changed: OwnedNotified) -> Self {
         Self {
-            signal: Box::pin(signal),
+            changed,
+            alternate: AlternateWake::None,
             budget: None,
+        }
+    }
+
+    pub(crate) fn with_retry(mut self, retry: Option<tokio::time::Instant>) -> Self {
+        if let Some(at) = retry {
+            self.alternate = AlternateWake::Retry(at);
+        }
+        self
+    }
+
+    pub(crate) fn with_handoff(mut self, handoff: OwnedNotified) -> Self {
+        self.alternate = AlternateWake::Handoff(handoff);
+        self
+    }
+
+    pub(crate) fn with_setup(
+        mut self,
+        setup: Arc<crate::transport_observation::SetupProgress>,
+    ) -> Self {
+        self.alternate = AlternateWake::Setup(setup);
+        self
+    }
+
+    pub(crate) async fn wait(self) {
+        match self.alternate {
+            AlternateWake::None => self.changed.await,
+            AlternateWake::Retry(at) => {
+                let _ = tokio::time::timeout_at(at, self.changed).await;
+            }
+            AlternateWake::Handoff(handoff) => tokio::select! {
+                () = self.changed => {},
+                () = handoff => {},
+            },
+            AlternateWake::Setup(previous) => tokio::select! {
+                () = self.changed => {},
+                () = previous.wait_released() => {},
+            },
         }
     }
 }
@@ -336,12 +382,8 @@ impl TurnScheduler {
     ) -> CapacityWait {
         CapacityWait {
             budget: Some(Arc::clone(&self.budget)),
-            signal: Box::pin(async move {
-                tokio::select! {
-                    () = changed => {}
-                    () = handoff => {}
-                }
-            }),
+            changed,
+            alternate: AlternateWake::Handoff(handoff),
         }
     }
 
