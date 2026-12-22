@@ -2,6 +2,9 @@
 
 use crate::TransportOrigin;
 
+#[cfg(test)]
+mod negotiation_model;
+
 /// State of single-connection mode negotiation with the server.
 ///
 /// The `TAC_PLUS_SINGLE_CONNECT_FLAG` in a response indicates whether the

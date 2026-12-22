@@ -585,6 +585,9 @@ impl ConnectionSlotPermit {
 }
 
 #[cfg(test)]
+mod permit_model;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

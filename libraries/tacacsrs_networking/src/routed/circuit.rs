@@ -244,6 +244,9 @@ impl Drop for RecoveryPermit {
 }
 
 #[cfg(test)]
+mod recovery_model;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -129,6 +129,8 @@ where
 mod tests {
     use super::*;
 
+    mod outcome_model;
+
     struct ScriptedRunner {
         scripted: Vec<Attempt<&'static str, &'static str>>,
         prepared: Vec<(usize, &'static str)>,

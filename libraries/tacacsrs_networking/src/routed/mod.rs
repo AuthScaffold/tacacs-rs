@@ -82,6 +82,9 @@ mod request;
 mod health;
 mod diagnostics;
 
+#[cfg(test)]
+mod progress_model;
+
 pub use catalog::Endpoint;
 pub use binding::{
     BoundEndpoint, ExchangeFailure, FailureObservation, classify_anyhow_exchange_error,

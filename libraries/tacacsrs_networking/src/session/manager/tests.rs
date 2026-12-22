@@ -4,6 +4,7 @@ use tacacsrs_protocol::header::Header;
 use super::*;
 
 mod negotiation;
+mod delivery_model;
 mod proptest_session_manager;
 mod prompts;
 mod route_cost;
