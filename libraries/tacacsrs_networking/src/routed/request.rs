@@ -40,7 +40,7 @@ thread_local! {
 impl ScanAttempts {
     pub(super) fn contains(&self, index: usize) -> bool {
         #[cfg(test)]
-        RESCAN_PROBES.update(|n| n + 1);
+        RESCAN_PROBES.set(RESCAN_PROBES.get() + 1);
         let word = match index / 64 {
             0 => self.first,
             n => self.rest.get(n - 1).copied().unwrap_or_default(),

@@ -381,10 +381,17 @@ def test_armhf_helper_builds_and_executes_the_affected_packages():
     assert "PROTOC=/usr/bin/protoc" in dockerfile
     assert "libssl-dev:armhf" in dockerfile
     assert 'RUNNER="qemu-arm -L /"' in dockerfile
+    assert "COPY lde/labs lde/labs" in dockerfile
     assert "test_protoc.py" in helper
     context = (ROOT / ".dockerignore").read_text()
     for included in ("libraries/*/tests/**", "executables/*/tests/**",
                      "tests/e2e/**",
+                     "lde/labs/runner/policies.py",
+                     "lde/labs/runner/rates.py",
+                     "lde/labs/runner/reporting.py",
+                     "lde/labs/runner/comparison.html",
+                     "lde/labs/topologies/multi-region/chaos/chaos.py",
+                     "lde/labs/topologies/multi-region/chaos/proxies.json",
                      "lde/containers/config/certificates/**",
                      "libraries/tacacsrs_agent_ipc_emulator/examples/policy.rego",
                      "libraries/tacacsrs_agent_ipc_emulator/examples/policy_data.json"):
