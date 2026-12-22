@@ -8,7 +8,7 @@ This chapter is the developer companion to the [Configuration](configuration.md)
 
 - Generated Rust types that mirror the expanded TACACS+ YANG tree.
 - RFC 7951 JSON parsing into the generated TACACS+ model.
-- Validation for required server data, unique addresses, TLS choice constraints, SNI requirements, key format identities, base64-encoded key material, and configuration-local credential references.
+- Validation for required server data, unique names, TLS choice constraints, SNI requirements, key format identities, base64-encoded key material, and configuration-local credential references.
 - Bundle enumeration helpers that inline local `client-credentials` and `server-credentials` references onto server entries.
 - Secret-free inspection of central keystore and truststore references.
 - A `TacacsPlusServerBuilder` for constructing valid server definitions in Rust.
@@ -28,7 +28,7 @@ The following table lists the modules that define the configuration and the role
 | `ietf-system` | IETF, RFC 7317 | Provides the `/sys:system` container that both TACACS+ modules augment. |
 | `ietf-tls-client`, `ietf-tls-common` | IETF | Define the TLS client identity and server authentication groupings that the TACACS+ server entry uses. TLS 1.3 EPSK client identity is enabled. Raw public key identity is disabled. |
 | `ietf-crypto-types`, `ietf-keystore`, `ietf-truststore` | IETF | Define key and certificate formats and the central keystore and truststore references. Cleartext private and symmetric keys, inline definitions, and central references are enabled. Encrypted keys, hidden keys, and certificate signing request generation are disabled. |
-| `tacacsrs` | Project, namespace `urn:authscaffold:tacacs-rs:yang:tacacsrs`, prefix `trs`, revision 2026-12-21 | Augments the IETF model with the features of this project. |
+| `tacacsrs` | Project, namespace `urn:authscaffold:tacacs-rs:yang:tacacsrs`, prefix `trs`, revision 2026-12-22 | Augments the IETF model with the features of this project. |
 
 The `tacacsrs` module records its history in revision statements. Each revision added one group of features:
 
@@ -43,6 +43,7 @@ The `tacacsrs` module records its history in revision statements. Each revision 
 | 2026-11-25 | Renames the per-operation concurrency limit to `max-in-flight-requests`, raises the default `max-connections` to 512, and adds the packet body length, proxy sessions per connection, and upstream packet rate limits. |
 | 2026-12-10 | Adds independent per-operation `max-queued-requests` (defaulting to 64, with zero disabling queueing for new requests) and manager-lifetime `local-ingress` operational statistics. |
 | 2026-12-21 | Defines `connection-idle-timeout-seconds`, separates frame completion from idle waiting, and gives each authentication turn its own request timeout. |
+| 2026-12-22 | Replaces static per-operation `max-in-flight-requests` with work-conserving scheduler `weight` (`4:2:1` defaults), raises default `max-queued-requests` to 256, and adds per-server `max-connections` (default 4), `max-in-flight-per-connection` (default 56), `connection-selection` (default `latency-preferred`), `congestion-control` (default `active-probing`) and wire-in-flight diagnostics. |
 
 ### Tree overview
 
@@ -79,6 +80,10 @@ module: ietf-system-tacacs-plus
        |  +--rw (source-type)?             source-ip | source-interface
        |  +--rw vrf-instance?
        |  +--rw single-connection?         boolean
+       |  +--rw trs:max-connections?       uint16
+       |  +--rw trs:max-in-flight-per-connection? uint16
+       |  +--rw trs:connection-selection?  trs:connection-selection-mode
+       |  +--rw trs:congestion-control?    trs:congestion-control-mode
        |  +--rw timeout?                   uint16
        |  +--ro statistics ...             (+ trs:connection-successes)
        |  +--rw trs:egress-interface?      string
@@ -107,11 +112,17 @@ module: tacacsrs
        +--rw max-proxy-sessions-per-connection?, proxy-frame-read-timeout-seconds?
        +--rw authentication, authorization, accounting
           +--rw request-timeout-seconds?, max-body-length?
-          +--rw max-in-flight-requests?, max-queued-requests?, max-packets-per-second?
+          +--rw weight?, max-queued-requests?, max-packets-per-second?
           +--rw prompt-idle-timeout-seconds?  (authentication only)
 ```
 
 The tree shows the split between the two configuration resources. Everything under `tacacs-plus` describes upstream servers and can change with each source snapshot. The `local-services` and `runtime-policy` containers sit beside `tacacs-plus` under `/sys:system` and describe the local daemon, so the agent loads and reloads them separately. The operator view of these resources is in [configuration sources](configuration.md#configuration-sources) and [runtime policy](configuration.md#runtime-policy).
+
+### Where scheduling settings belong
+
+The parent of a leaf determines the resource it controls. `local-services/max-connections` limits downstream listener connections. The `tacacsrs:max-connections` augmentation on a server entry instead limits pooled sockets to an upstream destination. The normal and retry queues share `runtime-policy/<operation>/max-queued-requests`, and the sibling `weight` controls the operation's relative share of dispatch turns.
+
+The configured wire ceiling is an input. The current `effective-window`, `wire-in-flight`, and `orphaned-in-flight` values are observations under a connection's diagnostics. Do not copy the operational report into a configuration file. The [configuration and diagnosis article](scheduling/operations.md) shows how to compare configured settings with runtime state.
 
 ## Three-layer processing model
 

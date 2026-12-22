@@ -6,9 +6,9 @@
 :no-typesetting:
 ```
 
-Runtime policy governs how the agent handles requests from local clients and applies changes to its upstream configuration. Authentication, authorization and accounting each have their own admission queue, concurrency limit and packet rate. The Client API and the TACACS+ proxy share those resources.
+Runtime policy governs how the agent handles requests from local clients and applies changes to its upstream configuration. Authentication, authorization and accounting each have their own waiting limit, dispatch weight and packet rate. The Client API and the TACACS+ proxy share those resources.
 
-A request first needs an active slot for its operation. It then waits for capacity under both the operation's rate limit and the aggregate upstream rate limit. Waiting consumes the request budget. Increasing queue capacity can absorb a short burst, but it cannot increase the sustained rate or extend the deadline.
+The scheduler checks the operation and aggregate rate limits together. The first successful grant charges both allowances. A safe retry needs a new turn but retains its original charge and deadline. Increasing queue capacity can absorb a short burst, but it cannot increase the sustained rate or extend the deadline.
 
 The packet body limit also constrains the three operation limits. For example, lowering the packet limit to 8192 bytes requires reducing the authorization and accounting body limits in the same configuration if they still use their 16384-byte defaults. The agent validates the resulting policy before applying it.
 
@@ -94,7 +94,7 @@ Maximum time to complete a downstream TACACS+ proxy frame after its first byte a
 
 Failover policy for requests received through the local client API.
 
-- `deferred-failover`: Allow one operation attempt. Return a valid ERROR without retrying or changing preference solely because of that reply.
+- `deferred-failover`: Return a valid ERROR without retrying or changing preference solely because of that reply. Proven-unsent initial requests can be rescheduled.
 - `ordered-safe-retry`: Try the next eligible server during the current request when replay is safe.
 ```
 
@@ -104,7 +104,7 @@ Failover policy for requests received through the local client API.
 
 Failover policy for initial requests received through the TACACS+ proxy.
 
-- `deferred-failover`: Allow one operation attempt. Return a valid ERROR without retrying or changing preference solely because of that reply.
+- `deferred-failover`: Return a valid ERROR without retrying or changing preference solely because of that reply. Proven-unsent initial requests can be rescheduled.
 - `ordered-safe-retry`: Try the next eligible server during the current request when replay is safe.
 ```
 
@@ -157,7 +157,7 @@ Maximum decoded candidate payload and additional retained payload copies.
 
 Authentication establishes whether a user can prove the claimed identity. A TACACS+ server can return a final result immediately or ask the client for more information. A login can therefore span several request and reply exchanges.
 
-When the proxy delivers a challenge, it releases the active authentication slot while the client waits for user input. The prompt idle timeout bounds this wait. When the client responds, the continuation starts a new turn with a fresh timeout. It must obtain admission again and returns to the server handling the conversation.
+The proxy releases upstream capacity before delivering a challenge to the client and waiting for user input. The prompt idle timeout bounds this wait. When the client responds, the continuation starts a new turn with a fresh timeout. It must obtain admission again and returns to the server handling the conversation.
 
 For example, if the server asks for a password after four seconds, the client has up to 120 seconds to respond under the default policy. The proxy then has another 30 seconds to process the response and deliver the next reply, subject to any shorter server timeout or credential expiry.
 
@@ -175,18 +175,18 @@ Maximum time for one authentication turn. The proxy starts a fresh timeout for S
 Maximum encoded TACACS+ request body length for one operation. This limit cannot exceed the global {yang}`max-packet-body-length <tacacsrs:runtime-policy/max-packet-body-length>`.
 ```
 
-```{yang} tacacsrs:runtime-policy/authentication/max-in-flight-requests
+```{yang} tacacsrs:runtime-policy/authentication/weight
 
-**Type:** `uint32` | **Range:** `1..max` | **Default:** `64`
+**Type:** `uint16` | **Range:** `1..1024` | **Default:** `4`
 
-Maximum concurrent in-flight upstream requests awaiting a server reply for one operation. Multi-packet proxy sessions hold a slot only during each upstream round trip and release that slot while waiting for downstream client input.
+Relative share of dispatch turns when several operations have eligible requests. An operation can use spare turns when the others are idle. This weight does not reserve socket capacity.
 ```
 
 ```{yang} tacacsrs:runtime-policy/authentication/max-queued-requests
 
-**Type:** `uint32` | **Default:** `64`
+**Type:** `uint32` | **Default:** `256`
 
-Maximum pending admission reservations for one operation, shared by client API and proxy callers and independent of max-in-flight-requests. Zero rejects new requests that cannot acquire active capacity immediately. A full queue rejects the request locally without upstream failover. Reducing either admission limit retains active work and existing waiters. New waiters are rejected until the pending count is below this limit.
+Maximum pending requests waiting for upstream wire dispatch for one operation, shared by client API and proxy callers. Zero permits no waiting. Ingress and rate admission overload are local. If an admitted request cannot wait for upstream capacity, it can try an untried eligible server before transmission. New requests and retries share this waiting limit. Authentication CONTINUE packets share the normal authentication queue and retain their original session. Valid ABORT packets bypass admission. Reducing this limit retains existing waiters and rejects new waiters until the pending count drops below the new limit.
 ```
 
 ```{yang} tacacsrs:runtime-policy/authentication/max-packets-per-second
@@ -227,18 +227,18 @@ Maximum time to process one request, starting before admission. Connection setup
 Maximum encoded TACACS+ request body length for one operation. This limit cannot exceed the global {yang}`max-packet-body-length <tacacsrs:runtime-policy/max-packet-body-length>`.
 ```
 
-```{yang} tacacsrs:runtime-policy/authorization/max-in-flight-requests
+```{yang} tacacsrs:runtime-policy/authorization/weight
 
-**Type:** `uint32` | **Range:** `1..max` | **Default:** `64`
+**Type:** `uint16` | **Range:** `1..1024` | **Default:** `2`
 
-Maximum concurrent in-flight upstream requests awaiting a server reply for one operation. Multi-packet proxy sessions hold a slot only during each upstream round trip and release that slot while waiting for downstream client input.
+Relative share of dispatch turns when several operations have eligible requests. An operation can use spare turns when the others are idle. This weight does not reserve socket capacity.
 ```
 
 ```{yang} tacacsrs:runtime-policy/authorization/max-queued-requests
 
-**Type:** `uint32` | **Default:** `64`
+**Type:** `uint32` | **Default:** `256`
 
-Maximum pending admission reservations for one operation, shared by client API and proxy callers and independent of max-in-flight-requests. Zero rejects new requests that cannot acquire active capacity immediately. A full queue rejects the request locally without upstream failover. Reducing either admission limit retains active work and existing waiters. New waiters are rejected until the pending count is below this limit.
+Maximum pending requests waiting for upstream wire dispatch for one operation, shared by client API and proxy callers. Zero permits no waiting. Ingress and rate admission overload are local. If an admitted request cannot wait for upstream capacity, it can try an untried eligible server before transmission. New requests and retries share this waiting limit. Authentication CONTINUE packets share the normal authentication queue and retain their original session. Valid ABORT packets bypass admission. Reducing this limit retains existing waiters and rejects new waiters until the pending count drops below the new limit.
 ```
 
 ```{yang} tacacsrs:runtime-policy/authorization/max-packets-per-second
@@ -256,9 +256,9 @@ Maximum steady upstream request packet rate for one operation, with a one-second
 
 Accounting records describe activity on a device, such as the start or end of a session or the execution of a command. The agent forwards each record to an upstream server that supports accounting. An accounting acknowledgement reports the result of submitting the record. Permission to perform the action is a separate authorization decision.
 
-Several sessions can produce records at the same time. If all active accounting slots are occupied, additional records can wait in the accounting queue until a slot becomes available or their request deadlines expire. When the queue is full, the agent rejects further records locally. Increasing the queue limit does not provide durable storage or guarantee delivery.
+Several sessions can produce records at the same time. If the eligible servers are busy, records can wait in the accounting queue until capacity becomes available or their request deadlines expire. When the queue is full, the agent rejects further records locally. Increasing the queue limit does not provide durable storage or guarantee delivery.
 
-Accounting traffic does not consume authentication or authorization slots. It does share the aggregate upstream packet rate with both operations, so a burst of accounting records can still delay a login or a command check.
+Accounting has its own waiting limit. It shares socket capacity and the aggregate upstream packet rate with other operations, so a burst of accounting records can still delay a login or a command check.
 
 ```{yang} tacacsrs:runtime-policy/accounting/request-timeout-seconds
 
@@ -274,18 +274,18 @@ Maximum time to process one request, starting before admission. Connection setup
 Maximum encoded TACACS+ request body length for one operation. This limit cannot exceed the global {yang}`max-packet-body-length <tacacsrs:runtime-policy/max-packet-body-length>`.
 ```
 
-```{yang} tacacsrs:runtime-policy/accounting/max-in-flight-requests
+```{yang} tacacsrs:runtime-policy/accounting/weight
 
-**Type:** `uint32` | **Range:** `1..max` | **Default:** `64`
+**Type:** `uint16` | **Range:** `1..1024` | **Default:** `1`
 
-Maximum concurrent in-flight upstream requests awaiting a server reply for one operation. Multi-packet proxy sessions hold a slot only during each upstream round trip and release that slot while waiting for downstream client input.
+Relative share of dispatch turns when several operations have eligible requests. An operation can use spare turns when the others are idle. This weight does not reserve socket capacity.
 ```
 
 ```{yang} tacacsrs:runtime-policy/accounting/max-queued-requests
 
-**Type:** `uint32` | **Default:** `64`
+**Type:** `uint32` | **Default:** `256`
 
-Maximum pending admission reservations for one operation, shared by client API and proxy callers and independent of max-in-flight-requests. Zero rejects new requests that cannot acquire active capacity immediately. A full queue rejects the request locally without upstream failover. Reducing either admission limit retains active work and existing waiters. New waiters are rejected until the pending count is below this limit.
+Maximum pending requests waiting for upstream wire dispatch for one operation, shared by client API and proxy callers. Zero permits no waiting. Ingress and rate admission overload are local. If an admitted request cannot wait for upstream capacity, it can try an untried eligible server before transmission. New requests and retries share this waiting limit. Authentication CONTINUE packets share the normal authentication queue and retain their original session. Valid ABORT packets bypass admission. Reducing this limit retains existing waiters and rejects new waiters until the pending count drops below the new limit.
 ```
 
 ```{yang} tacacsrs:runtime-policy/accounting/max-packets-per-second

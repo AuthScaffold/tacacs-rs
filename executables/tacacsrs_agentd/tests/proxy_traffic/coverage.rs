@@ -424,8 +424,8 @@ async fn continue_fault_case(fault: Fault) {
         upstream.set_plan(upstream::healthy());
         assert_recovers(daemon.port, single_connect).await;
         if fault == Fault::Hang && mode == SingleConnect::Accept {
-            // The server still holds the hung sessions. The shared connection stays usable.
-            assert_eq!(upstream.open_connections(), 1);
+            // The server still holds the hung sessions; pooled single-connect stays within 1..=4.
+            assert!((1..=4).contains(&upstream.open_connections()));
         } else {
             wait_until("upstream fixture handlers to finish", || upstream.in_flight() == 0).await;
         }
@@ -495,7 +495,10 @@ async fn login_abandoned_after_getpass_releases_the_upstream_session() {
             wait_until("abandoned upstream sessions to close", || upstream.open_connections() == 0)
                 .await;
         } else {
-            assert_eq!(upstream.open_connections(), 1, "the shared upstream connection closed");
+            assert!(
+                (1..=4).contains(&upstream.open_connections()),
+                "the shared upstream connection closed"
+            );
         }
         daemon.wait_fds_at_most(baseline_fds + 2).await;
 
@@ -645,6 +648,9 @@ async fn late_reply_on_a_shared_connection_is_discarded() {
         },
     )
     .await;
+    // A timeout on the negotiation packet would close the socket instead of
+    // exercising late-reply handling on an established shared connection.
+    assert!(succeeded(&single_request(daemon.port, Kind::Authorization, "negotiate").await));
     let late = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fired = Arc::clone(&late);
     let plan: Plan = Arc::new(move |request| {
@@ -660,6 +666,10 @@ async fn late_reply_on_a_shared_connection_is_discarded() {
     let abandoned = tokio::spawn(async move {
         single_request(port, Kind::Authorization, &format!("{USER_PREFIX}abandoned/late")).await
     });
+    wait_until("the delayed request to reach the shared socket", || {
+        late.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
     let traffic = Traffic {
         clients: 4,
         operations_per_client: 40,
@@ -675,7 +685,8 @@ async fn late_reply_on_a_shared_connection_is_discarded() {
         matches!(&abandoned, Outcome::Reply { status: Status::Error, server_msg } if !server_msg.starts_with(USER_PREFIX)),
         "the late request did not get a local ERROR at its deadline: {abandoned:?}"
     );
-    assert!(late.load(std::sync::atomic::Ordering::SeqCst));
+    wait_until("the delayed reply to finish", || upstream.in_flight() == 0).await;
+    assert!(succeeded(&single_request(port, Kind::Authorization, "after-late-reply").await));
     daemon.stop().await;
 }
 

@@ -38,6 +38,12 @@ pub trait TacacsPlusServerExt {
 
     /// Returns true when this server is configured for all requested service types.
     fn supports_server_type(&self, server_type: TacacsPlusServerType) -> bool;
+
+    /// Projects the server's connection-pool and congestion-control settings.
+    ///
+    /// # Errors
+    /// Returns an error if `max_connections` or `max_in_flight_per_connection` falls outside its valid range.
+    fn pool_options(&self) -> anyhow::Result<tacacsrs_networking::PoolOptions>;
 }
 
 impl TacacsPlusServerExt for TacacsPlusServer {
@@ -66,6 +72,24 @@ impl TacacsPlusServerExt for TacacsPlusServer {
     fn supports_server_type(&self, server_type: TacacsPlusServerType) -> bool {
         self.server_type.contains(server_type)
     }
+
+    fn pool_options(&self) -> anyhow::Result<tacacsrs_networking::PoolOptions> {
+        use tacacsrs_networking::{CongestionControl, ConnectionSelection, PoolOptions};
+
+        use crate::tacacsrs::{CongestionControlMode, ConnectionSelectionMode};
+
+        let selection = match self.connection_selection {
+            ConnectionSelectionMode::LatencyPreferred => ConnectionSelection::LatencyPreferred,
+            ConnectionSelectionMode::LeastOutstanding => ConnectionSelection::LeastOutstanding,
+        };
+        let mode = match self.congestion_control {
+            CongestionControlMode::ActiveProbing => CongestionControl::ActiveProbing,
+            CongestionControlMode::Fixed => CongestionControl::Fixed,
+            CongestionControlMode::Passive => CongestionControl::Passive,
+        };
+        Ok(PoolOptions::new(self.max_connections, self.max_in_flight_per_connection, mode)?
+            .with_connection_selection(selection))
+    }
 }
 
 #[cfg(test)]
@@ -90,7 +114,27 @@ mod tests {
             egress_interface: None,
             binding_policy: crate::tacacsrs::BindingPolicy::BestEffort,
             single_connection: false,
+            max_connections: 4,
+            max_in_flight_per_connection: 56,
+            connection_selection: crate::tacacsrs::ConnectionSelectionMode::LatencyPreferred,
+            congestion_control: crate::tacacsrs::CongestionControlMode::ActiveProbing,
             timeout: 5,
+        }
+    }
+
+    #[test]
+    fn ranking_and_window_round_trip_independently() {
+        let mut value = serde_json::to_value(base_server()).unwrap();
+        for selection in ["latency-preferred", "least-outstanding"] {
+            for window in ["active-probing", "passive", "fixed"] {
+                value["tacacsrs:connection-selection"] = selection.into();
+                value["tacacsrs:congestion-control"] = window.into();
+                let server: TacacsPlusServer = serde_json::from_value(value.clone()).unwrap();
+                let options = server.pool_options().unwrap();
+                assert_eq!(options.connection_selection().as_str(), selection);
+                assert_eq!(options.congestion_control().as_str(), window);
+                assert_eq!(serde_json::to_value(server).unwrap(), value);
+            }
         }
     }
 

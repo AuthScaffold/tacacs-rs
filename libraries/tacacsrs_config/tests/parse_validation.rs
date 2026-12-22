@@ -289,7 +289,7 @@ fn parse_multiple_servers_with_failover_order() {
 }
 
 #[test]
-fn reject_duplicate_address_port() {
+fn accept_named_policies_sharing_an_address_and_port() {
     let json = r#"{
         "ietf-system-tacacs-plus:tacacs-plus": {
             "server": [
@@ -311,8 +311,11 @@ fn reject_duplicate_address_port() {
         }
     }"#;
 
-    let err = parse_yang_json(json).unwrap_err();
-    assert!(err.to_string().contains("duplicate server address+port"), "unexpected error: {err}");
+    let config = parse_yang_json(json).unwrap();
+    assert_eq!(config.server.len(), 2);
+    let duplicate_name = json.replace("\"s2\"", "\"s1\"");
+    let error = parse_yang_json(&duplicate_name).unwrap_err();
+    assert!(error.to_string().contains("duplicate names"), "unexpected error: {error}");
 }
 
 #[test]

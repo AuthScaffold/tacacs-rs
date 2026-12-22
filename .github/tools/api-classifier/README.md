@@ -64,10 +64,9 @@ The tools assist release decisions; they do not prove complete Rust compatibilit
 
 ## Baseline
 
-`--baseline-rev` must be the **hydrated release tag**, not the source commit it
-was generated from. The tag carries the released version and public API. The
-baseline for `public-api` is rendered from a detached Git worktree, so the
-working tree is never modified.
+`--baseline-rev` must be the **hydrated release tag**, not the source commit it was generated from. The tag carries the released version, public API and dependency lockfile. Both analyses use the same detached baseline worktree.
+
+The adapter runs `cargo rustdoc --locked --all-features` in each revision's workspace and passes the resulting JSON files to `cargo-semver-checks`. This prevents a fresh dependency resolution from selecting crates that the pinned nightly cannot compile. A missing or stale lockfile stops classification. The breaking analysis includes private and hidden items. If surface analysis is needed, the adapter reuses the compiled dependencies and renders only the public items for `public-api`.
 
 ## Usage
 
@@ -124,7 +123,7 @@ cargo +1.91.0 clippy --manifest-path .github/tools/api-classifier/Cargo.toml --a
 RUSTDOCFLAGS="-D warnings" cargo +1.91.0 doc --manifest-path .github/tools/api-classifier/Cargo.toml --no-deps --all-features --document-private-items --locked
 ```
 
-The sixteen integration fixtures use temporary Git repositories and real compiler output.
+The integration fixtures use temporary Git repositories and real compiler output.
 They fail when the pinned nightly is missing. Most fixtures exercise the CLI default;
 the missing-baseline fixture also exercises an explicit `--toolchain`.
 Do not export `CARGO_TARGET_DIR` for these tests. Child builds can inherit it and collide.
@@ -136,10 +135,7 @@ Do not export `CARGO_TARGET_DIR` for these tests. Child builds can inherit it an
   detects. The best-effort result is patch with a warning, not proof of
   compatibility. Review externally inherited and re-exported APIs when their
   dependencies change. No custom dependency analyzer or exception system is used.
-- Both API engines analyze every feature. `cargo-semver-checks` runs with
-  `--all-features`, and the surface (`public-api`) check renders its rustdoc
-  JSON with `--all-features` too, so an addition behind a non-default feature is
-  detected as a minor change rather than missed.
+- Both API engines analyze every feature, so the surface check can detect an addition behind a non-default feature.
 - The surface analysis is conservative. It treats any removed or changed item
   the breaking engine missed as a major change, even in the rare case where
   `public-api` reports a change that is benign (for example an explicit return

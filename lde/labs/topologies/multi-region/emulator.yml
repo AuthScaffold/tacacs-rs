@@ -1,0 +1,29 @@
+x-emulator: &emulator
+  image: python:3.13-slim-trixie
+  pull_policy: missing
+  restart: "no"
+  read_only: true
+  cap_drop: [ALL]
+  stop_grace_period: 125s
+  command: ["/lab/lab_upstream"]
+  volumes:
+    - ../../../../target/release/examples/lab_upstream:/lab/lab_upstream:ro
+  environment:
+    LAB_PROCESSING: ${LAB_PROCESSING:-1000}
+    LAB_SESSIONS: ${LAB_SESSIONS:-4096}
+    LAB_DELAY_MS: ${LAB_DELAY_MS:-1}
+    LAB_JITTER_MS: ${LAB_JITTER_MS:-0}
+    LAB_DELAY_SEED: ${LAB_DELAY_SEED:-}
+
+services:
+  tacplus-1-1:
+    <<: *emulator
+    build: !reset null
+  tacplus-1-2: *emulator
+  tacplus-1-3: *emulator
+  tacplus-2-1: *emulator
+  tacplus-2-2: *emulator
+  tacplus-2-3: *emulator
+  tacplus-3-1: *emulator
+  tacplus-3-2: *emulator
+  tacplus-3-3: *emulator

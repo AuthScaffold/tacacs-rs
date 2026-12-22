@@ -39,16 +39,6 @@ impl RequestDeadline {
         self.0.saturating_duration_since(Instant::now())
     }
 
-    /// Shortens a stage budget without extending the absolute request expiry.
-    #[must_use]
-    pub fn capped(self, budget: Duration) -> Self {
-        Self(
-            Instant::now()
-                .checked_add(budget)
-                .map_or(self.0, |stage| stage.min(self.0)),
-        )
-    }
-
     /// Checks expiry before work starts.
     ///
     /// # Errors
@@ -132,16 +122,21 @@ pub struct ExchangeDeadline {
 }
 
 impl ExchangeDeadline {
+    /// Bounds setup by a server timeout when no caller deadline is available.
+    pub(crate) const fn for_server(deadline: RequestDeadline) -> Self {
+        Self {
+            deadline,
+            server: true,
+        }
+    }
+
     /// Caps upstream work at the earlier deadline. Equal deadlines use the server budget.
     #[must_use]
     pub fn earliest(caller: RequestDeadline, server: RequestDeadline) -> Self {
         if caller.expires_at() < server.expires_at() {
             caller.into()
         } else {
-            Self {
-                deadline: server,
-                server: true,
-            }
+            Self::for_server(server)
         }
     }
 
@@ -203,27 +198,6 @@ impl From<RequestDeadline> for ExchangeDeadline {
     }
 }
 
-/// One active execution turn started from an [`ExecutionBudget`].
-#[derive(Debug, Clone, Copy)]
-pub struct ActiveTurn {
-    server_deadline: RequestDeadline,
-    deadline: RequestDeadline,
-}
-
-impl ActiveTurn {
-    /// Returns the upstream deadline before applying the caller's credential expiry.
-    #[must_use]
-    pub const fn server_deadline(self) -> RequestDeadline {
-        self.server_deadline
-    }
-
-    /// Returns the absolute deadline bounding this active turn.
-    #[must_use]
-    pub const fn deadline(self) -> RequestDeadline {
-        self.deadline
-    }
-}
-
 /// Per-turn timeout and optional absolute expiry captured at session start.
 #[derive(Debug, Clone, Copy)]
 pub struct ExecutionBudget {
@@ -241,21 +215,16 @@ impl ExecutionBudget {
         }
     }
 
-    /// Starts both deadlines at the same instant. Only the caller is subject to hard expiry.
+    /// Starts a caller deadline at receipt, capped by the original credential expiry.
     #[must_use]
-    pub fn start_turn_at(&self, now: Instant) -> ActiveTurn {
+    pub fn start_turn_at(&self, now: Instant) -> RequestDeadline {
         let expires = now.checked_add(self.timeout).unwrap_or(now);
-        ActiveTurn {
-            server_deadline: RequestDeadline::at(expires),
-            deadline: RequestDeadline::at(
-                self.hard_expiry.map_or(expires, |hard| expires.min(hard)),
-            ),
-        }
+        RequestDeadline::at(self.hard_expiry.map_or(expires, |hard| expires.min(hard)))
     }
 
     /// Starts a fresh turn at the current instant.
     #[must_use]
-    pub fn start_turn(&self) -> ActiveTurn {
+    pub fn start_turn(&self) -> RequestDeadline {
         self.start_turn_at(Instant::now())
     }
 }
@@ -291,11 +260,12 @@ mod tests {
         let budget = ExecutionBudget::new(Duration::from_secs(10), Some(hard));
         let first = budget.start_turn();
         tokio::time::advance(Duration::from_secs(3)).await;
-        assert_eq!(first.deadline().remaining(), Duration::from_secs(7));
-        assert_eq!(budget.start_turn().deadline().remaining(), Duration::from_secs(10));
+        assert_eq!(first.remaining(), Duration::from_secs(7));
+        assert_eq!(budget.start_turn().remaining(), Duration::from_secs(10));
         tokio::time::advance(Duration::from_secs(10)).await;
         let last = budget.start_turn();
-        assert_eq!(last.deadline().remaining(), Duration::from_secs(2));
-        assert_eq!(last.server_deadline().remaining(), Duration::from_secs(10));
+        assert_eq!(last.remaining(), Duration::from_secs(2));
+        let server = RequestDeadline::after(Duration::from_secs(10)).unwrap();
+        assert_eq!(ExchangeDeadline::earliest(last, server).elapsed(), DeadlineElapsed::caller());
     }
 }

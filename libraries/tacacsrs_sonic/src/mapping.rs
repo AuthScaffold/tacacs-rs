@@ -171,7 +171,7 @@ macro_rules! operation_row {
             $policy, $row, $operation,
             request_timeout_seconds,
             max_body_length,
-            max_in_flight_requests,
+            weight,
             max_queued_requests,
             max_packets_per_second,
             $($extra,)?
@@ -1607,13 +1607,9 @@ mod tests {
         snapshot
             .agent
             .insert("authorization".into(), h(&[("max_body_length", "131072")]));
-        snapshot.agent.insert(
-            "accounting".into(),
-            h(&[
-                ("max_in_flight_requests", "34"),
-                ("max_packets_per_second", "100"),
-            ]),
-        );
+        snapshot
+            .agent
+            .insert("accounting".into(), h(&[("weight", "3"), ("max_packets_per_second", "100")]));
         let expected = tacacsrs_config::policy::parse_runtime_policy(
             br#"{
             "tacacsrs:runtime-policy": {
@@ -1634,7 +1630,7 @@ mod tests {
                     "max-queued-requests": 0
                 },
                 "authorization": {"max-body-length": 131072},
-                "accounting": {"max-in-flight-requests": 34, "max-packets-per-second": 100}
+                "accounting": {"weight": 3, "max-packets-per-second": 100}
             }
         }"#,
         )
@@ -1650,6 +1646,9 @@ mod tests {
             ("global", "connect_preflight", "true"),
             ("global", "tacacs_proxy_failover_strategy", "retry"),
             ("authentication", "prompt_idle_timeout_seconds", "0"),
+            ("authentication", "max_in_flight_requests", "16"),
+            ("authorization", "weight", "0"),
+            ("accounting", "weight", "1025"),
             ("authorization", "prompt_idle_timeout_seconds", "30"),
             ("accounting", "max_body_length", "65537"),
             ("candidate_preparation", "max_resolution_requests", "0"),
@@ -1778,13 +1777,9 @@ mod tests {
                 ("failover_recovery_interval_seconds", "30"),
             ]),
         );
-        snapshot.agent.insert(
-            "authentication".into(),
-            h(&[
-                ("max_in_flight_requests", "16"),
-                ("max_queued_requests", "32"),
-            ]),
-        );
+        snapshot
+            .agent
+            .insert("authentication".into(), h(&[("weight", "6"), ("max_queued_requests", "32")]));
         snapshot.tls_servers.insert(
             "192.0.2.30".into(),
             h(&[

@@ -16,6 +16,15 @@ use crate::establish::ConnectPreflight;
 
 use super::TacacsClient;
 
+#[derive(Debug)]
+pub(crate) struct PreflightCapacityTimeout;
+
+impl std::fmt::Display for PreflightCapacityTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The preflight timed out waiting for local socket capacity")
+    }
+}
+
 impl TacacsClient {
     pub(super) async fn run_preflight(&self) -> anyhow::Result<()> {
         match self.endpoint.options.preflight() {
@@ -27,9 +36,33 @@ impl TacacsClient {
 
     async fn send_accounting_watchdog_preflight(&self) -> anyhow::Result<()> {
         let mut observation = self.endpoint.counters().watchdog_preflight();
-        let reply = self
-            .execute(&AccountingExchange::new(accounting_watchdog_preflight_request())?)
-            .await?;
+        let server = self
+            .endpoint
+            .connection_timeout()
+            .map(crate::RequestDeadline::after)
+            .transpose()?;
+        let deadline = crate::admission::AdmissionContext::current().setup_deadline(server);
+        let exchange = AccountingExchange::new(accounting_watchdog_preflight_request())?;
+        let reply = match deadline {
+            Some(deadline) => {
+                let transport = crate::TransportObservation::default();
+                self.execute_classified_until_inner(&exchange, deadline, Some(&transport))
+                    .await
+                    .map_err(|error| {
+                        // The server timer also covers local socket admission. Until a dial
+                        // starts, expiry says nothing about the upstream server.
+                        if deadline.server_deadline().is_some()
+                            && error.is_timeout()
+                            && transport.observed().is_none()
+                        {
+                            error.into_error().context(PreflightCapacityTimeout)
+                        } else {
+                            error.into_error()
+                        }
+                    })?
+            }
+            None => self.execute(&exchange).await?,
+        };
 
         match reply.status {
             TacacsAccountingStatus::TacPlusAcctStatusSuccess

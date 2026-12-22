@@ -40,6 +40,12 @@ In the KubeSONiC deployment, PAM, auditd, and the native SONiC Bash client use t
 
 The deployment uses three priority-ordered mTLS servers and sets `TACACSD_POLICY_TACACS_PROXY_FAILOVER_STRATEGY=ordered-safe-retry`. This setting selects the raw proxy's first-request policy; the product default and Client API policy remain separate. The [routed client](../../libraries/tacacsrs_networking/src/routed/client.rs) tracks each operation's route independently. A server `ERROR` affects that operation, while the loss of a shared connection affects all sessions using it. See [failover behavior](../agent.md#failover-behavior) and the [accounting contract](contracts.md#ctr-009-an-uncertain-accounting-outcome-stops-proxy-retry).
 
+### Shared scheduling boundary
+
+The two ingress paths share the [agent admission registry](../../libraries/tacacsrs_agent/src/upstream/admission.rs). Each operation has a bounded waiting budget for normal and retry work. The [dispatcher](../../libraries/tacacsrs_networking/src/admission/dispatch.rs) considers the heads of these six FIFOs, while [routing](../../libraries/tacacsrs_networking/src/routed/client.rs) checks eligible pools in preference order. A capacity notification does not transfer ownership of a session. The scheduler must obtain a grant before it commits a turn.
+
+The [session manager](../../libraries/tacacsrs_networking/src/session/manager.rs) owns unanswered packet credits. An interactive prompt releases the credit while preserving the session. An abandoned packet can retain a credit even after its caller exits. The [scheduling series](../scheduler.md) traces the resulting differences between local admission, connection occupancy, and delivery evidence.
+
 ## Configuration and runtime ownership
 
 The daemon's [`registered_sources`](../../executables/tacacsrs_agentd/src/source_registry.rs) macro registers the inline, file, SONiC, and KubeSONiC profiles. [`select_registered`](../../executables/tacacsrs_agentd/src/profiles/mod.rs) selects one profile and configures [`HostApplicationBuilder`](../../libraries/tacacsrs_agent/src/host/mod.rs), whose `build` method validates the `ServiceCollection` and constructs the runtime, listeners, and hosted services.

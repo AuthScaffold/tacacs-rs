@@ -33,6 +33,9 @@ pub enum Attempt<Value, Error> {
     },
     /// The request cannot succeed on any server. No other server is tried.
     Aborted(Error),
+    /// No alternate has capacity. This attempt was not sent, so a validated
+    /// reply from an earlier attempt still determines the caller's result.
+    NoCapacity(Error),
 }
 
 /// Final result of one local request across all permitted attempts.
@@ -82,12 +85,20 @@ pub async fn run_with_failover<Runner>(
 where
     Runner: FailoverAttempt + ?Sized,
 {
+    let admission = crate::admission::AdmissionContext::current();
     let mut last_rejection = None;
     for attempt_index in 0..plan.max_attempts() {
         let completed_attempts = attempt_index + 1;
         match runner.attempt(attempt_index).await {
             Attempt::Accepted(value) => return FailoverOutcome::Accepted(value),
             Attempt::Aborted(error) => return FailoverOutcome::Aborted(error),
+            Attempt::NoCapacity(error) => {
+                if let Some(reply) = last_rejection {
+                    admission.preserve_validated_reply();
+                    return FailoverOutcome::Rejected(reply);
+                }
+                return FailoverOutcome::Aborted(error);
+            }
             Attempt::Rejected(mut value) => {
                 if plan.retry_after(completed_attempts, AttemptDisposition::ServerError)
                     && runner.can_retry()
@@ -200,6 +211,34 @@ mod tests {
         assert!(matches!(outcome, FailoverOutcome::Rejected("second server ERROR")));
         assert_eq!(runner.prepared, vec![(1, "first server ERROR"), (2, "second server ERROR")]);
         assert_eq!(runner.attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn capacity_stops_retry_and_preserves_only_validated_replies() {
+        for rejected in [false, true] {
+            for unsent in [false, true] {
+                let mut attempts = Vec::new();
+                if rejected {
+                    attempts.push(Attempt::Rejected("server ERROR"));
+                }
+                if unsent {
+                    attempts.push(Attempt::Failed {
+                        error: "connection failed",
+                        disposition: AttemptDisposition::NotSent,
+                    });
+                }
+                attempts.push(Attempt::NoCapacity("busy"));
+                attempts.push(Attempt::Accepted("unexpected retry"));
+                let mut runner = ScriptedRunner::new(attempts);
+                let outcome = run_with_failover(FailoverPlan::new(4), &mut runner).await;
+                if rejected {
+                    assert!(matches!(outcome, FailoverOutcome::Rejected("server ERROR")));
+                } else {
+                    assert!(matches!(outcome, FailoverOutcome::Aborted("busy")));
+                }
+                assert_eq!(runner.scripted.len(), 1);
+            }
+        }
     }
 
     #[tokio::test]

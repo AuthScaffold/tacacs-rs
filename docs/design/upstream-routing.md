@@ -4,7 +4,9 @@ This page specifies how the agent chooses an upstream TACACS+ server for each re
 
 ## Decision
 
-The agent routes each operation type separately and keeps one warm connection per configured server. A validated TACACS+ `ERROR` reply fails the current request on that server only. The request then tries the next eligible server, but the reply does not close the connection or move the operation's preferred server. A server becomes preferred for an operation only when it completes a request with a non-`ERROR` result. The agent retires a shared connection when the transport fails, when every supported operation type has recently failed on it, when the configuration removes the server, or when the connection has been unused for `upstream-connection-idle-timeout-seconds`.
+The agent routes each operation separately. A route can lease a cached client that manages several physical connections. Compatible routes can share that client. Throughout this design, **cached connection** refers to the connector's client handle, and **socket** refers to an individual transport. See the [scheduling overview](../scheduler.md) for the client-facing request flow.
+
+An isolated, validated `ERROR` on a closed circuit excludes that server from the current request. With ordered safe retry, another server can complete the operation and become preferred. A busy pool can also send traffic to a backup, but capacity spillover alone does not establish that the preferred server failed.
 
 The decision supports deployments where a TACACS+ server returns `ERROR` on purpose to send a client to a fallback server, and eventually to local credential validation. Under the earlier design, each such `ERROR` closed the connection and moved the server preference. Many clients that were permitted to use local fallback caused a constant cycle of connection teardown and TLS handshakes, and one account's `ERROR` replies moved traffic away from a server that still served other requests. The current design treats the `ERROR` as a request failure, keeps the connection warm for the next request, and limits endpoint-wide action to evidence that the whole connection is unhealthy.
 
@@ -30,6 +32,12 @@ The routed client uses a small set of terms consistently in source, logs, and di
 
 ## Ownership model
 
+The scheduler has two kinds of ownership. A waiting request holds a place in a queue. A connection holds a physical permit until its transport closes. Cancelling the request can release its place, but cannot release a permit already transferred to a transport. Likewise, a cancelled exchange whose packet the writer has claimed keeps its session identifier and reply credit until a matching reply or disconnect. These distinctions prevent a replacement connection or request from borrowing capacity that is still in use.
+
+The [scheduler synchronization rules](../../libraries/tacacsrs_networking/src/scheduler.rs) describe which locks may nest. Two boundaries matter during recovery. First, the dispatcher releases its state lock before it polls for capacity. Second, a destination handoff releases the budget lock before it asks a member to yield capacity. A member can release its own permit while retiring, so calling it under the budget lock could require that same lock twice.
+
+The [outcome handler](../../libraries/tacacsrs_networking/src/routed/outcome.rs) checks publication, endpoint generation and transport identity before applying a failure. It can detach a connection under those fences, but it closes the detached connection after releasing them. A connector may advance its transport epoch during close. Preference changes follow a different path: they check the published catalog, pin the relevant transport origins in address order, and use atomic generation checks rather than acquiring endpoint state under an origin lock.
+
 The routed client separates immutable configuration, per-endpoint connection state, per-operation routing state, and per-request state. The ownership boundaries decide which lock protects each value and which component can change it. The following diagram shows the owners and the main references between them.
 
 ```mermaid
@@ -38,7 +46,7 @@ classDiagram
     class RoutedClient {
         connector
         runtime: RoutingRuntime
-        bind(operation, deadline) RoutedRequest
+        request(operation) RoutedRequest
         endpoint_diagnostics()
     }
     class RoutingRuntime {
@@ -56,11 +64,14 @@ classDiagram
         revision
     }
     class EndpointSlot {
+        endpoint
+        circuits: OperationCircuit[3]
+    }
+    class TransportPool {
         state: Mutex~EndpointState~
         connect_lock
         generation
         failed_generation
-        operations: OperationSlot[3]
         lifecycle: EndpointLifecycle
     }
     class EndpointState {
@@ -104,18 +115,22 @@ classDiagram
     RoutedClient --> RoutingRuntime
     Catalog --> OperationRoute
     Catalog --> EndpointSlot
-    EndpointSlot --> EndpointState
+    EndpointSlot --> TransportPool
+    TransportPool --> EndpointState
     EndpointState --> EndpointHealth
     EndpointSlot --> OperationCircuit
-    EndpointSlot --> EndpointLifecycle
+    TransportPool --> EndpointLifecycle
     RoutedRequest --> RoutedClient
     RoutedRequest --> BoundEndpoint : one per attempt
-    BoundEndpoint --> EndpointSlot
+    BoundEndpoint --> OutcomeReporter
+    OutcomeReporter --> EndpointSlot : generation fence
+    OutcomeReporter --> NativeAttempt : native connector
+    NativeAttempt --> DispatchGrant : consumes once
 ```
 
 [`RoutedClient`](../../libraries/tacacsrs_networking/src/routed/client.rs) owns one `Catalog` and shares one `RoutingRuntime` across reloads. The catalog holds one [`EndpointSlot`](../../libraries/tacacsrs_networking/src/routed/endpoint.rs) for each configured endpoint and one route for each operation. `RoutingRuntime` owns the live idle timeout and tracks published catalogs through weak references, so publication history never keeps an obsolete catalog alive or creates an ownership cycle. Only the exact current published catalog can commit a request's provisional rejections into shared circuits or promote an ordinary fallback preference; staged candidates created by `with_endpoints` carry no publication authority before publication. When a candidate is created or published, preference inheritance selects the first eligible endpoint with a closed circuit and falls back to the previous active endpoint's position only when every eligible circuit is open. Immediate and deferred failures, along with recovery completions, reconcile every live published catalog that retains the same `EndpointSlot` by identity, including older draining catalogs within their retirement grace period after a newer reload removes the endpoint. Idle eviction checks the newest live published catalog that retains the slot.
 
-Each `EndpointSlot` owns the cached connection, the connection generation, the binding count, the idle-retention timestamps, the [`EndpointHealth`](../../libraries/tacacsrs_networking/src/routed/health.rs) evidence, and one [`OperationCircuit`](../../libraries/tacacsrs_networking/src/routed/circuit.rs) per operation. The slot's state mutex protects all mutable connection state. The slot also has a separate asynchronous `connect_lock`, so concurrent callers share one connection setup instead of opening several sockets. The atomic `generation` and `failed_generation` values let route commits check freshness without taking the state lock; every write to them holds that lock.
+The fork at `EndpointSlot` in the diagram is important. Each slot has an [`OperationCircuit`](../../libraries/tacacsrs_networking/src/routed/circuit.rs) for each operation, but several slots can refer to the same `TransportPool`. The pool owns the cached client, connection generation, bindings, idle timestamps, and [`EndpointHealth`](../../libraries/tacacsrs_networking/src/routed/health.rs) evidence. Its `connect_lock` serializes client creation. The atomic `generation` and `failed_generation` values let route commits check freshness without taking the state lock; writes hold that lock.
 
 [`EndpointLifecycle`](../../libraries/tacacsrs_networking/src/routed/lifecycle.rs) owns the background work for one endpoint: connection setup tasks, the idle-eviction task, detached connections that are draining, and the retirement cutoff that a reload or shutdown sets. Separating this work from the routing state means that a slow connector cannot hold the state lock, and closing the lifecycle reliably stops every task that the endpoint started.
 
@@ -125,18 +140,26 @@ The [`EndpointConnector`](../../libraries/tacacsrs_networking/src/routed/connect
 
 ## How a request makes attempts
 
-A request makes at most one attempt per endpoint. The retry policy decides whether a failed attempt can continue on another endpoint, and the routed client decides which endpoint receives the next attempt. The following sequence shows a typed Client API request in which the preferred server A returns `ERROR` and the backup server B completes the request.
+When a request binds, it captures two independent facts: whether the dispatcher is probing capacity and whether the caller holds an admission permit. The first determines who waits for a busy endpoint. The second supplies the caller deadline and tells the native client to reserve capacity before returning the binding. A direct caller can hold a permit, and the dispatcher can run a probe without one.
+
+The [native attempt](../../libraries/tacacsrs_networking/src/routed/attempt.rs) distinguishes direct acquisition from a reserved grant. A typed exchange or raw conversation consumes the grant before activation can suspend. A second use of that attempt fails locally, even if the first activation expired. A permitted retry needs a new binding and competes for capacity again. Dropping an unused attempt releases its grant.
+
+The binding captures the initiating admission slot once. Its capacity waits, spill accounting and caller-owned setup continue to use that slot even inside another admission scope. A pool-owned factory runs without a caller slot because the pool can finish setup after the request leaves. The scoped activation callback remains available to custom connectors when they obtain physical capacity.
+
+The retry policy determines whether another attempt is permitted, and the routed client determines which endpoint receives the next attempt. The following sequence shows a typed Client API request under ordered safe retry in which the preferred server A returns `ERROR` and the backup server B completes the request.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Caller as Client API request
     participant Retry as run_with_failover
+    participant Queue as DispatchScheduler
     participant Request as RoutedRequest
     participant A as Endpoint A (preferred)
     participant B as Endpoint B
     Caller->>Retry: FailoverPlan (budget = eligible servers)
-    Retry->>Request: attempt 1: bind
+    Retry->>Queue: Normal FIFO head
+    Queue->>Request: Probe for first grant
     Request->>A: select, lease warm connection
     A-->>Request: BoundEndpoint (origin A, generation 7)
     Request->>A: exchange within server and caller deadlines
@@ -144,7 +167,8 @@ sequenceDiagram
     Request->>Request: note_server_error: mark A rejected, record evidence
     Note over A: connection stays cached, route still prefers A
     Retry->>Retry: retry_after(ServerError) and can_retry
-    Retry->>Request: attempt 2: bind
+    Retry->>Queue: Join authorization retry FIFO
+    Queue->>Request: Probe for another grant
     Request->>B: select (A excluded), lease or connect
     B-->>Request: BoundEndpoint (origin B)
     Request->>B: exchange
@@ -158,26 +182,26 @@ The agent's typed path is [`RoutedAttempt::attempt`](../../libraries/tacacsrs_ag
 
 Each attempt passes through the same steps:
 
-1. **Bind.** [`RoutedRequest::bind`](../../libraries/tacacsrs_networking/src/routed/request.rs) serializes binding for the request and calls `bind_attempt`, which selects an endpoint, leases or opens its connection, and records the endpoint as attempted before acquisition starts.
+1. **Bind.** The agent's [dispatcher](../../libraries/tacacsrs_networking/src/admission/dispatch.rs) polls [`RoutedRequest::bind`](../../libraries/tacacsrs_networking/src/routed/request.rs) for the selected queue head. A busy endpoint is skipped for this scan. A grant records the endpoint for this request and transfers the reservation to the attempt. The first successful grant spends both rate tokens.
 2. **Start the attempt.** The connector's `start_attempt` creates the attempt's transport observation. The observation later proves which physical transport carried the session, and records whether the attempt was still opening that transport. A native client can open its TCP or TLS transport lazily inside the exchange, so the observation's phase is the only reliable record of setup progress.
 3. **Exchange.** [`run_exchange_deadlines`](../../libraries/tacacsrs_networking/src/routed/binding.rs) gives the exchange the earlier of the caller and server deadlines. The server deadline takes precedence when the deadlines are equal. The transport observation records both setup completion timestamps and whether the attempt reached `TransportPhase::Session`. If the server deadline expires before TCP or TLS setup finishes, the failure is an endpoint-wide connection setup failure. If TCP or TLS setup finishes before the server deadline, timeout policy depends on the phase rather than when the poll published its result: an attempt that expired before acquiring a session opens only that operation's circuit without recording aggregate `server-timeout` evidence, whereas an attempt in `TransportPhase::Session` records a session timeout that can contribute aggregate `server-timeout` evidence on a confirmed shared transport. When a request stops waiting while a transport poll is still running, the deferred callback captures explicit failure-policy facts, a weak reference to the `EndpointSlot`, and an optional weak reference to the originating request scoped to its exact captured catalog, settling through the slot's weak `RoutingRuntime` reference across all live published catalogs that still retain the slot. A waiter deadline after the owner abandoned the dial does not count as setup expiry, and setup publishes any definitive failure or authoritative expiry before releasing the pending dial slot.
 4. **Report.** The attempt calls `report_outcome` for a validated challenge, server `ERROR`, completed result, or operation-level validation failure. `run_exchange_deadlines` reports other failures from the exchange's `ExchangeFailure` classification. The outcome reporter applies the effects, including deferred setup timeout settlement. A challenge can release trial admission without claiming the terminal result. Once a terminal report is claimed, later reports from that binding have no effect.
 5. **Decide.** The retry executor asks [`FailoverPlan::retry_after`](../../libraries/tacacsrs_networking/src/retry/plan.rs) whether the disposition permits another attempt, and asks the request whether an untried eligible endpoint remains.
 
-The retry plan controls replay safety, and it is independent of routing. A validated `ERROR` (`ServerError`) and a proven non-delivery (`NotSent`) can use the remaining attempt budget. The executor keeps the latest validated `ERROR` while trying alternatives. If none can receive the request, it returns that reply. An unknown outcome (`OutcomeUnknown`), such as a lost reply after transmission, stops the request because a replay can duplicate accounting records or affect lockout state. A correctly framed reply that fails validation (`TransmissionState::InvalidReply`) proves delivery but not the result, so the retry plan treats it as an unknown outcome and never sends the request again. The `ordered-safe-retry` strategy sets the budget to the number of eligible servers, and `deferred-failover` sets it to one.
+The retry plan permits rescheduling after proven non-delivery (`NotSent`) under either strategy. After a validated `ERROR` (`ServerError`), `deferred-failover` returns the reply immediately. With `ordered-safe-retry`, the executor keeps the latest validated `ERROR` while trying alternatives. If none can receive the request, it returns that reply. An unknown outcome (`OutcomeUnknown`), such as a lost reply after transmission, stops the request because a replay can duplicate accounting records or affect lockout state. A correctly framed reply that fails validation (`TransmissionState::InvalidReply`) proves delivery but not the result, so the retry plan treats it as an unknown outcome and never sends the request again.
 
 ## Endpoint selection
 
-`bind_attempt` in [`client.rs`](../../libraries/tacacsrs_networking/src/routed/client.rs) makes up to three passes over the operation's route. Every pass skips endpoints that the request has already attempted, so the request never revisits an endpoint, even when an endpoint fails during connection setup. The passes balance three goals: return to a recovered preferred server soon, keep traffic on healthy servers, and still give the client a usable reply when every server is unhealthy.
+`scan_endpoints` in [`client.rs`](../../libraries/tacacsrs_networking/src/routed/client.rs) makes up to three passes over the operation's route. Every pass excludes endpoints already attempted by this request. The passes balance three goals: return to a recovered preferred server soon, keep traffic on healthy servers, and still give the client a usable reply when every server is unhealthy.
 
-Selection works in two stages. First, a pass decides whether the request may use an endpoint for this operation. That decision depends only on the operation's circuit on that endpoint, so authentication can be open on a server while authorization is closed on the same server. Second, the request acquires a connection to the chosen endpoint. Acquisition is the same for all three passes: the request reuses a usable cached connection, or it asks the endpoint for permission to open a new one. No pass can bypass reconnect backoff or refresh cooldown. If acquisition skips the endpoint, the endpoint still counts as attempted, and the current pass continues with the next endpoint.
+Each pass checks the operation's circuit before probing capacity. A transport failure, a refusal under reconnect policy, and a successful grant enter the request's exclusion history. Temporary lack of capacity does not. A busy candidate contributes a notification to the current scan. If no grant is available, `bind_attempt` can wait for any of those notifications and start a new scan within the caller's budget. When admission forbids waiting, the capacity request fails locally instead.
 
 ```mermaid
 flowchart TD
     start(["bind_attempt(operation)"]) --> p1
     subgraph p1["Pass 1: scheduled recovery"]
         r1["Check circuit state in configuration order<br/>(in memory, no network I/O)"] --> r2{"Circuit open and<br/>recovery interval elapsed?"}
-        r2 -- "yes" --> r3{"try_begin_recovery<br/>wins the trial?"}
+        r2 -- "yes" --> r3{"Trial available?"}
     end
     r3 -- "yes" --> acquire
     r2 -- "no, next endpoint" --> r1
@@ -188,17 +212,23 @@ flowchart TD
     end
     a2 -- "yes" --> acquire
     a2 -- "no, next endpoint" --> a1
-    p2 -- "no candidate" --> p3
+    p2 -- "healthy pools busy" --> change
+    p2 -- "no healthy route remains" --> p3
     subgraph p3["Pass 3: last resort"]
-        l1["Start at active position, wrap around"] --> l2{"try_begin_recovery<br/>with zero interval?"}
+        l1["Start at active position, wrap around"] --> l2{"Open circuit with<br/>trial available?"}
     end
     l2 -- "yes" --> acquire
     l2 -- "no, trial active" --> l1
-    p3 -- "no candidate" --> wait{"Untried endpoint with<br/>an active trial?"}
+    p3 -- "no candidate" --> capacity{"Busy pool found?"}
+    capacity -- "yes" --> change["Wait if allowed for any pool to change"] --> start
+    capacity -- "no" --> wait{"Untried endpoint with<br/>an active trial?"}
     wait -- "yes" --> park["Wait for the trial to finish<br/>or the endpoint to close"] --> start
     wait -- "no" --> none(["No endpoint: request fails"])
-    acquire["Mark attempted, then acquire"] --> result{"Acquire result"}
-    result -- "connection" --> bound(["BoundEndpoint"])
+    acquire["Probe an eligible endpoint"] --> result{"Acquire result"}
+    result -- "grant" --> claim{"Ordinary route or<br/>trial claim succeeds?"}
+    claim -- "yes" --> bound(["Record attempt and return binding"])
+    claim -- "no" --> next
+    result -- "busy" --> busy["Register capacity notification"] --> next
     result -- "backoff or cooldown" --> skip["Skip this endpoint"]
     result -- "connect error" --> fail["note_connect_failure:<br/>open circuits, start backoff"]
     skip --> next["Continue the current pass"]
@@ -209,17 +239,17 @@ flowchart TD
 
 **Pass 2, available,** starts at the active position, wraps around the route, and accepts only endpoints whose circuit for this operation is closed. A circuit is closed when the operation has no unresolved timeout, transport failure, or connection failure on that endpoint, and no `ERROR` from that endpoint that another server later beat with a completion. In steady state, this pass selects the preferred server.
 
-**Pass 3, last resort,** runs only when passes 1 and 2 did not bind the request. It starts at the active position and considers untried endpoints with open circuits. It uses the same trial admission as scheduled recovery with a zero interval, so it skips the recovery wait but still admits only one trial per circuit. A last-resort attempt therefore cannot run beside a scheduled recovery trial or another last-resort trial on the same circuit.
+**Pass 3, last resort,** runs only when the earlier passes did not bind the request and no healthy eligible pool remains. A capacity wait registered during pass 2 keeps the request in the global queue if waiting is allowed. A busy trial in pass 1 alone does not prevent last resort. Pass 3 starts at the active position and considers untried endpoints with open circuits. It uses the same trial admission as scheduled recovery with a zero interval, so it skips the recovery wait but still admits only one trial per circuit.
 
 Last resort overrides the circuit and nothing else. It has these permissions and limits:
 
 - It can choose an endpoint whose circuit is open, before that circuit's recovery interval has elapsed.
 - It can reuse the endpoint's cached connection, including a `warm-idle` connection, when the connector has not recorded a failure for that connection's transport.
 - It can open a new connection only when the endpoint allows one. Reconnect backoff after a connection or transport failure refuses the new connection. Refresh cooldown after a failed aggregate-failure replacement also refuses it. In both cases, the endpoint is skipped.
-- It cannot choose an endpoint that the request already attempted in pass 1 or pass 2, including an endpoint that those passes skipped.
+- It cannot choose an endpoint already examined in this scan. A busy endpoint can participate in a later scan if the request has not used it.
 - It cannot claim a circuit whose trial is active. If that trial belongs to another request, this request can wait for the trial, as the next paragraph describes.
 
-When last resort skips an endpoint, the request drops its trial permit. Dropping the permit releases the trial without restarting the circuit's recovery interval. The debug message "Using ... although its circuit is open because no other server is available" is logged when last resort claims the trial, before acquisition, so the message appears even when backoff or cooldown then skips the endpoint.
+For both recovery passes, the agent checks trial eligibility before probing the pool and claims the trial against the observed circuit revision once it has capacity. A busy probe leaves the revision unchanged, allowing a login already waiting at a prompt to complete its recovery trial. A successful new claim supersedes that login's authority to update the circuit. The debug message `Using open-circuit server as last resort` records consideration of the endpoint before acquisition. It does not establish that the agent sent a packet.
 
 If every pass fails and one or more untried endpoints have a trial in progress, the request waits for any of those trials to end or an endpoint to close. The request then selects again within its original deadline. Shutdown wakes waiting requests. An endpoint that reaches its retirement cutoff no longer counts as a candidate for replay.
 
@@ -230,13 +260,14 @@ Pass 1 walks the route in configuration order, but the walk only reads circuit s
 - **Within one binding:** if the trial endpoint fails during connection setup, pass 1 continues and can claim the next due endpoint.
 - **Across bindings:** if the exchange ends with a validated `ERROR` or proven non-delivery and the retry plan allows another attempt, the next binding runs pass 1 again and can claim another due endpoint.
 
-Each endpoint is tried at most once per request, so the number of trials in one request is bounded by the number of endpoints that are due for recovery for that operation. Each trial carries the real user request, and the user can see two costs from it. The caller's deadline bounds the whole request, including every binding and attempt, and each attempt is also capped at the server's `timeout`.
+The agent budgets one attempt per eligible endpoint and one additional opportunity per single-connect endpoint for proven non-delivery after a shared socket failure. Each trial carries the real user request. The caller's deadline bounds the whole request, including every binding and attempt, and each attempt is also capped at the server's `timeout`.
 
 The first cost is connection setup. If a trial endpoint has no warm connection, the request opens one, and the server `timeout` bounds the TCP connect and the TLS handshake together. A failed connection sends nothing, so selection continues. Every further due endpoint that also fails to connect adds another connection timeout before the request reaches a healthy server, unless the caller's deadline expires first.
 
 The second cost is the exchange, and the outcome decides what the user sees:
 
-- **Validated `ERROR` or proven non-delivery.** The retry plan allows another attempt. With `ordered-safe-retry`, the next binding runs selection again. That binding can claim another due endpoint before the request reaches a healthy server. With `deferred-failover`, the attempt budget is one, so the trial's result is the user's result.
+- **Proven non-delivery.** Under either strategy, the next scheduled binding can claim another due endpoint before the request reaches a healthy server.
+- **Validated `ERROR`.** Ordered safe retry permits another eligible server. Deferred failover returns the trial's reply.
 - **Unknown outcome.** A timeout after transmission, a connection reset, or a protocol fault leaves the outcome unknown. The retry plan does not replay authentication, authorization, or accounting after an unknown outcome, because a replay can duplicate accounting records or affect lockout state. The user's request fails after waiting up to the server `timeout`.
 
 While a server stays unhealthy, these costs repeat about once per operation per recovery interval, and they stop when the trial succeeds or the server is removed from the configuration. The design accepts this cost because server churn is expected to be uncommon, and real-request trials need no extra probe traffic or configuration. Operators who see random delays during server churn can increase `failover-recovery-interval-seconds` to make trials less frequent.
@@ -245,9 +276,29 @@ A probe-based alternative is deferred until the cost proves to be a problem in p
 
 ### Acquiring a connection
 
-[`EndpointSlot::acquire`](../../libraries/tacacsrs_networking/src/routed/endpoint.rs) returns a connection, a skip, or an error. It first tries to lease the cached connection without the connect lock. A lease checks that the connector has not recorded a failure for the cached connection's current transport. A successful lease increments the binding count and cancels idle eviction. If no usable connection exists, the caller takes the endpoint's `connect_lock` and tries the lease again, because another caller may have finished setup while this caller waited. If that other caller completed a connection attempt that failed, this caller skips the endpoint instead of repeating the failure.
+[`EndpointSlot::acquire`](../../libraries/tacacsrs_networking/src/routed/endpoint.rs) distinguishes a ready client, a busy factory, an unavailable endpoint, and a failed acquisition. A lease checks the cached client's transport failure marker, increments the binding count, and cancels idle eviction. If the factory lock is held, an agent probe registers for publication and moves on. Direct clients can instead wait for the lock within their deadlines.
 
 Before it opens a new connection, the slot asks `EndpointHealth::begin_connect` for permission. The health state refuses the attempt during reconnect backoff after an actual connection failure, and during refresh cooldown after an aggregate-failure replacement. A refused attempt is a skip, not a failure, so it does not extend the backoff. An allowed attempt increments the generation and clears the previous generation's failure evidence.
+
+The agent polls a cold factory once. If it needs asynchronous work, such as WATCHDOG preflight, the pool registers a task with its lifecycle and returns a capacity notification. The pool publishes success or records a generation-fenced establishment failure independently of the initiating request. The owner releases the lock before waking observers. A request can use an alternative during setup without aborting the original factory. If setup finishes without a binding and no route prefers the pool, the configured idle timeout starts at publication.
+
+The agent's [six FIFO heads](../scheduling/dispatch.md) compete for session or setup grants. Probing a busy pool does not reserve a new waiting place on that server. A ready native client can supply a reserved session, a setup owner with a physical socket permit, or a dedicated grant.
+
+Pool membership and transport-origin validity have separate lifetimes. A replacement dial preserves the epoch of viable pooled sockets, live draining conversations, and a claimed incoming sibling. The epoch check and socket publication share the epoch lock, so publication cannot insert an obsolete origin after a competing dial advances the epoch. A fixed exchange can unseal its observation for a same-endpoint retry only after a proven `NotSent` result; the replacement session then supplies the origin used for outcome reporting. Unknown outcomes and invalid replies do not permit this rebinding.
+
+Unanswered orphan requests retain their wire credits until their replies arrive or the socket closes. Silence does not terminate a live login prompt while orphaned requests leave new-session capacity available. Orphan teardown becomes eligible when no live conversations remain or the orphans exhaust that capacity; stalled writes have a separate bounded timeout. Removing the last live session or publishing a sibling wakes pending graceful rotation. Rotation rechecks membership under the pool write lock before disabling admission, so concurrent rotations retain one usable socket while live conversations and wire headroom remain. An ordered orphan index tracks the oldest orphan without scanning unrelated session routes on each reply.
+
+The networking regression suite exercises these production transitions, including the orphan index through state-machine property tests. The explicit-state models check their stated bounded abstractions and include negative mutations. Those results do not establish correctness for every possible runtime interleaving.
+
+When a lone pooled socket reaches the orphan-rotation threshold, new arrivals request a sibling even below the normal load threshold. The current socket retains prompt conversations and remaining wire headroom until that sibling is published. This avoids withdrawing the last usable member based only on a snapshot of unused connection permits. If the configured cap prevents a sibling, the remaining headroom stays usable; a completed conversation or exhausted orphan capacity can still make retirement eligible.
+
+### Client wire window and server queues
+
+`max-in-flight-per-connection` is a client policy for unanswered requests, including orphans. Its default of 56 reserves 48 new-session credits and 8 continuation credits. A delivered challenge releases its request credit, so a conversation waiting for downstream password input can remain open without consuming the wire window. The default is conservative and configurable; it is not a measured server capacity.
+
+In [tac_plus-ng revision `5f77f05`](https://github.com/MarcJHuber/event-driven-servers/blob/5f77f05eb38f92d163e8b45b656939105ff4de2e/tac_plus-ng/packet.c#L900-L951), `MAXIMUM_QUEUED_PACKETS = 64` limits each connection's output queue and delayed-reply queue separately. The output count decreases when a packet is written to the socket. It does not count all active authentication sessions or all requests still being processed. A burst larger than 64 can succeed when replies drain concurrently, and parked `GETPASS` conversations can coexist with further traffic. Successful bursts do not demonstrate that more than 64 replies occupied either server queue simultaneously.
+
+The unanswered-request-limit peers in `upstream_archetypes.rs` are deliberately synthetic fault-injection scenarios. They count work from request receipt through reply transmission, including simulated processing delays. `WireCreditModel` checks client credit conservation under an atomic-reply abstraction; it does not model tac_plus-ng's output buffering. Separate regression coverage keeps 80 prompt conversations open on one connection, sends accounting traffic, and resumes every conversation.
 
 ## Outcome classification
 
@@ -258,9 +309,10 @@ Each attempt outcome has a defined effect on the request, the operation's route,
 | Completed result (`PASS`, `FAIL`, accounting success, or another non-`ERROR` reply) | Request ends with the result. | Commits this endpoint as preferred for the operation when required. Closes a recovery trial's circuit. Opens circuits of rejected endpoints whose transports are still current. | Clears aggregate evidence and records the last completed operation. |
 | Validated `ERROR` reply | Endpoint is excluded. The request continues if the plan and route allow it. | On a closed circuit, no immediate change occurs; if another endpoint completes the same request on the current published catalog, the rejecting endpoint's circuit opens at that commit. On an active or challenge-released recovery trial, the reply immediately reopens the circuit and restarts the recovery interval within the generation and origin fence. | Stays cached. Adds `server-error` evidence for the operation. |
 | Server timeout on an established session (`TransportPhase::Session`) | Outcome is unknown. The request stops. | Opens the operation's circuit and advances affected routes. | Stays cached. Adds `server-timeout` evidence on a confirmed shared transport. |
-| Server timeout after timely setup before session creation | Nothing was sent on a session. | Opens only the affected operation's circuit and advances affected routes, whether setup completion published before or after the deadline. | Stays cached. Adds no aggregate `server-timeout` evidence. |
+| Server timeout after timely setup but before packet submission | The initial request is unsent even if the session was already reserved. | Opens only the affected operation's circuit and advances affected routes, whether setup completion published before or after the deadline. | Adds no aggregate `server-timeout` evidence. A connection still negotiating can close when the reservation is released. |
 | Invalid reply (a reply with a matching header whose body fails [message validation](../agent.md#message-validation), such as a bad length, an unknown status, a challenge in a single-exchange session, or invalid text or argument syntax on the typed path) | Outcome is unknown. The request stops without a replay. | Opens only this operation's circuit and advances its route, so later requests use the next server. | A shared connection stays cached, and a dedicated connection closes. Adds no aggregate evidence. Increments the operation's `invalid-replies` statistic. |
-| Transport failure (reset, truncated packet, protocol fault) | Not-sent failures can continue. Unknown outcomes stop. | Opens the circuit of every supported operation on the endpoint and advances every affected route. | Detached and draining. Starts reconnect backoff. |
+| Isolated socket failure with a viable sibling | Proven unsent work may continue. Unknown outcomes stop. | A member failure alone does not displace the pool. | Remove the failed socket and keep viable siblings. |
+| Failure of the usable transport generation | Proven unsent work may continue. Unknown outcomes stop. | Opens the circuits of supported operations across the shared pool and advances affected routes. | Detach and drain. Apply the cold reconnect policy. |
 | Connection setup failure | Endpoint is skipped, and selection continues. | Opens the endpoint's circuits. | Starts reconnect backoff. |
 | Server timeout during lazy TCP or TLS setup | Nothing was sent, so the request can continue. | Opens the endpoint's circuits, the same as a connection setup failure. | Detached. Starts reconnect backoff. |
 | Caller deadline or cancellation | Request ends. | No change. | No change. |
@@ -290,7 +342,7 @@ A closed circuit is eligible for the available pass. An open circuit is on hold:
 
 ## Connection cache lifecycle
 
-Each endpoint has at most one cached connection, and idle retention never creates extra connections. The cache state that diagnostics report summarizes the endpoint's connection owner. The following diagram shows the states and the events that move a connection between them.
+The cache state describes the lifetime of a client, not the number of sockets in its pool. Compatible endpoint slots can share a cached client. The following diagram shows how a change of preference or the release of the last binding can start the idle timer. The separate [socket scale-in policy](../scheduling/connections.md#growing-contracting-and-replacing-the-pool) can retire an extra socket without evicting that client.
 
 ```mermaid
 stateDiagram-v2
@@ -364,7 +416,7 @@ The timer values share a configured interval, but each timer tracks a different 
 | Timer | Setting and start condition | What it delays or expires | Reset or release condition | Diagnostic fields |
 | --- | --- | --- | --- | --- |
 | Operation circuit recovery interval | `failover-recovery-interval-seconds`; starts when an operation circuit opens and restarts after another failure on that circuit. | Scheduled recovery in pass 1 waits for the interval. Last resort in pass 3 can try an open circuit before the interval elapses, if no trial is already active. | A completed result closes the circuit. A failed trial restarts the interval. Dropping a trial permit releases the trial without restarting the interval. | `recovery-eligible-in-milliseconds`, `recovery-trial-in-progress` |
-| Cold reconnect backoff | `failover-recovery-interval-seconds`; starts after a connection setup or transport failure. | A request that needs a new connection cannot connect until the backoff expires. A usable cached connection does not need cold reconnect admission. | The first allowed new connection clears the backoff. A skipped request does not extend it. | `cold-reconnect-blocked-by` = `connection-backoff`, `reconnect-eligible-in-milliseconds` |
+| Cold reconnect backoff | A productive transport can get an immediate replacement. Unproductive failures back off from 250 ms, doubling up to `failover-recovery-interval-seconds`. | A request cannot open a cold connection before eligibility returns. | A skipped request does not extend the delay. A completion on a stable connection can clear the failure streak. | `cold-reconnect-blocked-by` = `connection-backoff`, `reconnect-eligible-in-milliseconds` |
 | Aggregate refresh cooldown | `failover-recovery-interval-seconds`; the first new connection after aggregate retirement is allowed immediately and schedules the next refresh deadline. | If that replacement also reaches aggregate failure, further cold connections wait until the scheduled deadline. Last resort cannot bypass the wait. | When the deadline passes, a later allowed connection schedules the next deadline. Requests skipped during cooldown do not extend it. | `refresh-required`, `cold-reconnect-blocked-by` = `refresh-cooldown`, `replacement-eligible-in-milliseconds` |
 | Failure evidence lifetime | `failover-recovery-interval-seconds`; each operation's failure evidence starts at that failure. | Evidence older than the interval no longer contributes to aggregate failure. This timer does not block a request. | A new failure replaces that operation's evidence. A completed result clears all evidence for the connection generation. | `recent-failure-age-milliseconds`, `failure-evidence-expires-in-milliseconds` |
 | Warm idle retention | `upstream-connection-idle-timeout-seconds`; starts when no operation prefers the endpoint and no binding holds its connection. | Retires the unused connection when the timeout expires; it does not delay a request or a cold connection. | Reuse cancels eviction. A new idle period starts when the connection becomes unused again. | `idle-evict-in-milliseconds`, `cache-state` |
@@ -445,12 +497,12 @@ The routing diagnostics expose the state on this page without changing it. [`Rou
 
 ## Invariants
 
-The following invariants hold for every change to the routed client. Tests in [`client.rs`](../../libraries/tacacsrs_networking/src/routed/client.rs) and the agent upstream manager check them, and the [routing contracts](../spec/routing-contracts.md) list the evidence.
+The following invariants hold for every change to the routed client. The [routed client tests](../../libraries/tacacsrs_networking/src/routed/client/tests.rs) and [upstream manager tests](../../libraries/tacacsrs_agent/src/upstream/manager/tests.rs) check them, and the [routing contracts](../spec/routing-contracts.md) list the evidence.
 
-1. A request attempts each endpoint at most once.
-2. Only a completed non-`ERROR` result moves an operation's preferred server toward a fallback. A validated `ERROR` never moves the route by itself.
+1. A busy probe does not consume an attempt. A detached setup cancelled before transmission can rebind. A shared socket failure with proven non-delivery can release its endpoint exclusion once for scheduled retry. A server that returned `ERROR` remains excluded for that request.
+2. A completed alternative can commit provisional rejections. Capacity spillover and an isolated closed-circuit `ERROR` do not by themselves commit a fallback preference.
 3. An operation's route and circuits do not change because of another operation's `ERROR` replies or timeouts. Only transport failure and aggregate failure affect every operation on an endpoint.
-4. Each endpoint has at most one cached connection, and concurrent callers share connection setup.
+4. Each pool has at most one cached client. Compatible entries can share that client and its independently negotiated sockets.
 5. Requests during reconnect backoff or refresh cooldown skip the endpoint and do not extend the wait.
 6. Each circuit admits at most one recovery or last-resort trial at a time.
 7. A report affects only the connection generation and transport origin that the attempt captured.

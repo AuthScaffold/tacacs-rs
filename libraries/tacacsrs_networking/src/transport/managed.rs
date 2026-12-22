@@ -80,6 +80,13 @@ impl TransportActivity {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CloseReason {
+    Graceful,
+    Forced,
+    IoFailure,
+}
+
 pub(crate) struct TransportControl {
     reader: ControlledHalf<Box<dyn AsyncRead + Unpin + Send>>,
     writer: ControlledHalf<Box<dyn AsyncWrite + Unpin + Send>>,
@@ -88,12 +95,14 @@ pub(crate) struct TransportControl {
     counters: Option<crate::ServerCounters>,
     graceful: AtomicBool,
     record: Option<Arc<crate::statistics::ConnectionRecord>>,
+    slot_permit: Option<Arc<crate::scheduler::ConnectionSlotPermit>>,
 }
 
 impl TransportControl {
     pub(crate) fn wrap(
         transport: BoxedTransport,
         activity: Arc<TransportActivity>,
+        slot_permit: Option<crate::scheduler::ConnectionSlotPermit>,
     ) -> (BoxedTransport, Arc<Self>) {
         let counters = transport.counters();
         let record = transport.connection_record();
@@ -107,20 +116,40 @@ impl TransportControl {
             counters,
             graceful: AtomicBool::new(false),
             record,
+            slot_permit: slot_permit.map(Arc::new),
         });
-        (BoxedTransport::new(ManagedTransport(control.clone())), control)
+        (
+            BoxedTransport::new(ManagedTransport(control.clone()))
+                .with_control(Arc::downgrade(&control)),
+            control,
+        )
     }
 
     pub(crate) fn close(&self) {
-        self.finish(false);
+        self.finish(CloseReason::Forced);
     }
 
-    fn finish(&self, graceful: bool) {
+    pub(crate) fn pooled_permit(
+        &self,
+    ) -> Option<std::sync::Weak<crate::scheduler::ConnectionSlotPermit>> {
+        self.slot_permit.as_ref().map(Arc::downgrade)
+    }
+
+    pub(crate) fn release_pooled_permit(&self) {
+        if let Some(permit) = &self.slot_permit {
+            permit.release(false);
+        }
+    }
+
+    fn finish(&self, reason: CloseReason) {
         self.reader.close();
         self.writer.close();
         if !self.closed.swap(true, Ordering::AcqRel) {
             if let Some(record) = &self.record {
-                record.close(graceful);
+                record.close(matches!(reason, CloseReason::Graceful));
+            }
+            if let Some(permit) = &self.slot_permit {
+                permit.release(matches!(reason, CloseReason::IoFailure));
             }
             self.activity.active.fetch_sub(1, Ordering::AcqRel);
             self.activity.changed.notify_waiters();
@@ -130,7 +159,11 @@ impl TransportControl {
 
 impl Drop for TransportControl {
     fn drop(&mut self) {
-        self.finish(self.graceful.load(Ordering::Acquire));
+        self.finish(if self.graceful.load(Ordering::Acquire) {
+            CloseReason::Graceful
+        } else {
+            CloseReason::Forced
+        });
     }
 }
 
@@ -171,7 +204,7 @@ impl AsyncRead for ManagedReader {
                 if let Some(counters) = &self.0.counters {
                     counters.io_error(error, false);
                 }
-                self.0.close();
+                self.0.finish(CloseReason::IoFailure);
             }
             _ => {}
         }
@@ -193,7 +226,7 @@ impl AsyncWrite for ManagedWriter {
             if let Some(counters) = &self.0.counters {
                 counters.io_error(error, true);
             }
-            self.0.close();
+            self.0.finish(CloseReason::IoFailure);
         }
         result
     }
@@ -207,7 +240,7 @@ impl AsyncWrite for ManagedWriter {
             if let Some(counters) = &self.0.counters {
                 counters.io_error(error, true);
             }
-            self.0.close();
+            self.0.finish(CloseReason::IoFailure);
         }
         result
     }
@@ -223,7 +256,7 @@ impl AsyncWrite for ManagedWriter {
                 if let Some(counters) = &self.0.counters {
                     counters.io_error(error, true);
                 }
-                self.0.close();
+                self.0.finish(CloseReason::IoFailure);
             }
             Poll::Pending => {}
         }
@@ -258,7 +291,7 @@ mod tests {
         let counters = owner.for_connection(None, None);
         let transport = BoxedTransport::new(client.unwrap()).with_counters(counters);
         let (transport, control) =
-            TransportControl::wrap(transport, Arc::new(TransportActivity::default()));
+            TransportControl::wrap(transport, Arc::new(TransportActivity::default()), None);
         (transport, control, peer.unwrap().0, owner)
     }
 
@@ -273,6 +306,7 @@ mod tests {
         let (transport, control) = TransportControl::wrap(
             BoxedTransport::new(client.unwrap()),
             Arc::new(TransportActivity::default()),
+            None,
         );
         let (mut reader, mut writer) = transport.split();
         let mut byte = [0; 1];
@@ -483,7 +517,7 @@ mod tests {
             .await
             .unwrap();
         let (transport, control) =
-            TransportControl::wrap(transport, Arc::new(TransportActivity::default()));
+            TransportControl::wrap(transport, Arc::new(TransportActivity::default()), None);
         let packet_reader = crate::PacketReader::new(None).with_counters(transport.counters());
         let (mut reader, writer) = transport.split();
         let read_result = {

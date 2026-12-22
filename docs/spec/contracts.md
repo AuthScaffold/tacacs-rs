@@ -84,7 +84,7 @@ Evidence uses repository-relative links and literal symbol names so reviewers ca
 
 - **Observed behavior:** The raw listener limits active downstream connections. A multi-turn authentication session releases its upstream admission permit while waiting on the client and reacquires admission for the continuation. A stalled login may still occupy a downstream connection and an upstream session.
 - **Evidence:** [proxy listener](../../libraries/tacacsrs_agent/src/services/tacacs_proxy/listener/mod.rs) :: `accept_loop`; [proxy session](../../libraries/tacacsrs_agent/src/services/tacacs_proxy/upstream_bridge/session.rs) :: `run_pinned_proxy_session`.
-- **Tests:** [proxy bridge tests](../../libraries/tacacsrs_agent/src/services/tacacs_proxy/upstream_bridge/mod.rs) :: `stalled_ascii_prompts_release_permits_and_continuations_are_rate_limited`; [three-peer scenario](../../tests/e2e/test_scenario_kubesonic_proxy_mtls.py) :: `test_three_mtls_peers_mix_aaa_and_fail_over`.
+- **Tests:** [proxy admission tests](../../libraries/tacacsrs_agent/src/services/tacacs_proxy/upstream_bridge/tests/admission.rs) :: `stalled_ascii_prompts_release_permits_and_continuations_are_rate_limited`; [three-peer scenario](../../tests/e2e/test_scenario_kubesonic_proxy_mtls.py) :: `test_three_mtls_peers_mix_aaa_and_fail_over`.
 - **Limit:** The fixture verifies isolation for a fixed login, authorization, and accounting workload. Measure the deployment's login bursts, queued audit traffic, and recovery load before setting capacity targets.
 
 ## Revalidate the baseline

@@ -114,7 +114,7 @@ For component-based hosting, use the `host` module. The rest of this section des
 
 `TacacsClientService::upstream_probe` returns an `UpstreamProbe`. `UpstreamProbe::arm` adds `DegradationReason::UpstreamWatchdogPending`, so readiness waits for the first probe result. Each new server set adds the pending reason again. The probe uses the normal client API accounting path. Capacity pressure or cancellation produces an inconclusive result and leaves health unchanged. A result for an old server set has no effect.
 
-A final accounting reply counts as probe success. Normal retry can discard an intermediate `ERROR`, so that reply does not override a later failed attempt. No eligible accounting server produces probe failure. A failed probe adds `DegradationReason::UpstreamWatchdogFailed` and withdraws readiness until a later probe succeeds. `RuntimeHealthSnapshot::is_listening` reports a live process with bound listeners, without a configuration requirement.
+The first valid accounting reply ends the readiness probe successfully, even when its status is `ERROR`. No eligible accounting server produces probe failure. Cancellation or local admission pressure can make the result inconclusive. A failed probe adds `DegradationReason::UpstreamWatchdogFailed` and withdraws readiness until a later probe succeeds. `RuntimeHealthSnapshot::is_listening` reports a live process with bound listeners, without a configuration requirement.
 
 ```rust,no_run
 use std::sync::Arc;
@@ -247,7 +247,7 @@ The [daemon failover guide](../../docs/agent.md#failover-behavior) explains whic
 
 `config::RuntimePolicy` projects canonical service policy into a `FailoverPlan` attempt budget.
 `tacacsrs_networking::retry` applies the conservative replay rules and owns the retry loop.
-The networking `routed` module owns endpoint catalogs, operation identities, circuits, reconnect serialization, and lifecycle state. It keeps one shared connection per server for all operations and per-operation circuits and routes.
+The networking `routed` module owns endpoint catalogs, operation identities, circuits, reconnect serialization, and lifecycle state. Compatible entries can share a cached client and its socket pool while keeping separate operation circuits. Both agent interfaces use the [global weighted scheduler](../../docs/scheduling/dispatch.md).
 The agent does not keep duplicate routing or retry state.
 
 Each ingress path implements `FailoverAttempt` and returns one `Attempt` value for each try.
@@ -261,7 +261,9 @@ Bindings report validated `ERROR` through `note_server_error`, completed executi
 
 The downstream writer opens the next client turn only after it writes a full authentication prompt. If a reply expires before any bytes are written, the session can queue one local `ERROR` with a separate write deadline when sequence space and queue capacity allow. Other sessions can continue on the connection. If a partial write expires, the writer closes the connection to protect the frame boundary.
 
-Both local services default to `ordered-safe-retry`. The explicit `deferred-failover` option permits one attempt and returns `ERROR` without promoting an untried alternative. `upstream-connection-idle-timeout-seconds` retains unbound connections that no operation prefers for 60 seconds by default. Zero evicts unused connections immediately. Policy-only publication updates pending idle deadlines without replacing the catalog; removal and shutdown cutoffs take precedence.
+Both local services default to `ordered-safe-retry`. Both strategies permit rescheduling a proven-unsent initial request. The explicit `deferred-failover` option returns a validated `ERROR` immediately, while ordered safe retry can try another eligible server.
+
+`upstream-connection-idle-timeout-seconds` retains unbound connections that no operation prefers for 60 seconds by default. Zero evicts unused connections immediately. Policy-only publication updates pending idle deadlines without replacing the catalog; removal and shutdown cutoffs take precedence.
 
 Services reach routing and admission through `upstream::OperationRouter`. The
 router binds one `PolicyService` identity at construction. A service therefore
@@ -710,7 +712,7 @@ The client API listener also serves this snapshot as detailed health by adding t
 
 Startup binds listeners without running a connection warm-up pass across configured TACACS+ servers. Upstream connections open on demand when client requests arrive, or when the optional upstream watchdog (`add_upstream_watchdog`) sends an accounting `WATCHDOG` probe. When `connect-preflight` is `accounting-watchdog`, opening a connection to an accounting-capable server also runs an accounting `WATCHDOG` preflight probe before caching the client.
 
-Per-server reconnect attempts are serialized inside `UpstreamManager`. When concurrent requests target the same TACACS+ server, they share one in-flight connection attempt instead of opening duplicate TCP or TLS handshakes. If that attempt succeeds, waiting callers reuse the cached client; if it fails, they fail over according to the active failover policy.
+The networking layer serializes creation of a cached client within each transport pool. Different pools can initialize concurrently. A pending factory publishes its result independently of the initiating caller, so the scheduler can check a backup while the primary initializes. Each reusable client can manage several separately negotiated sockets.
 
 ### Client API request handling
 

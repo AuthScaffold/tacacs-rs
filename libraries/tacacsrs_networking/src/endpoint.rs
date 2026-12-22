@@ -12,6 +12,9 @@ use tacacsrs_secrets::SecretBytes;
 
 use crate::establish::{ConnectOptions, PreparedTransport};
 
+pub(crate) type PoolLogIdentity =
+    Arc<std::sync::RwLock<Arc<tacacsrs_logging::EndpointLogIdentity>>>;
+
 /// Host-owned checks for resolved and connected TCP destinations.
 ///
 /// Guards must be thread-safe and must not perform network I/O. Endpoint clones
@@ -56,9 +59,13 @@ pub struct PreparedEndpoint {
     pub(crate) options: ConnectOptions,
     pub(crate) connection_guard: Option<Arc<dyn ConnectionGuard>>,
     pub(crate) revocation_verifier: Option<Arc<dyn crate::RevocationVerifier>>,
+    pub(crate) operation_weights: Option<Arc<crate::SharedOperationWeights>>,
+    pub(crate) socket_budget: Arc<crate::PhysicalSocketBudget>,
     pub(crate) counters: crate::ServerCounters,
     pub(crate) preparation_payload: crate::PreparationPayload,
+    pub(crate) route_payload: crate::PreparationPayload,
     pub(crate) log_identity: Arc<tacacsrs_logging::EndpointLogIdentity>,
+    pub(crate) pool_identity: Option<PoolLogIdentity>,
 }
 
 impl PreparedEndpoint {
@@ -123,6 +130,13 @@ impl PreparedEndpoint {
         log_identity.source_ip = source_ip;
         log_identity.client_cert_sha256 = client_cert_sha256;
 
+        let max_conns = usize::from(options.pool_options().max_connections().get());
+        let socket_budget = crate::PhysicalSocketBudget::new(max_conns);
+        let mut counters = crate::ServerCounters::default();
+        if single_connection {
+            counters.bind_socket_budget(&socket_budget);
+        }
+
         Self {
             address,
             single_connection,
@@ -132,9 +146,13 @@ impl PreparedEndpoint {
             options,
             connection_guard: None,
             revocation_verifier: None,
-            counters: crate::ServerCounters::default(),
+            operation_weights: None,
+            socket_budget,
+            counters,
             preparation_payload: crate::PreparationPayload::default(),
+            route_payload: crate::PreparationPayload::default(),
             log_identity: Arc::new(log_identity),
+            pool_identity: None,
         }
     }
 
@@ -155,6 +173,18 @@ impl PreparedEndpoint {
     #[must_use]
     pub fn log_identity(&self) -> &Arc<tacacsrs_logging::EndpointLogIdentity> {
         &self.log_identity
+    }
+
+    /// Pins the current published pool name for the lifetime of one new socket.
+    pub(crate) fn for_dial(&self) -> Self {
+        let mut endpoint = self.clone();
+        if let Some(identity) = endpoint.pool_identity.take() {
+            endpoint.log_identity = identity
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+        }
+        endpoint
     }
 
     /// Records whether the configured server accepts accounting requests.
@@ -198,6 +228,56 @@ impl PreparedEndpoint {
         self.options.packet_body_limit()
     }
 
+    /// Overrides the per-server connection pool and per-connection wire window options.
+    ///
+    /// Allocates an isolated [`crate::PhysicalSocketBudget`] for the modified clone so
+    /// candidate preparation never mutates a live endpoint's cap before commit.
+    #[must_use]
+    pub fn with_pool_options(mut self, pool: crate::PoolOptions) -> Self {
+        self.options = self.options.with_pool_options(pool);
+        self.socket_budget =
+            crate::PhysicalSocketBudget::new(usize::from(pool.max_connections().get()));
+        if self.single_connection {
+            self.counters.bind_socket_budget(&self.socket_budget);
+        }
+        self
+    }
+
+    /// Shares an existing [`crate::PhysicalSocketBudget`] across a re-prepared server identity.
+    #[must_use]
+    pub fn with_shared_socket_budget(mut self, budget: Arc<crate::PhysicalSocketBudget>) -> Self {
+        self.socket_budget = budget;
+        if self.single_connection {
+            self.counters.bind_socket_budget(&self.socket_budget);
+        }
+        self
+    }
+
+    /// Returns the shared physical socket budget for this endpoint.
+    #[must_use]
+    pub fn socket_budget(&self) -> Arc<crate::PhysicalSocketBudget> {
+        Arc::clone(&self.socket_budget)
+    }
+
+    /// Returns the configured per-server connection pool and wire window options.
+    #[must_use]
+    pub const fn pool_options(&self) -> crate::PoolOptions {
+        self.options.pool_options()
+    }
+
+    /// Attaches shared work-conserving operation weights used by the endpoint's scheduler.
+    #[must_use]
+    pub fn with_operation_weights(mut self, weights: Arc<crate::SharedOperationWeights>) -> Self {
+        self.operation_weights = Some(weights);
+        self
+    }
+
+    /// Returns the attached shared operation weights, if any.
+    #[must_use]
+    pub const fn operation_weights(&self) -> Option<&Arc<crate::SharedOperationWeights>> {
+        self.operation_weights.as_ref()
+    }
+
     /// Retains accounting for endpoint strings, keys, and native callback payload.
     #[must_use]
     pub fn with_preparation_payload(mut self, payload: crate::PreparationPayload) -> Self {
@@ -208,7 +288,20 @@ impl PreparedEndpoint {
     /// Returns retained Rust preparation payload, excluding native allocations.
     #[must_use]
     pub fn retained_payload_bytes(&self) -> u64 {
+        self.transport_payload_bytes() + self.route_payload.retained_bytes()
+    }
+
+    /// Returns the payload shared by all aliases of this transport.
+    #[must_use]
+    pub fn transport_payload_bytes(&self) -> u64 {
         self.preparation_payload.retained_bytes()
+    }
+
+    /// Attaches the independent name reservation for this route.
+    #[must_use]
+    pub fn with_route_payload(mut self, payload: crate::PreparationPayload) -> Self {
+        self.route_payload = payload;
+        self
     }
 
     /// Attaches execution-time host checks without changing the source configuration.

@@ -80,6 +80,11 @@ mod tests {
             shared_secret: None,
             timeout: 5,
             single_connection: false,
+            max_connections: 4,
+            max_in_flight_per_connection: 56,
+            connection_selection:
+                tacacsrs_config::tacacsrs::ConnectionSelectionMode::LatencyPreferred,
+            congestion_control: tacacsrs_config::tacacsrs::CongestionControlMode::ActiveProbing,
             domain_name: None,
             sni_enabled: None,
             client_identity: None,
@@ -474,7 +479,7 @@ mod tests {
         );
         let bridge = UpstreamBridge::new(Arc::clone(&manager));
 
-        // 1. Thread 4: Under DeferredFailover (plan budget = 1), even though secondary:49 is
+        // 1. Thread 4: Under DeferredFailover, even though secondary:49 is
         // untried, accounting-error:49's ERROR reply is returned terminally to the caller and
         // must be counted under terminal_failures rather than failover_rescued.
         for _ in 0..3 {

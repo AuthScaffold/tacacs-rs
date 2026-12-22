@@ -18,12 +18,14 @@
 //! flows over the returned session object.
 
 use std::sync::{Arc, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use anyhow::Context;
 use tacacsrs_logging::{FaultCode, ResultFaultExt};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tacacsrs_secrets::SecretBytes;
+use crate::PoolOptions;
 use crate::connection::failure::ConnectionFailure;
 use crate::connection::task::DriverTask;
 
@@ -33,8 +35,10 @@ use crate::exchange_error::{ProtocolFailure, protocol_frame_failure};
 mod write_loop;
 
 use crate::single_connect::{SingleConnectFlag, SingleConnectionState};
-use crate::session::{OutboundPacket, PacketDispatchError, SessionManager, SharedSession};
+use crate::session::{PacketDispatchError, SessionManager, SharedSession};
+use crate::transport::{BoxedTransport, Transport};
 
+pub(crate) use self::write_loop::CLEAN_WRITER_SHUTDOWN_TIMEOUT;
 use self::write_loop::run_write_loop;
 
 /// A multiplexed TACACS+ connection runtime.
@@ -51,7 +55,10 @@ use self::write_loop::run_write_loop;
 pub(crate) struct MultiplexedConnection {
     session_manager: Arc<SessionManager>,
     runtime: Arc<ConnectionRuntime>,
+    created_at: tokio::time::Instant,
     driver: OnceLock<DriverTask>,
+    driver_exited: AtomicBool,
+    driver_exited_notify: tokio::sync::Notify,
     transport_origin: crate::TransportOrigin,
     cache_eviction: Option<(
         Weak<crate::single_connect::SharedConnectionCache>,
@@ -64,12 +71,13 @@ struct ConnectionRuntime {
     packet_reader: PacketReader,
     packet_writer: PacketWriter,
     negotiate_single_connect: bool,
+    abrupt_close: AtomicBool,
     endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+    pooled_permit: OnceLock<Weak<crate::scheduler::ConnectionSlotPermit>>,
 }
 
 struct DriverQueue {
     sessions: Arc<SessionManager>,
-    receiver: mpsc::Receiver<OutboundPacket>,
     abort_written: Option<oneshot::Sender<()>>,
     started_at: Option<tokio::time::Instant>,
     endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
@@ -78,10 +86,8 @@ struct DriverQueue {
 
 impl DriverQueue {
     fn new(sessions: &Arc<SessionManager>) -> anyhow::Result<Self> {
+        sessions.claim_driver()?;
         Ok(Self {
-            receiver: sessions
-                .take_receiver()
-                .context("multiplexed TACACS+ connection runtime has already been started")?,
             sessions: Arc::clone(sessions),
             abort_written: None,
             started_at: None,
@@ -135,8 +141,7 @@ impl DriverQueue {
     }
 
     fn close(&mut self, error: Option<&anyhow::Error>) {
-        self.sessions.disable_new_sessions();
-        self.receiver.close();
+        self.sessions.begin_driver_close();
         drop(self.abort_written.take());
         drop(self.sessions.take_publication());
         self.sessions.close_all_sessions_with_error(error);
@@ -168,13 +173,18 @@ impl Drop for DriverQueue {
                 None,
             );
         }
-        if !self.receiver.is_closed() {
+        if !self.sessions.is_writer_closed() {
             self.close(None);
         }
     }
 }
 
 impl MultiplexedConnection {
+    #[cfg(test)]
+    pub(crate) fn start_probe_for_test(&self) {
+        self.session_manager.start_probe_for_test();
+    }
+
     #[cfg(test)]
     #[must_use]
     pub(crate) fn new(obfuscation_key: Option<&[u8]>) -> Self {
@@ -201,12 +211,56 @@ impl MultiplexedConnection {
         shared_connection: Weak<crate::single_connect::SharedConnectionCache>,
         negotiation_state: Weak<crate::single_connect::NegotiationState>,
         transport_origin: crate::TransportOrigin,
+        pool_options: PoolOptions,
+        orphan_wedge_timeout: Duration,
+        turn_scheduler: Option<Arc<crate::scheduler::TurnScheduler>>,
     ) -> Self {
         let mut connection = Self::with_manager(
             Arc::new(SessionManager::with_publication(
                 publication,
                 endpoint_identity.clone(),
                 counters.clone(),
+                pool_options,
+                orphan_wedge_timeout,
+                turn_scheduler,
+            )),
+            endpoint_identity,
+            obfuscation_key,
+            max_body_length,
+            counters,
+            true,
+            Some((shared_connection, negotiation_state)),
+        );
+        connection.transport_origin = transport_origin;
+        connection
+    }
+
+    /// Creates an additional pooled multiplexed connection once single-connect support is known.
+    ///
+    /// Per RFC 8907 §4.3, each TCP connection negotiates `TAC_PLUS_SINGLE_CONNECT_FLAG`
+    /// independently on its own first packet and first reply.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_scale_out(
+        endpoint_identity: Option<Arc<tacacsrs_logging::EndpointLogIdentity>>,
+        obfuscation_key: Option<SecretBytes>,
+        max_body_length: crate::PacketBodyLimit,
+        counters: Option<crate::ServerCounters>,
+        shared_connection: Weak<crate::single_connect::SharedConnectionCache>,
+        negotiation_state: Weak<crate::single_connect::NegotiationState>,
+        transport_origin: crate::TransportOrigin,
+        pool_options: PoolOptions,
+        orphan_wedge_timeout: Duration,
+        turn_scheduler: Option<Arc<crate::scheduler::TurnScheduler>>,
+    ) -> Self {
+        let mut connection = Self::with_manager(
+            Arc::new(SessionManager::new_pooled(
+                SingleConnectionState::Initial,
+                endpoint_identity.clone(),
+                counters.clone(),
+                pool_options,
+                orphan_wedge_timeout,
+                turn_scheduler,
             )),
             endpoint_identity,
             obfuscation_key,
@@ -258,13 +312,29 @@ impl MultiplexedConnection {
                     .with_endpoint_identity(endpoint_identity.clone()),
                 packet_writer: PacketWriter::new(obfuscation_key).with_counters(counters),
                 negotiate_single_connect,
+                abrupt_close: AtomicBool::new(false),
                 endpoint_identity,
+                pooled_permit: OnceLock::new(),
             }),
             session_manager,
+            created_at: tokio::time::Instant::now(),
             driver: OnceLock::new(),
+            driver_exited: AtomicBool::new(false),
+            driver_exited_notify: tokio::sync::Notify::new(),
             transport_origin: crate::TransportOrigin::fixed(None),
             cache_eviction,
         }
+    }
+
+    pub(crate) fn run(self: &Arc<Self>, transport: BoxedTransport) {
+        if let Some(permit) = transport
+            .control()
+            .and_then(|control| control.upgrade()?.pooled_permit())
+        {
+            let _ = self.runtime.pooled_permit.set(permit);
+        }
+        let (reader, writer) = transport.split();
+        self.run_with_halves(reader, writer);
     }
 
     pub(crate) fn run_with_halves<R, W>(self: &Arc<Self>, reader: R, writer: W)
@@ -274,13 +344,19 @@ impl MultiplexedConnection {
     {
         let runtime = Arc::clone(&self.runtime);
         let owner = Arc::downgrade(self);
+        let exit_owner = Arc::downgrade(self);
         self.driver.get_or_init(|| {
             let queue = DriverQueue::new(&self.session_manager);
             DriverTask::spawn(async move {
-                runtime
+                let res = runtime
                     .handle_connection_with_halves(reader, writer, Some(owner), queue?)
                     .await
-                    .map_err(|error| error.context(ConnectionFailure))
+                    .map_err(|error| error.context(ConnectionFailure));
+                if let Some(conn) = exit_owner.upgrade() {
+                    conn.driver_exited.store(true, Ordering::Release);
+                    conn.driver_exited_notify.notify_waiters();
+                }
+                res
             })
         });
     }
@@ -289,13 +365,50 @@ impl MultiplexedConnection {
         self.transport_origin.clone()
     }
 
-    /// Publishes this connection's transport failure to its client's cache.
+    /// Publishes this connection's transport failure unless healthy pooled siblings survive.
     fn record_transport_failure(&self) {
         if let Some((cache, _)) = &self.cache_eviction {
             if let Some(cache) = cache.upgrade() {
-                cache.record_transport_failure(&self.transport_origin);
+                cache.record_connection_failure(self, &self.transport_origin);
             }
         }
+    }
+
+    pub(crate) fn record_eviction(&self) {
+        if let Some(permit) = self.pooled_permit().and_then(Weak::upgrade) {
+            permit.record_eviction();
+        }
+    }
+
+    pub(crate) fn pooled_permit(&self) -> Option<&Weak<crate::scheduler::ConnectionSlotPermit>> {
+        self.runtime.pooled_permit.get()
+    }
+
+    fn note_peer_idle_eof(&self) {
+        if let Some((cache, _)) = &self.cache_eviction {
+            if let Some(cache) = cache.upgrade() {
+                cache.note_peer_idle_eof(self);
+            }
+        }
+    }
+
+    async fn rotate_orphan_saturated_from_cache(self: &Arc<Self>) {
+        if let Some((cache, state)) = &self.cache_eviction {
+            if let (Some(cache), Some(state)) = (cache.upgrade(), state.upgrade()) {
+                cache
+                    .retire_draining_if_same(self, || state.update(SingleConnectionState::Initial))
+                    .await;
+                return;
+            }
+        }
+        self.session_manager.disable_new_sessions();
+    }
+
+    fn has_other_pooled_sibling(&self) -> bool {
+        self.cache_eviction
+            .as_ref()
+            .and_then(|(cache, _)| cache.upgrade())
+            .is_some_and(|cache| cache.live_pooled_count() > 1)
     }
 
     async fn evict_from_cache(self: &Arc<Self>) {
@@ -328,7 +441,14 @@ impl MultiplexedConnection {
     }
 
     pub(crate) fn driver_finished(&self) -> bool {
-        self.driver.get().is_none_or(DriverTask::is_finished)
+        self.driver_exited.load(Ordering::Acquire)
+            || self.driver.get().is_none_or(DriverTask::is_finished)
+    }
+
+    pub(crate) fn try_join_finished(&self) -> Option<anyhow::Result<()>> {
+        self.driver
+            .get()
+            .map_or(Some(Ok(())), DriverTask::try_join_finished)
     }
 
     #[cfg(test)]
@@ -396,10 +516,13 @@ impl ConnectionRuntime {
         // The branches borrow the queue and any pending abort acknowledgment so
         // try_join cannot drop either before we publish a terminal failure.
         let write_future = async {
+            // A failed first write must publish the transport failure before
+            // releasing the guard can wake callers waiting for negotiation.
+            let mut active_write = None;
             match run_write_loop(
                 &self.packet_writer,
-                &mut queue.receiver,
                 &mut queue.abort_written,
+                &mut active_write,
                 writer,
                 &self.session_manager,
                 self.negotiate_single_connect,
@@ -426,6 +549,13 @@ impl ConnectionRuntime {
 
         let result = tokio::try_join!(write_future, read_future);
         let clean_reason = result.as_ref().ok().map(|((), reason)| *reason);
+        let immediate_cap_eof =
+            matches!(clean_reason, Some(crate::telemetry::MultiplexedCloseReason::IdleEof))
+                && self.session_manager.sessions_served() == 0
+                && started_at.elapsed() < Duration::from_secs(2);
+        if result.is_err() || immediate_cap_eof {
+            self.abrupt_close.store(true, Ordering::Release);
+        }
         queue.finish_and_log(clean_reason, result.as_ref().err());
         result.map(|_| ())
     }
@@ -471,27 +601,64 @@ impl ConnectionRuntime {
         use crate::telemetry::MultiplexedCloseReason;
 
         loop {
-            let read_result = tokio::select! {
-                () = self.session_manager.wait_for_close() => {
-                    if self.session_manager.negotiation_aborted() {
-                        return Ok(MultiplexedCloseReason::SingleConnectNegotiationAborted);
-                    }
-                    if self.session_manager.single_connection_state() == SingleConnectionState::NotSupported {
-                        return Ok(MultiplexedCloseReason::SingleConnectUnsupported);
-                    }
-                    return Ok(MultiplexedCloseReason::Retired);
-                }
-
-                result = async {
-                    match reader.fill_buf().await {
-                        Ok([]) if self.session_manager.retire_if_idle() => None,
-                        Ok(_) => Some(self.packet_reader.read_packet(reader).await),
-                        Err(error) => {
-                            self.packet_reader.record_io_error(&error);
-                            Some(PacketReadResult::HeaderReadError(error))
+            let read_frame = async {
+                match reader.fill_buf().await {
+                    Ok([]) => {
+                        // Record peer-FIN before `retire_if_idle` disables new sessions so a
+                        // concurrent selector cannot prune the incumbent into `retiring` first.
+                        if let Some(conn) = owner.and_then(Weak::upgrade) {
+                            conn.note_peer_idle_eof();
+                        }
+                        if self.session_manager.retire_if_idle() {
+                            None
+                        } else {
+                            Some(self.packet_reader.read_packet(reader).await)
                         }
                     }
-                } => result
+                    Ok(_) => Some(self.packet_reader.read_packet(reader).await),
+                    Err(error) => {
+                        self.packet_reader.record_io_error(&error);
+                        Some(PacketReadResult::HeaderReadError(error))
+                    }
+                }
+            };
+            tokio::pin!(read_frame);
+
+            let read_result = loop {
+                tokio::select! {
+                    () = self.session_manager.wait_for_close() => {
+                        if self.session_manager.negotiation_aborted() {
+                            return Ok(MultiplexedCloseReason::SingleConnectNegotiationAborted);
+                        }
+                        if self.session_manager.single_connection_state() == SingleConnectionState::NotSupported {
+                            return Ok(MultiplexedCloseReason::SingleConnectUnsupported);
+                        }
+                        return Ok(MultiplexedCloseReason::Retired);
+                    }
+
+                    () = self.session_manager.wait_for_orphan_rotation(|| {
+                        owner
+                            .and_then(Weak::upgrade)
+                            .is_some_and(|conn| conn.has_other_pooled_sibling())
+                    }) => {
+                        if let Some(conn) = owner.and_then(Weak::upgrade) {
+                            conn.rotate_orphan_saturated_from_cache().await;
+                        } else {
+                            self.session_manager.disable_new_sessions();
+                        }
+                    }
+
+                    () = self.session_manager.wait_for_orphan_wedge() => {
+                        if let Some(counters) = self.packet_writer.counters() {
+                            counters.disconnect_reason(crate::DisconnectReason::NoResponse);
+                        }
+                        return Err(FaultCode::ServerTimeout.error(
+                            "multiplexed TACACS+ connection wedged with unanswered orphaned sessions",
+                        ));
+                    }
+
+                    result = &mut read_frame => break result,
+                }
             };
 
             let Some(read_result) = read_result else {
@@ -555,13 +722,24 @@ impl ConnectionRuntime {
 
             match self.session_manager.prepare_dispatch(packet) {
                 Ok(dispatch) => {
+                    if !flag.is_set()
+                        && self.session_manager.single_connection_state()
+                            == SingleConnectionState::Negotiating
+                    {
+                        if let Some(permit) = self.pooled_permit.get().and_then(Weak::upgrade) {
+                            permit.release(false);
+                        }
+                    }
                     self.session_manager
                         .set_single_connection_state(flag.is_set());
+                    if flag.is_set() {
+                        if let Some(conn) = owner.and_then(Weak::upgrade) {
+                            conn.transport_origin().confirm_shared();
+                        }
+                    }
                     if let Some(publication) = self.session_manager.take_publication() {
                         if let Some(conn) = owner.and_then(Weak::upgrade) {
-                            publication
-                                .settle(&conn, flag, self.packet_writer.counters().as_ref())
-                                .await;
+                            publication.settle(&conn, flag).await;
                         }
                     }
                     if dispatch.deliver().is_err() {
@@ -598,12 +776,97 @@ impl ConnectionRuntime {
 }
 
 impl MultiplexedConnection {
+    pub(crate) fn retire_for_orphan_rotation(&self, has_other_pooled_socket: bool) -> bool {
+        self.session_manager
+            .retire_for_orphan_rotation(has_other_pooled_socket)
+    }
+
+    pub(crate) fn notify_pool_changed(&self) {
+        self.session_manager.notify_pool_changed();
+    }
+
     pub(crate) fn can_create_sessions(self: &Arc<Self>) -> bool {
         self.session_manager.can_create_sessions()
     }
 
-    pub(crate) fn disable_new_sessions(self: &Arc<Self>) {
+    pub(crate) fn disable_new_sessions(&self) {
         self.session_manager.disable_new_sessions();
+    }
+
+    pub(crate) fn notify_pool_unavailable(&self) {
+        self.session_manager.notify_pool_unavailable();
+    }
+
+    pub(crate) fn retire_for_scale_in(&self) -> bool {
+        self.session_manager.retire_for_scale_in()
+    }
+
+    pub(crate) fn yield_capacity(&self, paused: bool) -> bool {
+        self.session_manager.yield_capacity(paused)
+    }
+
+    pub(crate) fn yielding_capacity(&self) -> bool {
+        self.session_manager.yielding_capacity()
+    }
+
+    pub(crate) fn has_parked_prompt(&self) -> bool {
+        self.session_manager.has_parked_prompt()
+    }
+
+    pub(crate) fn has_live_sessions(&self) -> bool {
+        self.session_manager.has_live_sessions()
+    }
+
+    pub(crate) fn abrupt_close(&self) -> bool {
+        self.runtime.abrupt_close.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn wait_driver_exited(&self) {
+        loop {
+            let notified = self.driver_exited_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.driver_finished() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn pool_selection_metrics(&self) -> crate::session::PoolSelectionMetrics {
+        self.session_manager.pool_selection_metrics()
+    }
+
+    pub(crate) fn smoothed_rtt_ns(&self) -> Option<u64> {
+        self.session_manager.smoothed_rtt_ns()
+    }
+
+    pub(crate) fn idle_since(&self) -> tokio::time::Instant {
+        self.last_reply_at().unwrap_or(self.created_at)
+    }
+
+    pub(crate) fn age(&self) -> Duration {
+        self.created_at.elapsed()
+    }
+
+    pub(crate) fn wire_in_flight(&self) -> usize {
+        self.session_manager.wire_in_flight()
+    }
+
+    pub(crate) fn last_reply_at(&self) -> Option<tokio::time::Instant> {
+        self.session_manager.last_reply_at()
+    }
+
+    pub(crate) fn try_create_session_within_window(
+        self: &Arc<Self>,
+    ) -> anyhow::Result<Option<SharedSession>> {
+        match self.session_manager.try_create_session_within_window()? {
+            Some(mut session) => {
+                session.connection_owner = Some(Arc::clone(self));
+                Ok(Some(session))
+            }
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn create_session(self: &Arc<Self>) -> anyhow::Result<SharedSession> {

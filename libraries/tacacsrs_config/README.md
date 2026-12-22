@@ -191,10 +191,7 @@ Pass this endpoint to `TacacsClient::connect_prepared`.
 With preflight disabled, construction does not open a connection. Native material errors still fail during preparation.
 The old networking `connect` and `connect_shared` constructors are removed.
 
-Before publishing a complete materialized server set, call `prepare::validate_materialized_servers` with the source's validation options.
-This shared check rejects invalid choices, duplicate names or endpoints, unresolved credentials, and unsupported runtime fields.
-An empty runtime set is permitted so a service can wait for configuration. Parsed YANG documents still require a nonempty server list.
-Each changed endpoint must also finish native context construction before the generation becomes active.
+Before publishing a complete materialized server set, call `prepare::validate_materialized_servers` with the source's validation options. This shared check rejects invalid choices, duplicate names, unresolved credentials, and unsupported runtime fields. Distinct named entries may share a destination. An empty runtime set is permitted so a service can wait for configuration; parsed YANG documents still require a nonempty server list. Each changed endpoint must also finish native context construction before the generation becomes active.
 
 Linux runtime connections support `source-ip`, `source-interface`, and `vrf-instance`.
 `source-interface` derives a source address. It does not force egress.
@@ -229,18 +226,16 @@ For the raw generated model without validation, use `parse_root_json` with the `
 
 ## Runtime Policy Resource
 
-The project module defines `tacacsrs:runtime-policy` as a system-level YANG augmentation.
-It specifies local-service failover strategies, recovery seconds, and per-operation body and concurrency limits.
-It is separate from the ordered upstream server resource.
+The project module defines `tacacsrs:runtime-policy` as a system-level YANG augmentation. It specifies local-service failover strategies, recovery timing, and per-operation body limits, waiting capacity, scheduling weights, and rate allowances. The ordered upstream server list is a separate resource.
 
 `policy::parse_runtime_policy` parses the module-qualified RFC 7951 resource and rejects unknown fields and invalid ranges.
 The generated `tacacsrs::RuntimePolicy` retains absent operation containers as `None`.
 Consumers use their generated defaults when preparing runtime behavior without changing the source value.
 `policy::validate_runtime_policy` also validates programmatically constructed generated values.
 
-The YANG defaults are 30 recovery seconds, 60 unused-connection retention seconds, ordered safe retry for both local services, `connect-preflight` set to `disabled`, and 64 concurrent requests plus 64 pending admission reservations per operation. Authentication defaults to a 4096-byte body limit, while authorization and accounting default to 16384 bytes. The runtime derives these defaults from generated types rather than independent constants.
+The YANG defaults are 30 recovery seconds, 60 unused-connection retention seconds, ordered safe retry for both local services, `connect-preflight` set to `disabled`, work-conserving scheduler weights of `4`, `2`, and `1` for authentication, authorization, and accounting, and 256 pending queued requests per operation. Authentication defaults to a 4096-byte body limit, while authorization and accounting default to 16384 bytes. The runtime derives these defaults from generated types rather than independent constants.
 
-Each operation's `max-queued-requests` accepts unsigned 32-bit values, including zero to permit only immediate admission to an active slot. Queue capacity is independent of `max-in-flight-requests`, which must remain positive. An omitted queue limit defaults to 64 even when the in-flight limit is customized; older configurations used the in-flight limit as their queue capacity. Set the queue limit explicitly to that previous value to retain the same capacity.
+Each operation's `max-queued-requests` accepts unsigned 32-bit values, including zero for immediate dispatch only. The normal and retry queues share this limit. `weight` accepts `1..=1024` and controls the operation's relative share of global dispatch opportunities. Server defaults are four connections and 56 unanswered requests per socket. `tacacsrs:connection-selection` defaults to `latency-preferred` and `tacacsrs:congestion-control` to `active-probing`. The [scheduler guide](../../docs/scheduler.md) explains how these settings interact.
 
 `upstream-connection-idle-timeout-seconds` is an unsigned 32-bit value. It applies only when no operation prefers the server and no session or binding holds its connection. Zero requests immediate unused eviction. Live updates recalculate pending idle deadlines from the original unused-since instant. Validated request-level `ERROR` replies permit safe retry without closing reusable connections; preference changes only after completed execution on an alternative. See [agent failover](../../docs/agent.md#failover-behavior) for selection and recovery.
 
@@ -425,7 +420,7 @@ These are the recommended entry points for application code:
 - `enumerate_servers(&TacacsPlus) -> anyhow::Result<Vec<TacacsPlusServer>>`
 - `enumerate_server(&TacacsPlus, &str) -> anyhow::Result<TacacsPlusServer>`
 
-`parse_yang_json()` deserializes the JSON and validates YANG constraints. These constraints include server presence, unique addresses, SNI requirements, and key formats.
+`parse_yang_json()` deserializes the JSON and validates YANG constraints. These constraints include server presence, unique names, SNI requirements, and key formats.
 
 The function returns the configuration **without mutations**. Credential references remain intact for round trips.
 

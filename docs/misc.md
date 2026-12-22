@@ -34,7 +34,8 @@ Each server has one circuit for each operation: authentication, authorization, a
 ```mermaid
 stateDiagram-v2
     [*] --> Closed
-    Closed --> Open: connect failure, ERROR, timeout, or transport fault before a valid exchange
+    Closed --> Open: Operation failure or committed rejection
+    Closed --> Open: Pool transport or aggregate failure
     Open --> Open: failure during last resort restarts the interval
     Open --> RecoveryTrial: recovery interval elapsed
     RecoveryTrial --> Closed: successful exchange
@@ -43,13 +44,13 @@ stateDiagram-v2
     Open --> Closed: successful last-resort exchange
 ```
 
-A closed circuit lets the server receive new sessions. A connection failure, an upstream `ERROR`, or a timeout opens the circuit for that operation only. A transport fault opens the circuit only if the connection has not completed a valid exchange. A failure on an open circuit restarts its recovery interval, which is `failover-recovery-interval-seconds` (default: 30 seconds).
+A closed circuit permits ordinary selection. A single valid `ERROR` on that circuit is provisional. If an alternative completes the request, the agent can open the rejecting server's circuit for that operation. An operation timeout can also open that circuit. A failure of the usable transport generation or aggregate failure affects all supported operations sharing the pool. A failed trial restarts its recovery interval, which is `failover-recovery-interval-seconds` (default: 30 seconds).
 
 When the recovery interval has elapsed, the next binding can start a recovery trial. Each circuit allows one trial at a time. A successful exchange closes the circuit, and a failure reopens it and restarts the interval. If a trial is abandoned before it produces a result, the circuit stays open without a new interval, so a later binding can start another trial. A successful exchange through the last-resort pass also closes the circuit. Each circuit also carries a revision, so a result from an older attempt cannot change a newer state.
 
 ## High availability
 
-The agent provides availability through ordered upstream servers. List at least two servers for each operation. The routed client keeps the first responsive server active and moves an operation to the next server only when the active server fails. A faster backup does not attract traffic. For configuration and behavior, see [multiple servers with fast failover](agent.md#multiple-servers-with-fast-failover), [failover strategies](agent.md#failover-strategies), and [server selection scenarios](agent.md#server-selection-scenarios).
+For redundancy, configure at least two servers for each operation. The agent normally uses the preferred server while it has capacity. It can dispatch to a backup when the preferred pool is busy without changing the preference. A connection reset raises a separate question: whether a particular request is safe to send again. The [recovery article](scheduling/recovery.md) traces both decisions. See also [multiple servers with fast failover](agent.md#multiple-servers-with-fast-failover) and [server selection scenarios](agent.md#server-selection-scenarios).
 
 After a failure, the routed client returns to a preferred server through recovery trials. A trial uses a real request, so a persistently unhealthy server can cost about one failed request per operation per recovery interval. If that cost is too high, increase `failover-recovery-interval-seconds` or remove the server from the configuration. For details, see [preferred server recovery](agent.md#preferred-server-recovery).
 
@@ -81,8 +82,10 @@ The defaults suit a single host with many short TACACS+ requests. Size the daemo
 | `max-connections` | `512` | Connections that each listener serves at once. Further connections wait in the operating system listen backlog. |
 | `max-client-api-streams` | `64` | Concurrent HTTP/2 streams on each Client API connection. |
 | `connection-idle-timeout-seconds` | `300` | Time a local connection can wait without an active proxy session, pending local reply or Client API stream. |
-| `max-in-flight-requests` | `64` per operation | Active request admissions for each operation, independent of pending queue capacity. |
-| `max-queued-requests` | `64` per operation | Additional pending admissions. Zero permits only immediate admission to an active slot. A full queue returns a local overload error without upstream failover. |
+| `tacacsrs:max-connections` (per server) | `4` | Maximum pooled sockets per active destination budget. Allow [extra backend capacity](scheduling/connections.md#allow-for-overlap-during-configuration-changes) for retiring configurations, overlapping destinations and dedicated sessions. |
+| `tacacsrs:max-in-flight-per-connection` (per server) | `56` | Hard unanswered wire packet ceiling per upstream connection (`48` general + `8` express continuation slots). |
+| `weight` | `4`, `2`, `1` | Work-conserving smooth weighted round-robin share for authentication, authorization, and accounting. |
+| `max-queued-requests` | `256` per operation | Normal and retry FIFOs share one limit. Zero requires immediate dispatch. |
 | `max-packets-per-second` | `128`, `256`, `512` | Steady upstream packet rate for authentication, authorization, and accounting. |
 | `max-upstream-packets-per-second` | `512` | Combined upstream packet rate of all operations. |
 | `max-proxy-sessions-per-connection` | `64` | Concurrent sessions on one single-connect proxy connection. |

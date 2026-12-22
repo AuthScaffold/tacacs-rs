@@ -1,0 +1,195 @@
+x-tacplus: &tacplus-r1
+  image: "${COMPOSE_PROJECT_NAME}-tacplus:local"
+  pull_policy: never
+  restart: unless-stopped
+  depends_on:
+    pki:
+      condition: service_healthy
+  command: ["/usr/local/sbin/tac_plus-ng", "/usr/local/etc/tac_plus.cfg"]
+  volumes:
+    - ../../../containers/config/tac_plus.cfg:/usr/local/etc/tac_plus.cfg:ro
+    - certificates-1:/usr/local/etc/certificates:ro
+
+services:
+  pki:
+    build: ../../infrastructure/pki
+    restart: unless-stopped
+    environment:
+      CRL_DISTRIBUTION_URL: ${CRL_DISTRIBUTION_URL:-http://127.0.0.1:${CRL_HOST_PORT:-8080}/crl/ca.crl}
+    volumes:
+      - pki-state:/pki
+      - certificates-1:/certificates/1
+      - certificates-2:/certificates/2
+      - certificates-3:/certificates/3
+      - crl-public:/public
+    healthcheck:
+      test: ["CMD", "sh", "/opt/lde/pki.sh", "check"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+  crl:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    depends_on:
+      pki:
+        condition: service_healthy
+    ports:
+      - "${LAB_BIND_ADDRESS:-127.0.0.1}:${CRL_HOST_PORT:-8080}:80"
+    volumes:
+      - crl-public:/usr/share/nginx/html:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/crl/ca.crl"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  tacplus-1-1:
+    <<: *tacplus-r1
+    build: ../../infrastructure/tacplus-ng
+
+  tacplus-1-2:
+    <<: *tacplus-r1
+
+  tacplus-1-3:
+    <<: *tacplus-r1
+
+  tacplus-2-1: &tacplus-r2
+    <<: *tacplus-r1
+    volumes:
+      - ../../../containers/config/tac_plus.cfg:/usr/local/etc/tac_plus.cfg:ro
+      - certificates-2:/usr/local/etc/certificates:ro
+
+  tacplus-2-2:
+    <<: *tacplus-r2
+
+  tacplus-2-3:
+    <<: *tacplus-r2
+
+  tacplus-3-1: &tacplus-r3
+    <<: *tacplus-r1
+    volumes:
+      - ../../../containers/config/tac_plus.cfg:/usr/local/etc/tac_plus.cfg:ro
+      - certificates-3:/usr/local/etc/certificates:ro
+
+  tacplus-3-2:
+    <<: *tacplus-r3
+
+  tacplus-3-3:
+    <<: *tacplus-r3
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.13.0
+    restart: unless-stopped
+    command: ["-host=0.0.0.0", "-config=/config/proxies.json"]
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      tacplus-1-1:
+        condition: service_started
+      tacplus-1-2:
+        condition: service_started
+      tacplus-1-3:
+        condition: service_started
+      tacplus-2-1:
+        condition: service_started
+      tacplus-2-2:
+        condition: service_started
+      tacplus-2-3:
+        condition: service_started
+      tacplus-3-1:
+        condition: service_started
+      tacplus-3-2:
+        condition: service_started
+      tacplus-3-3:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${TOXIPROXY_API_PORT:-8474}:8474"
+      - "${LAB_BIND_ADDRESS:-127.0.0.1}:${VIP_1_PORT:-5449}:5449"
+      - "${LAB_BIND_ADDRESS:-127.0.0.1}:${VIP_2_PORT:-6449}:6449"
+      - "${LAB_BIND_ADDRESS:-127.0.0.1}:${VIP_3_PORT:-7449}:7449"
+    volumes:
+      - ./chaos/proxies.json:/config/proxies.json:ro
+    healthcheck:
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+
+  lb-region-1: &lb-region
+    image: haproxy:3.0-alpine
+    restart: unless-stopped
+    user: "99:99"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      toxiproxy:
+        condition: service_healthy
+    environment:
+      BACKEND_1: toxiproxy:14101
+      BACKEND_2: toxiproxy:14102
+      BACKEND_3: toxiproxy:14103
+    volumes:
+      - ../../infrastructure/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8404/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+
+  lb-region-2:
+    <<: *lb-region
+    environment:
+      BACKEND_1: toxiproxy:14201
+      BACKEND_2: toxiproxy:14202
+      BACKEND_3: toxiproxy:14203
+
+  lb-region-3:
+    <<: *lb-region
+    environment:
+      BACKEND_1: toxiproxy:14301
+      BACKEND_2: toxiproxy:14302
+      BACKEND_3: toxiproxy:14303
+
+  chaos:
+    image: python:3.13-alpine
+    restart: "on-failure:3"
+    init: true
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    stop_grace_period: 45s
+    depends_on:
+      toxiproxy:
+        condition: service_healthy
+      lb-region-1:
+        condition: service_healthy
+      lb-region-2:
+        condition: service_healthy
+      lb-region-3:
+        condition: service_healthy
+      crl:
+        condition: service_healthy
+    environment:
+      CHAOS_MODE: ${CHAOS_MODE:-lite}
+      CHAOS_REGION_RTT: ${CHAOS_REGION_RTT:-multi-region}
+      CHAOS_BACKEND_LOAD: ${CHAOS_BACKEND_LOAD:-auto}
+      CHAOS_SEED: ${CHAOS_SEED:-}
+      CHAOS_CYCLES: ${CHAOS_CYCLES:-0}
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    command: ["python", "/chaos/chaos.py"]
+    volumes:
+      - ./chaos:/chaos:ro
+      - crl-public:/trust:ro
+
+volumes:
+  pki-state:
+  certificates-1:
+  certificates-2:
+  certificates-3:
+  crl-public:

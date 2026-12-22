@@ -45,6 +45,8 @@ The diagram shows these paths:
 - A configuration source supplies the server list and credentials. The agent watches the source and applies changes without a restart where the source supports change notifications. See [Configuration](configuration.md).
 - `tacon` can also skip the agent and connect directly to a server, which is useful for testing and on Windows.
 
+The two client paths through the agent share one upstream scheduler. The scheduler holds unassigned work in operation queues and selects a connection only when it can grant capacity. A dedicated client using `tacon` directly does not join those queues. The [upstream scheduling series](scheduler.md) follows a login and an accounting burst from admission to reply, then examines how the agent responds to overload and connection loss.
+
 Inside the workspace, the crates form layers. `tacacsrs-protocol` owns the wire format and has no networking dependency. `tacacsrs-networking` adds transports, sessions, and server selection. `tacacsrs-config` parses and validates YANG JSON and prepares endpoints for networking. `tacacsrs-agent` combines these layers with supervision, health, and the IPC service from `tacacsrs-ipc`. The daemon executables only select components and pass settings to them.
 
 ## Integration models
