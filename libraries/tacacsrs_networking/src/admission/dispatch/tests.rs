@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use super::*;
 
+mod pacing_model;
+
 #[tokio::test(start_paused = true)]
 #[ignore = "manual scheduler complexity measurement"]
 async fn backlog_cost_middle_dispatch_cancellation() {

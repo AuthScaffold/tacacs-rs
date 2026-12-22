@@ -24,12 +24,25 @@ use crate::{
 
 use super::TacacsClient;
 
+mod authentication_model;
 mod capacity;
+mod contention_model;
+mod conversation_model;
 mod delivery;
+mod eviction_model;
+mod follower_model;
 mod handoff;
+mod maintenance_model;
+mod native_model;
 mod negotiation;
+mod orphan_model;
+mod peer;
+mod pressure_model;
+mod probe_model;
 mod recovery;
+mod saturation_model;
 mod scale_out;
+mod wire_model;
 
 fn operation() -> AccountingOperation {
     AccountingOperation {
