@@ -5,9 +5,54 @@
 //! an error returns `Err`, while a verdict returns `Ok(Option<ReleaseType>)`.
 
 use std::path::Path;
+use std::process::Command;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use cargo_semver_checks::{Check, GlobalConfig, ReleaseType, Rustdoc};
+
+/// Build the private and hidden items needed by the breaking-change lints.
+pub fn render(manifest: &Path, package: &str, target: &Path) -> Result<Rustdoc> {
+    let output = Command::new("cargo")
+        .args([
+            "rustdoc",
+            "--locked",
+            "--all-features",
+            "--lib",
+            "--package",
+            package,
+        ])
+        .arg("--manifest-path")
+        .arg(manifest)
+        .arg("--target-dir")
+        .arg(target)
+        .args([
+            "--",
+            "-Z",
+            "unstable-options",
+            "--output-format=json",
+            "--document-private-items",
+            "--document-hidden-items",
+            "--cap-lints=allow",
+        ])
+        .output()
+        .context("running cargo rustdoc")?;
+    ensure!(
+        output.status.success(),
+        "rustdoc JSON build failed for `{package}`: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    // Each fresh target directory contains one library. Its Cargo target name
+    // may differ from the package name.
+    let mut json = None;
+    for entry in std::fs::read_dir(target.join("doc"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            ensure!(json.is_none(), "multiple rustdoc JSON files for `{package}`");
+            json = Some(path);
+        }
+    }
+    Ok(Rustdoc::from_path(json.with_context(|| format!("no rustdoc JSON for `{package}`"))?))
+}
 
 /// Return the minimum bump the public API requires, or `Err` on tool failure.
 ///
@@ -18,25 +63,20 @@ use cargo_semver_checks::{Check, GlobalConfig, ReleaseType, Rustdoc};
 /// - `Ok(None)` when no bump beyond patch is required by the lints, and
 /// - `Err(_)` when the analysis itself could not complete.
 ///
-/// The baseline rustdoc is generated from `baseline_rev`, and the current
-/// rustdoc from `project_root`. The current manifest version is irrelevant:
+/// The current manifest version is irrelevant:
 /// [`cargo_semver_checks::CrateReport::required_bump`] reads lint hits, not the
 /// detected version delta, so a `0.0.0-dev` current version is fine.
 pub fn required_bump(
-    project_root: &Path,
+    current: Rustdoc,
+    baseline: Rustdoc,
     package: &str,
-    baseline_rev: &str,
 ) -> Result<Option<ReleaseType>> {
-    let current = Rustdoc::from_root(project_root);
-    let baseline = Rustdoc::from_git_revision(project_root, baseline_rev.to_string());
-
     let mut check = Check::new(current);
     check.set_packages(vec![package.to_string()]);
     check.set_baseline(baseline);
     // A declared patch release runs every major and minor lint, so the report
     // reflects the true minimum required bump.
     check.set_release_type(ReleaseType::Patch);
-    check.with_all_features();
 
     let mut config = GlobalConfig::new();
     config.set_log_level(None);
