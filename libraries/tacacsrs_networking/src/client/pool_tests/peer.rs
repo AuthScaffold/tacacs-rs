@@ -32,6 +32,26 @@ pub(super) fn endpoint(cap: u16, window: u16) -> PreparedEndpoint {
             crate::PoolOptions::new(cap, window, crate::CongestionControl::Fixed).unwrap(),
         ),
     )
+    .with_connection_guard(Offline)
+}
+
+// An installed dial queue bypasses this guard. Any other dial, such as a
+// background WATCHDOG or a member without a queue, fails instead of reaching
+// the host.
+struct Offline;
+
+impl crate::ConnectionGuard for Offline {
+    fn check_destination(&self, _: std::net::SocketAddr) -> anyhow::Result<()> {
+        anyhow::bail!("model peers never dial the host")
+    }
+
+    fn check_connected(
+        &self,
+        _: std::net::SocketAddr,
+        _: std::net::SocketAddr,
+    ) -> anyhow::Result<()> {
+        unreachable!("check_destination rejects every dial")
+    }
 }
 
 pub(super) fn install(client: &TacacsClient) -> Dials {

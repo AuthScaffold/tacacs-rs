@@ -1,7 +1,6 @@
 //! A START must not hold the authentication queue while waiting for a socket
 //! that only a CONTINUE behind it can release.
 
-use std::net::SocketAddr;
 use std::num::NonZeroU32;
 
 use tokio::io::DuplexStream;
@@ -41,19 +40,6 @@ enum Event {
     Dispatch,
 }
 use Event::*;
-
-// A background WATCHDOG may outlive its caller. Never let it reach the host.
-struct Offline;
-
-impl crate::ConnectionGuard for Offline {
-    fn check_destination(&self, _: SocketAddr) -> anyhow::Result<()> {
-        anyhow::bail!("no physical dials in the authentication model")
-    }
-
-    fn check_connected(&self, _: SocketAddr, _: SocketAddr) -> anyhow::Result<()> {
-        unreachable!()
-    }
-}
 
 fn scheduler(limit: usize) -> DispatchScheduler {
     let rate = NonZeroU32::new(128).unwrap();
@@ -137,9 +123,8 @@ fn endpoints(pools: Pools) -> [Endpoint; 2] {
     let b = if pools == Pools::Alias {
         a.pool_alias("B", [AUTH])
     } else {
-        let mut alternate = peer::endpoint(cap, 16)
-            .with_shared_socket_budget(budget.clone())
-            .with_connection_guard(Offline);
+        // The peer guard stops a background WATCHDOG from reaching the host.
+        let mut alternate = peer::endpoint(cap, 16).with_shared_socket_budget(budget.clone());
         if pools == Pools::Preflight {
             alternate = alternate
                 .with_preflight(crate::ConnectPreflight::AccountingWatchdog)
@@ -256,17 +241,21 @@ async fn complete_start(
     session.complete().await;
 }
 
+// Queue limits 0, 1 and 2 are configuration boundaries. A local `Full`
+// rejection is allowed only where the wait room cannot hold both the START and
+// the CONTINUE. A hang, a leaked slot or any other error is a failure.
 fn replay<const HIDE_PROMPT: bool>(
     events: &[Event],
     pools: Pools,
     retry: bool,
     prompts: usize,
+    limit: usize,
 ) -> bool {
     peer::run(async {
         let [a, b] = endpoints(pools);
         let budget = a.prepared().socket_budget();
         let client = RoutedClient::new(vec![a.clone(), b]);
-        let scheduler = scheduler(NORMAL_QUEUE);
+        let scheduler = scheduler(limit);
         let deadline = RequestDeadline::after(HOLD).unwrap();
         let owner = client.bind(AUTH, HOLD).await.unwrap();
         let mut dials = peer::install(owner.cached_connection());
@@ -285,6 +274,7 @@ fn replay<const HIDE_PROMPT: bool>(
         let mut replacement = None;
         let mut abort = false;
         let mut disconnected = false;
+        let mut rejections = 0;
         for &event in events {
             match event {
                 Start if !arrived => {
@@ -298,13 +288,21 @@ fn replay<const HIDE_PROMPT: bool>(
                 CancelStart => drop(start.take()),
                 Continue if continuation.is_none() && admitted.is_none() => {
                     let mut next = Box::pin(admit_continue(&scheduler, deadline));
-                    if start.is_some() {
-                        if !retry {
-                            assert!(futures::poll!(&mut next).is_pending());
+                    match futures::poll!(&mut next) {
+                        Poll::Ready(Err(AdmissionError::Full)) => {
+                            // Only a queued START can fill a one-place wait room.
+                            assert!(limit == 1 && start.is_some() && !retry, "{events:?}");
+                            rejections += 1;
                         }
-                        continuation = Some(next);
-                    } else {
-                        admitted = Some(next.await.unwrap());
+                        Poll::Ready(result) => {
+                            assert!(start.is_none() || retry || limit == 0, "{events:?}");
+                            admitted = Some(result.unwrap());
+                        }
+                        Poll::Pending if start.is_some() => {
+                            assert!(retry || limit >= 2, "{events:?}");
+                            continuation = Some(next);
+                        }
+                        Poll::Pending => admitted = Some(next.await.unwrap()),
                     }
                 }
                 RemoveBackup if replacement.is_none() => {
@@ -424,6 +422,7 @@ fn replay<const HIDE_PROMPT: bool>(
         drop(owner);
         let snapshot = scheduler.queue(AUTH).snapshot();
         assert_eq!((snapshot.active, snapshot.queued, snapshot.wait_expiries), (0, 0, 0));
+        assert_eq!(snapshot.queue_full_rejections, rejections);
         assert_eq!(client.circuit_open("B", AUTH), Some(false));
         assert!(dials.is_empty());
         peer::check_join(client.close_and_join(deadline).await);
@@ -436,13 +435,13 @@ fn replay<const HIDE_PROMPT: bool>(
 fn a_start_cannot_wait_for_the_prompt_behind_it() {
     model_check::check(
         &[Start, Continue, CancelStart, Dispatch],
-        |s| replay::<false>(s, Pools::OneSocket, false, 1),
-        |s| replay::<true>(s, Pools::OneSocket, false, 1),
+        |s| replay::<false>(s, Pools::OneSocket, false, 1, NORMAL_QUEUE),
+        |s| replay::<true>(s, Pools::OneSocket, false, 1, NORMAL_QUEUE),
     );
     model_check::check(
         &[Start, Continue, RemoveBackup, Dispatch],
-        |s| replay::<false>(s, Pools::Preflight, false, 1),
-        |s| replay::<true>(s, Pools::Preflight, false, 1),
+        |s| replay::<false>(s, Pools::Preflight, false, 1, NORMAL_QUEUE),
+        |s| replay::<true>(s, Pools::Preflight, false, 1, NORMAL_QUEUE),
     );
 }
 
@@ -455,13 +454,22 @@ fn local_contention_cannot_strand_a_pinned_continuation() {
         Pools::Preflight,
     ] {
         for retry in [false, true] {
-            assert!(
-                replay::<false>(&[Start, Continue], pools, retry, 1),
-                "{pools:?} retry={retry}"
-            );
+            for limit in [0, 1, 2, NORMAL_QUEUE] {
+                for events in [
+                    &[Start, Continue][..],
+                    &[Start, Continue, CancelStart, Continue],
+                ] {
+                    assert!(
+                        replay::<false>(events, pools, retry, 1, limit),
+                        "{pools:?} retry={retry} limit={limit} {events:?}"
+                    );
+                }
+            }
         }
     }
-    assert!(!replay::<true>(&[Start, Continue], Pools::OneSocket, false, 1));
+    for limit in [2, NORMAL_QUEUE] {
+        assert!(!replay::<true>(&[Start, Continue], Pools::OneSocket, false, 1, limit));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -506,7 +514,8 @@ proptest::proptest! {
     fn authentication_sequences(events in proptest::collection::vec(proptest::sample::select(vec![
         Start, Continue, CancelStart, RemoveBackup, Abort, Disconnect
     ]), 1..10), pools in proptest::sample::select(vec![Pools::OneSocket, Pools::TwoSockets, Pools::Alias, Pools::Preflight]),
-       retry in proptest::bool::ANY, prompts in 1..=2usize) {
-        proptest::prop_assert!(replay::<false>(&events, pools, retry, prompts));
+       retry in proptest::bool::ANY, prompts in 1..=2usize,
+       limit in proptest::sample::select(vec![0, 1, 2, NORMAL_QUEUE])) {
+        proptest::prop_assert!(replay::<false>(&events, pools, retry, prompts, limit));
     }
 }
