@@ -1,8 +1,8 @@
 {
   "metadata": {
-    "description": "This load-test batch repeats one request 100 times. It runs no more than 10 requests at the same time.",
+    "description": "Repeated command accounting",
     "load_test": {
-      "repetitions": 50000,
+      "repetitions": 50000000,
       "max_parallel": 8
     }
   },

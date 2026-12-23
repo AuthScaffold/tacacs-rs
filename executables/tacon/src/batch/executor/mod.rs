@@ -1,9 +1,12 @@
 mod common;
+mod dashboard;
 mod dedicated;
 mod direct;
 mod multiplexed;
+mod profile;
 #[cfg(target_os = "linux")]
 mod service;
+mod upstreams;
 
 pub(crate) use direct::execute_batch;
 #[cfg(target_os = "linux")]

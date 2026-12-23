@@ -4,16 +4,18 @@
 //! scheduling and outcome formatting to the shared engine in [`super::common`].
 
 use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::Context;
-use tacacsrs_ipc::IpcEndpoint;
+use tacacsrs_ipc::{DiagnosticsClient, IpcEndpoint};
 
 use crate::backend::{connect_service, Backend};
 
 use super::common::{
     announce_batch, finish_empty_load_test, finish_load_test, run_batch_load_test, run_requests,
 };
-use super::super::types::{BatchFile, BatchResult, LoadTestConfig};
+use super::super::types::{BatchFile, BatchResult, ProfileConfig};
+use super::{profile, upstreams::Upstreams};
 
 /// Runs a batch file through the central agent over its IPC channel.
 ///
@@ -24,27 +26,55 @@ use super::super::types::{BatchFile, BatchResult, LoadTestConfig};
 pub(crate) async fn execute_batch_via_service(
     endpoint: &str,
     batch: &BatchFile,
+    profile: Option<ProfileConfig<'_>>,
 ) -> anyhow::Result<BatchResult> {
-    let _validated = IpcEndpoint::from_str(endpoint).context("Invalid service endpoint")?;
-    announce_batch(batch);
+    let validated = IpcEndpoint::from_str(endpoint).context("Invalid service endpoint")?;
+    let planned = batch.planned_requests()?;
+    announce_batch(batch, "Agent IPC", planned, profile.is_some());
 
-    if batch
-        .metadata
-        .load_test
-        .as_ref()
-        .is_some_and(|config| batch.requests.is_empty() || config.repetitions == 0)
-    {
+    if let Some(profile) = profile {
+        let levels = profile::levels(&profile, planned)?;
+        let backend = Backend::Service(connect_service(endpoint).await?);
+        let upstreams = if let Some(endpoint) = profile.diagnostics_endpoint {
+            Some(Upstreams::connect_agent(endpoint).await?)
+        } else {
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                DiagnosticsClient::connect(validated),
+            )
+            .await
+            {
+                Ok(Ok(client)) => Some(Upstreams::Agent(client)),
+                Ok(Err(error)) => {
+                    println!("Upstream diagnostics unavailable: {error:#}");
+                    None
+                }
+                Err(error) => {
+                    println!("Upstream diagnostics unavailable: {error}");
+                    None
+                }
+            }
+        };
+        return profile::run(&backend, batch, planned, &profile, &levels, upstreams).await;
+    }
+    if planned == 0 && batch.metadata.load_test.is_some() {
         return finish_empty_load_test();
     }
 
     if batch.requests.is_empty() {
-        return Ok(BatchResult::Requests(vec![]));
+        return Ok(BatchResult::Requests {
+            results: vec![],
+            peak: 0,
+            duration: Duration::ZERO,
+        });
     }
 
     let backend = Backend::Service(connect_service(endpoint).await?);
 
     if let Some(load_config) = &batch.metadata.load_test {
-        return run_service_load_test(&backend, batch, load_config).await;
+        return finish_load_test(
+            run_batch_load_test(&backend, &batch.requests, load_config, planned).await,
+        );
     }
 
     let request_count = batch.requests.len();
@@ -56,30 +86,5 @@ pub(crate) async fn execute_batch_via_service(
         "Processing batch requests through central service"
     );
 
-    Ok(BatchResult::Requests(
-        run_requests(&backend, &batch.requests, batch.metadata.parallel).await,
-    ))
-}
-
-/// Runs a load test through the central agent.
-async fn run_service_load_test(
-    backend: &Backend,
-    batch: &BatchFile,
-    load_config: &LoadTestConfig,
-) -> anyhow::Result<BatchResult> {
-    tracing::info!(
-        event = "cli.load_test.started",
-        mode = "service",
-        repetitions = load_config.repetitions,
-        max_parallel = load_config.max_parallel,
-        "Service load testing mode enabled"
-    );
-    println!(
-        "\n=== Load Testing Mode (Central Service) ===\nRepetitions: {}\nMax parallel: {}\nTotal requests: {}",
-        load_config.repetitions,
-        load_config.max_parallel,
-        load_config.repetitions * batch.requests.len()
-    );
-
-    finish_load_test(run_batch_load_test(backend, &batch.requests, load_config).await)
+    Ok(run_requests(&backend, &batch.requests, batch.metadata.parallel).await)
 }
