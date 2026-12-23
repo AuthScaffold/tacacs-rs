@@ -43,6 +43,7 @@ pub(super) fn connection_failure_results(
             index,
             request_type: request.type_name(),
             result: Err(RequestFailure::Execution(message.clone())),
+            latency: None,
         })
         .collect()
 }

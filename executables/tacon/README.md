@@ -305,14 +305,45 @@ The regular batch summary reports successes and failures, with failures split in
 
 Load tests use the same request classification and exit with code 1 on any denial or execution error. After the first failure, pending requests do not start; requests already in flight finish, and all their outcomes count. The load summary reports the planned request count, successful requests, and failed requests split into denials and execution errors. The failed-request count includes every completed failure, even when several requests fail in flight. Only the first failure message is retained; the load test does not keep individual result history. Requests that never started do not count as successes or failures. A load test with no planned requests succeeds without contacting the backend. Load tests print only their load summary, not an additional empty regular batch summary.
 
+Batch reports show the request mix and configured concurrency independently of the batch description. Peak client concurrency counts overlapping request futures, including time spent waiting for backend capacity. It does not measure the number of simultaneous wire requests or sockets. Outcome percentages use completed requests as the denominator; pass, deny, and execution error are separate categories. Client round-trip time (RTT) measures each request from local dispatch to the classified pass or deny reply, so it includes client work, connection setup when needed, and IPC or upstream queuing. The report shows approximate p50, p95, and p99 and the measured maximum. Execution errors do not contribute RTT samples. Throughput divides pass and deny replies by the elapsed workload time.
+
+### Batch profiling
+
+Use `--profile` to compare how a repeated workload performs across client concurrency levels. Run profiling against an upstream where you are authorized to generate test traffic. Every measurement sends real requests, including any accounting records in the file.
+
+```shell
+tacon --service-endpoint /path/to/agent.sock batch examples/load_test_batch.json \
+  --profile 1,2,4,8,16 --profile-sweeps 2
+```
+
+`--profile` accepts comma-separated positive concurrency levels. Each level must be no greater than the number of planned requests in one measurement. The profiler sorts and deduplicates levels, then sweeps upward and downward on alternating passes. Each measurement runs the entire batch with the specified concurrency. It uses `load_test.repetitions` if present (otherwise one repetition), and overrides `parallel` and `load_test.max_parallel`. The profiler reuses the backend across all measurements, so later measurements may use connections warmed by earlier ones.
+
+At the end of each sweep, the profiler selects the level with the highest observed reply rate, breaking ties in favor of lower concurrency. A pass or policy denial contributes one reply; execution errors contribute none. Between sweeps, the profiler runs one additional measurement at the selected level, when there is one, before sweeping again. `--profile-sweeps` defaults to 3; set it to `0` to repeat until interrupted with Ctrl+C. A finite profile finishes its planned measurements and exits with code 1 if any execution error occurred. Policy denials alone do not cause a nonzero exit.
+
+Each measurement also reports per-upstream changes in completed wire sessions, successful connection establishments, and wire `ERROR` replies, along with connected and pooled socket counts sampled at the end. By default, direct mode reports counters for the CLI's upstream. Agent mode reads the optional diagnostics service; its counters cover all agent traffic during the measurement, including other clients. If diagnostics are unavailable or the counter generation changes, the report marks the missing data. Sampling failures do not affect the measured request duration or the profile exit code.
+
+On Linux, `batch --diagnostics-endpoint PATH_OR_ADDR` selects a separate agent diagnostics endpoint while leaving the traffic backend unchanged. For example, when the configured server is the agent's raw loopback TACACS+ proxy, this option shows the agent's upstream pools instead of the client's connections to the proxy. The profiler uses the same read-only diagnostics IPC as `tacacsrs-agent-health statistics`, without spawning a health command for each sample. Client RTT, including the main p95, still measures the complete client request through the proxy to the classified reply. The option requires `--profile`. An invalid or unreachable explicitly selected diagnostics endpoint fails before profiling traffic starts; subsequent sampling errors are displayed as unavailable data.
+
+The repository-root `runit.sh` lab runner defaults to the raw proxy at `127.0.0.1:9049`, with TLS upstreams through ports `5449`, `6449`, and `7449`. Its dashboard reads agent-wide upstream statistics over a private Unix socket. `./runit.sh --mode direct` bypasses the agent and selects the first TLS upstream, port `5449`. Both modes use the same workload, sweep levels, connection-selection and congestion-control settings, and limits of two connections and 56 in-flight packets per connection; proxy mode applies those limits to both the client pool and each agent upstream pool. Agent routing, multiple upstreams, and the agent's packet-rate policy still distinguish the proxy run from the direct run. `--max-session-rate`, `--single-upstream`, and `--worker-threads` apply only to proxy mode. The runner uses `target/release` binaries unless you pass `--debug`. A debug agent saturates its single default Tokio worker at roughly 1,700 replies per second in the lab, so debug proxy results describe the build rather than the proxy. Without `--max-session-rate`, the agent's default packet-rate policy (512 per second) also caps proxy throughput, and requests beyond it fail.
+
+The first concurrent measurement against a fresh agent can open connections to several upstreams while the preferred server's first socket negotiates single-connect. See [cold-start spillover](../../docs/scheduler.md#cold-start-spillover) for how to interpret those connection counts.
+
+#### Live profiling dashboard
+
+Add `--tui` to a profiling command to see live reply activity, active and peak concurrency, and outcome counts. The sweep comparison matches the current and previous sweeps by concurrency level and shows replies per second and p95 RTT side by side. Current values appear as each level finishes, and the dashboard highlights the current leader. The live view requires interactive stdin and stdout and suppresses structured logs while the dashboard is enabled.
+
+The upstream table samples each server about once per second. `Up` and `Pool` show connected sockets and pool slots in use. On wider terminals, `In flight` counts outstanding replies across the server's connections. A request enters this count when the connection writer takes it for sending. Requests still queued for dispatch do not count. Columns marked `+` show changes in completed sessions, successful connection openings, connection closures (graceful or aborted), and wire `ERROR` replies since the first sample in the measurement. A dash means that the statistic or counter baseline is unavailable. In agent mode, diagnostics include traffic from other clients.
+
+After the final sweep of a finite profile, `tacon` stops sending batch requests and keeps the dashboard open. The upstream table continues sampling, with deltas relative to the first idle sample, so you can watch connections close under the backend's existing idle policy. Some connections can remain open for reuse. Press `q`, Esc, or Ctrl+C to exit. If you quit during a measurement, `tacon` cancels its in-flight work, but requests already sent can still take effect. On exit, `tacon` restores the terminal and prints the last completed sweep, if available. Without `--tui`, finite profiles still exit immediately after the final sweep.
+
 See the [examples](examples/) directory for sample batch files.
 
 ## Exit Codes
 
 | Code | Description |
 | ---- | ----------- |
-| 0    | Single command completed (including a terminal TACACS+ rejection status), or batch completed with no denials or errors |
-| 1    | Runtime, configuration, connection, or request execution error; also any batch denial |
+| 0    | Single command completed (including a terminal TACACS+ rejection status), ordinary batch completed with no denials or errors, or profile completed with no execution errors |
+| 1    | Runtime, configuration, connection, or request execution error; also any denial in an ordinary batch or load test |
 | 2    | Command-line usage or argument parsing error |
 
 ## Related

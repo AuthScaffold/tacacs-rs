@@ -73,6 +73,15 @@ fn directory() -> tempfile::TempDir {
 }
 
 async fn run_cli(directory: &Path, args: &[String], batch: &Value) -> Output {
+    run_cli_with_batch_args(directory, args, batch, &[]).await
+}
+
+async fn run_cli_with_batch_args(
+    directory: &Path,
+    args: &[String],
+    batch: &Value,
+    batch_args: &[&str],
+) -> Output {
     let path = directory.join("batch.json");
     std::fs::write(&path, batch.to_string()).unwrap();
     tokio::time::timeout(
@@ -82,6 +91,7 @@ async fn run_cli(directory: &Path, args: &[String], batch: &Value) -> Output {
             .args(args)
             .arg("batch")
             .arg(path)
+            .args(batch_args)
             .output(),
     )
     .await
@@ -90,6 +100,15 @@ async fn run_cli(directory: &Path, args: &[String], batch: &Value) -> Output {
 }
 
 async fn run_direct(batch: &Value, reply: Reply, dedicated: bool) -> (Output, usize) {
+    run_direct_with_batch_args(batch, reply, dedicated, &[]).await
+}
+
+async fn run_direct_with_batch_args(
+    batch: &Value,
+    reply: Reply,
+    dedicated: bool,
+    batch_args: &[&str],
+) -> (Output, usize) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let requests = Arc::new(AtomicUsize::new(0));
@@ -128,7 +147,7 @@ async fn run_direct(batch: &Value, reply: Reply, dedicated: bool) -> (Output, us
     if dedicated {
         args.push("--dedicated".to_owned());
     }
-    let output = run_cli(directory.path(), &args, batch).await;
+    let output = run_cli_with_batch_args(directory.path(), &args, batch, batch_args).await;
     peer.abort();
     let error = peer.await.unwrap_err();
     assert!(error.is_cancelled(), "the fixture must not panic: {error}");
@@ -138,6 +157,10 @@ async fn run_direct(batch: &Value, reply: Reply, dedicated: bool) -> (Output, us
 fn assert_outcome(output: &Output, success: bool, denied: bool, load: bool) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains(['\r', '\x1b']),
+        "plain text must not redraw the terminal: {stdout:?}"
+    );
     assert_eq!(
         output.status.code(),
         Some(i32::from(!success)),
@@ -202,6 +225,23 @@ fn assert_outcome(output: &Output, success: bool, denied: bool, load: bool) {
 }
 
 #[tokio::test]
+async fn tui_requires_an_interactive_terminal() {
+    let directory = directory();
+    let reply = Reply::Accounting(TacacsAccountingStatus::TacPlusAcctStatusSuccess);
+    let output = run_cli_with_batch_args(
+        directory.path(),
+        &["--server-addr".to_owned(), "127.0.0.1:49".to_owned()],
+        &batch(reply, 2),
+        &["--profile", "1", "--tui"],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("--tui requires interactive stdin and stdout"));
+    assert!(output.stdout.is_empty(), "{output:?}");
+}
+
+#[tokio::test]
 async fn direct_cli_classifies_accounting_and_authorization_in_regular_and_load_batches() {
     for (reply, success, denied) in cases() {
         for dedicated in [false, true] {
@@ -250,6 +290,60 @@ fn batch(reply: Reply, mode: usize) -> Value {
         batch["metadata"]["load_test"] = json!({"repetitions": 3, "max_parallel": 1});
     }
     batch
+}
+
+#[tokio::test]
+async fn profile_sweeps_reverse_direction_and_hold_at_a_level_with_denied_replies() {
+    let reply = Reply::Authorization(TacacsAuthorizationStatus::TacPlusFail);
+    let mut batch = batch(reply, 2);
+    batch["metadata"]["description"] = json!("99-way authorization");
+    let (output, requests) = run_direct_with_batch_args(
+        &batch,
+        reply,
+        true,
+        &["--profile", "2,1,2", "--profile-sweeps", "2"],
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(requests, 15, "four measurements and one hold of three requests each");
+    let levels: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("Concurrency "))
+        .map(|line| line.split_once(' ').unwrap().0)
+        .collect();
+    assert_eq!(&levels[..2], ["1", "2"]);
+    assert_eq!(&levels[3..], ["2", "1"]);
+    assert!(["1", "2"].contains(&levels[2]), "{stdout}");
+    assert_eq!(stdout.matches("Best observed this sweep:").count(), 2, "{stdout}");
+    assert_eq!(
+        stdout
+            .matches("100.00% deny | 0.00% error (3 completed)")
+            .count(),
+        5,
+        "{stdout}"
+    );
+    assert_eq!(stdout.matches("Client RTT (3 replies):").count(), 5, "{stdout}");
+    assert!(stdout.contains("Peak client in flight:  2"), "{stdout}");
+    assert!(stdout.contains("+3 sessions | +3 connections established"), "{stdout}");
+}
+
+#[tokio::test]
+async fn profile_finishes_the_workload_but_does_not_rank_error_replies() {
+    let reply = Reply::Accounting(TacacsAccountingStatus::TacPlusAcctStatusError);
+    let (output, requests) = run_direct_with_batch_args(
+        &batch(reply, 2),
+        reply,
+        true,
+        &["--profile", "1", "--profile-sweeps", "1"],
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(requests, 3);
+    assert!(stdout.contains("100.00% error (3 completed)"), "{stdout}");
+    assert!(stdout.contains("Client RTT:             n/a"), "{stdout}");
+    assert!(stdout.contains("No eligible level this sweep"), "{stdout}");
 }
 
 #[tokio::test]
@@ -348,7 +442,11 @@ mod ipc {
 
     use tokio::sync::{oneshot, watch};
 
-    use tacacsrs_ipc::server::{serve_unix, Handler, HealthStatus, ListenerOptions};
+    use tacacsrs_config::{OperationalStatistics, ServerOperationalStatistics, ServerStatistics};
+    use tacacsrs_ipc::DiagnosticsProvider;
+    use tacacsrs_ipc::server::{
+        serve_unix_with_services, Handler, HealthStatus, ListenerOptions, ListenerServices,
+    };
     use tacacsrs_protocol::failure::ServiceError;
     use tacacsrs_protocol::operations::{
         AccountingOperation, AccountingOperationResponse, AuthorizationOperation,
@@ -361,6 +459,30 @@ mod ipc {
     struct Fixture {
         reply: Reply,
         requests: AtomicUsize,
+    }
+
+    impl DiagnosticsProvider for Fixture {
+        fn statistics_json(
+            &self,
+            _server: Option<&str>,
+            maximum_bytes: usize,
+        ) -> anyhow::Result<String> {
+            OperationalStatistics {
+                runtime_generation: 1,
+                servers: vec![ServerOperationalStatistics {
+                    name: "fixture".to_owned(),
+                    counter_epoch: 2,
+                    statistics: ServerStatistics {
+                        sessions: self.requests.load(Ordering::Relaxed) as u64,
+                        connection_successes: 1,
+                        ..ServerStatistics::default()
+                    },
+                    diagnostics: None,
+                }],
+                local_ingress: None,
+            }
+            .to_yang_json_bounded(maximum_bytes)
+        }
     }
 
     type HandlerResult<'a, Response> =
@@ -419,6 +541,23 @@ mod ipc {
     }
 
     async fn run_ipc(batch: &Value, reply: Reply) -> (Output, usize) {
+        run_ipc_with_batch_args(batch, reply, &[]).await
+    }
+
+    async fn run_ipc_with_batch_args(
+        batch: &Value,
+        reply: Reply,
+        batch_args: &[&str],
+    ) -> (Output, usize) {
+        run_with_diagnostics(batch, reply, batch_args, false).await
+    }
+
+    async fn run_with_diagnostics(
+        batch: &Value,
+        reply: Reply,
+        batch_args: &[&str],
+        direct: bool,
+    ) -> (Output, usize) {
         let directory = directory();
         let path = directory.path().join("ipc.sock");
         let handler = Arc::new(Fixture {
@@ -430,8 +569,10 @@ mod ipc {
         let (_health, readiness) = watch::channel(HealthStatus::default());
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (bound, bound_rx) = oneshot::channel();
+        let services = ListenerServices::default()
+            .with_diagnostics(Arc::clone(&handler) as Arc<dyn DiagnosticsProvider>);
         let server = tokio::spawn(async move {
-            serve_unix(
+            serve_unix_with_services(
                 &path,
                 ListenerOptions {
                     socket_mode: 0o600,
@@ -443,6 +584,7 @@ mod ipc {
                 readiness,
                 shutdown_rx,
                 move || bound.send(()).unwrap(),
+                services,
             )
             .await
             .unwrap();
@@ -451,14 +593,104 @@ mod ipc {
             .await
             .expect("the IPC fixture must bind")
             .unwrap();
-        let output =
-            run_cli(directory.path(), &["--service-endpoint".to_owned(), endpoint], batch).await;
+        let (output, requests) = if direct {
+            let mut args = batch_args.to_vec();
+            args.extend(["--diagnostics-endpoint", &endpoint]);
+            let result = run_direct_with_batch_args(batch, reply, true, &args).await;
+            assert_eq!(handler.requests.load(Ordering::Relaxed), 0);
+            result
+        } else {
+            let output = run_cli_with_batch_args(
+                directory.path(),
+                &["--service-endpoint".to_owned(), endpoint],
+                batch,
+                batch_args,
+            )
+            .await;
+            (output, handler.requests.load(Ordering::Relaxed))
+        };
         shutdown.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("the IPC fixture must stop")
             .unwrap();
-        (output, handler.requests.load(Ordering::Relaxed))
+        (output, requests)
+    }
+
+    #[tokio::test]
+    async fn direct_profile_reads_agent_diagnostics_without_routing_traffic_over_ipc() {
+        let reply = Reply::Accounting(TacacsAccountingStatus::TacPlusAcctStatusSuccess);
+        let (output, requests) = run_with_diagnostics(
+            &batch(reply, 2),
+            reply,
+            &["--profile", "1", "--profile-sweeps", "1"],
+            true,
+        )
+        .await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(requests, 3);
+        assert!(stdout.contains("Client RTT (3 replies):"), "{stdout}");
+        assert!(stdout.contains("Upstreams (agent-wide; includes other clients):"), "{stdout}");
+        assert!(
+            stdout.contains("\"fixture\": +0 sessions | +0 connections established"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("Upstreams (direct client):"), "{stdout}");
+    }
+
+    #[tokio::test]
+    async fn explicit_missing_diagnostics_endpoint_fails_before_sending_traffic() {
+        let directory = directory();
+        let endpoint = directory.path().join("missing.sock");
+        let reply = Reply::Accounting(TacacsAccountingStatus::TacPlusAcctStatusSuccess);
+        let (output, requests) = run_direct_with_batch_args(
+            &batch(reply, 2),
+            reply,
+            true,
+            &[
+                "--profile",
+                "1",
+                "--diagnostics-endpoint",
+                endpoint.to_str().unwrap(),
+            ],
+        )
+        .await;
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(requests, 0);
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("Failed to connect to agent diagnostics"),
+            "{output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ipc_profile_reports_agent_counter_deltas_for_each_workload() {
+        let reply = Reply::Accounting(TacacsAccountingStatus::TacPlusAcctStatusSuccess);
+        let (output, requests) = run_ipc_with_batch_args(
+            &batch(reply, 2),
+            reply,
+            &["--profile", "1,2", "--profile-sweeps", "1"],
+        )
+        .await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(requests, 6);
+        assert_eq!(
+            stdout
+                .matches("Upstreams (agent-wide; includes other clients):")
+                .count(),
+            2,
+            "{stdout}"
+        );
+        assert_eq!(
+            stdout
+                .matches("\"fixture\": +3 sessions | +0 connections established")
+                .count(),
+            2,
+            "{stdout}"
+        );
     }
 
     #[tokio::test]

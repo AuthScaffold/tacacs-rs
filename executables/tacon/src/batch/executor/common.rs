@@ -14,7 +14,8 @@ use tacacsrs_protocol::operations::{
 use crate::backend::Backend;
 use crate::commands::accounting::accounting_operation;
 
-use super::super::progress::{print_load_test_summary, ProgressConfig, ProgressTracker};
+use super::super::metrics::{InFlight, ReplyLatency, WindowProgress, per_second};
+use super::super::report::print_load_test_summary;
 use super::super::types::{
     AuthorizationAuthenticationContext, AuthorizationRequest, BatchFile, BatchRequest, BatchResult,
     LoadTestConfig, LoadTestResult, RequestFailure, RequestResult,
@@ -79,37 +80,68 @@ pub(super) async fn execute_batch_request(
 }
 
 /// Logs and prints the batch description, if the file provides one.
-pub(super) fn announce_batch(batch: &BatchFile) {
+pub(super) fn announce_batch(batch: &BatchFile, mode: &str, planned: usize, profile: bool) {
     if let Some(description) = &batch.metadata.description {
         tracing::info!(
             event = "cli.batch.announced",
             description = %description,
             "Running batch"
         );
-        println!("Batch: {description}");
+        println!("Batch: {description:?}");
+    }
+    let mut mix = [0; 3];
+    for request in &batch.requests {
+        mix[match request {
+            BatchRequest::Accounting(_) => 0,
+            BatchRequest::Authorization(_) => 1,
+            BatchRequest::Authentication(_) => 2,
+        }] += 1;
+    }
+    let [accounting, authorization, authentication] = mix;
+    let templates = batch.requests.len();
+    println!(
+        "Workload: {templates} templates ({accounting} accounting, {authorization} authorization, {authentication} authentication), {planned} requests per run | {mode}"
+    );
+    if !profile {
+        let limit = batch.metadata.load_test.as_ref().map_or_else(
+            || {
+                if batch.metadata.parallel {
+                    templates
+                } else {
+                    1
+                }
+            },
+            |load| load.max_parallel.get(),
+        );
+        println!("Client concurrency: configured {limit} | effective limit {}", limit.min(planned));
+        if let Some(load) = &batch.metadata.load_test {
+            tracing::info!(
+                event = "cli.load_test.started",
+                mode,
+                repetitions = load.repetitions,
+                max_parallel = load.max_parallel,
+                "Running load test"
+            );
+            println!("Load test repetitions: {}", load.repetitions);
+        }
     }
 }
 
 /// Runs every request against the backend, sequentially or in parallel.
 ///
-/// Parallel runs clone the backend per request. A cloned [`Backend`] shares the
-/// same direct connection or persistent IPC channel, so no new transport opens.
+/// All requests use the same direct client or persistent IPC channel.
 pub(super) async fn run_requests(
     backend: &Backend,
     requests: &[BatchRequest],
     parallel: bool,
-) -> Vec<RequestResult> {
-    if parallel {
-        let futures = requests.iter().enumerate().map(|(index, request)| {
-            let backend = backend.clone();
-            async move {
-                RequestResult {
-                    index,
-                    request_type: request.type_name(),
-                    result: execute_batch_request(&backend, request).await,
-                }
-            }
-        });
+) -> BatchResult {
+    let in_flight = InFlight::default();
+    let start = Instant::now();
+    let results = if parallel {
+        let futures = requests
+            .iter()
+            .enumerate()
+            .map(|(index, request)| timed_request(backend, &in_flight, index, request));
         join_all(futures).await
     } else {
         let mut results = Vec::with_capacity(requests.len());
@@ -119,14 +151,37 @@ pub(super) async fn run_requests(
                 total_requests = requests.len(),
                 "Running sequential batch request"
             );
-            results.push(RequestResult {
-                index,
-                request_type: request.type_name(),
-                result: execute_batch_request(backend, request).await,
-            });
+            results.push(timed_request(backend, &in_flight, index, request).await);
         }
         results
+    };
+    BatchResult::Requests {
+        results,
+        peak: in_flight.peak(),
+        duration: start.elapsed(),
     }
+}
+
+async fn timed_request(
+    backend: &Backend,
+    in_flight: &InFlight,
+    index: usize,
+    request: &BatchRequest,
+) -> RequestResult {
+    let _active = in_flight.enter();
+    let start = Instant::now();
+    let result = execute_batch_request(backend, request).await;
+    let latency = has_reply(&result).then(|| start.elapsed());
+    RequestResult {
+        index,
+        request_type: request.type_name(),
+        result,
+        latency,
+    }
+}
+
+fn has_reply<T>(result: &Result<T, RequestFailure>) -> bool {
+    !matches!(result, Err(RequestFailure::Execution(_)))
 }
 
 /// Runs a load test against the backend with controlled concurrency.
@@ -138,25 +193,36 @@ pub(super) async fn run_batch_load_test(
     backend: &Backend,
     requests: &[BatchRequest],
     config: &LoadTestConfig,
+    planned: usize,
 ) -> LoadTestResult {
-    run_load_test(
-        requests.len() * config.repetitions,
-        load_test_iterations(requests, config.repetitions),
-        config.max_parallel,
-        move |rep, idx, request| {
-            let backend = backend.clone();
-            async move {
-                execute_load_request(&backend, request)
-                    .await
-                    .map_err(|error| {
-                        error.with_context(format!(
-                            "Request failed at rep {}, request {} ({})",
-                            rep + 1,
-                            idx + 1,
-                            request.type_name(),
-                        ))
-                    })
-            }
+    run_backend_window(backend, requests, config.repetitions, planned, config.max_parallel, None)
+        .await
+}
+
+pub(super) async fn run_backend_window(
+    backend: &Backend,
+    requests: &[BatchRequest],
+    repetitions: usize,
+    planned: usize,
+    max_parallel: NonZeroUsize,
+    profile: Option<&WindowProgress>,
+) -> LoadTestResult {
+    run_window(
+        planned,
+        load_test_iterations(requests, repetitions),
+        max_parallel,
+        profile,
+        move |rep, idx, request| async move {
+            execute_load_request(backend, request)
+                .await
+                .map_err(|error| {
+                    error.with_context(format!(
+                        "Request failed at rep {}, request {} ({})",
+                        rep + 1,
+                        idx + 1,
+                        request.type_name(),
+                    ))
+                })
         },
     )
     .await
@@ -171,14 +237,17 @@ pub(super) fn finish_load_test(result: LoadTestResult) -> anyhow::Result<BatchRe
     print_load_test_summary(&result);
 
     if result.is_success() {
-        Ok(BatchResult::LoadTest)
+        Ok(BatchResult::Reported)
     } else {
-        anyhow::bail!("Load test failed: {}", result.first_failure.unwrap_or_default())
+        anyhow::bail!(
+            "Load test failed: {}",
+            result.first_failure.as_deref().unwrap_or("unknown failure")
+        )
     }
 }
 
 pub(super) fn finish_empty_load_test() -> anyhow::Result<BatchResult> {
-    finish_load_test(build_load_test_result(Instant::now(), 0, 0, 0, 0, None))
+    finish_load_test(LoadTestResult::default())
 }
 
 pub(super) fn pap_batch_unsupported(user: &str) -> String {
@@ -280,7 +349,86 @@ pub(super) fn load_test_iterations(
 ///
 /// Drains in-flight requests before reading the completion count. The scheduler
 /// retains no per-request results. Cancellation drops in-flight request futures.
-pub(super) async fn run_load_test<'a, I, F, Fut>(
+async fn run_window<'a, I, F, Fut>(
+    total_requests: usize,
+    iterations: I,
+    max_parallel: NonZeroUsize,
+    profile: Option<&WindowProgress>,
+    send_request: F,
+) -> LoadTestResult
+where
+    I: Iterator<Item = (usize, usize, &'a BatchRequest)> + Send,
+    F: Fn(usize, usize, &'a BatchRequest) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<(), RequestFailure>> + Send,
+{
+    let local = WindowProgress::default();
+    let tracker = profile.unwrap_or(&local);
+    let keep_running = profile.is_some();
+    let start_time = tracker.start();
+    let mut latency = ReplyLatency::default();
+    let mut first_failure = None;
+    {
+        let mut iterations = iterations;
+        let work = stream::iter(std::iter::from_fn(|| {
+            if keep_running || !tracker.has_failed() {
+                iterations.next()
+            } else {
+                None
+            }
+        }))
+        .map(|(rep, idx, request)| {
+            let send_request = &send_request;
+            async move {
+                if !keep_running && tracker.has_failed() {
+                    return None;
+                }
+                let _active = tracker.in_flight.enter();
+                let start = Instant::now();
+                let result = send_request(rep, idx, request).await;
+                Some((start.elapsed(), result))
+            }
+        })
+        .buffer_unordered(max_parallel.get());
+        futures::pin_mut!(work);
+
+        while let Some(sample) = work.next().await {
+            let Some((elapsed, outcome)) = sample else {
+                continue;
+            };
+            if has_reply(&outcome) {
+                latency.record(elapsed);
+            }
+            tracker.record(&outcome);
+            if first_failure.is_none() {
+                first_failure = outcome
+                    .err()
+                    .filter(|error| !keep_running || matches!(error, RequestFailure::Execution(_)))
+                    .map(|error| error.to_string());
+            }
+            if keep_running {
+                tokio::task::consume_budget().await;
+            }
+        }
+    }
+
+    let duration = start_time.elapsed();
+    let (successful_requests, denied_requests, execution_errors) = tracker.counts();
+    LoadTestResult {
+        total_requests,
+        successful_requests,
+        failed_requests: denied_requests + execution_errors,
+        denied_requests,
+        execution_errors,
+        duration,
+        first_failure,
+        requests_per_second: per_second(successful_requests, duration),
+        peak: tracker.in_flight.peak(),
+        latency,
+    }
+}
+
+#[cfg(test)]
+async fn run_load_test<'a, I, F, Fut>(
     total_requests: usize,
     iterations: I,
     max_parallel: NonZeroUsize,
@@ -291,77 +439,7 @@ where
     F: Fn(usize, usize, &'a BatchRequest) -> Fut + Send + Sync,
     Fut: Future<Output = Result<(), RequestFailure>> + Send,
 {
-    let start_time = Instant::now();
-    let tracker = ProgressTracker::new(ProgressConfig {
-        total_requests,
-        ..Default::default()
-    });
-
-    stream::iter(iterations)
-        .map(|(rep, idx, request)| {
-            let tracker = &tracker;
-            let execution = send_request(rep, idx, request);
-
-            async move {
-                if tracker.has_failed() {
-                    return;
-                }
-
-                match execution.await {
-                    Ok(()) => {
-                        tracker.record_success();
-                    }
-                    Err(error) => {
-                        tracker.record_failure(error).await;
-                    }
-                }
-            }
-        })
-        .buffer_unordered(max_parallel.get())
-        .for_each(|()| async {})
-        .await;
-
-    let successful_requests = tracker.completed_count();
-    let (denied_requests, execution_errors) = tracker.failure_counts();
-    let failure_msg = tracker.finish().await;
-    build_load_test_result(
-        start_time,
-        total_requests,
-        successful_requests,
-        denied_requests,
-        execution_errors,
-        failure_msg,
-    )
-}
-
-/// Builds the final load test result from run data.
-fn build_load_test_result(
-    start_time: Instant,
-    total_requests: usize,
-    successful_requests: usize,
-    denied_requests: usize,
-    execution_errors: usize,
-    failure_msg: Option<String>,
-) -> LoadTestResult {
-    let duration = start_time.elapsed();
-    let failed_requests = denied_requests + execution_errors;
-    #[allow(clippy::cast_precision_loss)]
-    let requests_per_second = if duration.as_secs_f64() > 0.0 {
-        successful_requests as f64 / duration.as_secs_f64()
-    } else {
-        0.0
-    };
-
-    LoadTestResult {
-        total_requests,
-        successful_requests,
-        failed_requests,
-        denied_requests,
-        execution_errors,
-        duration,
-        first_failure: failure_msg,
-        requests_per_second,
-    }
+    run_window(total_requests, iterations, max_parallel, None, send_request).await
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -527,14 +605,14 @@ mod load_test_tests {
     use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use tokio::sync::{Barrier, Notify, Semaphore};
     use tokio::time::timeout;
 
     use crate::batch::types::{AccountingRequest, BatchRequest, RequestFailure};
 
-    use super::{build_load_test_result, execution_failure, load_test_iterations, run_load_test};
+    use super::{execution_failure, load_test_iterations, run_load_test};
 
     fn accounting_request(cmd: &str) -> BatchRequest {
         BatchRequest::Accounting(AccountingRequest {
@@ -562,23 +640,6 @@ mod load_test_tests {
         let message = execution_failure("Accounting", error).to_string();
         assert!(message.contains("Failed to send accounting request"));
         assert!(message.contains("connection refused"));
-    }
-
-    #[test]
-    fn build_load_test_result_reports_success_without_failures() {
-        let result = build_load_test_result(Instant::now(), 4, 4, 0, 0, None);
-        assert!(result.is_success());
-        assert_eq!(result.successful_requests, 4);
-        assert_eq!(result.failed_requests, 0);
-    }
-
-    #[test]
-    fn build_load_test_result_counts_a_single_failure() {
-        let result = build_load_test_result(Instant::now(), 4, 2, 0, 1, Some("boom".to_owned()));
-        assert!(!result.is_success());
-        assert_eq!(result.successful_requests, 2);
-        assert_eq!(result.failed_requests, 1);
-        assert_eq!(result.first_failure.as_deref(), Some("boom"));
     }
 
     #[tokio::test]
@@ -620,6 +681,23 @@ mod load_test_tests {
         assert_eq!(result.failed_requests, 1);
         assert_eq!(result.first_failure.as_deref(), Some("execution error: boom at rep 3"));
         assert_eq!(started.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn load_test_does_not_dispatch_buffered_work_after_an_immediate_error() {
+        let requests = vec![accounting_request("a")];
+        let result = run_load_test(
+            10,
+            load_test_iterations(&requests, 10),
+            NonZeroUsize::new(4).unwrap(),
+            |rep, _, _| async move {
+                assert_eq!(rep, 0, "queued requests must not start after failure");
+                Err(RequestFailure::Execution("immediate error".to_owned()))
+            },
+        )
+        .await;
+        assert_eq!(result.execution_errors, 1);
+        assert_eq!(result.peak, 1);
     }
 
     #[tokio::test]
@@ -679,6 +757,7 @@ mod load_test_tests {
         assert_eq!(result.total_requests, 6);
         assert_eq!(result.successful_requests, 6);
         assert_eq!(result.failed_requests, 0);
+        assert_eq!(result.peak, 3);
     }
 
     #[tokio::test]
