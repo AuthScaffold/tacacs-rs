@@ -3,10 +3,14 @@
 //! This module contains the data structures for batch file parsing
 //! and request/result types.
 
-use serde::Deserialize;
 use std::num::NonZeroUsize;
 use std::time::Duration;
+
+use serde::Deserialize;
+
 use tacacsrs_config::TacacsPlusServerType;
+
+use super::metrics::ReplyLatency;
 
 /// Batch file structure containing metadata and requests
 #[derive(Debug, Deserialize)]
@@ -20,6 +24,18 @@ pub(crate) struct BatchFile {
 }
 
 impl BatchFile {
+    pub(super) fn planned_requests(&self) -> anyhow::Result<usize> {
+        self.requests
+            .len()
+            .checked_mul(
+                self.metadata
+                    .load_test
+                    .as_ref()
+                    .map_or(1, |load| load.repetitions),
+            )
+            .ok_or_else(|| anyhow::anyhow!("Batch request count exceeds the supported range"))
+    }
+
     /// Returns the combined TACACS+ server type required to run all requests.
     #[must_use]
     pub(crate) fn required_server_type(&self) -> Option<TacacsPlusServerType> {
@@ -30,6 +46,13 @@ impl BatchFile {
 
         (!required_type.is_empty()).then_some(required_type)
     }
+}
+
+pub(crate) struct ProfileConfig<'a> {
+    pub(crate) levels: &'a [NonZeroUsize],
+    pub(crate) sweeps: usize,
+    pub(crate) tui: bool,
+    pub(crate) diagnostics_endpoint: Option<&'a str>,
 }
 
 /// Metadata that controls how the batch runs
@@ -203,8 +226,12 @@ impl std::fmt::Display for RequestFailure {
 
 /// Result of a batch run. Load tests print their own summary.
 pub(crate) enum BatchResult {
-    Requests(Vec<RequestResult>),
-    LoadTest,
+    Requests {
+        results: Vec<RequestResult>,
+        peak: usize,
+        duration: Duration,
+    },
+    Reported,
 }
 
 /// Result of a single batch request
@@ -218,10 +245,11 @@ pub(crate) struct RequestResult {
 
     /// Result of the request (Ok or error message)
     pub result: Result<String, RequestFailure>,
+    pub latency: Option<Duration>,
 }
 
 /// Result of a load test
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct LoadTestResult {
     /// Total number of planned requests
     pub total_requests: usize,
@@ -246,6 +274,8 @@ pub(super) struct LoadTestResult {
 
     /// Requests per second throughput
     pub requests_per_second: f64,
+    pub peak: usize,
+    pub latency: ReplyLatency,
 }
 
 impl LoadTestResult {

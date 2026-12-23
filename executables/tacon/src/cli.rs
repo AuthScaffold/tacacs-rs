@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use clap::builder::TypedValueParser as _;
 use tacacsrs_config::PskDheKeSupportedGroup;
@@ -222,6 +224,26 @@ pub enum Command {
     Batch {
         /// Path to the batch file containing TACACS+ requests
         file: String,
+
+        /// Profile at comma-separated positive concurrency levels (repeats the batch at each level).
+        #[arg(long, value_delimiter = ',', value_name = "LEVELS")]
+        profile: Vec<NonZeroUsize>,
+
+        /// Number of alternating profile sweeps (default: 3; 0 repeats until interrupted).
+        #[arg(long, requires = "profile", value_name = "COUNT")]
+        profile_sweeps: Option<usize>,
+
+        /// Display the profiling dashboard and keep it open after a finite run until you quit.
+        #[arg(long, requires = "profile")]
+        tui: bool,
+
+        /// Read agent-wide upstream statistics from this IPC endpoint without changing the traffic path or client RTT.
+        #[arg(long, requires = "profile", value_name = "PATH_OR_ADDR")]
+        #[cfg_attr(
+            not(target_os = "linux"),
+            arg(hide = true, value_parser = unsupported_service_endpoint)
+        )]
+        diagnostics_endpoint: Option<String>,
     },
 
     /// Dump the effective YANG JSON configuration to stdout and exit
@@ -291,6 +313,20 @@ mod tests {
         ]);
 
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn diagnostics_endpoint_requires_profiling() {
+        assert!(Cli::try_parse_from([
+            "tacon",
+            "--server-addr",
+            "127.0.0.1:9049",
+            "batch",
+            "batch.json",
+            "--diagnostics-endpoint",
+            "/tmp/agent.sock",
+        ])
+        .is_err());
     }
 
     #[test]
