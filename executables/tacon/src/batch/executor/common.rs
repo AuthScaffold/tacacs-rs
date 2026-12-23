@@ -427,7 +427,7 @@ where
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 async fn run_load_test<'a, I, F, Fut>(
     total_requests: usize,
     iterations: I,
