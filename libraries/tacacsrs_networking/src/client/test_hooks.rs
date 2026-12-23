@@ -4,7 +4,20 @@ use std::sync::Mutex;
 
 use tokio::sync::oneshot;
 
+use crate::transport::BoxedTransport;
+
 use super::PoolTasks;
+
+pub(super) type Dial = oneshot::Sender<anyhow::Result<BoxedTransport>>;
+pub(super) type DialQueue = tokio::sync::mpsc::UnboundedSender<Dial>;
+
+pub(super) async fn dial(queue: DialQueue) -> anyhow::Result<BoxedTransport> {
+    let (send, receive) = oneshot::channel();
+    queue
+        .send(send)
+        .map_err(|_| anyhow::anyhow!("test peer stopped"))?;
+    receive.await?
+}
 
 type Pause<T> = (oneshot::Sender<T>, oneshot::Receiver<()>);
 

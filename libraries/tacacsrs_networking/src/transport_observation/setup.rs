@@ -13,6 +13,9 @@ use crate::single_connect::SharedConnectionCache;
 use super::TransportOrigin;
 use super::epoch::SetupCompletion;
 
+#[cfg(test)]
+mod ownership_model;
+
 /// Store the earliest group inline. A single follower or a burst sharing
 /// one deadline needs no tree allocation.
 #[derive(Debug, Default)]

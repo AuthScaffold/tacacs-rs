@@ -55,6 +55,9 @@ impl Timeout {
 }
 
 #[cfg(test)]
+mod attribution_model;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use DeadlineDecision::{Defer, Fail};

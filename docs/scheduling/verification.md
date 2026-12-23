@@ -43,6 +43,40 @@ The [ranking tests](../../libraries/tacacsrs_networking/src/single_connect/cache
 
 The [window comparison tests](../../libraries/tacacsrs_networking/src/congestion/tests/comparison.rs) exercise the same credit bounds across all presets. A separate worker simulation lets each controller change the number of requests in flight. A reduction in the window then changes the queue the next group of replies will encounter. Replaying an identical list of timing samples is useful for checking that a refactor preserves decisions, but that replay cannot establish how the decisions affect future traffic.
 
+## Closing the feedback loop
+
+A slow server can add seconds to a login even when the admission queue is empty. Once the writer has claimed a request, the scheduler cannot take it back to give a later login priority. If the server stops reading while its workers are busy, the unread requests can accumulate in transport buffers. An ASCII login encounters this delay twice: once for `START` and again for `CONTINUE`.
+
+The [closed-loop tests](../../libraries/tacacsrs_networking/src/client/pool_tests/closed_loop_model.rs) schedule arrivals independently of replies. The production scheduler decides when and where to send each request. A simulated peer reads from a finite duplex stream only when it has a free worker. Reducing the worker limit lets existing work finish. Pausing reads leaves work already in service running. Each request retains the service delay in effect when the peer read it. The peer can also delay the return path independently. The production reader observes the resulting reply times, which affect future window and connection choices.
+
+The [bounded Stateright model](../../libraries/tacacsrs_networking/src/client/pool_tests/closed_loop_model/bounded.rs) explores two ordinary requests, one pinned continuation, one worker and three reply credits. It allows one window reduction, cancellation of the first request and replacement of a failed connection. A reduction limits future sends without reclaiming an outstanding reply. A separate eligible destination must remain selectable while the primary is blocked. The model permits only finite disruptions and finite competing work. It checks for a stranded waiter or continuation and requires a fresh request to succeed after replacement. It does not promise success on a permanently unavailable connection.
+
+The tests translate two reachable paths into external events for the production client: a stalled primary with a usable alternate, and a cancelled request followed by replacement. They compare the outcomes rather than requiring identical internal steps. The small abstract window cannot exercise the production adaptation algorithms. A separate replay uses a larger window and enough replies for both adaptive policies to reduce it with replies still outstanding. The [test ledger](../../libraries/tacacsrs_networking/src/model_check/wire.rs) checks claims, cancellations, replies and teardown against the outstanding count on each socket. An orphan retains its credit until a reply or teardown. An expired waiter does not count as successful progress.
+
+Proptest varies bursts, service delays, worker counts, propagation, pauses, cancellations and resets. Every history ends with a healthy interval and new arrivals. The same inputs run under passive control with least-outstanding selection, active probing with latency-preferred selection (the default), and fixed control with least-outstanding selection. The first and third profiles isolate the controller choice. Comparing either with the default changes both settings. All profiles preserve the 4:2:1 authentication, authorization and accounting priorities.
+
+Run the correctness checks from the repository root. To reproduce a generated failure, retain the minimized phase list, traffic mix and buffer size from Proptest. A seed also reproduces the generator inputs for the same revision and dependency versions.
+
+```bash
+PROPTEST_RNG_SEED=357 PROPTEST_CASES=256 cargo test --locked --release \
+  -p tacacsrs-networking --all-features --lib closed_loop_model:: -- --test-threads=1
+```
+
+### Measuring a slow primary
+
+The [on-demand comparison](../../libraries/tacacsrs_networking/src/client/pool_tests/closed_loop_model/workloads/measurements.rs) uses three independent destinations with service delays of 15, 20 and 70 ms, four sockets per destination, eight workers per socket and 8 KiB in each stream direction. Demand starts at 130 operations/s for two seconds, then runs at 366/s for three seconds. The slow-primary scenario raises the first destination's service time to 500 ms for eight seconds while demand stays at 366/s. It restores service and continues at 130/s for ten seconds. Other scenarios slow all destinations or raise demand to 512/s and then 1,024/s.
+
+```bash
+cargo test --locked --release -p tacacsrs-networking --all-features \
+  --lib compare_closed_loop_policies -- --ignored --nocapture
+```
+
+The comparison uses deterministic synthetic operation mixes. In accounting, authorization and authentication order, the mixes are 64.79/32.65/2.56%, 3/95/2% and 40/30/30%. A login counts as one arrival and two packets, with no simulated typing delay. These percentages describe the offered workload, not the relative priority of the queues.
+
+The output reports successful operations over arrivals during the disruption and the 99th percentile of successful completion times. Grant delay runs from arrival to the initial grant. Packet counts by destination count peer reads during the disruption. Queue peaks are samples at arrival-clock advances. The window range, peak outstanding replies, claim-to-read delay and service time cover the whole replay. Claim-to-read includes writer scheduling and buffering; it is not a direct measurement of a TCP queue. The backlog tail measures how long pre-recovery work took to finish after service returned. The baseline recovery value is the first two-second window, sampled at one-second offsets, in which completions of new work matched or exceeded arrivals for that operation. `None` means no such window was observed.
+
+These measurements are diagnostic. They use simulated time, a bounded peer and synthetic arrivals. They do not reproduce TCP, TLS, actual server capacity or live latency distributions. Only correctness and progress checks run by default.
+
 ## Scope of the verification methods
 
 A *state machine* represents the information needed to decide which actions are possible and how each action changes the system. For example, a minimal queue model might record the order of the waiting entries, the available capacity, and the current owner of a grant. An arrival, a cancellation, or a release then moves the model to another state. Proptest generates sequences of such actions and compares the implementation with a reference model. Stateright explores the states reachable under the rules of a bounded model. A counterexample in either case supplies a sequence of events that can be turned into a focused regression test.
@@ -52,6 +86,7 @@ A *state machine* represents the information needed to decide which actions are 
 | Paused Tokio time and controlled wakeups | Expiry, token replenishment, cancellation, and deliberately ordered interleavings | Operating-system timing or real network latency |
 | [Proptest state machines](../../libraries/tacacsrs_networking/tests/proptest_state_machines.rs) | Generated sequences against production queue accounting and weighted selection, compared with a reference model | Every possible history. The budget model terminates refused wire waits; it does not model the complete retry executor. |
 | [Stateright models](../../libraries/tacacsrs_networking/tests/state_machine_model_check.rs) | Reachable states of small models for admission, credits, generations, setup, and handoff | Arbitrary pool sizes, all runtime schedules, or the server's internal queues |
+| [Production schedule replay](../../libraries/tacacsrs_networking/src/model_check.rs) | Every ordering of a small set of events, plus generated histories that repeat or omit events | Races inside an event, arbitrary task scheduling, or unbounded histories |
 | [Loopback peers](../../libraries/tacacsrs_networking/tests/upstream_archetypes.rs) | Real socket traffic against a peer with a controlled behavior | The capacity of a different server implementation |
 | [Daemon proving scenarios](../../executables/tacacsrs_agentd/tests/proxy_traffic/proving.rs) | Multiple ingress paths, real process boundaries, fault recovery, and resource convergence | Long-term stability or an exact production workload |
 
@@ -59,19 +94,58 @@ Some models include an intentionally broken transition. For example, permitting 
 
 The explicit models separate events such as choosing a setup owner, obtaining a physical permit, seeing a sibling fail, and publishing a replacement. Combining these events into a single action would hide races between them. The models still make assumptions: the wire model treats reply delivery as atomic, and progress arguments assume that held resources can eventually be released.
 
+### Checking production transitions
+
+The library tests replay schedules against the networking implementation. For example, the [delivery model](../../libraries/tacacsrs_networking/src/session/manager/tests/delivery_model.rs) separates the writer's claim from write completion and the reader's reply match from delivery to the caller. Cancellation can occur while the writer still holds the packet. At that point the caller can no longer assume that the packet was never sent. A reply matched before the deadline must also remain timely if the caller receives it later.
+
+Stateright enumerates each ordering of the selected events once. Each replay starts from fresh state and ignores events whose prerequisites are absent. Proptest then generates histories that can repeat events, such as several failures separated by reconnect attempts. The tests check observable results against reference decisions or invariants. Each schedule suite also injects a fault into the replay and requires a counterexample. For example, the retry test misclassifies an unknown outcome as a request that was never sent.
+
+The schedules cover delivery and prompt cleanup, setup ownership, admission pacing, ordered retry across catalog replacement, failover outcomes, recovery trials, reconnect delays, aggregate failure evidence, negotiation, connection ranking and congestion windows. The [recovery progress model](../../libraries/tacacsrs_networking/src/routed/progress_model.rs) separately checks that a waiting caller can recover after up to three cancellations, challenges or cold failures. It assumes continued demand, an elapsed recovery interval between attempts and a successful final trial. It checks the circuit notification and connection eligibility directly, without running a network driver.
+
+### Checking transitions across components
+
+The [controlled peer](../../libraries/tacacsrs_networking/src/client/pool_tests/peer.rs) replaces the network dial for one test client. The client still registers the transport, negotiates single-connect mode, schedules sessions and runs its reader and writer. A test can hold the dial open, accept it with a bounded in-memory stream, or refuse it. For example, a one-byte stream lets the peer stop reading after the first byte of a request. The test can then cancel the caller or interrupt the write and check whether the retry policy accepts another attempt.
+
+| Boundary | Events exercised | Expected behavior |
+| --- | --- | --- |
+| [Setup ownership](../../libraries/tacacsrs_networking/src/client/pool_tests/follower_model.rs) | A follower arrives, the owner cancels, or the transport becomes available before negotiation finishes. | A follower can take over cancelled setup. It cannot start a second dial while the owner holds the only permit. |
+| [Pool membership](../../libraries/tacacsrs_networking/src/client/pool_tests/maintenance_model.rs) and [eviction](../../libraries/tacacsrs_networking/src/client/pool_tests/eviction_model.rs) | The cap changes during expansion, the primary fails during publication, or idle time elapses. | Publication respects the current cap. The surviving member remains usable, and the failed member does not inflate the expansion limit. |
+| [Destination contention](../../libraries/tacacsrs_networking/src/client/pool_tests/contention_model.rs) and [probe expiry](../../libraries/tacacsrs_networking/src/client/pool_tests/probe_model.rs) | A waiter cancels, a permit returns, or the probe timer expires without a reply. | The next eligible caller can proceed. A preflight timeout before a dial starts does not count as transport failure. |
+| [Conversations](../../libraries/tacacsrs_networking/src/client/pool_tests/conversation_model.rs) and [orphan rotation](../../libraries/tacacsrs_networking/src/client/pool_tests/orphan_model.rs) | A prompt receives a continuation or ABORT, or an unanswered request outlives its caller. | The prompt keeps its original socket. A draining socket retains its permit until the transport closes. |
+| [Writer](../../libraries/tacacsrs_networking/src/client/pool_tests/pressure_model.rs) and [routed recovery](../../libraries/tacacsrs_networking/src/client/pool_tests/native_model.rs) | A write stalls, a flush fails, or a peer closes after reading a request. | A later request can recover without automatically replaying one that may already have reached the server. |
+| [Outcome reporting](../../libraries/tacacsrs_networking/src/routed/client/tests/report_model.rs) and [deadline attribution](../../libraries/tacacsrs_networking/src/routed/client/tests/deadline_model.rs) | A challenge, completed reply, server error, operation failure, transport failure, server deadline or unsent deadline reaches the reporter. | The first terminal report determines the effect on the operation and the shared connection. A delayed setup result cannot penalize a replacement generation. |
+
+The schedules control event order at these boundaries. They do not enumerate every task interleaving inside an event or reproduce TCP buffering, TLS handshakes or operating system scheduling. Use the loopback tests for those transport boundaries. Line and branch coverage can identify paths that a schedule missed, but neither measure counts the legal transitions or proves that the assertions detect every incorrect outcome.
+
+### Distinguishing configuration pressure from a stalled login
+
+The [authentication progress model](../../libraries/tacacsrs_networking/src/client/pool_tests/authentication_model.rs) checks whether a login can finish when two pools share one socket permit. A `GETPASS` prompt on pool A keeps the socket open while the user types. Pool B cannot reuse that socket. If a new `START` waits for B at the front of the authentication queue, the `CONTINUE` that could release A's socket cannot reach the front. Increasing the queue length cannot break this circular wait.
+
+The progress check runs with the default 256 waiting places and with zero, one and two places. It exercises two different routing decisions. After a malformed reply opens A's authentication circuit, a fresh `START` can still use A as a last resort. After a valid `ERROR`, an ordered retry must exclude A. If B cannot dial, that retry must finish route selection promptly so that the original login can continue. The model checks the networking decision and the original session ID. The agent's handling of the saved `ERROR` and its published availability are separate concerns tracked in [#355](https://github.com/AuthScaffold/tacacs-rs/issues/355).
+
+| Condition | Protection and severity |
+| --- | --- |
+| A queue of zero prohibits waiting, or a queue of one or two places fills during a burst. | **Configuration pressure.** Immediate local rejection is expected when the request cannot proceed. The queue must accept eligible work again when capacity returns. Size the waiting room for expected bursts and caller deadlines. |
+| Two incompatible pools share a one-socket limit. | **Configuration constraint.** Enforce the cap and preserve the parked login. If both pools must operate concurrently, configure enough connections for both and check the upstream limit. |
+| The peer closes the original socket. | **Transport failure.** End the affected conversation. A continuation cannot move to a different connection. |
+| Two admitted requests depend on each other to release the same socket, or a permit remains charged after teardown. | **Critical scheduler defect.** A caller timeout may end the wait, but it does not demonstrate progress. These outcomes fail the model regardless of the configured queue size. |
+
+For the negative check, the test marks the socket as if a forced drain were guaranteed, then leaves it open. This hides the pinned prompt from routing. Stateright must find an ordering that leaves both requests queued with the sole permit held and neither deadline expired. The test repeats the check with an accounting `WATCHDOG` preflight on B, and a direct replay repeats it with two waiting places. With one waiting place, a queued `START` fills the room and the `CONTINUE` receives a local `Full` rejection. The replay counts each rejection, requires every slot to be released and admits a later `CONTINUE` after the `START` leaves. With zero places, the `CONTINUE` dispatches immediately because it does not need to wait. A separate scheduler test checks that each small queue rejects locally and then accepts work again. The controlled peer also rejects any dial that bypasses its queue, so a background `WATCHDOG` or an unexpected member cannot reach a host service.
+
 ## Reproducing the experiments
 
 Use a Linux development environment with the workspace prerequisites in the [development guide](../../DEVELOPMENT.md). Run the following commands from the repository root. These tests create local fixtures; they do not need access to a live production TACACS+ service.
 
 ```bash
 cargo test -p tacacsrs-networking --lib --all-features admission::
+cargo test -p tacacsrs-networking --lib --all-features _model::
 cargo test -p tacacsrs-networking --all-features \
   --test state_machine_model_check \
   --test proptest_state_machines \
   --test upstream_archetypes
 ```
 
-Start with the first command when changing queue selection or token charging. The second command adds generated histories, explicit-state exploration, and real socket peers. For a failure, retain the minimized action sequence or model trace along with the revision and command. A compilation failure is not evidence that a behavioral assertion caught a defect.
+Use the first command for queue selection or token charging. The second runs production schedule replay and recovery progress checks. The third runs the integration models and real socket peers. For a failure, retain the minimized action sequence or model trace along with the revision and command. A compilation failure is not evidence that a behavioral assertion caught a defect.
 
 ### Who wakes when a connection retires
 
