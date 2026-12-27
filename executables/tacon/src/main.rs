@@ -11,6 +11,7 @@ mod commands;
 mod config;
 mod connection;
 
+use std::io::IsTerminal;
 use std::path::Path;
 use std::time::Duration;
 
@@ -148,18 +149,16 @@ async fn build_backend(cli: &Cli, command: &Command) -> anyhow::Result<Backend> 
 /// # Errors
 ///
 /// Returns an error if the batch file cannot be loaded or if connection fails.
-async fn run_batch_mode(cli: &Cli, batch_path: &Path) -> anyhow::Result<()> {
+async fn run_batch_mode(
+    cli: &Cli,
+    batch_path: &Path,
+    profile: Option<batch::ProfileConfig<'_>>,
+) -> anyhow::Result<()> {
     let batch_file = batch::load_batch_file(batch_path)?;
-
-    println!(
-        "Loaded batch file with {} requests (parallel: {})",
-        batch_file.requests.len(),
-        batch_file.metadata.parallel
-    );
 
     #[cfg(target_os = "linux")]
     if let Some(ref endpoint) = cli.service_endpoint {
-        let results = batch::execute_batch_via_service(endpoint, &batch_file).await?;
+        let results = batch::execute_batch_via_service(endpoint, &batch_file, profile).await?;
         return finish_batch(results);
     }
 
@@ -169,16 +168,21 @@ async fn run_batch_mode(cli: &Cli, batch_path: &Path) -> anyhow::Result<()> {
     let target = config::resolve_server_for_type(cli, required_type)?;
     let options = direct_options(cli, target.revocation);
     let results =
-        batch::execute_batch(&target.server, cli.dedicated, &batch_file, &options).await?;
+        batch::execute_batch(&target.server, cli.dedicated, &batch_file, &options, profile).await?;
 
     finish_batch(results)
 }
 
 fn finish_batch(result: batch::BatchResult) -> anyhow::Result<()> {
-    let batch::BatchResult::Requests(results) = result else {
+    let batch::BatchResult::Requests {
+        results,
+        peak,
+        duration,
+    } = result
+    else {
         return Ok(());
     };
-    batch::print_results_summary(&results);
+    batch::print_results_summary(&results, peak, duration);
 
     // Return error if any requests failed
     let failed_count = results.iter().filter(|r| r.result.is_err()).count();
@@ -198,7 +202,15 @@ fn finish_batch(result: batch::BatchResult) -> anyhow::Result<()> {
 /// - TLS configuration is invalid
 /// - A command run fails
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
-    let log_guard = init_logger(cli.verbose);
+    let dashboard = matches!(&cli.command, Command::Batch { tui: true, .. });
+    if dashboard && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        bail!("--tui requires interactive stdin and stdout; omit it for plain text");
+    }
+    let log_guard = if dashboard {
+        None
+    } else {
+        init_logger(cli.verbose)
+    };
 
     let result = async {
         match &cli.command {
@@ -206,13 +218,25 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("{}", config::render_yang_config(&cli)?);
                 return Ok(());
             }
-            Command::Batch { file } => {
+            Command::Batch {
+                file,
+                profile,
+                profile_sweeps,
+                tui,
+                diagnostics_endpoint,
+            } => {
                 tracing::info!(
                     event = "cli.batch.started",
                     batch_file = %file,
                     "Running in batch mode"
                 );
-                return run_batch_mode(&cli, Path::new(file)).await;
+                let profile = (!profile.is_empty()).then_some(batch::ProfileConfig {
+                    levels: profile,
+                    sweeps: profile_sweeps.unwrap_or(3),
+                    tui: *tui,
+                    diagnostics_endpoint: diagnostics_endpoint.as_deref(),
+                });
+                return run_batch_mode(&cli, Path::new(file), profile).await;
             }
             Command::Accounting { .. }
             | Command::Authentication { .. }

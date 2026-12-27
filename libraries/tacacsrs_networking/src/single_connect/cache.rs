@@ -423,6 +423,11 @@ impl SharedConnectionCache {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn starting_driver(&self) -> Option<Arc<MultiplexedConnection>> {
+        self.lock_meta().starting.first().cloned()
+    }
+
     /// Returns the primary published shared connection, if any.
     #[cfg(test)]
     pub(crate) async fn current(&self) -> Option<Arc<MultiplexedConnection>> {

@@ -24,6 +24,8 @@ struct State {
 pub(super) struct ClientLifecycle {
     state: Mutex<State>,
     activity: Arc<TransportActivity>,
+    #[cfg(test)]
+    pub(super) dials: std::sync::OnceLock<super::test_hooks::DialQueue>,
 }
 
 struct SetupRequest<'client> {
@@ -97,6 +99,8 @@ impl ClientLifecycle {
             state.setups.retain(|task| !task.is_finished());
             let lifecycle = Arc::downgrade(self);
             let setup = Arc::clone(&setup);
+            #[cfg(test)]
+            let dials = self.dials.get().cloned();
             let task = Arc::new(DriverTask::spawn(async move {
                 let deadline = setup.deadline();
                 let is_open = || {
@@ -109,6 +113,13 @@ impl ClientLifecycle {
                     .with_setup_origin(setup.origin().cloned());
                 let transport =
                     crate::establish::establish_transport(&endpoint, &mut stats, deadline);
+                #[cfg(test)]
+                let transport = async {
+                    match dials {
+                        Some(queue) => super::test_hooks::dial(queue).await,
+                        None => transport.await,
+                    }
+                };
                 let result = setup.drive(is_open, transport).await;
                 let result = match result {
                     Ok(transport) => {

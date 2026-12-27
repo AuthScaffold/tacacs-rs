@@ -269,6 +269,12 @@ impl EndpointHealth {
 }
 
 #[cfg(test)]
+mod backoff_model;
+
+#[cfg(test)]
+mod evidence_model;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -413,6 +413,8 @@ impl SessionManager {
     }
 
     fn publish_wire_state(&self, state: &ManagerState) {
+        #[cfg(test)]
+        crate::model_check::wire::window(state.congestion.probe_rtt_deadline().is_some());
         if let Some(ref counters) = self.counters {
             counters.update_connection_wire_state(
                 u64::try_from(state.table.wire_in_flight).unwrap_or(u64::MAX),
@@ -722,6 +724,12 @@ impl SessionManager {
         let notify_write = orphaned && !state.table.queues.initial.is_empty();
         let notify_cap = match change {
             RouteChange::Orphaned => {
+                #[cfg(test)]
+                crate::model_check::wire::orphan(
+                    std::ptr::from_ref(self).addr(),
+                    session_id,
+                    state.table.wire_in_flight,
+                );
                 self.publish_wire_state(&state);
                 let (load, window, _) = state.load_and_window();
                 load < window
@@ -769,6 +777,8 @@ impl SessionManager {
     /// The oldest eligible ticket wins. Continuations may use reserved credits
     /// when initial packets are blocked. An abort needs no reply credit.
     pub(crate) fn poll_next_outbound(&self) -> OutboundPoll<'_> {
+        #[cfg(test)]
+        crate::model_check::wire::step("writer");
         let mut guard = self.lock_state();
         let state = &mut *guard;
         if state.writer_closed {
@@ -795,6 +805,14 @@ impl SessionManager {
             state.active_writes += 1;
             let is_abort = pulled.abort_written.is_some();
             if !is_abort {
+                #[cfg(test)]
+                crate::model_check::wire::claim(
+                    std::ptr::from_ref(self).addr(),
+                    &pulled.packet,
+                    effective_wire_limit,
+                    hard_limit,
+                    state.table.wire_in_flight,
+                );
                 self.publish_wire_state(state);
             }
             outbound = OutboundPoll::Ready(pulled, ActiveWriteGuard(self, session_id, is_abort));
@@ -1188,6 +1206,11 @@ impl SessionManager {
         let routes = {
             let mut state = self.lock_state();
             state.writer_closed = true;
+            #[cfg(test)]
+            crate::model_check::wire::close(
+                std::ptr::from_ref(self).addr(),
+                state.table.wire_in_flight,
+            );
             let routes = state.table.drain();
             self.publish_wire_state(&state);
             routes
@@ -1248,6 +1271,12 @@ impl SessionManager {
             let state = &mut *guard;
             let previous_prompts = state.table.parked_prompts;
             let matched = state.table.match_reply(&packet, now)?;
+            #[cfg(test)]
+            let observation = (
+                packet.header().session_id,
+                packet.header().seq_no,
+                state.congestion.scheduling_window(),
+            );
             first_prompt = previous_prompts == 0 && state.table.parked_prompts != 0;
             state.delivered_total = state.delivered_total.wrapping_add(1);
             state.last_reply_at = Some(now);
@@ -1291,6 +1320,15 @@ impl SessionManager {
                     }
                 }
             };
+            #[cfg(test)]
+            crate::model_check::wire::reply(
+                std::ptr::from_ref(self).addr(),
+                observation.0,
+                observation.1,
+                state.table.wire_in_flight,
+                observation.2,
+                state.congestion.scheduling_window(),
+            );
             self.publish_wire_state(state);
             reply
         };

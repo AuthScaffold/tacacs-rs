@@ -4,8 +4,11 @@
 //! establishes the backend, and delegates request scheduling and outcome
 //! formatting to the shared engine in [`super::common`].
 
+use std::time::Duration;
+
 use tacacsrs_config::TacacsPlusServer;
 
+use crate::backend::Backend;
 use crate::connection::DirectOptions;
 
 use super::common::{
@@ -13,7 +16,8 @@ use super::common::{
 };
 use super::dedicated::{connection_failure_results, establish_dedicated_backend};
 use super::multiplexed::establish_multiplexed_backend;
-use super::super::types::{BatchFile, BatchResult, LoadTestConfig};
+use super::super::types::{BatchFile, BatchResult, ProfileConfig};
+use super::{profile, upstreams::Upstreams};
 
 #[derive(Clone, Copy)]
 enum ExecutionMode {
@@ -26,6 +30,17 @@ impl ExecutionMode {
         match self {
             Self::Multiplexed => "Multiplexed Connections",
             Self::Dedicated => "Dedicated Connections",
+        }
+    }
+
+    async fn connect(
+        self,
+        server: &TacacsPlusServer,
+        options: &DirectOptions,
+    ) -> anyhow::Result<Backend> {
+        match self {
+            Self::Multiplexed => establish_multiplexed_backend(server, options).await,
+            Self::Dedicated => establish_dedicated_backend(server, options).await,
         }
     }
 }
@@ -64,26 +79,41 @@ pub(crate) async fn execute_batch(
     dedicated: bool,
     batch: &BatchFile,
     options: &DirectOptions,
+    profile: Option<ProfileConfig<'_>>,
 ) -> anyhow::Result<BatchResult> {
-    announce_batch(batch);
+    let planned = batch.planned_requests()?;
+    let mode = determine_execution_mode(dedicated, server.single_connection);
+    announce_batch(batch, mode.label(), planned, profile.is_some());
 
-    if batch
-        .metadata
-        .load_test
-        .as_ref()
-        .is_some_and(|config| batch.requests.is_empty() || config.repetitions == 0)
-    {
+    if let Some(profile) = profile {
+        let levels = profile::levels(&profile, planned)?;
+        let upstreams = match profile.diagnostics_endpoint {
+            #[cfg(target_os = "linux")]
+            Some(endpoint) => Upstreams::connect_agent(endpoint).await?,
+            #[cfg(not(target_os = "linux"))]
+            Some(_) => anyhow::bail!("Agent diagnostics are supported only on Linux"),
+            None => Upstreams::Direct,
+        };
+        let backend = mode.connect(server, options).await?;
+        return profile::run(&backend, batch, planned, &profile, &levels, Some(upstreams)).await;
+    }
+    if planned == 0 && batch.metadata.load_test.is_some() {
         return finish_empty_load_test();
     }
 
     if batch.requests.is_empty() {
-        return Ok(BatchResult::Requests(vec![]));
+        return Ok(BatchResult::Requests {
+            results: vec![],
+            peak: 0,
+            duration: Duration::ZERO,
+        });
     }
 
-    let mode = determine_execution_mode(dedicated, server.single_connection);
-
     if let Some(load_config) = &batch.metadata.load_test {
-        return run_direct_load_test(server, batch, load_config, mode, options).await;
+        let backend = mode.connect(server, options).await?;
+        return finish_load_test(
+            run_batch_load_test(&backend, &batch.requests, load_config, planned).await,
+        );
     }
 
     let request_count = batch.requests.len();
@@ -95,49 +125,15 @@ pub(crate) async fn execute_batch(
         "Processing direct batch requests"
     );
 
-    let results = match mode {
-        ExecutionMode::Multiplexed => {
-            let backend = establish_multiplexed_backend(server, options).await?;
-            run_requests(&backend, &batch.requests, batch.metadata.parallel).await
-        }
-        ExecutionMode::Dedicated => match establish_dedicated_backend(server, options).await {
-            Ok(backend) => run_requests(&backend, &batch.requests, batch.metadata.parallel).await,
-            Err(error) => connection_failure_results(&batch.requests, &error),
-        },
-    };
-
-    Ok(BatchResult::Requests(results))
-}
-
-/// Runs a load test from a batch file over the selected direct mode.
-async fn run_direct_load_test(
-    server: &TacacsPlusServer,
-    batch: &BatchFile,
-    load_config: &LoadTestConfig,
-    mode: ExecutionMode,
-    options: &DirectOptions,
-) -> anyhow::Result<BatchResult> {
-    let mode_label = mode.label();
-    tracing::info!(
-        event = "cli.load_test.started",
-        mode = mode_label,
-        repetitions = load_config.repetitions,
-        max_parallel = load_config.max_parallel,
-        "Direct load testing mode enabled"
-    );
-    println!(
-        "\n=== Load Testing Mode ({mode_label}) ===\nRepetitions: {}\nMax parallel: {}\nTotal requests: {}",
-        load_config.repetitions,
-        load_config.max_parallel,
-        load_config.repetitions * batch.requests.len()
-    );
-
-    let backend = match mode {
-        ExecutionMode::Multiplexed => establish_multiplexed_backend(server, options).await?,
-        ExecutionMode::Dedicated => establish_dedicated_backend(server, options).await?,
-    };
-
-    finish_load_test(run_batch_load_test(&backend, &batch.requests, load_config).await)
+    match mode.connect(server, options).await {
+        Ok(backend) => Ok(run_requests(&backend, &batch.requests, batch.metadata.parallel).await),
+        Err(error) if matches!(mode, ExecutionMode::Dedicated) => Ok(BatchResult::Requests {
+            results: connection_failure_results(&batch.requests, &error),
+            peak: 0,
+            duration: Duration::ZERO,
+        }),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

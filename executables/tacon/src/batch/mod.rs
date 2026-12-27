@@ -7,16 +7,17 @@
 //!
 //! - [`types`]: Data structures for batch files, requests, and results
 //! - [`executor`]: Run strategies (sequential, parallel, load test)
-//! - [`progress`]: Progress display and result summaries
+//! - [`report`]: Plain-text result summaries
 
 mod executor;
-mod progress;
+mod metrics;
+mod report;
 mod types;
 
 use anyhow::Context;
 use std::path::Path;
 
-pub(crate) use types::{BatchFile, BatchResult};
+pub(crate) use types::{BatchFile, BatchResult, ProfileConfig};
 
 // Re-export the run functions.
 pub(crate) use executor::execute_batch;
@@ -24,7 +25,7 @@ pub(crate) use executor::execute_batch;
 pub(crate) use executor::execute_batch_via_service;
 
 // Re-export display functions
-pub(crate) use progress::print_results_summary;
+pub(crate) use report::print_results_summary;
 
 /// Loads and parses a batch file from disk
 ///

@@ -121,6 +121,12 @@ sequenceDiagram
 
 FIFO ordering applies to dispatch within each queue. The servers execute independently, so A can complete the second record before B completes the first. Neither reply order nor the order of entries in the two audit logs necessarily reflects dispatch order.
 
+### Cold-start spillover
+
+The agent normally opens upstream connections on demand. With no upstream traffic or watchdog probes, a newly started agent can report all configured servers with zero open connections. When a burst arrives, the first request can start setting up a socket to the preferred server. Until setup completes and the first reply confirms single-connect, that socket cannot accept another session. If the preferred server has no other usable socket, the scheduler can open a connection to the next eligible server for another request.
+
+A first burst can therefore leave connections open to several servers even though the preferred server never reached its configured in-flight limit. Setup temporarily made capacity unavailable; it did not count as a failure or change the preferred server. Later requests can use the preferred server as soon as it has capacity, even while the backup connections remain open.
+
 ### Single-connect and dedicated mode
 
 The diagram assumes that a server agreed to share a connection. TACACS+ calls this **single-connect**. Each socket negotiates the capability on its first exchange. When a server declines, the initiating conversation can finish on that socket, and the client can open dedicated connections for subsequent conversations.

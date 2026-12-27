@@ -5,7 +5,7 @@ use tokio::sync::watch;
 use tacacsrs_config::TacacsPlusServer;
 use tacacsrs_config::prepare::PrepareOptions;
 use tacacsrs_networking::{
-    CertificateVerification, RevocationSettings, RevocationVerifier, TacacsClient,
+    CertificateVerification, RevocationSettings, RevocationVerifier, ServerCounters, TacacsClient,
 };
 use tacacsrs_protocol::exchange::FixedExchange;
 use tacacsrs_revocation::CrlVerifier;
@@ -56,15 +56,16 @@ impl DirectOptions {
 pub(crate) struct Connection {
     inner: Arc<TacacsClient>,
     server_name: String,
+    counters: ServerCounters,
 }
 
 impl Connection {
-    pub(crate) const fn from_inner(inner: Arc<TacacsClient>, server_name: String) -> Self {
-        Self { inner, server_name }
-    }
-
     pub(crate) fn server_name(&self) -> &str {
         &self.server_name
+    }
+
+    pub(crate) fn counters(&self) -> &ServerCounters {
+        &self.counters
     }
 
     /// Executes one fixed TACACS+ request/reply exchange.
@@ -96,8 +97,13 @@ pub(crate) async fn establish_connection(
     options: &DirectOptions,
 ) -> anyhow::Result<Connection> {
     let endpoint = options.prepare_endpoint(server)?;
+    let counters = endpoint.counters();
     let connection = TacacsClient::connect_prepared(endpoint).await?;
-    Ok(Connection::from_inner(Arc::new(connection), server.name.clone()))
+    Ok(Connection {
+        inner: Arc::new(connection),
+        server_name: server.name.clone(),
+        counters,
+    })
 }
 
 /// Establishes a connection with TACACS+ single-connection mode disabled in

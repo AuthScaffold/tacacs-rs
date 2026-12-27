@@ -1,5 +1,7 @@
 use super::*;
 
+mod prompt_model;
+
 fn authentication_packet(id: u32, seq_no: u8, body: Vec<u8>) -> Packet {
     let mut header = accounting_packet(id, seq_no).header().clone();
     header.tacacs_type = TacacsType::TacPlusAuthentication;

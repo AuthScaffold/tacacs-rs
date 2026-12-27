@@ -100,6 +100,8 @@ trait Ranking {
 mod tests {
     use super::*;
 
+    mod selection_model;
+
     fn measured(index: usize, load: usize, ms: u64) -> Candidate {
         Candidate {
             index,
