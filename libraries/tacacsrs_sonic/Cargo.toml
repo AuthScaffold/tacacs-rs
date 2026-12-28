@@ -11,7 +11,7 @@ repository.workspace = true
 anyhow = "1"
 async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false }
-notify = "8.2.0"
+notify = "9.0.1"
 nix = { version = "0.30.1", features = ["user"] }
 rustls-pki-types = "1.14.1"
 x509-cert = { version = "0.3.1", default-features = false, features = ["std"] }
